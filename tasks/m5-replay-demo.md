@@ -9,7 +9,7 @@
 - [ ] **M5.2 Five PoC demo acceptance checks on real Spanner**
   - **Needs:** M5.1, M3.3, M4.1, Q6 ([open-questions.md](../docs/open-questions.md))
   - **Files:** `e2e/`, `infra/`
-  - **Scope:** Provision real Cloud Spanner (with owner approval) and automate the five checks from [design.md](../docs/design.md) §8:
+  - **Scope:** Size the instance from M0.0 for the demo load (with owner approval) and automate the five checks from [design.md](../docs/design.md) §8:
     1. Containment finishes in under a second while healthy throughput stays flat.
     2. An agent paused mid-thought is rejected when it tries to commit.
     3. Two escrowed refunds are cancelled; one already-sent refund goes to compensation.

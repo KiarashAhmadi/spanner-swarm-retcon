@@ -10,7 +10,7 @@ How to work this backlog:
 
 ## Milestones
 
-- [m0-foundations.md](m0-foundations.md) — Schema, emulator test harness, and CI (added by scaffold; both Go and Python depend on it)
+- [m0-foundations.md](m0-foundations.md) — Cloud Spanner test instance, schema, integration test setup, and CI (added by scaffold; both Go and Python depend on it)
 - [m1-sdk-lineage.md](m1-sdk-lineage.md) — Python SDK read/commit/turn-linking and Go blast-radius graph query
 - [m2-containment.md](m2-containment.md) — Live quarantine sweep, commit-gate race test, and crash-safe coordinator
 - [m3-resolution-escrow.md](m3-resolution-escrow.md) — Dry-run preview, MVCC undo, 3-way merge/review, and escrow dispatcher

@@ -18,22 +18,23 @@ Status: scaffold only, nothing is implemented yet.
 - `demo/` — E-commerce support swarm proof-of-concept workload.
 - `e2e/` — Cross-component integration and demo verification tests.
 - `infra/` — Cloud infrastructure provisioning (Spanner, BigQuery archive, deployment configs).
-- `scripts/` — Local tooling scripts (including the Spanner emulator runner).
 - `docs/` — Design snapshot, invariants, Spanner notes, decisions, and open questions.
 - `tasks/` — Milestone task backlog (M0–M5) with dependencies, owned files, and done criteria.
 
 ## Commands
 
-- `make check` — run formatting, linting, build, and tests for both Go and Python. Run before every commit.
-- `make emulator` — download (if missing, SHA-256 verified) and run the Cloud Spanner emulator in the foreground.
+- `make check` — run formatting, linting, build, and unit tests for both Go and Python (offline). Run before every commit.
+- `make check-integration` — tests against a real Cloud Spanner instance. Added by M0.2; doesn't exist yet.
 
 ## Rules
 
 - Preserve all invariants in [docs/invariants.md](docs/invariants.md); never weaken a check to make a test pass.
 - `schema/` is the only contract shared between Go and Python (D4). Any schema change must update [schema/README.md](schema/README.md) and both sides in the same commit.
 - Never answer items in [docs/open-questions.md](docs/open-questions.md) yourself; ask the owner, then move answered items to [docs/decisions.md](docs/decisions.md).
-- When you discover new Cloud Spanner or emulator behavior, record it in [docs/spanner-notes.md](docs/spanner-notes.md) and state how it was checked.
-- Ask the owner before creating any billable Google Cloud resource.
+- When you learn something new about Cloud Spanner, record it in [docs/spanner-notes.md](docs/spanner-notes.md) and say how it was checked (real instance or public docs).
+- Tests run on a real Cloud Spanner instance; there is no emulator (D5). Create a temporary database per run, drop it afterwards even if the run fails, and never touch a database your run didn't create.
+- Never commit project IDs, instance names, or credentials. The repo is public.
+- Ask the owner before creating any billable Google Cloud resource. Temporary databases inside the approved test instance don't need asking.
 - **Do not push**: the GitHub repo is public and the owner has put pushing on hold. When pushing is later allowed, use `gh` and HTTPS remotes only — never SSH.
 
 ## Definition of Done
@@ -42,6 +43,6 @@ A task is done when:
 
 1. Its `Done when` condition in `tasks/` holds.
 2. Tests exist and explicitly name the invariant IDs (I1–I12) they cover, with [docs/invariants.md](docs/invariants.md) updated.
-3. `make check` passes cleanly.
+3. `make check` passes cleanly, and once M0.2 is done, `make check-integration` passes too.
 4. The task's checkbox in `tasks/` is ticked in the same commit.
 5. Changes are committed locally on `main` (do not push).

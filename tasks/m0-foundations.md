@@ -1,21 +1,27 @@
 # M0 — Foundations
 
-Added by the scaffold because both the Go control plane and the Python SDK depend on a shared Spanner schema and emulator test harness.
+Added by the scaffold because both the Go control plane and the Python SDK depend on a shared Spanner schema and test instance.
+
+- [ ] **M0.0 Cloud Spanner test instance**
+  - **Needs:** Q6 ([open-questions.md](../docs/open-questions.md))
+  - **Files:** `infra/`
+  - **Scope:** Create the instance the owner approved and document how to create and delete it, with project and instance taken from `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE`.
+  - **Done when:** A temporary database can be created and dropped on it, it accepts a test `CREATE QUEUE`, and [infra/README.md](../infra/README.md) has the create and delete commands.
 
 - [ ] **M0.1 Schema**
-  - **Needs:** Q2 ([open-questions.md](../docs/open-questions.md))
+  - **Needs:** M0.0, Q2 ([open-questions.md](../docs/open-questions.md))
   - **Files:** `schema/`
   - **Scope:** Author DDL migrations for lineage tables, quarantine state, business-table tracking columns (D2), Spanner queues, property graph, change stream, and `version_retention_period='7d'`.
-  - **Done when:** Migrations apply cleanly to an empty Spanner emulator database and [schema/README.md](../schema/README.md) describes every schema object.
+  - **Done when:** Migrations apply cleanly to a new database on the test instance and [schema/README.md](../schema/README.md) describes every schema object.
 
 - [ ] **M0.2 Integration test setup in Go and Python**
   - **Needs:** M0.1
   - **Files:** `controlplane/internal/testdb/`, `sdk/tests/conftest.py`, `Makefile`
-  - **Scope:** Provision a fresh emulator database per test with `schema/migrations/` applied, and wire a `make check-integration` target.
-  - **Done when:** One Go integration test and one Python integration test each write and read a row through `make check-integration`.
+  - **Scope:** Create one temporary database per test run with `schema/migrations/` applied and drop it at the end even on failure; read `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE` and fail with a clear message if either is missing; keep these tests out of `make check` (Go build tag `integration`, pytest marker `integration`); add `make check-integration`.
+  - **Done when:** One Go test and one Python test each write and read a row on the real instance, no temporary database is left behind, and `make check` still passes with no cloud access.
 
 - [ ] **M0.3 CI workflow**
-  - **Needs:** M0.2, owner approval to push
+  - **Needs:** M0.2, owner approval to push and to give CI access to the Google Cloud project
   - **Files:** `.github/workflows/`
-  - **Scope:** Add a GitHub Actions workflow running `make check` and `make check-integration`.
-  - **Done when:** The workflow runs both targets cleanly and passes on GitHub Actions once pushing is enabled.
+  - **Scope:** Run `make check` on every push and pull request; run `make check-integration` only on `main` or by manual trigger, using Workload Identity Federation (no stored keys), never on pull requests from forks because the repo is public.
+  - **Done when:** The workflow runs both targets cleanly under those triggers and passes on GitHub Actions once pushing and Workload Identity Federation are enabled.

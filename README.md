@@ -14,17 +14,15 @@ Retcon provides live, surgical causal recovery for AI agent swarms sharing a Clo
 - `demo/` — E-commerce support swarm proof-of-concept
 - `e2e/` — End-to-end race and PoC verification tests
 - `infra/` — GCP infrastructure configs (Spanner, BigQuery archive)
-- `scripts/` — Local developer scripts (`emulator.sh`)
 - `docs/` — Design snapshot, invariants, Spanner notes, decisions, open questions
 - `tasks/` — Milestone task backlog (M0–M5)
 
 ## Quick Start
 
-Requirements: Go 1.27+, `uv`, and Linux x86-64 for `scripts/emulator.sh`.
+Requirements: Go 1.27+ and `uv`. Integration tests (added in M0.2) also need a Cloud Spanner instance and application default credentials.
 
 ```bash
-make check      # Run Go and Python formatting, lint, build, and tests
-make emulator   # Run the Cloud Spanner emulator locally in the foreground
+make check      # Run Go and Python formatting, lint, build, and tests (offline)
 ```
 
 ## Documentation

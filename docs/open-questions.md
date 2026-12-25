@@ -32,8 +32,8 @@ Agents must **not** answer these themselves. Ask the owner, then record the answ
 - **Suggestion:** Before calling the external API, the dispatcher checks quarantine, marks the action as `sending`, and acks the queue message in one transaction; anything quarantined after that point goes to compensation. A crash between marking `sending` and the external call then requires an idempotency key.
 - **Blocks:** M3.4
 
-## Q6 — Which GCP project, Spanner instance size, and budget should be used for real Spanner?
+## Q6 — Which GCP project, Spanner instance, and budget should the tests and the demo use?
 
-- **Why it matters:** The emulator runs a single read-write transaction at a time in memory, so the demo's containment latency and steady-throughput claims can only be verified on a real Cloud Spanner instance.
-- **Suggestion:** Confirm the target GCP project, edition (Enterprise or Enterprise Plus for queues), compute capacity, and teardown policy before provisioning anything.
-- **Blocks:** M5.2
+- **Why it matters:** There is no emulator (D5), so nothing that touches Spanner can be tested until an instance exists.
+- **Suggestion:** A regional Enterprise edition instance at 100 processing units (up to 10 databases) for development, scaled up only for the M5.2 demo run. A free trial instance costs nothing for 90 days and includes Enterprise features, but it allows 5 databases, has fixed compute, and is limited to one per project. Whether it accepts queues is not confirmed.
+- **Blocks:** M0.0, M5.2
