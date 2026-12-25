@@ -4,15 +4,23 @@ Record verified Cloud Spanner behavior here before building on it. Always note h
 
 ## Checked on a real instance
 
-Nothing yet.
+### M0 (Foundation & Schema Validation)
+
+Checked on a regional Cloud Spanner Enterprise instance (`200` processing units, `europe-west1`, `--default-backup-schedule-type=NONE`):
+
+- Both `schema/migrations/0001_retcon_core.sql` and `0002_support_swarm.sql` apply cleanly in a single `CreateDatabase` DDL operation: commit-timestamp columns, `CREATE QUEUE` (`HandoffQueue`, `ActionQueue`) interleaved in parent tables with `JSON` payload, `CREATE PROPERTY GRAPH` (`RetconGraph`, `SupportGraph`), `CREATE CHANGE STREAM` (`RetconChanges` with `retention_period='7d'` and `value_capture_type='NEW_ROW_AND_OLD_VALUES'`), `ARRAY<FLOAT32>(vector_length=>768)`, and `ALTER DATABASE ... SET OPTIONS (version_retention_period = '7d')`.
+- `GRAPH RetconGraph` and `GRAPH SupportGraph` GQL queries execute and return expected node/edge properties.
+- Queue tables (`HandoffQueue`) accept `INSERT`, `SELECT`, and `DELETE` via SQL.
+- `RECEIVE_<Queue>(...)` must run over `ExecuteStreamingSql` — unary `ExecuteSql` fails with `INVALID_ARGUMENT: Queue receive queries must be executed via ExecuteStreamingSql` (so `gcloud spanner databases execute-sql` cannot invoke `RECEIVE_*`, whereas Go/Python client streaming query APIs can).
+- `cloud.google.com/go/spanner` v1.96.2 exposes `spanner.Send(queue, key, payload, spanner.WithDeliveryTime(t))` and `spanner.Ack(queue, key, spanner.WithIgnoreNotFound(true))`.
+- Reading at a step's commit timestamp minus 1 microsecond (`spanner.ReadTimestamp(commitTs.Add(-time.Microsecond))`) returned the previous row version; reading at `commitTs` returned the updated version.
+- `INFORMATION_SCHEMA.COLUMNS` + `INFORMATION_SCHEMA.TABLES` + `INFORMATION_SCHEMA.INDEX_COLUMNS` dynamically discover business tables (`RetconStepId` column), non-generated columns (`IS_GENERATED = 'NEVER'`), and primary keys.
 
 ## To confirm on a real instance
 
 Seen once on a local emulator during scaffolding, which the project no longer uses. Confirm each one when a task first relies on it, then move it up.
 
-- DDL accepted: commit-timestamp columns, `CREATE QUEUE` with a `JSON` payload, a change stream, a property graph, a vector index, and `version_retention_period='7d'`.
 - A graph query with a quantified path (`-[e:Fed]->{1,10}`) returned every downstream step.
-- Reading at a step's commit timestamp minus 1 microsecond returned the previous row version; reading at the timestamp returned the new one.
 - Deleting an undelivered queue row cancels it: `RECEIVE_<Queue>` no longer returned it.
 - `RECEIVE_<Queue>` doesn't remove messages. The row stays until it's deleted (that is the ack).
 

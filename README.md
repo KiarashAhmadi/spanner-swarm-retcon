@@ -19,10 +19,11 @@ Retcon provides live, surgical causal recovery for AI agent swarms sharing a Clo
 
 ## Quick Start
 
-Requirements: Go 1.27+ and `uv`. Integration tests (added in M0.2) also need a Cloud Spanner instance and application default credentials.
+Requirements: Go 1.27+ and `uv`. Integration tests also need a Cloud Spanner Enterprise instance (see [infra/README.md](infra/README.md)), application default credentials, and `RETCON_SPANNER_PROJECT` / `RETCON_SPANNER_INSTANCE` exported in the environment.
 
 ```bash
-make check      # Run Go and Python formatting, lint, build, and tests (offline)
+make check              # Run Go and Python formatting, lint, build, and tests (offline)
+make check-integration  # Create a temp Spanner DB, run Go/Python/e2e integration tests, and drop it
 ```
 
 ## Documentation

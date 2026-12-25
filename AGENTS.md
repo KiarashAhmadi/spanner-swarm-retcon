@@ -24,8 +24,8 @@ Status: scaffold only, nothing is implemented yet.
 
 ## Commands
 
-- `make check` — run formatting, linting, build, and unit tests for both Go and Python (offline). Run before every commit.
-- `make check-integration` — tests against a real Cloud Spanner instance. Added by M0.2; doesn't exist yet.
+- `make check` — run formatting, linting, build, and offline unit tests for both Go (including `go vet -tags integration ./...`) and Python (`pytest -m "not integration"`). Run before every commit.
+- `make check-integration` — creates one temporary Cloud Spanner database via `controlplane/internal/testdb/withdb`, applies `schema/migrations/`, runs Go (`-p 1 -tags integration`), Python (`-m integration`), and `e2e/` integration tests against the real instance configured by `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE`, and drops the database on exit.
 
 ## Rules
 

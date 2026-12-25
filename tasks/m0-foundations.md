@@ -2,19 +2,19 @@
 
 Added by the scaffold because both the Go control plane and the Python SDK depend on a shared Spanner schema and test instance.
 
-- [ ] **M0.0 Cloud Spanner test instance**
+- [x] **M0.0 Cloud Spanner test instance**
   - **Needs:** Q6 ([open-questions.md](../docs/open-questions.md))
   - **Files:** `infra/`
   - **Scope:** Create the instance the owner approved and document how to create and delete it, with project and instance taken from `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE`.
   - **Done when:** A temporary database can be created and dropped on it, it accepts a test `CREATE QUEUE`, and [infra/README.md](../infra/README.md) has the create and delete commands.
 
-- [ ] **M0.1 Schema**
+- [x] **M0.1 Schema**
   - **Needs:** M0.0, Q2 ([open-questions.md](../docs/open-questions.md))
   - **Files:** `schema/`, `controlplane/internal/store/`, `controlplane/internal/migrate/`, `controlplane/cmd/migrate/`
   - **Scope:** Author DDL migrations for lineage tables (including a column on each step row for the timestamp of the snapshot it read per D6), quarantine state, business-table tracking columns (D2), Spanner queues, property graph, change stream, and `version_retention_period='7d'`, plus shared row-key test vectors, `internal/store`, and `internal/migrate` / `cmd/migrate`.
   - **Done when:** Migrations apply cleanly to a new database on the test instance and [schema/README.md](../schema/README.md) describes every schema object.
 
-- [ ] **M0.2 Integration test setup in Go and Python**
+- [x] **M0.2 Integration test setup in Go and Python**
   - **Needs:** M0.1
   - **Files:** `controlplane/internal/testdb/`, `sdk/tests/conftest.py`, `Makefile`
   - **Scope:** Create one temporary database per test run with `schema/migrations/` applied and drop it at the end even on failure; read `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE` and fail with a clear message if either is missing; keep these tests out of `make check` (Go build tag `integration`, pytest marker `integration`); add `make check-integration`.

@@ -2,17 +2,18 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
 
-.PHONY: help check check-go check-python
+.PHONY: help check check-go check-python check-integration
 
 help: ## Show available targets
 	@echo "Retcon workflow targets:"
-	@echo "  make check          Run Go and Python formatting, lint, build, and tests (offline)"
-	@echo "  make check-go       Run gofmt, go vet, go build, and go test in controlplane/"
-	@echo "  make check-python   Run ruff check, ruff format --check, and pytest in sdk/"
+	@echo "  make check              Run Go and Python formatting, lint, build, and tests (offline)"
+	@echo "  make check-go           Run gofmt, go vet (incl. integration tag), go build, and go test in controlplane/"
+	@echo "  make check-python       Run ruff check, ruff format --check, and offline pytest in sdk/"
+	@echo "  make check-integration  Run Go, Python, and e2e integration tests on a real Spanner instance"
 
-check: check-go check-python ## Run all Go and Python checks
+check: check-go check-python ## Run all offline Go and Python checks
 
-check-go: ## Verify Go formatting, vet, build, and tests
+check-go: ## Verify Go formatting, vet, build, and unit tests
 	cd controlplane && \
 		unformatted="$$(gofmt -l .)" && \
 		if [ -n "$$unformatted" ]; then \
@@ -21,11 +22,35 @@ check-go: ## Verify Go formatting, vet, build, and tests
 			exit 1; \
 		fi && \
 		go vet ./... && \
+		go vet -tags integration ./... && \
 		go build ./... && \
 		go test ./...
 
-check-python: ## Verify Python lint, formatting, and tests
+check-python: ## Verify Python lint, formatting, and offline tests
 	cd sdk && \
 		uv run ruff check . && \
 		uv run ruff format --check . && \
-		uv run pytest -q
+		uv run pytest -q -m "not integration"
+
+check-integration: ## Run Go, Python, and e2e integration tests in one temporary Spanner DB
+	cd controlplane && \
+		go run ./internal/testdb/withdb -- bash -euo pipefail -c ' \
+			go test -v -p 1 -tags integration ./... && \
+			(cd ../sdk && \
+				if uv run python -c "import google.cloud.spanner" 2>/dev/null; then \
+					uv run python -m pytest -q -m integration; \
+				else \
+					uv run --with "google-cloud-spanner>=3.72.0" python -m pytest -q -m integration; \
+				fi) && \
+			if [ -d ../e2e ]; then \
+				if [ -f ../e2e/go.mod ] && [ -n "$$(find ../e2e -name "*_test.go" -print -quit)" ]; then \
+					(cd ../e2e && go test -v -p 1 -tags integration ./...); \
+				fi; \
+				if [ -n "$$(find ../e2e -name "test_*.py" -print -quit)" ]; then \
+					if [ -f ../e2e/pyproject.toml ]; then \
+						(cd ../e2e && uv run pytest -q -m integration); \
+					else \
+						(cd ../sdk && uv run pytest -q -m integration ../e2e); \
+					fi; \
+				fi; \
+			fi'

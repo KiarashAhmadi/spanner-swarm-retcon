@@ -1,0 +1,37 @@
+[
+  {
+    "name": "single_string",
+    "parts": ["c42"],
+    "encoded": "[\"c42\"]"
+  },
+  {
+    "name": "composite_int64_and_string",
+    "parts": [42, "a"],
+    "encoded": "[\"42\",\"a\"]"
+  },
+  {
+    "name": "zero_negative_and_large_int64",
+    "parts": [0, -42, 1234567890123],
+    "encoded": "[\"0\",\"-42\",\"1234567890123\"]"
+  },
+  {
+    "name": "quotes_and_backslash",
+    "parts": ["a\"b\\c"],
+    "encoded": "[\"a\\\"b\\\\c\"]"
+  },
+  {
+    "name": "html_chars_unescaped",
+    "parts": ["<script>&\"'"],
+    "encoded": "[\"<script>&\\\"'\"]"
+  },
+  {
+    "name": "non_ascii_utf8",
+    "parts": ["café", "naïve"],
+    "encoded": "[\"café\",\"naïve\"]"
+  },
+  {
+    "name": "empty_string_and_punctuation",
+    "parts": ["", "a,b:c[d]{e}"],
+    "encoded": "[\"\",\"a,b:c[d]{e}\"]"
+  }
+]
