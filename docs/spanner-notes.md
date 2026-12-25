@@ -16,6 +16,16 @@ Checked on a regional Cloud Spanner Enterprise instance (`200` processing units,
 - Reading at a step's commit timestamp minus 1 microsecond (`spanner.ReadTimestamp(commitTs.Add(-time.Microsecond))`) returned the previous row version; reading at `commitTs` returned the updated version.
 - `INFORMATION_SCHEMA.COLUMNS` + `INFORMATION_SCHEMA.TABLES` + `INFORMATION_SCHEMA.INDEX_COLUMNS` dynamically discover business tables (`RetconStepId` column), non-generated columns (`IS_GENERATED = 'NEVER'`), and primary keys.
 
+### M1 (Python SDK & Lineage)
+
+Checked on the real regional Cloud Spanner Enterprise instance (`google-cloud-spanner` 3.72.3):
+
+- `Transaction.send(queue, key, payload=JsonObject(...), deliver_time=...)` and `Transaction.ack(queue, key, ignore_not_found=True)` work in mutations-only read-write transactions (parent `Handoffs`/`Actions` insert buffered before interleaved queue `send`).
+- `SELECT HandoffId, Payload FROM RECEIVE_HandoffQueue(max_duration => '3s')` streams queued handoffs over a strong single-use `database.snapshot()` read; acking in `turn.commit()` prevents redelivery.
+- Single-use strong reads return `results.metadata.transaction.read_timestamp` (as `proto.datetime_helpers.DatetimeWithNanoseconds`). Converting to `google.api_core.datetime_helpers.DatetimeWithNanoseconds` preserves full nanosecond precision when stored in `TIMESTAMP` columns or passed back as `database.snapshot(read_timestamp=...)` for consistent multi-read turns.
+- Exact KNN with `COSINE_DISTANCE(Embedding, @vec)` on `ARRAY<FLOAT32>(vector_length=>768)` works with `param_types.Array(param_types.FLOAT32)`.
+- `GRAPH RetconGraph MATCH (a:Step {StepId: @root})-[e:Fed]->{1,5}(b:Step) RETURN DISTINCT b.StepId` returns every downstream step along `TURN` edges in `StepInputs`.
+
 ## To confirm on a real instance
 
 Seen once on a local emulator during scaffolding, which the project no longer uses. Confirm each one when a task first relies on it, then move it up.
@@ -38,7 +48,6 @@ Seen once on a local emulator during scaffolding, which the project no longer us
 ## Not checked yet
 
 - Reading records from a change stream.
-- `Send` / `Ack` mutations in the Python client (DML works).
 - Both orders of an agent commit racing a quarantine write (M2.2).
 - Whether a free trial instance accepts `CREATE QUEUE`.
 

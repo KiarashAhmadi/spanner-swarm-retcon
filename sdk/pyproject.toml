@@ -4,7 +4,9 @@ version = "0.0.0"
 description = "Python agent SDK for transactional lineage capture and quarantine-gated commits on Cloud Spanner."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+  "google-cloud-spanner>=3.72.0",
+]
 
 [dependency-groups]
 dev = [
@@ -24,3 +26,6 @@ line-length = 100
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+  "integration: tests that run against a real Cloud Spanner instance",
+]

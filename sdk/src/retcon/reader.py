@@ -1,1 +1,726 @@
-"""Consistent-snapshot reader and query-scope capture (placeholder; implemented in M1.1)."""
+"""Consistent-snapshot reader, query-scope capture, and early quarantine checks (M1.1)."""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import decimal
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from google.cloud import spanner
+from google.cloud.spanner_v1 import param_types
+from google.cloud.spanner_v1.data_types import JsonObject
+
+from retcon.catalog import Catalog, TableSchema
+from retcon.errors import QuarantinedError, UnboundedQueryError
+from retcon.rowkey import encode_row_key, extract_table_key
+from retcon.types import (
+    AGGREGATE_ROW_LIMIT,
+    HANDOFF_CANCELLED,
+    RETCON_STEP_ID_COL,
+    SCOPE_AGGREGATE,
+    SCOPE_GET,
+    SCOPE_QUERY,
+    SCOPE_SQL,
+    SCOPE_VECTOR,
+    STATUS_QUARANTINED,
+    UNTRACKED_STEP_ID,
+    ReadRecord,
+    RowSource,
+    ScopeRecord,
+    normalize_timestamp,
+)
+
+_AGGREGATE_OPS = frozenset({"COUNT", "SUM", "MIN", "MAX", "AVG"})
+
+_ORDER_BY_ITEM_RE = re.compile(
+    r"^\s*`?([A-Za-z_][A-Za-z0-9_]*)`?(?:\s+(ASC|DESC))?\s*$", re.IGNORECASE
+)
+
+_DISALLOWED_SQL_PATTERNS = (
+    re.compile(r"\bGROUP\s+BY\b", re.IGNORECASE),
+    re.compile(r"\bHAVING\b", re.IGNORECASE),
+    re.compile(
+        r"\b("
+        r"COUNT|SUM|AVG|MIN|MAX|ANY_VALUE|ARRAY_AGG|"
+        r"BIT_AND|BIT_OR|BIT_XOR|COUNTIF|LOGICAL_AND|LOGICAL_OR|"
+        r"STRING_AGG|CORR|COVAR_POP|COVAR_SAMP|"
+        r"STDDEV|STDDEV_POP|STDDEV_SAMP|VAR_POP|VAR_SAMP|VARIANCE|"
+        r"APPROX_COUNT_DISTINCT"
+        r")\s*\(",
+        re.IGNORECASE,
+    ),
+)
+
+# Lexer that strips comments, string literals, and backtick identifiers before checking SQL.
+_SQL_STRIP_RE = re.compile(
+    r"--[^\n]*"
+    r"|#[^\n]*"
+    r"|/\*[\s\S]*?\*/"
+    r"|(?:[rRbB]{0,2})'''[\s\S]*?'''"
+    r'|(?:[rRbB]{0,2})"""[\s\S]*?"""'
+    r"|(?:[rRbB]{0,2})'(?:\\.|[^'\\])*'"
+    r'|(?:[rRbB]{0,2})"(?:\\.|[^"\\])*"'
+    r"|`(?:\\.|[^`\\])*`"
+)
+
+
+def check_sql_allowed(statement: str) -> None:
+    """Reject aggregates, GROUP BY, and HAVING in agent SQL/GQL queries (I11)."""
+    if not statement or not statement.strip():
+        raise ValueError("SQL statement must be non-empty")
+
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith("`"):
+            return " _IDENT_ "
+        return " "
+
+    cleaned = _SQL_STRIP_RE.sub(_replace, statement)
+    for pattern in _DISALLOWED_SQL_PATTERNS:
+        found = pattern.search(cleaned)
+        if found:
+            raise UnboundedQueryError(
+                f"Disallowed aggregate or grouping construct in turn.sql(): {found.group(0)!r} "
+                "(I11: agent tools cannot run unbounded aggregates)"
+            )
+
+
+def _quote_ident(name: str) -> str:
+    return f"`{name}`"
+
+
+def _json_safe(value: Any) -> Any:
+    """Convert filter values into JSON-serializable primitives for StepScopes.Filters (I10)."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (datetime.datetime, datetime.date)):
+        return value.isoformat()
+    if isinstance(value, decimal.Decimal):
+        return str(value)
+    if isinstance(value, bytes):
+        return base64.b64encode(value).decode("ascii")
+    if isinstance(value, JsonObject):
+        return value.serialize()
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return str(value)
+
+
+def normalize_scope_filters(where: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Normalize equality filter values for StepScopes.Filters."""
+    if not where:
+        return {}
+    return {str(k): _json_safe(v) for k, v in where.items()}
+
+
+def _build_where_clause(
+    table: TableSchema,
+    where: Mapping[str, Any] | None,
+    param_prefix: str = "w",
+) -> tuple[list[str], dict[str, Any], dict[str, Any]]:
+    """Build parameterized equality predicates validated against table metadata."""
+    clauses: list[str] = []
+    params: dict[str, Any] = {}
+    p_types: dict[str, Any] = {}
+    if not where:
+        return clauses, params, p_types
+
+    col_map = table.column_map
+    for idx, (col_name, value) in enumerate(where.items()):
+        if col_name not in col_map:
+            raise ValueError(f"Unknown column {col_name!r} on table {table.name!r}")
+        col = col_map[col_name]
+        if value is None:
+            clauses.append(f"{_quote_ident(col_name)} IS NULL")
+        else:
+            pname = f"{param_prefix}_{idx}"
+            clauses.append(f"{_quote_ident(col_name)} = @{pname}")
+            params[pname] = (
+                normalize_timestamp(value) if isinstance(value, datetime.datetime) else value
+            )
+            p_types[pname] = col.param_type
+    return clauses, params, p_types
+
+
+def _build_order_by_clause(table: TableSchema, order_by: str | None) -> str:
+    """Validate and format an ORDER BY clause against the table's known columns."""
+    if not order_by:
+        return ""
+    col_map = table.column_map
+    parts: list[str] = []
+    for raw_item in order_by.split(","):
+        match = _ORDER_BY_ITEM_RE.match(raw_item)
+        if not match:
+            raise ValueError(f"Invalid order_by expression: {raw_item!r}")
+        col_name = match.group(1)
+        direction = match.group(2)
+        if col_name not in col_map:
+            raise ValueError(f"Unknown order_by column {col_name!r} on table {table.name!r}")
+        if direction:
+            parts.append(f"{_quote_ident(col_name)} {direction.upper()}")
+        else:
+            parts.append(_quote_ident(col_name))
+    return " ORDER BY " + ", ".join(parts)
+
+
+def _extract_read_timestamp(results: Any) -> datetime.datetime:
+    """Extract and normalize the Spanner read timestamp from a StreamedResultSet."""
+    metadata = getattr(results, "metadata", None)
+    if metadata is None:
+        raise RuntimeError("Spanner result set did not return metadata with a read timestamp")
+    txn_meta = getattr(metadata, "transaction", None)
+    read_ts = getattr(txn_meta, "read_timestamp", None) if txn_meta is not None else None
+    if read_ts is None:
+        raise RuntimeError("Spanner result set metadata did not include transaction.read_timestamp")
+    return normalize_timestamp(read_ts)
+
+
+def _row_to_dict(columns: Sequence[str], row: Sequence[Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for col, val in zip(columns, row, strict=True):
+        if isinstance(val, datetime.datetime):
+            out[col] = normalize_timestamp(val)
+        else:
+            out[col] = val
+    return out
+
+
+class SnapshotReader:
+    """Consistent single-snapshot reader with lineage/scope capture and early quarantine checks.
+
+    - The first read opens a strong single-use snapshot and captures its Spanner read timestamp.
+    - Every subsequent read in the turn opens a single-use snapshot at that exact timestamp,
+      so all reads see one consistent snapshot while never holding a transaction open during
+      LLM calls (I3).
+    - Every read runs a strong quarantine check and raises QuarantinedError early (D8).
+    - Only IDs, query scopes, and timestamps are captured in lineage (I10).
+    """
+
+    def __init__(
+        self,
+        database: Any,
+        catalog: Catalog,
+        *,
+        prev_step_id: str | None = None,
+        consumed_handoff_id: str | None = None,
+        consumed_handoff_step_id: str | None = None,
+    ) -> None:
+        self._database = database
+        self._catalog = catalog
+        self._prev_step_id = prev_step_id
+        self._consumed_handoff_id = consumed_handoff_id
+        self._consumed_handoff_step_id = consumed_handoff_step_id
+        self._snapshot_ts: datetime.datetime | None = None
+        self._reads: list[ReadRecord] = []
+        self._checked_rows: set[tuple[str, str]] = set()
+        self._scopes: list[ScopeRecord] = []
+
+    @property
+    def snapshot_ts(self) -> datetime.datetime | None:
+        return self._snapshot_ts
+
+    @property
+    def reads(self) -> tuple[ReadRecord, ...]:
+        return tuple(self._reads)
+
+    @property
+    def checked_rows(self) -> frozenset[tuple[str, str]]:
+        return frozenset(self._checked_rows)
+
+    @property
+    def scopes(self) -> tuple[ScopeRecord, ...]:
+        return tuple(self._scopes)
+
+    def _open_snapshot(self) -> Any:
+        if self._snapshot_ts is None:
+            return self._database.snapshot()
+        return self._database.snapshot(read_timestamp=self._snapshot_ts)
+
+    def _capture_snapshot_ts(self, results: Any) -> datetime.datetime:
+        if self._snapshot_ts is None:
+            self._snapshot_ts = _extract_read_timestamp(results)
+        return self._snapshot_ts
+
+    def _early_quarantine_check(
+        self,
+        *,
+        step_ids: Sequence[str],
+        row_pairs: Sequence[tuple[str, str]],
+        snapshot_ts: datetime.datetime,
+    ) -> None:
+        """Perform a strong single-use quarantine check on read inputs (D8)."""
+        unique_steps = sorted(
+            {
+                sid
+                for sid in (
+                    *step_ids,
+                    self._prev_step_id,
+                    self._consumed_handoff_step_id,
+                )
+                if sid and sid != UNTRACKED_STEP_ID
+            }
+        )
+        unique_rows = sorted(set(row_pairs))
+
+        branches: list[str] = []
+        params: dict[str, Any] = {}
+        p_types: dict[str, Any] = {}
+
+        if unique_steps:
+            branches.append(
+                "SELECT 'STEP' AS Kind, StepId AS Id "
+                "FROM AgentSteps "
+                "WHERE StepId IN UNNEST(@q_step_ids) AND Status = @q_status"
+            )
+            params["q_step_ids"] = unique_steps
+            p_types["q_step_ids"] = param_types.Array(param_types.STRING)
+            params["q_status"] = STATUS_QUARANTINED
+            p_types["q_status"] = param_types.STRING
+
+        if unique_rows:
+            branches.append(
+                "SELECT 'ROW' AS Kind, CONCAT(q.TableName, ':', q.RowKey) AS Id "
+                "FROM QuarantinedRows q "
+                "JOIN ("
+                "  SELECT t AS TableName, k AS RowKey "
+                "  FROM UNNEST(@q_tables) AS t WITH OFFSET pos "
+                "  JOIN UNNEST(@q_keys) AS k WITH OFFSET pos2 ON pos = pos2"
+                ") r ON q.TableName = r.TableName AND q.RowKey = r.RowKey "
+                "WHERE q.PoisonTs <= @q_snapshot_ts "
+                "  AND (q.RestoredTs IS NULL OR @q_snapshot_ts < q.RestoredTs)"
+            )
+            params["q_tables"] = [t for t, _ in unique_rows]
+            p_types["q_tables"] = param_types.Array(param_types.STRING)
+            params["q_keys"] = [k for _, k in unique_rows]
+            p_types["q_keys"] = param_types.Array(param_types.STRING)
+            params["q_snapshot_ts"] = snapshot_ts
+            p_types["q_snapshot_ts"] = param_types.TIMESTAMP
+
+        if self._consumed_handoff_id is not None:
+            branches.append(
+                "SELECT 'HANDOFF' AS Kind, HandoffId AS Id "
+                "FROM Handoffs "
+                "WHERE HandoffId = @q_handoff_id AND Status = @q_cancelled"
+            )
+            params["q_handoff_id"] = self._consumed_handoff_id
+            p_types["q_handoff_id"] = param_types.STRING
+            params["q_cancelled"] = HANDOFF_CANCELLED
+            p_types["q_cancelled"] = param_types.STRING
+
+        if not branches:
+            return
+
+        sql = " UNION ALL ".join(branches) + " LIMIT 1"
+        with self._database.snapshot() as strong_snap:
+            hits = list(strong_snap.execute_sql(sql, params=params, param_types=p_types))
+        if hits:
+            kind, ident = hits[0][0], hits[0][1]
+            raise QuarantinedError(f"Early quarantine check rejected read ({kind}={ident})")
+
+    def get(self, table: str, key: Any) -> dict[str, Any] | None:
+        """Fetch a single row by primary key from the turn's consistent snapshot."""
+        table_meta = self._catalog.get_table(table)
+        row_key, key_values = extract_table_key(table_meta, key)
+        columns = table_meta.readable_column_names
+
+        with self._open_snapshot() as snap:
+            results = snap.read(
+                table=table_meta.name,
+                columns=columns,
+                keyset=spanner.KeySet(keys=[list(key_values)]),
+            )
+            rows = list(results)
+            snapshot_ts = self._capture_snapshot_ts(results)
+
+        row_dict = _row_to_dict(columns, rows[0]) if rows else None
+        source_step_ids: list[str] = []
+        if row_dict is not None:
+            src = row_dict.get(RETCON_STEP_ID_COL) or UNTRACKED_STEP_ID
+            source_step_ids.append(src)
+
+        self._early_quarantine_check(
+            step_ids=source_step_ids,
+            row_pairs=[(table_meta.name, row_key)],
+            snapshot_ts=snapshot_ts,
+        )
+
+        self._checked_rows.add((table_meta.name, row_key))
+        pk_filters = dict(zip(table_meta.pk_column_names, key_values, strict=True))
+        self._scopes.append(
+            ScopeRecord(
+                table=table_meta.name,
+                kind=SCOPE_GET,
+                filters=normalize_scope_filters(pk_filters),
+                row_limit=1,
+                snapshot_ts=snapshot_ts,
+            )
+        )
+        if row_dict is not None:
+            self._reads.append(
+                ReadRecord(
+                    table=table_meta.name,
+                    row_key=row_key,
+                    source_step_id=source_step_ids[0],
+                    snapshot_ts=snapshot_ts,
+                )
+            )
+        return row_dict
+
+    def query(
+        self,
+        table: str,
+        where: Mapping[str, Any] | None = None,
+        order_by: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Query rows from a business table with optional equality filters and limit."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+
+        table_meta = self._catalog.get_table(table)
+        columns = table_meta.readable_column_names
+        select_cols = ", ".join(_quote_ident(c) for c in columns)
+
+        clauses, params, p_types = _build_where_clause(table_meta, where)
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        order_sql = _build_order_by_clause(table_meta, order_by)
+        params["__retcon_limit"] = limit
+        p_types["__retcon_limit"] = param_types.INT64
+
+        sql = (
+            f"SELECT {select_cols} FROM {_quote_ident(table_meta.name)}"
+            f"{where_sql}{order_sql} LIMIT @__retcon_limit"
+        )
+
+        with self._open_snapshot() as snap:
+            results = snap.execute_sql(sql, params=params, param_types=p_types)
+            raw_rows = list(results)
+            snapshot_ts = self._capture_snapshot_ts(results)
+
+        row_dicts = [_row_to_dict(columns, r) for r in raw_rows]
+        read_records: list[ReadRecord] = []
+        row_pairs: list[tuple[str, str]] = []
+        step_ids: list[str] = []
+
+        for row_dict in row_dicts:
+            row_key, _ = extract_table_key(table_meta, row_dict)
+            src = row_dict.get(RETCON_STEP_ID_COL) or UNTRACKED_STEP_ID
+            row_pairs.append((table_meta.name, row_key))
+            step_ids.append(src)
+            read_records.append(
+                ReadRecord(
+                    table=table_meta.name,
+                    row_key=row_key,
+                    source_step_id=src,
+                    snapshot_ts=snapshot_ts,
+                )
+            )
+
+        self._early_quarantine_check(
+            step_ids=step_ids,
+            row_pairs=row_pairs,
+            snapshot_ts=snapshot_ts,
+        )
+
+        self._reads.extend(read_records)
+        self._checked_rows.update(row_pairs)
+        self._scopes.append(
+            ScopeRecord(
+                table=table_meta.name,
+                kind=SCOPE_QUERY,
+                filters=normalize_scope_filters(where),
+                row_limit=limit,
+                snapshot_ts=snapshot_ts,
+            )
+        )
+        return row_dicts
+
+    def aggregate(
+        self,
+        table: str,
+        op: str,
+        column: str | None = None,
+        where: Mapping[str, Any] | None = None,
+    ) -> int | float | decimal.Decimal | None:
+        """Compute a filtered aggregate locally so every row's lineage is recorded (I11)."""
+        op_upper = op.upper()
+        if op_upper not in _AGGREGATE_OPS:
+            raise ValueError(f"Unsupported aggregate op {op!r}; expected one of {_AGGREGATE_OPS}")
+        if not where:
+            raise UnboundedQueryError(
+                "turn.aggregate() requires a non-empty where filter "
+                "(I11: unbounded global aggregates are disallowed)"
+            )
+
+        table_meta = self._catalog.get_table(table)
+        if op_upper != "COUNT" and not column:
+            raise ValueError(f"Aggregate {op_upper} requires a column name")
+        if column is not None and column not in table_meta.column_map:
+            raise ValueError(f"Unknown column {column!r} on table {table_meta.name!r}")
+
+        select_list: list[str] = list(table_meta.pk_column_names)
+        if RETCON_STEP_ID_COL not in select_list:
+            select_list.append(RETCON_STEP_ID_COL)
+        if column is not None and column not in select_list:
+            select_list.append(column)
+
+        clauses, params, p_types = _build_where_clause(table_meta, where)
+        params["__retcon_limit"] = AGGREGATE_ROW_LIMIT + 1
+        p_types["__retcon_limit"] = param_types.INT64
+
+        select_sql = ", ".join(_quote_ident(c) for c in select_list)
+        sql = (
+            f"SELECT {select_sql} FROM {_quote_ident(table_meta.name)} "
+            f"WHERE {' AND '.join(clauses)} LIMIT @__retcon_limit"
+        )
+
+        with self._open_snapshot() as snap:
+            results = snap.execute_sql(sql, params=params, param_types=p_types)
+            raw_rows = list(results)
+            snapshot_ts = self._capture_snapshot_ts(results)
+
+        if len(raw_rows) > AGGREGATE_ROW_LIMIT:
+            raise UnboundedQueryError(
+                f"Aggregate on {table_meta.name} matched more than {AGGREGATE_ROW_LIMIT} rows; "
+                "narrow the filter (I11)"
+            )
+
+        row_dicts = [_row_to_dict(select_list, r) for r in raw_rows]
+        read_records: list[ReadRecord] = []
+        row_pairs: list[tuple[str, str]] = []
+        step_ids: list[str] = []
+
+        for row_dict in row_dicts:
+            row_key, _ = extract_table_key(table_meta, row_dict)
+            src = row_dict.get(RETCON_STEP_ID_COL) or UNTRACKED_STEP_ID
+            row_pairs.append((table_meta.name, row_key))
+            step_ids.append(src)
+            read_records.append(
+                ReadRecord(
+                    table=table_meta.name,
+                    row_key=row_key,
+                    source_step_id=src,
+                    snapshot_ts=snapshot_ts,
+                )
+            )
+
+        self._early_quarantine_check(
+            step_ids=step_ids,
+            row_pairs=row_pairs,
+            snapshot_ts=snapshot_ts,
+        )
+
+        self._reads.extend(read_records)
+        self._checked_rows.update(row_pairs)
+        self._scopes.append(
+            ScopeRecord(
+                table=table_meta.name,
+                kind=SCOPE_AGGREGATE,
+                filters=normalize_scope_filters(where),
+                row_limit=AGGREGATE_ROW_LIMIT,
+                snapshot_ts=snapshot_ts,
+            )
+        )
+
+        if op_upper == "COUNT":
+            if column is None:
+                return len(row_dicts)
+            return sum(1 for r in row_dicts if r[column] is not None)
+
+        assert column is not None
+        values = [r[column] for r in row_dicts if r[column] is not None]
+        if not values:
+            return None
+        if op_upper == "SUM":
+            return sum(values)
+        if op_upper == "MIN":
+            return min(values)
+        if op_upper == "MAX":
+            return max(values)
+        # AVG
+        return sum(values) / len(values)
+
+    def vector_search(
+        self,
+        table: str,
+        column: str,
+        vector: Sequence[float],
+        k: int = 5,
+        where: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Exact KNN search using COSINE_DISTANCE over the turn's consistent snapshot."""
+        if isinstance(k, bool) or not isinstance(k, int) or k <= 0:
+            raise ValueError("k must be a positive integer")
+        if not vector:
+            raise ValueError("vector must be non-empty")
+
+        table_meta = self._catalog.get_table(table)
+        if column not in table_meta.column_map:
+            raise ValueError(f"Unknown vector column {column!r} on table {table_meta.name!r}")
+        vec_col = table_meta.column_map[column]
+
+        columns = table_meta.readable_column_names
+        select_cols = ", ".join(_quote_ident(c) for c in columns)
+
+        clauses, params, p_types = _build_where_clause(table_meta, where)
+        clauses.insert(0, f"{_quote_ident(column)} IS NOT NULL")
+
+        params["__retcon_vector"] = [float(v) for v in vector]
+        if "FLOAT32" in vec_col.spanner_type.upper():
+            p_types["__retcon_vector"] = param_types.Array(param_types.FLOAT32)
+        else:
+            p_types["__retcon_vector"] = param_types.Array(param_types.FLOAT64)
+        params["__retcon_k"] = k
+        p_types["__retcon_k"] = param_types.INT64
+
+        sql = (
+            f"SELECT {select_cols}, "
+            f"COSINE_DISTANCE({_quote_ident(column)}, @__retcon_vector) AS __retcon_distance "
+            f"FROM {_quote_ident(table_meta.name)} "
+            f"WHERE {' AND '.join(clauses)} "
+            f"ORDER BY __retcon_distance ASC "
+            f"LIMIT @__retcon_k"
+        )
+
+        with self._open_snapshot() as snap:
+            results = snap.execute_sql(sql, params=params, param_types=p_types)
+            raw_rows = list(results)
+            snapshot_ts = self._capture_snapshot_ts(results)
+
+        row_dicts = [_row_to_dict(columns, r[: len(columns)]) for r in raw_rows]
+        read_records: list[ReadRecord] = []
+        row_pairs: list[tuple[str, str]] = []
+        step_ids: list[str] = []
+
+        for row_dict in row_dicts:
+            row_key, _ = extract_table_key(table_meta, row_dict)
+            src = row_dict.get(RETCON_STEP_ID_COL) or UNTRACKED_STEP_ID
+            row_pairs.append((table_meta.name, row_key))
+            step_ids.append(src)
+            read_records.append(
+                ReadRecord(
+                    table=table_meta.name,
+                    row_key=row_key,
+                    source_step_id=src,
+                    snapshot_ts=snapshot_ts,
+                )
+            )
+
+        self._early_quarantine_check(
+            step_ids=step_ids,
+            row_pairs=row_pairs,
+            snapshot_ts=snapshot_ts,
+        )
+
+        self._reads.extend(read_records)
+        self._checked_rows.update(row_pairs)
+        self._scopes.append(
+            ScopeRecord(
+                table=table_meta.name,
+                kind=SCOPE_VECTOR,
+                filters=normalize_scope_filters(where),
+                row_limit=k,
+                snapshot_ts=snapshot_ts,
+            )
+        )
+        return row_dicts
+
+    def sql(
+        self,
+        statement: str,
+        params: Mapping[str, Any] | None = None,
+        param_types_map: Mapping[str, Any] | None = None,
+        sources: Sequence[RowSource] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Execute a SQL or GQL query with explicit RowSource provenance declarations."""
+        check_sql_allowed(statement)
+        if not sources:
+            raise ValueError(
+                "turn.sql() requires at least one RowSource declaring key and step columns"
+            )
+
+        validated_sources: list[tuple[RowSource, TableSchema]] = []
+        for src in sources:
+            table_meta = self._catalog.get_table(src.table)
+            if len(src.key) != len(table_meta.pk_columns):
+                raise ValueError(
+                    f"RowSource for {src.table!r} must provide {len(table_meta.pk_columns)} "
+                    f"key column(s), got {len(src.key)}"
+                )
+            validated_sources.append((src, table_meta))
+
+        with self._open_snapshot() as snap:
+            results = snap.execute_sql(
+                statement,
+                params=dict(params) if params is not None else None,
+                param_types=dict(param_types_map) if param_types_map is not None else None,
+            )
+            raw_rows = list(results)
+            snapshot_ts = self._capture_snapshot_ts(results)
+            field_names = [f.name for f in results.fields]
+
+        field_set = set(field_names)
+        for src, _ in validated_sources:
+            missing_keys = [k for k in src.key if k not in field_set]
+            if missing_keys:
+                raise ValueError(
+                    f"turn.sql() result is missing key column(s) {missing_keys} "
+                    f"declared for source table {src.table!r}"
+                )
+            if src.step not in field_set:
+                raise ValueError(
+                    f"turn.sql() result is missing step column {src.step!r} "
+                    f"declared for source table {src.table!r}"
+                )
+
+        row_dicts = [_row_to_dict(field_names, r) for r in raw_rows]
+        read_records: list[ReadRecord] = []
+        row_pairs: list[tuple[str, str]] = []
+        step_ids: list[str] = []
+
+        for row_dict in row_dicts:
+            for src, table_meta in validated_sources:
+                key_vals = [row_dict[k] for k in src.key]
+                if all(v is None for v in key_vals):
+                    continue
+                if any(v is None for v in key_vals):
+                    raise ValueError(
+                        f"Partial NULL primary key for source table {src.table!r}: {key_vals!r}"
+                    )
+                row_key = encode_row_key(key_vals)
+                src_step = row_dict[src.step] or UNTRACKED_STEP_ID
+                row_pairs.append((table_meta.name, row_key))
+                step_ids.append(src_step)
+                read_records.append(
+                    ReadRecord(
+                        table=table_meta.name,
+                        row_key=row_key,
+                        source_step_id=src_step,
+                        snapshot_ts=snapshot_ts,
+                    )
+                )
+
+        self._early_quarantine_check(
+            step_ids=step_ids,
+            row_pairs=row_pairs,
+            snapshot_ts=snapshot_ts,
+        )
+
+        self._reads.extend(read_records)
+        self._checked_rows.update(row_pairs)
+        for src, table_meta in validated_sources:
+            self._scopes.append(
+                ScopeRecord(
+                    table=table_meta.name,
+                    kind=SCOPE_SQL,
+                    filters={},
+                    row_limit=None,
+                    snapshot_ts=snapshot_ts,
+                )
+            )
+        return row_dicts

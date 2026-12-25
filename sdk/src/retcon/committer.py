@@ -1,1 +1,500 @@
-"""Quarantine-gated transactional committer (placeholder; implemented in M1.2)."""
+"""Quarantine-gated transactional committer for agent turns (M1.2, I1, I2, I10)."""
+
+from __future__ import annotations
+
+import datetime
+import uuid
+from collections.abc import Sequence
+from typing import Any
+
+from google.cloud import spanner
+from google.cloud.spanner_v1 import param_types
+from google.cloud.spanner_v1.data_types import JsonObject
+
+from retcon.catalog import Catalog, ColumnSchema
+from retcon.errors import HandoffConsumedError, QuarantinedError
+from retcon.types import (
+    ACTION_PENDING,
+    DEFAULT_HOLD_SECONDS,
+    HANDOFF_CANCELLED,
+    HANDOFF_CONSUMED,
+    HANDOFF_QUEUED,
+    INPUT_HANDOFF,
+    INPUT_READ,
+    INPUT_TURN,
+    OP_DELETE,
+    OP_INSERT,
+    OP_UPDATE,
+    RETCON_COMMIT_TS_COL,
+    RETCON_STEP_ID_COL,
+    STATUS_CLEAN,
+    STATUS_QUARANTINED,
+    UNTRACKED_STEP_ID,
+    CommitResult,
+    Handoff,
+    PendingAction,
+    PendingHandoff,
+    ReadRecord,
+    ScopeRecord,
+    WriteOp,
+    normalize_timestamp,
+)
+
+
+def _to_json_value(value: Any) -> JsonObject:
+    if isinstance(value, JsonObject):
+        return value
+    return JsonObject(value)
+
+
+def _encode_business_value(value: Any, col: ColumnSchema) -> Any:
+    if value is None:
+        return None
+    base = col.base_type
+    if base == "JSON":
+        return _to_json_value(value)
+    if base == "TIMESTAMP" and isinstance(value, datetime.datetime):
+        return normalize_timestamp(value)
+    if base == "ARRAY" and "FLOAT32" in col.spanner_type.upper():
+        return [float(v) for v in value]
+    return value
+
+
+class TurnCommitter:
+    """Executes the serializable quarantine gate and atomic mutations-only commit (I1, I2)."""
+
+    def __init__(self, database: Any, catalog: Catalog) -> None:
+        self._database = database
+        self._catalog = catalog
+
+    def commit(
+        self,
+        *,
+        agent_id: str,
+        run_id: str,
+        turn_seq: int,
+        kind: str,
+        prev_step_id: str | None,
+        snapshot_ts: datetime.datetime | None,
+        reads: Sequence[ReadRecord],
+        checked_rows: Sequence[tuple[str, str]],
+        scopes: Sequence[ScopeRecord],
+        writes: Sequence[WriteOp],
+        pending_handoffs: Sequence[PendingHandoff],
+        pending_actions: Sequence[PendingAction],
+        consumed_handoff: Handoff | None,
+        step_id: str | None = None,
+    ) -> CommitResult:
+        """Run the commit gate and apply all mutations atomically in one Spanner transaction."""
+        resolved_step_id = step_id or str(uuid.uuid4())
+        last_txn: list[Any] = [None]
+
+        def _txn_body(txn: Any) -> None:
+            # Capture the transaction object from the latest retry attempt so we can read
+            # txn.committed after run_in_transaction finishes committing.
+            last_txn[0] = txn
+
+            # ------------------------------------------------------------------
+            # 1. Commit gate reads (rerun on every Spanner abort retry; I2)
+            # ------------------------------------------------------------------
+            step_ids_to_check: set[str] = {
+                r.source_step_id for r in reads if r.source_step_id != UNTRACKED_STEP_ID
+            }
+            if prev_step_id is not None:
+                step_ids_to_check.add(prev_step_id)
+            if consumed_handoff is not None and consumed_handoff.step_id:
+                step_ids_to_check.add(consumed_handoff.step_id)
+
+            if step_ids_to_check:
+                sorted_steps = sorted(step_ids_to_check)
+                bad_steps = list(
+                    txn.execute_sql(
+                        "SELECT StepId FROM AgentSteps "
+                        "WHERE StepId IN UNNEST(@step_ids) AND Status = @status "
+                        "LIMIT 1",
+                        params={"step_ids": sorted_steps, "status": STATUS_QUARANTINED},
+                        param_types={
+                            "step_ids": param_types.Array(param_types.STRING),
+                            "status": param_types.STRING,
+                        },
+                    )
+                )
+                if bad_steps:
+                    raise QuarantinedError(
+                        f"Commit rejected: source/previous step {bad_steps[0][0]!r} is quarantined"
+                    )
+
+            handoff_sender_step_id: str | None = None
+            if consumed_handoff is not None:
+                handoff_rows = list(
+                    txn.execute_sql(
+                        "SELECT Status, StepId FROM Handoffs WHERE HandoffId = @handoff_id",
+                        params={"handoff_id": consumed_handoff.handoff_id},
+                        param_types={"handoff_id": param_types.STRING},
+                    )
+                )
+                if not handoff_rows:
+                    raise QuarantinedError(
+                        f"Commit rejected: handoff {consumed_handoff.handoff_id!r} not found"
+                    )
+                handoff_status, db_sender_step_id = handoff_rows[0][0], handoff_rows[0][1]
+                handoff_sender_step_id = db_sender_step_id
+
+                if db_sender_step_id and db_sender_step_id not in step_ids_to_check:
+                    bad_sender = list(
+                        txn.execute_sql(
+                            "SELECT StepId FROM AgentSteps "
+                            "WHERE StepId = @step_id AND Status = @status "
+                            "LIMIT 1",
+                            params={"step_id": db_sender_step_id, "status": STATUS_QUARANTINED},
+                            param_types={
+                                "step_id": param_types.STRING,
+                                "status": param_types.STRING,
+                            },
+                        )
+                    )
+                    if bad_sender:
+                        raise QuarantinedError(
+                            f"Commit rejected: handoff sender step {db_sender_step_id!r} "
+                            "is quarantined"
+                        )
+
+                if handoff_status == HANDOFF_CANCELLED:
+                    raise QuarantinedError(
+                        f"Commit rejected: handoff {consumed_handoff.handoff_id!r} was cancelled"
+                    )
+                if handoff_status == HANDOFF_CONSUMED:
+                    raise HandoffConsumedError(
+                        f"Commit rejected: handoff {consumed_handoff.handoff_id!r} "
+                        "was already consumed"
+                    )
+                if handoff_status != HANDOFF_QUEUED:
+                    raise HandoffConsumedError(
+                        f"Commit rejected: handoff {consumed_handoff.handoff_id!r} "
+                        f"is in unexpected status {handoff_status!r}"
+                    )
+
+            unique_checked_rows = sorted(set(checked_rows) | {(r.table, r.row_key) for r in reads})
+            if unique_checked_rows and snapshot_ts is not None:
+                bad_rows = list(
+                    txn.execute_sql(
+                        "SELECT q.TableName, q.RowKey "
+                        "FROM QuarantinedRows q "
+                        "JOIN ("
+                        "  SELECT t AS TableName, k AS RowKey "
+                        "  FROM UNNEST(@tables) AS t WITH OFFSET pos "
+                        "  JOIN UNNEST(@keys) AS k WITH OFFSET pos2 ON pos = pos2"
+                        ") r ON q.TableName = r.TableName AND q.RowKey = r.RowKey "
+                        "WHERE q.PoisonTs <= @snapshot_ts "
+                        "  AND (q.RestoredTs IS NULL OR @snapshot_ts < q.RestoredTs) "
+                        "LIMIT 1",
+                        params={
+                            "tables": [t for t, _ in unique_checked_rows],
+                            "keys": [k for _, k in unique_checked_rows],
+                            "snapshot_ts": snapshot_ts,
+                        },
+                        param_types={
+                            "tables": param_types.Array(param_types.STRING),
+                            "keys": param_types.Array(param_types.STRING),
+                            "snapshot_ts": param_types.TIMESTAMP,
+                        },
+                    )
+                )
+                if bad_rows:
+                    raise QuarantinedError(
+                        f"Commit rejected: row ({bad_rows[0][0]}, {bad_rows[0][1]}) "
+                        f"was quarantined at snapshot {snapshot_ts.isoformat()}"
+                    )
+
+            # ------------------------------------------------------------------
+            # 2. Escrow policy lookup and CURRENT_TIMESTAMP()
+            # ------------------------------------------------------------------
+            need_now = bool(pending_actions) or (
+                snapshot_ts is None and (prev_step_id is not None or consumed_handoff is not None)
+            )
+            now: datetime.datetime | None = None
+            if need_now:
+                ts_rows = list(txn.execute_sql("SELECT CURRENT_TIMESTAMP()"))
+                now = normalize_timestamp(ts_rows[0][0])
+
+            policy_map: dict[str, int] = {}
+            if pending_actions:
+                action_types = sorted({a.action_type for a in pending_actions})
+                policy_rows = list(
+                    txn.execute_sql(
+                        "SELECT ActionType, HoldSeconds FROM EscrowPolicies "
+                        "WHERE ActionType IN UNNEST(@action_types)",
+                        params={"action_types": action_types},
+                        param_types={"action_types": param_types.Array(param_types.STRING)},
+                    )
+                )
+                for action_type, hold_seconds in policy_rows:
+                    policy_map[action_type] = int(hold_seconds)
+
+            # ------------------------------------------------------------------
+            # 3. Mutations only (no DML), strict parent-before-child ordering
+            # ------------------------------------------------------------------
+            # 3a. AgentSteps (parent for RowWrites and StepScopes)
+            txn.insert(
+                "AgentSteps",
+                columns=[
+                    "StepId",
+                    "AgentId",
+                    "RunId",
+                    "TurnSeq",
+                    "Kind",
+                    "PrevStepId",
+                    "SnapshotTs",
+                    "CommitTs",
+                    "Status",
+                    "IncidentId",
+                    "QuarantinedAt",
+                ],
+                values=[
+                    [
+                        resolved_step_id,
+                        agent_id,
+                        run_id,
+                        turn_seq,
+                        kind,
+                        prev_step_id,
+                        snapshot_ts,
+                        spanner.COMMIT_TIMESTAMP,
+                        STATUS_CLEAN,
+                        None,
+                        None,
+                    ]
+                ],
+            )
+
+            # 3b. RowWrites (interleaved in AgentSteps)
+            if writes:
+                txn.insert(
+                    "RowWrites",
+                    columns=["StepId", "TableName", "RowKey", "Op", "CommitTs"],
+                    values=[
+                        [resolved_step_id, w.table, w.row_key, w.op, spanner.COMMIT_TIMESTAMP]
+                        for w in writes
+                    ],
+                )
+
+            # 3c. StepInputs (deduplicated by PK)
+            effective_input_ts = snapshot_ts if snapshot_ts is not None else now
+            step_input_rows: list[list[Any]] = []
+            seen_input_pks: set[tuple[str, str, str, str, str]] = set()
+
+            for r in reads:
+                pk = (r.source_step_id, resolved_step_id, INPUT_READ, r.table, r.row_key)
+                if pk in seen_input_pks:
+                    continue
+                seen_input_pks.add(pk)
+                step_input_rows.append(
+                    [
+                        r.source_step_id,
+                        resolved_step_id,
+                        INPUT_READ,
+                        r.table,
+                        r.row_key,
+                        r.snapshot_ts,
+                    ]
+                )
+
+            if prev_step_id is not None:
+                assert effective_input_ts is not None
+                pk = (prev_step_id, resolved_step_id, INPUT_TURN, "", resolved_step_id)
+                if pk not in seen_input_pks:
+                    seen_input_pks.add(pk)
+                    step_input_rows.append(
+                        [
+                            prev_step_id,
+                            resolved_step_id,
+                            INPUT_TURN,
+                            "",
+                            resolved_step_id,
+                            effective_input_ts,
+                        ]
+                    )
+
+            if consumed_handoff is not None:
+                assert effective_input_ts is not None
+                sender_id = handoff_sender_step_id or consumed_handoff.step_id or UNTRACKED_STEP_ID
+                pk = (
+                    sender_id,
+                    resolved_step_id,
+                    INPUT_HANDOFF,
+                    "",
+                    consumed_handoff.handoff_id,
+                )
+                if pk not in seen_input_pks:
+                    seen_input_pks.add(pk)
+                    step_input_rows.append(
+                        [
+                            sender_id,
+                            resolved_step_id,
+                            INPUT_HANDOFF,
+                            "",
+                            consumed_handoff.handoff_id,
+                            effective_input_ts,
+                        ]
+                    )
+
+            if step_input_rows:
+                txn.insert(
+                    "StepInputs",
+                    columns=[
+                        "SourceStepId",
+                        "StepId",
+                        "Kind",
+                        "TableName",
+                        "RowKey",
+                        "SnapshotTs",
+                    ],
+                    values=step_input_rows,
+                )
+
+            # 3d. StepScopes (interleaved in AgentSteps)
+            if scopes:
+                txn.insert(
+                    "StepScopes",
+                    columns=[
+                        "StepId",
+                        "ScopeSeq",
+                        "TableName",
+                        "Kind",
+                        "Filters",
+                        "RowLimit",
+                        "SnapshotTs",
+                    ],
+                    values=[
+                        [
+                            resolved_step_id,
+                            idx,
+                            scope.table,
+                            scope.kind,
+                            _to_json_value(scope.filters),
+                            scope.row_limit,
+                            scope.snapshot_ts,
+                        ]
+                        for idx, scope in enumerate(scopes)
+                    ],
+                )
+
+            # 3e. Business-table mutations with tracking columns
+            for w in writes:
+                table_meta = self._catalog.get_table(w.table)
+                col_map = table_meta.column_map
+                if w.op == OP_INSERT:
+                    assert w.row is not None
+                    cols = list(w.row.keys()) + [RETCON_STEP_ID_COL, RETCON_COMMIT_TS_COL]
+                    vals = [_encode_business_value(w.row[c], col_map[c]) for c in w.row] + [
+                        resolved_step_id,
+                        spanner.COMMIT_TIMESTAMP,
+                    ]
+                    txn.insert(w.table, columns=cols, values=[vals])
+                elif w.op == OP_UPDATE:
+                    assert w.row is not None
+                    cols = list(w.row.keys()) + [RETCON_STEP_ID_COL, RETCON_COMMIT_TS_COL]
+                    vals = [_encode_business_value(w.row[c], col_map[c]) for c in w.row] + [
+                        resolved_step_id,
+                        spanner.COMMIT_TIMESTAMP,
+                    ]
+                    txn.update(w.table, columns=cols, values=[vals])
+                elif w.op == OP_DELETE:
+                    txn.delete(w.table, spanner.KeySet(keys=[list(w.key_values)]))
+                else:
+                    raise ValueError(f"Unsupported WriteOp.op: {w.op!r}")
+
+            # 3f. Handoffs + HandoffQueue send (parent before queue send)
+            for h in pending_handoffs:
+                txn.insert(
+                    "Handoffs",
+                    columns=[
+                        "HandoffId",
+                        "StepId",
+                        "ToAgent",
+                        "Payload",
+                        "Status",
+                        "ConsumedByStepId",
+                        "ReplayOf",
+                        "IncidentId",
+                        "CreatedAt",
+                    ],
+                    values=[
+                        [
+                            h.handoff_id,
+                            resolved_step_id,
+                            h.to_agent,
+                            _to_json_value(h.payload),
+                            HANDOFF_QUEUED,
+                            None,
+                            None,
+                            None,
+                            spanner.COMMIT_TIMESTAMP,
+                        ]
+                    ],
+                )
+                txn.send(
+                    "HandoffQueue",
+                    key=[h.handoff_id],
+                    payload=_to_json_value({"to_agent": h.to_agent}),
+                )
+
+            # 3g. Actions + ActionQueue send with deliver_time=HoldUntil (parent before queue send)
+            for a in pending_actions:
+                assert now is not None
+                hold_seconds = policy_map.get(a.action_type, DEFAULT_HOLD_SECONDS)
+                hold_until = now + datetime.timedelta(seconds=hold_seconds)
+                txn.insert(
+                    "Actions",
+                    columns=[
+                        "ActionId",
+                        "StepId",
+                        "ActionType",
+                        "Payload",
+                        "Status",
+                        "HoldUntil",
+                        "SendingAt",
+                        "SentAt",
+                        "IncidentId",
+                        "CreatedAt",
+                    ],
+                    values=[
+                        [
+                            a.action_id,
+                            resolved_step_id,
+                            a.action_type,
+                            _to_json_value(a.payload),
+                            ACTION_PENDING,
+                            hold_until,
+                            None,
+                            None,
+                            None,
+                            spanner.COMMIT_TIMESTAMP,
+                        ]
+                    ],
+                )
+                txn.send(
+                    "ActionQueue",
+                    key=[a.action_id],
+                    payload=_to_json_value({"action_type": a.action_type}),
+                    deliver_time=hold_until,
+                )
+
+            # 3h. Consumed handoff update + ack on HandoffQueue
+            if consumed_handoff is not None:
+                txn.update(
+                    "Handoffs",
+                    columns=["HandoffId", "Status", "ConsumedByStepId"],
+                    values=[[consumed_handoff.handoff_id, HANDOFF_CONSUMED, resolved_step_id]],
+                )
+                txn.ack(
+                    "HandoffQueue",
+                    key=[consumed_handoff.handoff_id],
+                    ignore_not_found=True,
+                )
+
+        self._database.run_in_transaction(_txn_body)
+        committed_ts = getattr(last_txn[0], "committed", None)
+        if committed_ts is None:
+            raise RuntimeError("Spanner transaction committed without a commit timestamp")
+        return CommitResult(step_id=resolved_step_id, commit_ts=normalize_timestamp(committed_ts))
