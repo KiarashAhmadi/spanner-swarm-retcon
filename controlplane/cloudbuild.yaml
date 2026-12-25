@@ -1,0 +1,18 @@
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'build'
+      - '-f'
+      - 'Dockerfile'
+      - '-t'
+      - '${_IMAGE}'
+      - '-t'
+      - '${_IMAGE_LATEST}'
+      - '.'
+
+images:
+  - '${_IMAGE}'
+  - '${_IMAGE_LATEST}'
+
+options:
+  logging: CLOUD_LOGGING_ONLY

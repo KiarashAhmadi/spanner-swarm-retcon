@@ -1,33 +1,47 @@
 # Retcon: You can't PITR a hallucination
 
-Retcon provides live, surgical causal recovery for AI agent swarms sharing a Cloud Spanner database. Every agent turn records what it read and wrote in the same serializable transaction as its business data, enabling millisecond live containment, atomic queue cancellation, MVCC pre-image undo, and drift auditing without halting healthy traffic.
+Retcon provides live, surgical causal recovery for AI agent swarms sharing a Cloud Spanner database. Every agent turn records what it read and wrote in the same serializable transaction as its business data, enabling sub-second live containment, atomic queue cancellation, MVCC pre-image undo, healing replay, and drift auditing without halting healthy traffic.
 
-**Status:** Scaffold only — no project implementation yet.
+**Status:** MVP implemented (M0–M5 complete) — verified on Cloud Spanner Enterprise and Vertex AI Gemini, with Cloud Run and BigQuery deployment automation ready in `infra/`.
 
 ![Architecture](docs/images/architecture.png)
 
 ## Layout
 
-- `controlplane/` — Go control plane (`coordinator`, `dispatcher`, `detector`)
-- `sdk/` — Python agent SDK (`retcon-sdk`)
-- `schema/` — Cloud Spanner DDL migrations (shared contract between Go and Python)
-- `demo/` — E-commerce support swarm proof-of-concept
-- `e2e/` — End-to-end race and PoC verification tests
-- `infra/` — GCP infrastructure configs (Spanner, BigQuery archive)
-- `docs/` — Design snapshot, invariants, Spanner notes, decisions, open questions
+- `controlplane/` — Go control plane (`coordinator`, `dispatcher`, `detector`, `migrate`), `Dockerfile`, and `cloudbuild.yaml`
+- `sdk/` — Python agent SDK (`retcon-sdk`) for single-snapshot reads, lineage capture, and quarantine-gated commits
+- `schema/` — Cloud Spanner DDL migrations and shared golden row-key vectors (`rowkey_vectors.json`)
+- `demo/` — E-commerce support swarm proof-of-concept scenario (real Gemini on poisoned path + healthy background load)
+- `e2e/` — Mid-thought race tests (M2.2), five PoC acceptance checks (M5.2), and deployed smoke test
+- `infra/` — GCP infrastructure scripts for Cloud Spanner, BigQuery audit archive, and Cloud Run deployment/pause/teardown
+- `docs/` — Design snapshot, invariants (I1–I12), binding contracts, Spanner notes, decisions, and open questions
 - `tasks/` — Milestone task backlog (M0–M5)
 
 ## Quick Start
 
-Requirements: Go 1.27+ and `uv`. Integration tests also need a Cloud Spanner Enterprise instance (see [infra/README.md](infra/README.md)), application default credentials, and `RETCON_SPANNER_PROJECT` / `RETCON_SPANNER_INSTANCE` exported in the environment.
+Requirements: Go 1.27+ and `uv`. Integration, demo, and deployment commands also require a Cloud Spanner Enterprise instance (see [infra/README.md](infra/README.md)), application default credentials, and `RETCON_SPANNER_PROJECT` / `RETCON_SPANNER_INSTANCE` exported in the environment.
 
 ```bash
-make check              # Run Go and Python formatting, lint, build, and tests (offline)
-make check-integration  # Create a temp Spanner DB, run Go/Python/e2e integration tests, and drop it
+make check              # Offline Go and Python formatting, lint, build, and unit tests
+make check-integration  # Create a temp Spanner DB, run Go/Python/demo/e2e integration tests, and drop it
+make check-demo         # Run the M5.2 five PoC acceptance checks (real Gemini + real Spanner) in a temp DB
+make smoke-deployed     # Smoke-test a live Cloud Run + Spanner + BigQuery deployment (see infra/README.md)
+```
+
+To deploy, pause, or tear down the Cloud Run control plane and BigQuery archive:
+
+```bash
+./infra/deploy.sh          # Build image via Cloud Build and deploy coordinator, worker pools, and scheduler
+./infra/teardown.sh --pause # Scale worker pools to 0 and pause scheduler
+./infra/teardown.sh        # Tear down deployed resources (leaves Spanner instance intact)
 ```
 
 ## Documentation
 
-- [AGENTS.md](AGENTS.md) — instructions and rules for AI agents implementing this repository
+- [AGENTS.md](AGENTS.md) — instructions and rules for AI agents working in this repository
 - [docs/design.md](docs/design.md) — high-level design snapshot
+- [docs/contracts.md](docs/contracts.md) — binding schema, Go package, HTTP API, and Python SDK contracts
+- [docs/invariants.md](docs/invariants.md) — system invariants (I1–I12) and test coverage map
+- [demo/README.md](demo/README.md) — PoC support swarm scenario and measured acceptance metrics
+- [infra/README.md](infra/README.md) — Cloud Spanner, BigQuery, and Cloud Run deployment guide
 - [tasks/README.md](tasks/README.md) — milestone backlog and workflow
