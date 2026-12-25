@@ -34,6 +34,14 @@ Checked on the real Cloud Spanner Enterprise instance via `withdb` integration t
 - Calling `spanner.Ack(queue, spanner.Key{id}, spanner.WithIgnoreNotFound(true))` in the same `ReadWriteTransaction` as `AgentSteps`, `QuarantinedRows`, `Actions`, and `Handoffs` updates atomically cancels pending `ActionQueue` and `HandoffQueue` messages; subsequent `RECEIVE_ActionQueue(max_duration=>'2s')` and `RECEIVE_HandoffQueue(max_duration=>'2s')` calls do not deliver cancelled messages while continuing to deliver untouched healthy messages.
 - Scanned `TIMESTAMP` columns from Spanner rows may carry a non-canonical UTC `*time.Location` pointer (breaking `reflect.DeepEqual` against `time.UTC` values); normalize with `.UTC()` or compare with `time.Time.Equal`.
 
+### M3.1–M3.3 & M5.4 (Resolution, MVCC Undo & Healing Replay)
+
+Checked on the real Cloud Spanner Enterprise instance via `withdb` integration tests:
+
+- `spanner.GenericColumnValue` passed by value into `spanner.InsertMap` and `spanner.UpdateMap` reads and writes back arbitrary business table column types (including `STRING`, `INT64`, nullable columns, and 768-dim `ARRAY<FLOAT32>`) losslessly without table-specific Go structs.
+- Single-use MVCC historical reads at `spanner.ReadTimestamp(ci.Add(-time.Microsecond))` and `spanner.ReadTimestamp(ci)` return exact pre- and post-commit versions (or `codes.NotFound` when absent before an `INSERT` or after a `DELETE`), allowing 3-way column diffing against `current` read inside the undo `ReadWriteTransaction`.
+- Buffering a `Kind='RETCON'` `AgentSteps` row, new `Handoffs` row (`ReplayOf=<orig>`), and interleaved `spanner.Send("HandoffQueue", ...)` in one `ReadWriteTransaction` works atomically, and the unique null-filtered `HandoffsByReplayOf` index enforces idempotent healing replay.
+
 ## To confirm on a real instance
 
 Seen once on a local emulator during scaffolding, which the project no longer uses. Confirm each one when a task first relies on it, then move it up.
