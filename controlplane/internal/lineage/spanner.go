@@ -1,0 +1,289 @@
+package lineage
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"cloud.google.com/go/spanner"
+	"google.golang.org/api/iterator"
+	"google.golang.org/grpc/codes"
+
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
+)
+
+// BlastRadius computes the full forward causal blast radius of stepID on txn
+// using hop-by-hop concurrent BFS over RetconGraph and StepInputs (both direct
+// step edges and row-carry edges bounded by RestoredTs when incidentID is set).
+func BlastRadius(ctx context.Context, txn *spanner.ReadOnlyTransaction, stepID, incidentID string) (*Cone, error) {
+	if txn == nil {
+		return nil, fmt.Errorf("lineage: nil ReadOnlyTransaction")
+	}
+	return blastRadius(ctx, &spannerGraphReader{txn: txn}, stepID, incidentID)
+}
+
+type spannerGraphReader struct {
+	txn *spanner.ReadOnlyTransaction
+}
+
+func (r *spannerGraphReader) GetStep(ctx context.Context, stepID string) (Step, bool, error) {
+	row, err := r.txn.ReadRow(ctx, "AgentSteps", spanner.Key{stepID}, []string{
+		"StepId", "AgentId", "RunId", "Kind", "Status", "IncidentId", "CommitTs",
+	})
+	if err != nil {
+		if spanner.ErrCode(err) == codes.NotFound {
+			return Step{}, false, nil
+		}
+		return Step{}, false, err
+	}
+	s, err := scanStep(row)
+	if err != nil {
+		return Step{}, false, err
+	}
+	return s, true, nil
+}
+
+func (r *spannerGraphReader) GetRestoredRows(ctx context.Context, incidentID string) (map[RowRef]time.Time, error) {
+	stmt := spanner.Statement{
+		SQL: `SELECT TableName, RowKey, RestoredTs
+		      FROM QuarantinedRows
+		      WHERE IncidentId = @incidentID AND RestoredTs IS NOT NULL`,
+		Params: map[string]any{
+			"incidentID": incidentID,
+		},
+	}
+	iter := r.txn.Query(ctx, stmt)
+	defer iter.Stop()
+
+	out := make(map[RowRef]time.Time)
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var tableName, rowKey string
+		var restoredTs time.Time
+		if err := row.Columns(&tableName, &rowKey, &restoredTs); err != nil {
+			return nil, err
+		}
+		out[RowRef{TableName: tableName, RowKey: rowKey}] = restoredTs.UTC()
+	}
+}
+
+func (r *spannerGraphReader) QueryFedSteps(ctx context.Context, sourceStepIDs []string) ([]Step, error) {
+	stmt := spanner.Statement{
+		SQL: `GRAPH RetconGraph
+		      MATCH (src:Step)-[:Fed]->(dst:Step)
+		      WHERE src.StepId IN UNNEST(@stepIDs)
+		      RETURN DISTINCT dst.StepId, dst.AgentId, dst.RunId, dst.Kind, dst.Status, dst.IncidentId, dst.CommitTs`,
+		Params: map[string]any{
+			"stepIDs": sourceStepIDs,
+		},
+	}
+	return r.querySteps(ctx, stmt)
+}
+
+func (r *spannerGraphReader) QueryWroteRows(ctx context.Context, stepIDs []string) ([]RowWrite, error) {
+	stmt := spanner.Statement{
+		SQL: `GRAPH RetconGraph
+		      MATCH (s:Step)-[:Wrote]->(w:WrittenRow)
+		      WHERE s.StepId IN UNNEST(@stepIDs)
+		      RETURN s.StepId, w.TableName, w.RowKey, w.Op, w.CommitTs`,
+		Params: map[string]any{
+			"stepIDs": stepIDs,
+		},
+	}
+	iter := r.txn.Query(ctx, stmt)
+	defer iter.Stop()
+
+	var out []RowWrite
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var w RowWrite
+		if err := row.Columns(&w.StepID, &w.TableName, &w.RowKey, &w.Op, &w.CommitTs); err != nil {
+			return nil, err
+		}
+		w.CommitTs = w.CommitTs.UTC()
+		out = append(out, w)
+	}
+}
+
+func (r *spannerGraphReader) QueryHandoffs(ctx context.Context, stepIDs []string) ([]Handoff, error) {
+	stmt := spanner.Statement{
+		SQL: `SELECT HandoffId, StepId, ToAgent, Status, ConsumedByStepId, ReplayOf, IncidentId, CreatedAt
+		      FROM Handoffs
+		      WHERE StepId IN UNNEST(@stepIDs)`,
+		Params: map[string]any{
+			"stepIDs": stepIDs,
+		},
+	}
+	iter := r.txn.Query(ctx, stmt)
+	defer iter.Stop()
+
+	var out []Handoff
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var (
+			h          Handoff
+			consumedBy spanner.NullString
+			replayOf   spanner.NullString
+			incidentID spanner.NullString
+		)
+		if err := row.Columns(
+			&h.HandoffID, &h.StepID, &h.ToAgent, &h.Status,
+			&consumedBy, &replayOf, &incidentID, &h.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if consumedBy.Valid {
+			h.ConsumedByStepID = consumedBy.StringVal
+		}
+		if replayOf.Valid {
+			h.ReplayOf = replayOf.StringVal
+		}
+		if incidentID.Valid {
+			h.IncidentID = incidentID.StringVal
+		}
+		h.CreatedAt = h.CreatedAt.UTC()
+		out = append(out, h)
+	}
+}
+
+func (r *spannerGraphReader) QueryActions(ctx context.Context, stepIDs []string) ([]Action, error) {
+	stmt := spanner.Statement{
+		SQL: `SELECT ActionId, StepId, ActionType, Status, HoldUntil, SendingAt, SentAt, IncidentId, CreatedAt
+		      FROM Actions
+		      WHERE StepId IN UNNEST(@stepIDs)`,
+		Params: map[string]any{
+			"stepIDs": stepIDs,
+		},
+	}
+	iter := r.txn.Query(ctx, stmt)
+	defer iter.Stop()
+
+	var out []Action
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var (
+			a          Action
+			sendingAt  spanner.NullTime
+			sentAt     spanner.NullTime
+			incidentID spanner.NullString
+		)
+		if err := row.Columns(
+			&a.ActionID, &a.StepID, &a.ActionType, &a.Status,
+			&a.HoldUntil, &sendingAt, &sentAt, &incidentID, &a.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		a.HoldUntil = a.HoldUntil.UTC()
+		if sendingAt.Valid {
+			a.SendingAt = sendingAt.Time.UTC()
+		}
+		if sentAt.Valid {
+			a.SentAt = sentAt.Time.UTC()
+		}
+		if incidentID.Valid {
+			a.IncidentID = incidentID.StringVal
+		}
+		a.CreatedAt = a.CreatedAt.UTC()
+		out = append(out, a)
+	}
+}
+
+func (r *spannerGraphReader) QueryRowCarrySteps(ctx context.Context, q rowCarryQuery) ([]Step, error) {
+	var stmt spanner.Statement
+	if q.HasUpper {
+		stmt = spanner.Statement{
+			SQL: `SELECT DISTINCT s.StepId, s.AgentId, s.RunId, s.Kind, s.Status, s.IncidentId, s.CommitTs
+			      FROM StepInputs@{FORCE_INDEX=StepInputsByRow} AS si
+			      JOIN AgentSteps AS s ON s.StepId = si.StepId
+			      WHERE si.TableName = @tableName
+			        AND si.RowKey = @rowKey
+			        AND si.Kind = @kind
+			        AND si.SnapshotTs >= @minTs
+			        AND si.SnapshotTs < @upperBound`,
+			Params: map[string]any{
+				"tableName":  q.Ref.TableName,
+				"rowKey":     q.Ref.RowKey,
+				"kind":       store.InputKindRead,
+				"minTs":      q.MinTs,
+				"upperBound": q.UpperBound,
+			},
+		}
+	} else {
+		stmt = spanner.Statement{
+			SQL: `SELECT DISTINCT s.StepId, s.AgentId, s.RunId, s.Kind, s.Status, s.IncidentId, s.CommitTs
+			      FROM StepInputs@{FORCE_INDEX=StepInputsByRow} AS si
+			      JOIN AgentSteps AS s ON s.StepId = si.StepId
+			      WHERE si.TableName = @tableName
+			        AND si.RowKey = @rowKey
+			        AND si.Kind = @kind
+			        AND si.SnapshotTs >= @minTs`,
+			Params: map[string]any{
+				"tableName": q.Ref.TableName,
+				"rowKey":    q.Ref.RowKey,
+				"kind":      store.InputKindRead,
+				"minTs":     q.MinTs,
+			},
+		}
+	}
+	return r.querySteps(ctx, stmt)
+}
+
+func (r *spannerGraphReader) querySteps(ctx context.Context, stmt spanner.Statement) ([]Step, error) {
+	iter := r.txn.Query(ctx, stmt)
+	defer iter.Stop()
+
+	var out []Step
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		s, err := scanStep(row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+}
+
+func scanStep(row *spanner.Row) (Step, error) {
+	var (
+		s          Step
+		incidentID spanner.NullString
+	)
+	if err := row.Columns(&s.StepID, &s.AgentID, &s.RunID, &s.Kind, &s.Status, &incidentID, &s.CommitTs); err != nil {
+		return Step{}, err
+	}
+	if incidentID.Valid {
+		s.IncidentID = incidentID.StringVal
+	}
+	s.CommitTs = s.CommitTs.UTC()
+	return s, nil
+}

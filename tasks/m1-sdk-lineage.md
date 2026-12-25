@@ -18,7 +18,7 @@
   - **Scope:** Link each agent turn to the agent's previous turn so conversation-carried state stays in the causal graph.
   - **Done when:** A test shows that flagging an earlier turn puts the agent's subsequent turns in the blast radius.
 
-- [ ] **M1.4 Blast-radius query over the lineage graph**
+- [x] **M1.4 Blast-radius query over the lineage graph**
   - **Needs:** M0.2
   - **Files:** `controlplane/internal/lineage/`
   - **Scope:** Query the Spanner Property Graph forward from a flagged step to enumerate all contaminated steps, rows, handoffs, and pending actions.

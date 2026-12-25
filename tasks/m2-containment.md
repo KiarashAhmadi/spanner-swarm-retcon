@@ -1,6 +1,6 @@
 # M2 — Containment and Kill Switch
 
-- [ ] **M2.1 Live containment sweep and queue kill switch**
+- [x] **M2.1 Live containment sweep and queue kill switch**
   - **Needs:** M1.2, M1.4
   - **Files:** `controlplane/internal/contain/`
   - **Scope:** Quarantine contaminated steps in small batches, delete their pending queue messages in the same transaction, and repeat sweeps with strong reads until nothing new is found.
@@ -12,7 +12,7 @@
   - **Scope:** Exercise an agent paused between read and commit against concurrent containment in both orderings: rejected at commit when quarantine lands first, caught by the next sweep when the agent commits first.
   - **Done when:** Tests naming I2 and I5 pass for both race orderings.
 
-- [ ] **M2.3 Crash-safe coordinator service**
+- [x] **M2.3 Crash-safe coordinator service**
   - **Needs:** M2.1
   - **Files:** `controlplane/cmd/coordinator/`, `controlplane/internal/contain/`, `controlplane/internal/api/`
   - **Scope:** Accept a flagged step, persist progress exclusively in Spanner, run containment, and resume cleanly after a crash at any step.
