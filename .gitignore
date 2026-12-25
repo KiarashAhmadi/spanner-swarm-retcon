@@ -1,0 +1,11 @@
+.tools/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+.env
+.terraform/
+*.tfstate*
+uv.lock

@@ -1,0 +1,18 @@
+# Task Backlog
+
+How to work this backlog:
+
+1. Pick the first unchecked task whose **Needs** are all done and whose referenced open questions (`Q1`–`Q6` in [docs/open-questions.md](../docs/open-questions.md)) are answered and recorded in [docs/decisions.md](../docs/decisions.md).
+2. Stay inside the task's **Files** scope (unless a shared schema change requires updating both sides per `AGENTS.md`).
+3. Tasks with no shared **Files** and no dependency between them may run in parallel.
+4. Tick the task's checkbox (`- [x]`) in the same commit as the implementation and tests.
+5. If a task turns out wrong, blocked, or too big, edit the backlog in its own commit before writing code.
+
+## Milestones
+
+- [m0-foundations.md](m0-foundations.md) — Schema, emulator test harness, and CI (added by scaffold; both Go and Python depend on it)
+- [m1-sdk-lineage.md](m1-sdk-lineage.md) — Python SDK read/commit/turn-linking and Go blast-radius graph query
+- [m2-containment.md](m2-containment.md) — Live quarantine sweep, commit-gate race test, and crash-safe coordinator
+- [m3-resolution-escrow.md](m3-resolution-escrow.md) — Dry-run preview, MVCC undo, 3-way merge/review, and escrow dispatcher
+- [m4-drift-audit.md](m4-drift-audit.md) — Change Stream drift detector, BigQuery archive, and archive recovery
+- [m5-replay-demo.md](m5-replay-demo.md) — Support swarm demo, five real-Spanner acceptance checks, and replay

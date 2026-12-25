@@ -1,0 +1,30 @@
+# M5 — Replay and Demo
+
+- [ ] **M5.1 E-commerce support swarm scenario**
+  - **Needs:** M1.3, M3.4
+  - **Files:** `demo/`
+  - **Scope:** Build the proof-of-concept workload from [design.md](../docs/design.md) §8: a prompt-injected email makes Agent #7 grant fake VIP status, propagating via SQL, vector memory, and graph links to 14 downstream agents and 3 refunds (real Gemini calls on the poisoned path, simulated healthy background load per D3).
+  - **Done when:** The scenario runs cleanly against Spanner and reproduces the poisoned causal cone alongside healthy background traffic.
+
+- [ ] **M5.2 Five PoC demo acceptance checks on real Spanner**
+  - **Needs:** M5.1, M3.3, M4.1, Q6 ([open-questions.md](../docs/open-questions.md))
+  - **Files:** `e2e/`, `infra/`
+  - **Scope:** Provision real Cloud Spanner (with owner approval) and automate the five checks from [design.md](../docs/design.md) §8:
+    1. Containment finishes in under a second while healthy throughput stays flat.
+    2. An agent paused mid-thought is rejected when it tries to commit.
+    3. Two escrowed refunds are cancelled; one already-sent refund goes to compensation.
+    4. Poisoned rows are restored exactly; a human's overlapping edit goes to review instead of being overwritten.
+    5. A rogue direct write is caught by the drift detector.
+  - **Done when:** The automated end-to-end run passes all five checks on a real Cloud Spanner instance.
+
+- [ ] **M5.3 Forensic replay**
+  - **Needs:** M3.2, Q1 ([open-questions.md](../docs/open-questions.md))
+  - **Files:** `controlplane/internal/replay/`
+  - **Scope:** Re-run an affected agent step against its original MVCC snapshot with the poisoned facts removed to inspect whether it would have acted differently.
+  - **Done when:** A test replays a contaminated step against its historical snapshot minus poison and reports the counterfactual result without mutating live business tables.
+
+- [ ] **M5.4 Healing replay**
+  - **Needs:** M3.2, Q1 ([open-questions.md](../docs/open-questions.md))
+  - **Files:** `controlplane/internal/replay/`
+  - **Scope:** Re-queue legitimate affected work (such as a real customer ticket) so agents re-execute it against current clean data.
+  - **Done when:** A test shows re-queued legitimate work executes against clean current state and commits new clean lineage.
