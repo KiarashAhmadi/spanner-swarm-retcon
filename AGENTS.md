@@ -33,7 +33,7 @@ Status: scaffold only, nothing is implemented yet.
 - Never answer items in [docs/open-questions.md](docs/open-questions.md) yourself; ask the owner, then move answered items to [docs/decisions.md](docs/decisions.md).
 - When you learn something new about Cloud Spanner, record it in [docs/spanner-notes.md](docs/spanner-notes.md) and say how it was checked (real instance or public docs).
 - Tests run on a real Cloud Spanner instance; there is no emulator (D5). Create a temporary database per run, drop it afterwards even if the run fails, and never touch a database your run didn't create.
-- Never commit project IDs, instance names, or credentials. The repo is public.
+- Never commit project IDs, instance names, credentials, or internal URLs (private doc links, internal package proxies). The repo is public.
 - Ask the owner before creating any billable Google Cloud resource. Temporary databases inside the approved test instance don't need asking.
 - **Do not push**: the GitHub repo is public and the owner has put pushing on hold. When pushing is later allowed, use `gh` and HTTPS remotes only — never SSH.
 
