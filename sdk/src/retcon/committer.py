@@ -40,6 +40,23 @@ from retcon.types import (
     normalize_timestamp,
 )
 
+# Primary-key-seeking commit-gate query against QuarantinedRows (PK: TableName, RowKey, IncidentId).
+# Keeping UNNEST on the left with APPLY_JOIN locks in Distributed Cross Apply + KeyRangeAccumulator
+# so Spanner never performs a full table scan or takes broad shared locks across QuarantinedRows.
+QUARANTINED_ROWS_GATE_SQL = (
+    "SELECT q.TableName, q.RowKey "
+    "FROM ("
+    "  SELECT t AS TableName, k AS RowKey "
+    "  FROM UNNEST(@tables) AS t WITH OFFSET pos "
+    "  JOIN UNNEST(@keys) AS k WITH OFFSET pos2 ON pos = pos2"
+    ") r "
+    "JOIN@{JOIN_METHOD=APPLY_JOIN} QuarantinedRows q "
+    "  ON q.TableName = r.TableName AND q.RowKey = r.RowKey "
+    "WHERE q.PoisonTs <= @snapshot_ts "
+    "  AND (q.RestoredTs IS NULL OR @snapshot_ts < q.RestoredTs) "
+    "LIMIT 1"
+)
+
 
 def _to_json_value(value: Any) -> JsonObject:
     if isinstance(value, JsonObject):
@@ -178,16 +195,7 @@ class TurnCommitter:
             if unique_checked_rows and snapshot_ts is not None:
                 bad_rows = list(
                     txn.execute_sql(
-                        "SELECT q.TableName, q.RowKey "
-                        "FROM QuarantinedRows q "
-                        "JOIN ("
-                        "  SELECT t AS TableName, k AS RowKey "
-                        "  FROM UNNEST(@tables) AS t WITH OFFSET pos "
-                        "  JOIN UNNEST(@keys) AS k WITH OFFSET pos2 ON pos = pos2"
-                        ") r ON q.TableName = r.TableName AND q.RowKey = r.RowKey "
-                        "WHERE q.PoisonTs <= @snapshot_ts "
-                        "  AND (q.RestoredTs IS NULL OR @snapshot_ts < q.RestoredTs) "
-                        "LIMIT 1",
+                        QUARANTINED_ROWS_GATE_SQL,
                         params={
                             "tables": [t for t, _ in unique_checked_rows],
                             "keys": [k for _, k in unique_checked_rows],

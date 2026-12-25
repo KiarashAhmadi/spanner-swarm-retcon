@@ -35,6 +35,20 @@ from retcon.types import (
 
 _AGGREGATE_OPS = frozenset({"COUNT", "SUM", "MIN", "MAX", "AVG"})
 
+# Primary-key-seeking early-quarantine branch against QuarantinedRows (PK: TableName, RowKey, IncidentId).
+EARLY_QUARANTINED_ROWS_BRANCH_SQL = (
+    "SELECT 'ROW' AS Kind, CONCAT(q.TableName, ':', q.RowKey) AS Id "
+    "FROM ("
+    "  SELECT t AS TableName, k AS RowKey "
+    "  FROM UNNEST(@q_tables) AS t WITH OFFSET pos "
+    "  JOIN UNNEST(@q_keys) AS k WITH OFFSET pos2 ON pos = pos2"
+    ") r "
+    "JOIN@{JOIN_METHOD=APPLY_JOIN} QuarantinedRows q "
+    "  ON q.TableName = r.TableName AND q.RowKey = r.RowKey "
+    "WHERE q.PoisonTs <= @q_snapshot_ts "
+    "  AND (q.RestoredTs IS NULL OR @q_snapshot_ts < q.RestoredTs)"
+)
+
 _ORDER_BY_ITEM_RE = re.compile(
     r"^\s*`?([A-Za-z_][A-Za-z0-9_]*)`?(?:\s+(ASC|DESC))?\s*$", re.IGNORECASE
 )
@@ -283,17 +297,7 @@ class SnapshotReader:
             p_types["q_status"] = param_types.STRING
 
         if unique_rows:
-            branches.append(
-                "SELECT 'ROW' AS Kind, CONCAT(q.TableName, ':', q.RowKey) AS Id "
-                "FROM QuarantinedRows q "
-                "JOIN ("
-                "  SELECT t AS TableName, k AS RowKey "
-                "  FROM UNNEST(@q_tables) AS t WITH OFFSET pos "
-                "  JOIN UNNEST(@q_keys) AS k WITH OFFSET pos2 ON pos = pos2"
-                ") r ON q.TableName = r.TableName AND q.RowKey = r.RowKey "
-                "WHERE q.PoisonTs <= @q_snapshot_ts "
-                "  AND (q.RestoredTs IS NULL OR @q_snapshot_ts < q.RestoredTs)"
-            )
+            branches.append(EARLY_QUARANTINED_ROWS_BRANCH_SQL)
             params["q_tables"] = [t for t, _ in unique_rows]
             p_types["q_tables"] = param_types.Array(param_types.STRING)
             params["q_keys"] = [k for _, k in unique_rows]

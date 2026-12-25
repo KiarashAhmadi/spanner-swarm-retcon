@@ -25,6 +25,7 @@ Checked on the real regional Cloud Spanner Enterprise instance (`google-cloud-sp
 - Single-use strong reads return `results.metadata.transaction.read_timestamp` (as `proto.datetime_helpers.DatetimeWithNanoseconds`). Converting to `google.api_core.datetime_helpers.DatetimeWithNanoseconds` preserves full nanosecond precision when stored in `TIMESTAMP` columns or passed back as `database.snapshot(read_timestamp=...)` for consistent multi-read turns.
 - Exact KNN with `COSINE_DISTANCE(Embedding, @vec)` on `ARRAY<FLOAT32>(vector_length=>768)` works with `param_types.Array(param_types.FLOAT32)`.
 - `GRAPH RetconGraph MATCH (a:Step {StepId: @root})-[e:Fed]->{1,5}(b:Step) RETURN DISTINCT b.StepId` returns every downstream step along `TURN` edges in `StepInputs`.
+- `QuarantinedRows` gate queries (`committer.py` and `reader.py`) with the `UNNEST` key list on the left and `JOIN@{JOIN_METHOD=APPLY_JOIN} QuarantinedRows q ON q.TableName = r.TableName AND q.RowKey = r.RowKey` compile to `Distributed Cross Apply` + `KeyRangeAccumulator` + primary-key-seeking `TableScan` (no `'Full scan': 'true'` metadata; verified via `QueryMode.PLAN` and `QueryMode.PROFILE` with `scanned_rows = 0` against 25 unrelated quarantined rows, vs `'Full scan': 'true'` and all rows scanned on an unkeyed predicate).
 
 ### M1.4 & M2 (Lineage Graph, Containment & Queue Cancellation)
 
