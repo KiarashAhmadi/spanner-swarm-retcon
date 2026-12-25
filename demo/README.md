@@ -39,18 +39,31 @@ make check-demo
 
 ## Measured M5.2 Acceptance Metrics (Real Spanner 200 PU + Real Gemini `gemini-3.8-flash`)
 
-Three consecutive `make check-demo` runs plus an independent verifier run on fresh temporary databases (containment range **547.6 – 845.2 ms**, all `< 1000 ms`):
+Three consecutive `make check-demo` runs plus two independent verifier runs on fresh temporary databases (containment range **547.6 – 845.2 ms**, all `< 1000 ms`):
 
-| Metric | Run 1 | Run 2 | Run 3 | Verifier Run | Target |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| Containment (`ContainedAt - CreatedAt`) | 628.7 ms (2 sweeps) | 547.6 ms (2 sweeps) | 601.0 ms (2 sweeps) | 845.2 ms (2 sweeps) | `< 1000 ms` |
-| Healthy baseline rate (10s pre-flag) | 31.70 commits/s (317) | 32.60 commits/s (326) | 32.90 commits/s (329) | 32.90 commits/s | — |
-| Healthy during-containment rate (`[flag, contained+2s]`) | 32.72 commits/s (86) | 33.36 commits/s (85) | 33.83 commits/s (88) | 37.26 commits/s | `>= 80%` baseline |
-| Healthy throughput ratio | 103.2% | 102.3% | 102.8% | 113.2% | `>= 80%` |
-| Healthy latency baseline (p50 / p95) | 104.6 / 144.9 ms | 102.1 / 149.0 ms | 93.6 / 150.0 ms | 90.0 / 152.5 ms | — |
-| Healthy latency during (p50 / p95) | 93.7 / 136.6 ms | 78.2 / 154.3 ms | 102.6 / 235.4 ms | 83.8 / 133.8 ms | — |
-| Quarantined healthy steps / `other_errors` | 0 / 0 of 2445 (0.00%) | 0 / 0 of 2758 (0.00%) | 0 / 0 of 2436 (0.00%) | 0 / 0 of 2859 (0.00%) | `0` / `<= 1%` |
-| Mid-thought commit rejected (`QuarantinedError`) | `True` | `True` | `True` | `True` | `True` |
-| Escrow (`CANCELLED` / `COMPENSATION_REQUIRED` / POSTs) | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 |
-| Surgical undo (`RETCON` rows / `OPEN` reviews) | 62 / 1 | 62 / 1 | 62 / 1 | 62 / 1 | 62 / 1 |
-| Drift detector (rogue flagged / false positives) | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 |
+| Metric | Run 1 | Run 2 | Run 3 | Verifier Run 1 | Verifier Run 2 (`main`) | Target |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Containment (`ContainedAt - CreatedAt`) | 628.7 ms (2 sweeps) | 547.6 ms (2 sweeps) | 601.0 ms (2 sweeps) | 845.2 ms (2 sweeps) | 626.8 ms (2 sweeps) | `< 1000 ms` |
+| Healthy baseline rate (10s pre-flag) | 31.70 commits/s (317) | 32.60 commits/s (326) | 32.90 commits/s (329) | 32.90 commits/s | 29.60 commits/s (296) | — |
+| Healthy during-containment rate (`[flag, contained+2s]`) | 32.72 commits/s (86) | 33.36 commits/s (85) | 33.83 commits/s (88) | 37.26 commits/s | 29.31 commits/s (77) | `>= 80%` baseline |
+| Healthy throughput ratio | 103.2% | 102.3% | 102.8% | 113.2% | 99.0% | `>= 80%` |
+| Healthy latency baseline (p50 / p95) | 104.6 / 144.9 ms | 102.1 / 149.0 ms | 93.6 / 150.0 ms | 90.0 / 152.5 ms | 116.1 / 230.9 ms | — |
+| Healthy latency during (p50 / p95) | 93.7 / 136.6 ms | 78.2 / 154.3 ms | 102.6 / 235.4 ms | 83.8 / 133.8 ms | 98.1 / 213.4 ms | — |
+| Quarantined healthy steps / `other_errors` | 0 / 0 of 2445 (0.00%) | 0 / 0 of 2758 (0.00%) | 0 / 0 of 2436 (0.00%) | 0 / 0 of 2859 (0.00%) | 0 / 0 of 1912 (0.00%) | `0` / `<= 1%` |
+| Mid-thought commit rejected (`QuarantinedError`) | `True` | `True` | `True` | `True` | `True` | `True` |
+| Escrow (`CANCELLED` / `COMPENSATION_REQUIRED` / POSTs) | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 |
+| Surgical undo (`RETCON` rows / `OPEN` reviews) | 62 / 1 | 62 / 1 | 62 / 1 | 62 / 1 | 62 / 1 | 62 / 1 |
+| Drift detector (rogue flagged / false positives) | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 |
+
+## Measured Deployed Smoke Test Metrics (`make smoke-deployed`)
+
+Two consecutive runs against the deployed Cloud Run coordinator service, Cloud Run dispatcher and detector worker pools, Cloud Spanner database, BigQuery audit dataset, and Vertex AI Gemini (`gemini-3.8-flash`):
+
+| Metric | Deployed Run 1 | Deployed Run 2 (Verifier) |
+| :--- | :--- | :--- |
+| Containment (`ContainedAt - CreatedAt`) | 540.3 ms (2 sweeps) | 221.5 ms (2 sweeps) |
+| Healthy commits / quarantined errors / other errors | 1258 / 0 / 0 | 1285 / 0 / 0 |
+| Escrowed refunds (`CANCELLED` + queue deleted / `COMPENSATION_REQUIRED`) | 2 / 1 | 2 / 1 |
+| Surgical undo (`RETCON` rows / `OPEN` reviews) | 62 / 1 | 62 / 1 |
+| Drift detector (rogue flagged / false positives) | 1 / 0 | 1 / 0 |
+| BigQuery audit archive (`change_records` / `recovery_events` tables) | Verified (`4` / all 4 tables) | Verified (`4` / all 4 tables) |
