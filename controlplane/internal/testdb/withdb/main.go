@@ -67,24 +67,32 @@ func run(args []string) int {
 	defer signal.Stop(sigCh)
 
 	createCtx, cancelCreate := context.WithTimeout(context.Background(), createRetryTimeout)
-	defer cancelCreate()
-
+	createDone := make(chan struct{})
+	watcherDone := make(chan struct{})
+	var createSig os.Signal
 	go func() {
+		defer close(watcherDone)
 		select {
 		case sig := <-sigCh:
+			createSig = sig
 			fmt.Fprintf(os.Stderr, "withdb: received %s during database creation, cancelling...\n", sig)
 			cancelCreate()
-		case <-createCtx.Done():
+		case <-createDone:
 		}
 	}()
 
 	fmt.Fprintf(os.Stderr, "withdb: creating temporary database %s...\n", dbID)
 	created, err := createWithLimitRetry(createCtx, project, instance, dbID)
-	if err != nil {
+	close(createDone)
+	<-watcherDone
+	cancelCreate()
+	if err != nil || createSig != nil {
 		if created {
 			dropDatabase(project, instance, dbID)
 		}
-		fmt.Fprintf(os.Stderr, "withdb: create database %s failed: %v\n", dbID, err)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "withdb: create database %s failed: %v\n", dbID, err)
+		}
 		return 1
 	}
 	defer dropDatabase(project, instance, dbID)
@@ -162,18 +170,20 @@ func createWithLimitRetry(ctx context.Context, project, instance, dbID string) (
 	}
 }
 
-func isLimitError(err error) bool {
+func grpcCode(err error) (codes.Code, bool) {
 	if st, ok := status.FromError(err); ok {
-		if st.Code() == codes.ResourceExhausted {
-			return true
-		}
+		return st.Code(), true
 	}
-	// Check wrapped gRPC status errors as well as error strings for queue/database quota limits.
 	var grpcStatus interface{ GRPCStatus() *status.Status }
 	if errors.As(err, &grpcStatus) {
-		if grpcStatus.GRPCStatus().Code() == codes.ResourceExhausted {
-			return true
-		}
+		return grpcStatus.GRPCStatus().Code(), true
+	}
+	return codes.Unknown, false
+}
+
+func isLimitError(err error) bool {
+	if code, ok := grpcCode(err); ok && code == codes.ResourceExhausted {
+		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "resourceexhausted") ||
@@ -183,12 +193,17 @@ func isLimitError(err error) bool {
 		strings.Contains(msg, "quota")
 }
 
+func isNotFoundError(err error) bool {
+	code, ok := grpcCode(err)
+	return ok && code == codes.NotFound
+}
+
 func dropDatabase(project, instance, dbID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), dropTimeout)
 	defer cancel()
 	fmt.Fprintf(os.Stderr, "withdb: dropping temporary database %s...\n", dbID)
 	if err := migrate.DropDatabase(ctx, project, instance, dbID); err != nil {
-		if st, ok := status.FromError(err); ok && st.Code() == codes.NotFound {
+		if isNotFoundError(err) {
 			return
 		}
 		fmt.Fprintf(os.Stderr, "withdb: warning: failed to drop %s: %v\n", dbID, err)
