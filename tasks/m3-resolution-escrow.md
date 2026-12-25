@@ -18,7 +18,7 @@
   - **Scope:** Detect healthy edits committed on top of poisoned rows; merge automatically when modified columns do not overlap, otherwise route to human review with a 3-way diff.
   - **Done when:** Tests naming I7 pass for both non-overlapping merges and overlapping 3-way review routing.
 
-- [ ] **M3.4 Escrow dispatcher and compensation**
+- [x] **M3.4 Escrow dispatcher and compensation**
   - **Needs:** M2.1, Q5 ([open-questions.md](../docs/open-questions.md))
   - **Files:** `controlplane/cmd/dispatcher/`, `controlplane/internal/escrow/`
   - **Scope:** Hold external actions for a risk-based window, re-check source-step cleanliness before dispatch, cancel actions quarantined inside the window, and flag already-sent actions for compensation.

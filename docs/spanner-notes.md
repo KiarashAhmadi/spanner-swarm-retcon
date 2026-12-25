@@ -42,11 +42,14 @@ Checked on the real Cloud Spanner Enterprise instance via `withdb` integration t
 - Single-use MVCC historical reads at `spanner.ReadTimestamp(ci.Add(-time.Microsecond))` and `spanner.ReadTimestamp(ci)` return exact pre- and post-commit versions (or `codes.NotFound` when absent before an `INSERT` or after a `DELETE`), allowing 3-way column diffing against `current` read inside the undo `ReadWriteTransaction`.
 - Buffering a `Kind='RETCON'` `AgentSteps` row, new `Handoffs` row (`ReplayOf=<orig>`), and interleaved `spanner.Send("HandoffQueue", ...)` in one `ReadWriteTransaction` works atomically, and the unique null-filtered `HandoffsByReplayOf` index enforces idempotent healing replay.
 
-## To confirm on a real instance
+### M3.4, M4.1, M4.2 (Escrow Dispatcher, Change Streams, & BigQuery Archive)
 
-Seen once on a local emulator during scaffolding, which the project no longer uses. Confirm each one when a task first relies on it, then move it up.
+Checked on the real regional Cloud Spanner Enterprise instance (via `withdb` integration tests):
 
-- `RECEIVE_<Queue>` doesn't remove messages. The row stays until it's deleted (that is the ack).
+- `SELECT ActionId FROM RECEIVE_ActionQueue(max_duration => '20s')` streams queued actions over a strong single-use read once `deliver_time` (`HoldUntil`) has elapsed; messages remain in `ActionQueue` until acknowledged via `spanner.Ack("ActionQueue", spanner.Key{actionID}, spanner.WithIgnoreNotFound(true))` in a read-write transaction.
+- `SELECT ChangeRecord FROM READ_RetconChanges(start_timestamp => @start_ts, end_timestamp => @end_ts, partition_token => @partition_token, heartbeat_milliseconds => @heartbeat_ms)` returns a single column decoding into `[]*struct` with `data_change_record`, `heartbeat_record`, and `child_partitions_record`, using `spanner.NullJSON` for `mods[].keys`, `mods[].new_values`, `mods[].old_values`, and `column_types[].type`.
+- Querying `READ_RetconChanges` with `partition_token => NULL` yields an initial `child_partitions_record` whose child partition token(s) carry the `data_change_record` entries (`INSERT`, `UPDATE`, `DELETE`) and `heartbeat_record` watermarks; bounded `[start_timestamp, end_timestamp]` reads terminate cleanly with `iterator.Done`.
+- `BigQuery` streaming inserts (`tabledata.insertAll` via `cloud.google.com/go/bigquery` `ValueSaver`) accept JSON-encoded strings into BigQuery `JSON` columns (`keys`, `new_values`, `old_values`, `column_types`) with deterministic `InsertID` values and are immediately queryable through both `change_records` and the `recovery_events` view.
 
 ## From the public docs
 
@@ -61,7 +64,6 @@ Seen once on a local emulator during scaffolding, which the project no longer us
 
 ## Not checked yet
 
-- Reading records from a change stream.
 - Both orders of an agent commit racing a quarantine write (M2.2).
 - Whether a free trial instance accepts `CREATE QUEUE`.
 

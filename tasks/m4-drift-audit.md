@@ -1,12 +1,12 @@
 # M4 — Drift Detection and Audit
 
-- [ ] **M4.1 Change Stream drift detector**
+- [x] **M4.1 Change Stream drift detector**
   - **Needs:** M1.2
   - **Files:** `controlplane/cmd/detector/`, `controlplane/internal/drift/`
   - **Scope:** Consume the Spanner Change Stream, reconcile every business-table mutation against recorded lineage, and flag untracked direct writes.
   - **Done when:** A test shows a rogue direct write is flagged while SDK writes and coordinator recovery writes are not.
 
-- [ ] **M4.2 BigQuery long-term audit archive**
+- [x] **M4.2 BigQuery long-term audit archive**
   - **Needs:** M4.1
   - **Files:** `controlplane/internal/drift/`, `infra/`
   - **Scope:** Stream change-stream records and recovery audit events to BigQuery for retention beyond Spanner's 7-day MVCC window.
