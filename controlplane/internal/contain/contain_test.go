@@ -296,20 +296,16 @@ func (f *fakeBackend) StrongSweep(_ context.Context, flaggedStepID, incidentID s
 	}, existing, nil
 }
 
-func (f *fakeBackend) QuarantineBatch(_ context.Context, incidentID string, batch BatchPlan) error {
+func (f *fakeBackend) QuarantineBatch(_ context.Context, incidentID string, batch BatchPlan, incrementSweep bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.batchTxns++
 	f.applyBatchLocked(incidentID, batch)
-	return nil
-}
-
-func (f *fakeBackend) RecordSweep(_ context.Context, incidentID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	inc := f.incidents[incidentID]
-	inc.Sweeps++
-	f.incidents[incidentID] = inc
+	if incrementSweep {
+		inc := f.incidents[incidentID]
+		inc.Sweeps++
+		f.incidents[incidentID] = inc
+	}
 	return nil
 }
 

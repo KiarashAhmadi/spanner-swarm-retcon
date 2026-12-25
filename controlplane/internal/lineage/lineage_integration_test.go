@@ -345,8 +345,7 @@ func TestLineageQueryPlans_NoFullTableScan(t *testing.T) {
 		"LineageActionsByStep":             "ActionsByStep",
 		"LineageHandoffsByStep":            "HandoffsByStep",
 		"LineageQuarantinedRowsByIncident": "QuarantinedRowsByIncident",
-		"LineageRowCarryOpen":              "StepInputsByRow",
-		"LineageRowCarryBounded":           "StepInputsByRow",
+		"LineageRowCarryBatched":           "StepInputsByRow",
 	}
 
 	for name, stmt := range lineage.QueryStatementsForPlanCheck() {

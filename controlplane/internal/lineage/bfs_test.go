@@ -18,12 +18,13 @@ type fakeInput struct {
 }
 
 type fakeGraphReader struct {
-	steps        map[string]Step
-	inputs       []fakeInput
-	writes       []RowWrite
-	handoffs     []Handoff
-	actions      []Action
-	restoredRows map[string]map[RowRef]time.Time // incidentID -> row -> RestoredTs
+	steps         map[string]Step
+	inputs        []fakeInput
+	writes        []RowWrite
+	handoffs      []Handoff
+	actions       []Action
+	restoredRows  map[string]map[RowRef]time.Time // incidentID -> row -> RestoredTs
+	rowCarryCalls int
 }
 
 func (f *fakeGraphReader) GetStep(_ context.Context, stepID string) (Step, bool, error) {
@@ -103,25 +104,28 @@ func (f *fakeGraphReader) QueryActions(_ context.Context, stepIDs []string) ([]A
 	return out, nil
 }
 
-func (f *fakeGraphReader) QueryRowCarrySteps(_ context.Context, q rowCarryQuery) ([]Step, error) {
+func (f *fakeGraphReader) QueryRowCarrySteps(_ context.Context, queries []rowCarryQuery) ([]Step, error) {
+	f.rowCarryCalls++
 	seen := make(map[string]struct{})
 	var out []Step
-	for _, in := range f.inputs {
-		if in.Kind != "READ" || in.TableName != q.Ref.TableName || in.RowKey != q.Ref.RowKey {
-			continue
-		}
-		if in.SnapshotTs.Before(q.MinTs) {
-			continue
-		}
-		if q.HasUpper && !in.SnapshotTs.Before(q.UpperBound) {
-			continue
-		}
-		if _, dup := seen[in.StepID]; dup {
-			continue
-		}
-		if dst, ok := f.steps[in.StepID]; ok {
-			seen[in.StepID] = struct{}{}
-			out = append(out, dst)
+	for _, q := range queries {
+		for _, in := range f.inputs {
+			if in.Kind != "READ" || in.TableName != q.Ref.TableName || in.RowKey != q.Ref.RowKey {
+				continue
+			}
+			if in.SnapshotTs.Before(q.MinTs) {
+				continue
+			}
+			if q.HasUpper && !in.SnapshotTs.Before(q.UpperBound) {
+				continue
+			}
+			if _, dup := seen[in.StepID]; dup {
+				continue
+			}
+			if dst, ok := f.steps[in.StepID]; ok {
+				seen[in.StepID] = struct{}{}
+				out = append(out, dst)
+			}
 		}
 	}
 	return out, nil
@@ -350,5 +354,36 @@ func TestChunkStrings(t *testing.T) {
 	want := [][]string{{"a", "b"}, {"c", "d"}, {"e"}}
 	if !reflect.DeepEqual(chunks, want) {
 		t.Fatalf("chunks = %v, want %v", chunks, want)
+	}
+}
+
+func TestBlastRadius_BatchesRowCarryPerLevel(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	reader := &fakeGraphReader{
+		steps: map[string]Step{
+			"s0": {StepID: "s0", CommitTs: t0},
+			"s1": {StepID: "s1", CommitTs: t0.Add(2 * time.Second)},
+		},
+		writes: []RowWrite{
+			{StepID: "s0", TableName: "Customers", RowKey: `["c1"]`, Op: "UPDATE", CommitTs: t0},
+			{StepID: "s0", TableName: "Customers", RowKey: `["c2"]`, Op: "UPDATE", CommitTs: t0},
+			{StepID: "s0", TableName: "Orders", RowKey: `["o1"]`, Op: "INSERT", CommitTs: t0},
+			{StepID: "s0", TableName: "Tickets", RowKey: `["t1"]`, Op: "INSERT", CommitTs: t0},
+			{StepID: "s0", TableName: "Refunds", RowKey: `["r1"]`, Op: "INSERT", CommitTs: t0},
+		},
+		inputs: []fakeInput{
+			{SourceStepID: "clean", StepID: "s1", Kind: "READ", TableName: "Refunds", RowKey: `["r1"]`, SnapshotTs: t0.Add(time.Second)},
+		},
+	}
+
+	cone, err := blastRadius(context.Background(), reader, "s0", "")
+	if err != nil {
+		t.Fatalf("blastRadius error: %v", err)
+	}
+	if !cone.HasStep("s1") {
+		t.Fatalf("expected s1 in cone, got %v", cone.StepIDs())
+	}
+	if reader.rowCarryCalls != 1 {
+		t.Fatalf("rowCarryCalls = %d, want 1 batched call for 5 rows written in wave 0", reader.rowCarryCalls)
 	}
 }

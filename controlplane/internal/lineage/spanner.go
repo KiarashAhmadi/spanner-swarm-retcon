@@ -53,21 +53,24 @@ const (
 	sqlLineageActionsByStep = `SELECT ActionId, StepId, ActionType, Status, HoldUntil, SendingAt, SentAt, IncidentId, CreatedAt
 		      FROM Actions@{FORCE_INDEX=ActionsByStep}
 		      WHERE StepId IN UNNEST(@stepIDs)`
-	sqlRowCarryWithUpper = `SELECT DISTINCT s.StepId, s.AgentId, s.RunId, s.Kind, s.Status, s.IncidentId, s.CommitTs
-		      FROM StepInputs@{FORCE_INDEX=StepInputsByRow} AS si
-		      JOIN AgentSteps AS s ON s.StepId = si.StepId
-		      WHERE si.TableName = @tableName
-		        AND si.RowKey = @rowKey
-		        AND si.Kind = @kind
-		        AND si.SnapshotTs >= @minTs
-		        AND si.SnapshotTs < @upperBound`
-	sqlRowCarryOpen = `SELECT DISTINCT s.StepId, s.AgentId, s.RunId, s.Kind, s.Status, s.IncidentId, s.CommitTs
-		      FROM StepInputs@{FORCE_INDEX=StepInputsByRow} AS si
-		      JOIN AgentSteps AS s ON s.StepId = si.StepId
-		      WHERE si.TableName = @tableName
-		        AND si.RowKey = @rowKey
-		        AND si.Kind = @kind
-		        AND si.SnapshotTs >= @minTs`
+	sqlRowCarryBatched = `WITH targets AS (
+		        SELECT t AS TableName, k AS RowKey, m AS MinTs, hu AS HasUpper, u AS UpperBound
+		        FROM UNNEST(@tables) AS t WITH OFFSET pos
+		        JOIN UNNEST(@keys) AS k WITH OFFSET pos2 ON pos = pos2
+		        JOIN UNNEST(@minTs) AS m WITH OFFSET pos3 ON pos = pos3
+		        JOIN UNNEST(@hasUpper) AS hu WITH OFFSET pos4 ON pos = pos4
+		        JOIN UNNEST(@upperBounds) AS u WITH OFFSET pos5 ON pos = pos5
+		      )
+		      SELECT DISTINCT s.StepId, s.AgentId, s.RunId, s.Kind, s.Status, s.IncidentId, s.CommitTs
+		      FROM targets AS r
+		      JOIN@{JOIN_METHOD=APPLY_JOIN} StepInputs@{FORCE_INDEX=StepInputsByRow} AS si
+		        ON si.TableName = r.TableName
+		       AND si.RowKey = r.RowKey
+		       AND si.SnapshotTs >= r.MinTs
+		       AND (NOT r.HasUpper OR si.SnapshotTs < r.UpperBound)
+		      JOIN@{JOIN_METHOD=APPLY_JOIN} AgentSteps AS s
+		        ON s.StepId = si.StepId
+		      WHERE si.Kind = @kind`
 )
 
 // QueryStatementsForPlanCheck returns the exact SQL statements executed by
@@ -88,23 +91,15 @@ func QueryStatementsForPlanCheck() map[string]spanner.Statement {
 			SQL:    sqlRestoredRows,
 			Params: map[string]any{"incidentID": "inc-1"},
 		},
-		"LineageRowCarryOpen": {
-			SQL: sqlRowCarryOpen,
+		"LineageRowCarryBatched": {
+			SQL: sqlRowCarryBatched,
 			Params: map[string]any{
-				"tableName": "Customers",
-				"rowKey":    `["c42"]`,
-				"kind":      store.InputKindRead,
-				"minTs":     t0,
-			},
-		},
-		"LineageRowCarryBounded": {
-			SQL: sqlRowCarryWithUpper,
-			Params: map[string]any{
-				"tableName":  "Customers",
-				"rowKey":     `["c42"]`,
-				"kind":       store.InputKindRead,
-				"minTs":      t0,
-				"upperBound": t0.Add(time.Minute),
+				"tables":      []string{"Customers", "Orders"},
+				"keys":        []string{`["c42"]`, `["o1"]`},
+				"minTs":       []time.Time{t0, t0},
+				"hasUpper":    []bool{false, true},
+				"upperBounds": []time.Time{t0, t0.Add(time.Minute)},
+				"kind":        store.InputKindRead,
 			},
 		},
 	}
@@ -273,29 +268,36 @@ func (r *spannerGraphReader) QueryActions(ctx context.Context, stepIDs []string)
 	}
 }
 
-func (r *spannerGraphReader) QueryRowCarrySteps(ctx context.Context, q rowCarryQuery) ([]Step, error) {
-	var stmt spanner.Statement
-	if q.HasUpper {
-		stmt = spanner.Statement{
-			SQL: sqlRowCarryWithUpper,
-			Params: map[string]any{
-				"tableName":  q.Ref.TableName,
-				"rowKey":     q.Ref.RowKey,
-				"kind":       store.InputKindRead,
-				"minTs":      q.MinTs,
-				"upperBound": q.UpperBound,
-			},
+func (r *spannerGraphReader) QueryRowCarrySteps(ctx context.Context, queries []rowCarryQuery) ([]Step, error) {
+	if len(queries) == 0 {
+		return nil, nil
+	}
+	tables := make([]string, len(queries))
+	keys := make([]string, len(queries))
+	minTs := make([]time.Time, len(queries))
+	hasUpper := make([]bool, len(queries))
+	upperBounds := make([]time.Time, len(queries))
+	for i, q := range queries {
+		tables[i] = q.Ref.TableName
+		keys[i] = q.Ref.RowKey
+		minTs[i] = q.MinTs
+		hasUpper[i] = q.HasUpper
+		if q.HasUpper {
+			upperBounds[i] = q.UpperBound
+		} else {
+			upperBounds[i] = q.MinTs
 		}
-	} else {
-		stmt = spanner.Statement{
-			SQL: sqlRowCarryOpen,
-			Params: map[string]any{
-				"tableName": q.Ref.TableName,
-				"rowKey":    q.Ref.RowKey,
-				"kind":      store.InputKindRead,
-				"minTs":     q.MinTs,
-			},
-		}
+	}
+	stmt := spanner.Statement{
+		SQL: sqlRowCarryBatched,
+		Params: map[string]any{
+			"tables":      tables,
+			"keys":        keys,
+			"minTs":       minTs,
+			"hasUpper":    hasUpper,
+			"upperBounds": upperBounds,
+			"kind":        store.InputKindRead,
+		},
 	}
 	return r.querySteps(ctx, stmt)
 }

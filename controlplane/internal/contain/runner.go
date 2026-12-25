@@ -26,11 +26,10 @@ type backend interface {
 	// QuarantineBatch atomically quarantines one batch of steps, upserts their
 	// QuarantinedRows with minimum PoisonTs, transitions Actions/Handoffs and
 	// deletes cancelled queue messages, and moves Incidents.Phase FLAGGED ->
-	// CONTAINING, all in one ReadWriteTransaction (I4).
-	QuarantineBatch(ctx context.Context, incidentID string, batch BatchPlan) error
-
-	// RecordSweep increments Incidents.Sweeps after a non-empty sweep.
-	RecordSweep(ctx context.Context, incidentID string) error
+	// CONTAINING, all in one ReadWriteTransaction (I4). When incrementSweep is
+	// true (the final batch of a sweep), it also increments Incidents.Sweeps in
+	// that same transaction to avoid an extra round trip.
+	QuarantineBatch(ctx context.Context, incidentID string, batch BatchPlan, incrementSweep bool) error
 
 	// MarkContained increments Incidents.Sweeps for the final confirming clean
 	// sweep and sets Phase='CONTAINED' and ContainedAt=PENDING_COMMIT_TIMESTAMP()
@@ -205,7 +204,8 @@ func (r *Runner) runSweeps(ctx context.Context, inc *Incident) (*Incident, error
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if err := r.backend.QuarantineBatch(ctx, inc.IncidentID, batch); err != nil {
+			isLastBatch := batchIdx == len(batches)-1
+			if err := r.backend.QuarantineBatch(ctx, inc.IncidentID, batch, isLastBatch); err != nil {
 				return nil, fmt.Errorf("contain: quarantine batch %d (sweep %d) for incident %s: %w",
 					batchIdx+1, sweepNum, inc.IncidentID, err)
 			}
@@ -214,10 +214,6 @@ func (r *Runner) runSweeps(ctx context.Context, inc *Incident) (*Incident, error
 					return nil, err
 				}
 			}
-		}
-
-		if err := r.backend.RecordSweep(ctx, inc.IncidentID); err != nil {
-			return nil, fmt.Errorf("contain: record sweep %d for incident %s: %w", sweepNum, inc.IncidentID, err)
 		}
 	}
 }

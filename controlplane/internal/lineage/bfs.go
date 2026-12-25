@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	stepChunkSize       = 500
-	rowCarryConcurrency = 16
+	stepChunkSize     = 500
+	rowCarryChunkSize = 200
 )
 
 type rowCarryQuery struct {
@@ -29,12 +29,12 @@ type graphReader interface {
 	QueryWroteRows(ctx context.Context, stepIDs []string) ([]RowWrite, error)
 	QueryHandoffs(ctx context.Context, stepIDs []string) ([]Handoff, error)
 	QueryActions(ctx context.Context, stepIDs []string) ([]Action, error)
-	QueryRowCarrySteps(ctx context.Context, q rowCarryQuery) ([]Step, error)
+	QueryRowCarrySteps(ctx context.Context, queries []rowCarryQuery) ([]Step, error)
 }
 
 // blastRadius executes a concurrent hop-by-hop BFS over both direct step edges
-// (StepInputs.SourceStepId) and row-carry edges (StepInputs READ on rows written
-// by contaminated steps with SnapshotTs >= write.CommitTs and < RestoredTs).
+// (StepInputs.SourceStepId) and batched row-carry edges (StepInputs READ on rows
+// written by contaminated steps with SnapshotTs >= write.CommitTs and < RestoredTs).
 func blastRadius(ctx context.Context, reader graphReader, stepID, incidentID string) (*Cone, error) {
 	if stepID == "" {
 		return nil, fmt.Errorf("%w: empty step_id", ErrStepNotFound)
@@ -48,14 +48,6 @@ func blastRadius(ctx context.Context, reader graphReader, stepID, incidentID str
 		return nil, fmt.Errorf("%w: %s", ErrStepNotFound, stepID)
 	}
 
-	var restoredRows map[RowRef]time.Time
-	if incidentID != "" {
-		restoredRows, err = reader.GetRestoredRows(ctx, incidentID)
-		if err != nil {
-			return nil, fmt.Errorf("lineage: get restored rows for incident %q: %w", incidentID, err)
-		}
-	}
-
 	visitedSteps := map[string]Step{rootStep.StepID: rootStep}
 	frontierSteps := []string{rootStep.StepID}
 
@@ -63,6 +55,9 @@ func blastRadius(ctx context.Context, reader graphReader, stepID, incidentID str
 	writesByRow := make(map[RowRef]map[string]RowWrite) // row -> stepID -> RowWrite
 	queriedRowMinTs := make(map[RowRef]time.Time)
 	var pendingRowQueries []rowCarryQuery
+
+	var restoredRows map[RowRef]time.Time
+	needRestoredRows := incidentID != ""
 
 	handoffsByID := make(map[string]Handoff)
 	actionsByID := make(map[string]Action)
@@ -93,6 +88,24 @@ func blastRadius(ctx context.Context, reader graphReader, stepID, incidentID str
 				cancelWave()
 			}
 			mu.Unlock()
+		}
+
+		// Overlap GetRestoredRows with Wave 0 (restoredRows is only needed once
+		// Wave 0's QueryWroteRows returns, saving a full sequential RTT).
+		if needRestoredRows {
+			needRestoredRows = false
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rows, e := reader.GetRestoredRows(waveCtx, incidentID)
+				if e != nil {
+					recordErr(fmt.Errorf("lineage: get restored rows for incident %q: %w", incidentID, e))
+					return
+				}
+				mu.Lock()
+				restoredRows = rows
+				mu.Unlock()
+			}()
 		}
 
 		if len(frontierSteps) > 0 {
@@ -152,21 +165,14 @@ func blastRadius(ctx context.Context, reader graphReader, stepID, incidentID str
 		}
 
 		if len(pendingRowQueries) > 0 {
-			sem := make(chan struct{}, rowCarryConcurrency)
-			for _, q := range pendingRowQueries {
-				q := q
+			for _, chunk := range chunkRowCarryQueries(pendingRowQueries, rowCarryChunkSize) {
+				chunk := chunk
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					select {
-					case sem <- struct{}{}:
-						defer func() { <-sem }()
-					case <-waveCtx.Done():
-						return
-					}
-					steps, e := reader.QueryRowCarrySteps(waveCtx, q)
+					steps, e := reader.QueryRowCarrySteps(waveCtx, chunk)
 					if e != nil {
-						recordErr(fmt.Errorf("lineage: query row carry (%s, %s): %w", q.Ref.TableName, q.Ref.RowKey, e))
+						recordErr(fmt.Errorf("lineage: query batched row carry (%d rows): %w", len(chunk), e))
 						return
 					}
 					mu.Lock()
@@ -346,6 +352,24 @@ func chunkStrings(in []string, size int) [][]string {
 		return [][]string{in}
 	}
 	var out [][]string
+	for start := 0; start < len(in); start += size {
+		end := start + size
+		if end > len(in) {
+			end = len(in)
+		}
+		out = append(out, in[start:end])
+	}
+	return out
+}
+
+func chunkRowCarryQueries(in []rowCarryQuery, size int) [][]rowCarryQuery {
+	if len(in) == 0 {
+		return nil
+	}
+	if size <= 0 || len(in) <= size {
+		return [][]rowCarryQuery{in}
+	}
+	var out [][]rowCarryQuery
 	for start := 0; start < len(in); start += size {
 		end := start + size
 		if end > len(in) {

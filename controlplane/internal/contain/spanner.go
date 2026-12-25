@@ -3,6 +3,7 @@ package contain
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -148,19 +149,34 @@ func (s *spannerBackend) StrongSweep(ctx context.Context, flaggedStepID, inciden
 	ro := s.client.ReadOnlyTransaction().WithTimestampBound(spanner.StrongRead())
 	defer ro.Close()
 
-	cone, err := lineage.BlastRadius(ctx, ro, flaggedStepID, incidentID)
-	if err != nil {
-		return nil, nil, err
-	}
+	var (
+		wg       sync.WaitGroup
+		cone     *lineage.Cone
+		coneErr  error
+		existing map[lineage.RowRef]time.Time
+		qrErr    error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		cone, coneErr = lineage.BlastRadius(ctx, ro, flaggedStepID, incidentID)
+	}()
+	go func() {
+		defer wg.Done()
+		existing, qrErr = loadQuarantinedRowsInRO(ctx, ro, incidentID)
+	}()
+	wg.Wait()
 
-	existing, err := loadQuarantinedRowsInRO(ctx, ro, incidentID)
-	if err != nil {
-		return nil, nil, err
+	if coneErr != nil {
+		return nil, nil, coneErr
+	}
+	if qrErr != nil {
+		return nil, nil, qrErr
 	}
 	return cone, existing, nil
 }
 
-func (s *spannerBackend) QuarantineBatch(ctx context.Context, incidentID string, batch BatchPlan) error {
+func (s *spannerBackend) QuarantineBatch(ctx context.Context, incidentID string, batch BatchPlan, incrementSweep bool) error {
 	if len(batch.StepIDs) == 0 {
 		return nil
 	}
@@ -168,8 +184,9 @@ func (s *spannerBackend) QuarantineBatch(ctx context.Context, incidentID string,
 	_, err := s.client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		var muts []*spanner.Mutation
 
-		// Transition FLAGGED -> CONTAINING on the first batch without downgrading later phases.
-		incRow, err := txn.ReadRow(ctx, "Incidents", spanner.Key{incidentID}, []string{"Phase"})
+		// Transition FLAGGED -> CONTAINING on the first batch without downgrading later phases,
+		// and increment Sweeps atomically on the final batch of a sweep.
+		incRow, err := txn.ReadRow(ctx, "Incidents", spanner.Key{incidentID}, []string{"Phase", "Sweeps"})
 		if err != nil {
 			if spanner.ErrCode(err) == codes.NotFound {
 				return fmt.Errorf("%w: %s", ErrIncidentNotFound, incidentID)
@@ -177,15 +194,19 @@ func (s *spannerBackend) QuarantineBatch(ctx context.Context, incidentID string,
 			return fmt.Errorf("read incident %s phase: %w", incidentID, err)
 		}
 		var phase string
-		if err := incRow.Columns(&phase); err != nil {
+		var sweeps int64
+		if err := incRow.Columns(&phase, &sweeps); err != nil {
 			return err
 		}
-		if phase == store.IncidentPhaseFlagged {
-			muts = append(muts, spanner.Update(
-				"Incidents",
-				[]string{"IncidentId", "Phase"},
-				[]any{incidentID, store.IncidentPhaseContaining},
-			))
+		if phase == store.IncidentPhaseFlagged || (incrementSweep && phase == store.IncidentPhaseContaining) {
+			cols := map[string]any{
+				"IncidentId": incidentID,
+				"Phase":      store.IncidentPhaseContaining,
+			}
+			if incrementSweep {
+				cols["Sweeps"] = sweeps + 1
+			}
+			muts = append(muts, spanner.UpdateMap("Incidents", cols))
 		}
 
 		qMuts, err := quarantineStepsInTxn(ctx, txn, incidentID, batch.StepIDs, batch.RowMinPoisonTs)
@@ -198,34 +219,6 @@ func (s *spannerBackend) QuarantineBatch(ctx context.Context, incidentID string,
 			return nil
 		}
 		return txn.BufferWrite(muts)
-	})
-	return err
-}
-
-func (s *spannerBackend) RecordSweep(ctx context.Context, incidentID string) error {
-	_, err := s.client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-		row, err := txn.ReadRow(ctx, "Incidents", spanner.Key{incidentID}, []string{"Phase", "Sweeps"})
-		if err != nil {
-			if spanner.ErrCode(err) == codes.NotFound {
-				return fmt.Errorf("%w: %s", ErrIncidentNotFound, incidentID)
-			}
-			return err
-		}
-		var phase string
-		var sweeps int64
-		if err := row.Columns(&phase, &sweeps); err != nil {
-			return err
-		}
-		if phase != store.IncidentPhaseFlagged && phase != store.IncidentPhaseContaining {
-			return nil
-		}
-		return txn.BufferWrite([]*spanner.Mutation{
-			spanner.Update(
-				"Incidents",
-				[]string{"IncidentId", "Phase", "Sweeps"},
-				[]any{incidentID, store.IncidentPhaseContaining, sweeps + 1},
-			),
-		})
 	})
 	return err
 }
