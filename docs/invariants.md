@@ -13,6 +13,6 @@ These rules come from [design.md](design.md) and must hold in every change. Each
 | I7 | A healthy edit on top of poisoned data is never silently overwritten: merge if the columns don't overlap, otherwise send it to a person. | none yet |
 | I8 | All coordinator state lives in Spanner. A restart at any point resumes correctly. | none yet |
 | I9 | External actions leave only through the dispatcher, after their hold window, and only if their source step is clean. | none yet |
-| I10 | Lineage rows hold IDs and query scope, never copies of payloads. | none yet |
+| I10 | Lineage rows hold IDs, query scope, and timestamps, never copies of payloads. | none yet |
 | I11 | Agent tools can't run unbounded global aggregates. | none yet |
 | I12 | A dry run shows the full blast radius and changes nothing. | none yet |

@@ -4,9 +4,7 @@ Agents must **not** answer these themselves. Ask the owner, then record the answ
 
 ## Q1 — Is replay in v1 or v2?
 
-- **Why it matters:** [design.md](design.md) §9.4 leaves forensic and healing replay open. Knowing whether they are in scope for v1 determines whether M5.3 and M5.4 are required before the PoC is considered done.
-- **Suggestion:** Implement replay after the five PoC demo checks pass, or explicitly defer to v2.
-- **Blocks:** M5.3, M5.4
+Resolved, see D6 in [decisions.md](decisions.md).
 
 ## Q2 — How do the coordinator's own writes appear in lineage?
 

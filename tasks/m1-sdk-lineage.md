@@ -3,14 +3,14 @@
 - [ ] **M1.1 Snapshot reader and query-scope capture**
   - **Needs:** M0.2, Q3 ([open-questions.md](../docs/open-questions.md))
   - **Files:** `sdk/src/retcon/reader.py`
-  - **Scope:** Read from one consistent Spanner snapshot, record every row's source step ID plus the queried scope, and reject unbounded global aggregates.
-  - **Done when:** Tests naming I3, I10, and I11 pass and verify single-snapshot reads, ID/scope-only lineage capture, and aggregate rejection.
+  - **Scope:** Read from one consistent Spanner snapshot, capture the snapshot's read timestamp (D6), record every row's source step ID plus the queried scope, and reject unbounded global aggregates.
+  - **Done when:** Tests naming I3, I10, and I11 pass and verify single-snapshot reads, snapshot read-timestamp capture, ID/scope-only lineage capture, and aggregate rejection.
 
 - [ ] **M1.2 Quarantine-gated transactional commit**
   - **Needs:** M1.1
   - **Files:** `sdk/src/retcon/committer.py`
-  - **Scope:** Inside one read-write transaction, check quarantine first, then write business rows, lineage rows, handoffs, and queued actions together (writing `PENDING_COMMIT_TIMESTAMP()` last; see [spanner-notes.md](../docs/spanner-notes.md)).
-  - **Done when:** Tests naming I1 and I2 pass and verify atomic lineage writes and commit rejection when any read input is quarantined.
+  - **Scope:** Inside one read-write transaction, check quarantine first, then write business rows, lineage rows (including the step's snapshot read timestamp per D6), handoffs, and queued actions together (writing `PENDING_COMMIT_TIMESTAMP()` last; see [spanner-notes.md](../docs/spanner-notes.md)).
+  - **Done when:** Tests naming I1 and I2 pass and verify atomic lineage writes (with the snapshot read timestamp stored) and commit rejection when any read input is quarantined.
 
 - [ ] **M1.3 Agent turn chaining**
   - **Needs:** M1.2
