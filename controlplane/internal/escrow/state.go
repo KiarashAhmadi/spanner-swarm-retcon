@@ -1,6 +1,10 @@
 package escrow
 
-import "time"
+import (
+	"time"
+
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
+)
 
 const (
 	// DefaultStuckThreshold is the default age after which a SENDING action is
@@ -29,10 +33,10 @@ const (
 // EvaluateClaim checks I9 preconditions: the action must be PENDING, its source
 // step must be CLEAN, and its hold window must have elapsed (HoldUntil <= now).
 func EvaluateClaim(actionStatus, stepStatus string, holdUntil, now time.Time) ClaimDecision {
-	if actionStatus != "PENDING" {
+	if actionStatus != store.ActionStatusPending {
 		return ClaimSkipNotPending
 	}
-	if stepStatus != "CLEAN" {
+	if stepStatus != store.StepStatusClean {
 		return ClaimSkipQuarantined
 	}
 	if holdUntil.After(now) {
@@ -46,10 +50,10 @@ func EvaluateClaim(actionStatus, stepStatus string, holdUntil, now time.Time) Cl
 // SENDING, that status is preserved and only SentAt is recorded.
 func CompletionTransition(currentStatus string) (nextStatus string, setStatus bool, setSentAt bool) {
 	switch currentStatus {
-	case "SENDING":
-		return "SENT", true, true
-	case "COMPENSATION_REQUIRED":
-		return "COMPENSATION_REQUIRED", false, true
+	case store.ActionStatusSending:
+		return store.ActionStatusSent, true, true
+	case store.ActionStatusCompensationRequired:
+		return store.ActionStatusCompensationRequired, false, true
 	default:
 		return currentStatus, false, false
 	}
@@ -59,7 +63,7 @@ func CompletionTransition(currentStatus string) (nextStatus string, setStatus bo
 // least threshold, making it eligible for crash-recovery re-dispatch using the
 // same ActionID as Idempotency-Key.
 func IsStuckSending(status string, sendingAt, now time.Time, threshold time.Duration) bool {
-	if status != "SENDING" || sendingAt.IsZero() {
+	if status != store.ActionStatusSending || sendingAt.IsZero() {
 		return false
 	}
 	if threshold <= 0 {

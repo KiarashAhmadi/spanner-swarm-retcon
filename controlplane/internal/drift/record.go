@@ -5,15 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
+
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
 // PartitionState constants matching StreamPartitions.State in schema.
 const (
-	PartitionStateCreated  = "CREATED"
-	PartitionStateRunning  = "RUNNING"
-	PartitionStateFinished = "FINISHED"
+	PartitionStateCreated  = store.StreamStateCreated
+	PartitionStateRunning  = store.StreamStateRunning
+	PartitionStateFinished = store.StreamStateFinished
 
 	// RootPartitionToken is the sentinel stored in StreamPartitions for the
 	// initial partition where Spanner expects partition_token = NULL.
@@ -108,7 +109,7 @@ func ReconstructRowKey(pkCols []string, keysJSON json.RawMessage) (string, error
 		return "", fmt.Errorf("decode mod keys JSON: %w", err)
 	}
 
-	parts := make([]string, len(pkCols))
+	parts := make([]any, len(pkCols))
 	for i, col := range pkCols {
 		raw, ok := kv[col]
 		if !ok || raw == nil {
@@ -118,20 +119,10 @@ func ReconstructRowKey(pkCols []string, keysJSON json.RawMessage) (string, error
 		case string:
 			parts[i] = v
 		case json.Number:
-			parts[i] = v.String()
+			parts[i] = v
 		default:
 			return "", fmt.Errorf("unsupported primary key value type %T for column %q", raw, col)
 		}
 	}
-	return encodeRowKeyParts(parts)
-}
-
-func encodeRowKeyParts(parts []string) (string, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(parts); err != nil {
-		return "", fmt.Errorf("encode row key: %w", err)
-	}
-	return strings.TrimSuffix(buf.String(), "\n"), nil
+	return store.RowKey(parts...)
 }
