@@ -520,6 +520,69 @@ func TestI6_I7_I12_PlanRow_AllCases(t *testing.T) {
 			wantRestoreKeys: []string{"Embedding"},
 			wantAfter:       map[string]any{"MemoryId": "m1", "Content": "healthy edit", "Embedding": []float32{0.1, 0.2, 0.3}},
 		},
+		{
+			name: "clean_same_value_write_after_poison_insert_routes_to_edited_insert_I7",
+			history: RowHistory{
+				TableName:             "Tickets",
+				RowKey:                `["t_same"]`,
+				PKColumns:             []string{"TicketId"},
+				CleanWriteAfterPoison: true,
+				Commits: []CommitSnapshots{
+					{
+						CommitTs: t1,
+						Before:   nil,
+						After:    snap(map[string]any{"TicketId": "t_same", "Status": "OPEN", "Resolution": "approved"}),
+					},
+				},
+				// Clean step re-wrote the exact same values -> healthyCols is empty, but CleanWriteAfterPoison is true.
+				Current: snap(map[string]any{"TicketId": "t_same", "Status": "OPEN", "Resolution": "approved"}),
+			},
+			wantAction:     PlanReview,
+			wantReason:     ReviewEditedInsert,
+			wantPoisonCols: []string{"Resolution", "Status", "TicketId"},
+		},
+		{
+			name: "clean_same_value_write_after_poison_update_routes_to_overlap_I7",
+			history: RowHistory{
+				TableName:             "Customers",
+				RowKey:                `["c_same"]`,
+				PKColumns:             []string{"CustomerId"},
+				CleanWriteAfterPoison: true,
+				Commits: []CommitSnapshots{
+					{
+						CommitTs: t1,
+						Before:   snap(map[string]any{"CustomerId": "c_same", "Tier": "STANDARD", "Notes": "orig"}),
+						After:    snap(map[string]any{"CustomerId": "c_same", "Tier": "VIP", "Notes": "orig"}),
+					},
+				},
+				// Clean human deliberately re-wrote Tier="VIP" -> healthyCols is empty, CleanWriteAfterPoison is true.
+				Current: snap(map[string]any{"CustomerId": "c_same", "Tier": "VIP", "Notes": "orig"}),
+			},
+			wantAction:     PlanReview,
+			wantReason:     ReviewOverlap,
+			wantPoisonCols: []string{"Tier"},
+			wantConflicts:  []string{"Tier"},
+		},
+		{
+			name: "clean_write_flag_on_currently_absent_row_keeps_existing_noop_rule_I7",
+			history: RowHistory{
+				TableName:             "Customers",
+				RowKey:                `["c_abs"]`,
+				PKColumns:             []string{"CustomerId"},
+				CleanWriteAfterPoison: true,
+				Commits: []CommitSnapshots{
+					{
+						CommitTs: t1,
+						Before:   snap(map[string]any{"CustomerId": "c_abs", "Tier": "STANDARD"}),
+						After:    snap(map[string]any{"CustomerId": "c_abs", "Tier": "VIP"}),
+					},
+				},
+				Current: nil,
+			},
+			wantAction:      PlanNoop,
+			wantPoisonCols:  []string{"Tier"},
+			wantHealthyCols: []string{"CustomerId", "Tier"},
+		},
 	}
 
 	for _, tc := range tests {

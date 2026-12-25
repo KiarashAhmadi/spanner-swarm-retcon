@@ -94,6 +94,9 @@ type RowHistory struct {
 	PKColumns        []string
 	IgnoredColumns   map[string]bool
 	RetentionExpired bool
+	// CleanWriteAfterPoison is true when RowWrites records a write to this row
+	// with CommitTs > C1 by a step outside the contaminated cone.
+	CleanWriteAfterPoison bool
 	// Commits must be ordered by CommitTs ascending (C1 < C2 < ... < Cn).
 	Commits []CommitSnapshots
 	// Current is the current live row snapshot (nil if absent).
@@ -214,6 +217,11 @@ func PlanRow(h RowHistory) RowPlan {
 			return plan
 		}
 		if len(healthySet) == 0 {
+			if h.CleanWriteAfterPoison {
+				plan.Action = PlanReview
+				plan.ReviewReason = ReviewEditedInsert
+				return plan
+			}
 			plan.Action = PlanDelete
 			return plan
 		}
@@ -260,6 +268,13 @@ func PlanRow(h RowHistory) RowPlan {
 	if len(poisonSet) == 0 {
 		plan.Action = PlanNoop
 		plan.AfterImage = snapshotToDisplay(current, ignored)
+		return plan
+	}
+
+	if len(healthySet) == 0 && h.CleanWriteAfterPoison {
+		plan.Action = PlanReview
+		plan.ReviewReason = ReviewOverlap
+		plan.ConflictColumns = sortedKeys(poisonSet)
 		return plan
 	}
 

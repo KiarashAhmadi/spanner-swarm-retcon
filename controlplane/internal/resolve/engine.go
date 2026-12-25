@@ -150,6 +150,10 @@ func PreviewFromCone(
 
 	targets := sortRowTargets(cone.Rows)
 	rowPlans := make([]RowPlan, 0, len(targets))
+	coneStepSet := make(map[string]bool, len(cone.Steps))
+	for _, s := range cone.Steps {
+		coneStepSet[s] = true
+	}
 
 	for _, target := range targets {
 		table, ok := catalog[target.TableName]
@@ -164,14 +168,19 @@ func PreviewFromCone(
 		if err != nil {
 			return nil, fmt.Errorf("preview read current (%s, %s): %w", target.TableName, target.RowKey, err)
 		}
+		cleanWriteAfter, err := hasCleanWriteAfterPoison(ctx, ro, target.TableName, target.RowKey, hist.Target.CommitTimes, coneStepSet)
+		if err != nil {
+			return nil, fmt.Errorf("preview check clean write (%s, %s): %w", target.TableName, target.RowKey, err)
+		}
 
 		plan := PlanRow(RowHistory{
-			TableName:        target.TableName,
-			RowKey:           target.RowKey,
-			PKColumns:        table.PrimaryKeyNames(),
-			RetentionExpired: hist.RetentionExpired,
-			Commits:          hist.Commits,
-			Current:          currentSnap,
+			TableName:             target.TableName,
+			RowKey:                target.RowKey,
+			PKColumns:             table.PrimaryKeyNames(),
+			RetentionExpired:      hist.RetentionExpired,
+			CleanWriteAfterPoison: cleanWriteAfter,
+			Commits:               hist.Commits,
+			Current:               currentSnap,
 		})
 		rowPlans = append(rowPlans, plan)
 	}
@@ -474,19 +483,24 @@ func applyResolveBatch(
 				return fmt.Errorf("read ReviewItems(%s, %s): %w", hist.Target.TableName, hist.Target.RowKey, err)
 			}
 
-			// Read current row INSIDE the write transaction!
+			// Read current row and check for clean post-poison writes INSIDE the write transaction!
 			currentSnap, currentStepID, err := ReadRowSnapshot(ctx, txn, hist.Table, hist.PKKey)
 			if err != nil {
 				return fmt.Errorf("read current row (%s, %s): %w", hist.Target.TableName, hist.Target.RowKey, err)
 			}
+			cleanWriteAfter, err := hasCleanWriteAfterPoison(ctx, txn, hist.Target.TableName, hist.Target.RowKey, hist.Target.CommitTimes, coneStepSet)
+			if err != nil {
+				return fmt.Errorf("check clean write (%s, %s): %w", hist.Target.TableName, hist.Target.RowKey, err)
+			}
 
 			plan := PlanRow(RowHistory{
-				TableName:        hist.Target.TableName,
-				RowKey:           hist.Target.RowKey,
-				PKColumns:        hist.Table.PrimaryKeyNames(),
-				RetentionExpired: hist.RetentionExpired,
-				Commits:          hist.Commits,
-				Current:          currentSnap,
+				TableName:             hist.Target.TableName,
+				RowKey:                hist.Target.RowKey,
+				PKColumns:             hist.Table.PrimaryKeyNames(),
+				RetentionExpired:      hist.RetentionExpired,
+				CleanWriteAfterPoison: cleanWriteAfter,
+				Commits:               hist.Commits,
+				Current:               currentSnap,
 			})
 			entries = append(entries, plannedEntry{
 				hist:          hist,
@@ -602,6 +616,57 @@ func applyResolveBatch(
 type rowIdent struct {
 	table string
 	key   string
+}
+
+type rowQueryer interface {
+	Query(ctx context.Context, stmt spanner.Statement) *spanner.RowIterator
+}
+
+// hasCleanWriteAfterPoison reports whether RowWrites records any write to
+// (tableName, rowKey) after C1 (minPoisonTs) authored by a step outside coneStepSet.
+// Must run inside the same ReadWriteTransaction as the current-row read during resolve
+// (and inside the ReadOnlyTransaction during preview).
+func hasCleanWriteAfterPoison(
+	ctx context.Context,
+	q rowQueryer,
+	tableName, rowKey string,
+	commitTimes []time.Time,
+	coneStepSet map[string]bool,
+) (bool, error) {
+	if len(commitTimes) == 0 {
+		return false, nil
+	}
+	minPoisonTs := commitTimes[0]
+	stmt := spanner.Statement{
+		SQL: `SELECT StepId
+		      FROM RowWrites@{FORCE_INDEX=RowWritesByRow}
+		      WHERE TableName = @tableName
+		        AND RowKey = @rowKey
+		        AND CommitTs > @minPoisonTs`,
+		Params: map[string]any{
+			"tableName":   tableName,
+			"rowKey":      rowKey,
+			"minPoisonTs": minPoisonTs,
+		},
+	}
+	iter := q.Query(ctx, stmt)
+	defer iter.Stop()
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("query RowWritesByRow: %w", err)
+		}
+		var stepID string
+		if err := row.Columns(&stepID); err != nil {
+			return false, fmt.Errorf("scan RowWritesByRow: %w", err)
+		}
+		if !coneStepSet[stepID] {
+			return true, nil
+		}
+	}
 }
 
 func loadPendingQuarantinedRows(ctx context.Context, client *spanner.Client, incidentID string) (map[rowIdent]time.Time, error) {

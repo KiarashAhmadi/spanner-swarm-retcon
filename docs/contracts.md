@@ -273,15 +273,19 @@ For each `(TableName, RowKey)` written by contaminated steps with contaminated c
 - `base` = row version at $C_1 - 1\mu\text{s}$.
 - `poisonCols` = union of column diffs `(row@(Ci - 1µs) -> row@Ci)` across $i = 1..n$ (excluding tracking columns).
 - `healthyCols` = union of column diffs `(row@Ci -> row@(C(i+1) - 1µs))` for $i = 1..n-1$ and `(row@Cn -> current)` (excluding tracking columns). Diffing against `current` also detects rogue writes that bypassed the SDK.
+- `cleanWriteAfterPoison` = true when `RowWrites@{FORCE_INDEX=RowWritesByRow}` has any row for `(TableName, RowKey)` with `CommitTs > C1` authored by a `StepId` outside the contaminated cone (read in the same transaction as `current`).
 
 Decision rules (implemented as one pure planner function shared by dry-run preview and resolve):
-- `base` absent and `healthyCols` empty → delete the row.
-- `base` absent and `healthyCols` non-empty → route to human review (`EDITED_INSERT`), row stays untouched and quarantined.
+- `base` absent, `current` present, `healthyCols` empty, and `cleanWriteAfterPoison` false → delete the row.
+- `base` absent, `current` present, and (`healthyCols` non-empty or `cleanWriteAfterPoison` true) → route to human review (`EDITED_INSERT`), row stays untouched and quarantined.
 - Poison deleted the row and it is still absent → re-insert `base`.
 - A healthy write deleted the row after poison → leave it deleted.
-- Both `base` and `current` present, `poisonCols ∩ healthyCols == ∅` → set `poisonCols` to `base` values while keeping `healthyCols`.
+- Both `base` and `current` present, `healthyCols` empty, `poisonCols` non-empty, and `cleanWriteAfterPoison` true → route to human review (`OVERLAP` with `ConflictColumns = poisonCols`), row stays untouched and quarantined (prevents silently reverting a clean same-value write).
+- Both `base` and `current` present, `poisonCols ∩ healthyCols == ∅` (and not caught by the `cleanWriteAfterPoison` rule above) → set `poisonCols` to `base` values while keeping `healthyCols`.
 - Both `base` and `current` present, `poisonCols ∩ healthyCols != ∅` → route to human review (`OVERLAP`), row stays untouched and quarantined.
 - Any required historical version is older than version retention → route to human review (`RETENTION_EXPIRED`).
+
+Known limitation: if a clean write after poison repeats a poisoned value in one column while changing a different column, only the changed column is detected in `healthyCols` because `RowWrites` does not record column names.
 
 Execution:
 - Historical MVCC images are immutable and may be read outside the write transaction.

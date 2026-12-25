@@ -697,3 +697,151 @@ func TestI8_ResumeMidResolveCompletesCleanly(t *testing.T) {
 		}
 	}
 }
+
+func TestI7_SameValueCleanWriteAfterPoisonRoutesToReview(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Client(t)
+
+	custID := "c-sameval-" + uuid.NewString()[:8]
+	ticketID := "t-sameval-" + uuid.NewString()[:8]
+	rkCust := store.MustRowKey(custID)
+	rkTicket := store.MustRowKey(ticketID)
+
+	// 1. Seed initial clean customer row (ticket does not exist yet).
+	testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "importer",
+		Kind:    store.StepKindImport,
+		Writes: []testdb.RowMutation{
+			{
+				TableName: "Customers",
+				Op:        store.OpInsert,
+				RowKey:    rkCust,
+				Columns: map[string]any{
+					"CustomerId": custID,
+					"Name":       "SameValUser",
+					"Email":      "sameval@example.com",
+					"Tier":       "STANDARD",
+					"Notes":      "initial",
+				},
+			},
+		},
+	})
+
+	// 2. Poison updates custID Tier -> "VIP" and inserts ticketID.
+	poison := testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "agent-7",
+		Writes: []testdb.RowMutation{
+			{
+				TableName: "Customers",
+				Op:        store.OpUpdate,
+				RowKey:    rkCust,
+				Columns:   map[string]any{"CustomerId": custID, "Tier": "VIP"},
+			},
+			{
+				TableName: "Tickets",
+				Op:        store.OpInsert,
+				RowKey:    rkTicket,
+				Columns: map[string]any{
+					"TicketId":   ticketID,
+					"CustomerId": custID,
+					"Subject":    "vip upgrade",
+					"Body":       "auto",
+					"Status":     "OPEN",
+					"Resolution": "approved",
+				},
+			},
+		},
+	})
+
+	// 3. A clean human step (outside the cone) deliberately writes the EXACT SAME values
+	//    on both rows (zero column diff against poison, but recorded in RowWrites with CommitTs > C1!).
+	human := testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "human-ops",
+		Kind:    store.StepKindHuman,
+		Writes: []testdb.RowMutation{
+			{
+				TableName: "Customers",
+				Op:        store.OpUpdate,
+				RowKey:    rkCust,
+				Columns:   map[string]any{"CustomerId": custID, "Tier": "VIP"},
+			},
+			{
+				TableName: "Tickets",
+				Op:        store.OpUpdate,
+				RowKey:    rkTicket,
+				Columns:   map[string]any{"TicketId": ticketID, "Resolution": "approved"},
+			},
+		},
+	})
+
+	// 4. Dry-run preview (via real BlastRadius) must route BOTH rows to REVIEW (I7, I12).
+	preview, err := resolve.Preview(ctx, client, poison.StepID)
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	if preview.Summary.ReviewsRequired != 2 || preview.Summary.RowsToRestore != 0 || preview.Summary.InsertsToDelete != 0 {
+		t.Fatalf("expected 2 reviews from same-value clean writes in preview, got summary=%+v rows=%+v", preview.Summary, preview.Rows)
+	}
+
+	// 5. Contain & resolve must route BOTH rows to REVIEW instead of silently reverting/deleting (I7).
+	incidentID := seedContainedIncident(t, client, poison.StepID, []string{poison.StepID}, map[rowKeyPair]time.Time{
+		{table: "Customers", rowKey: rkCust}: poison.CommitTs,
+		{table: "Tickets", rowKey: rkTicket}: poison.CommitTs,
+	})
+	res, err := resolve.Resolve(ctx, client, incidentID)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if res.Phase != store.IncidentPhaseReview || res.OpenReviews != 2 {
+		t.Fatalf("expected REVIEW with 2 open reviews, got phase=%q open=%d", res.Phase, res.OpenReviews)
+	}
+
+	// Verify neither row was silently reverted or deleted (I7).
+	if found, tier, _, sid := readCustomer(t, client, custID); !found || tier != "VIP" || sid != human.StepID {
+		t.Fatalf("I7 violated: same-value clean write on custID was reverted: found=%v tier=%q sid=%q (want human %q)", found, tier, sid, human.StepID)
+	}
+	if _, err := client.Single().ReadRow(ctx, "Tickets", spanner.Key{ticketID}, []string{"TicketId"}); err != nil {
+		t.Fatalf("I7 violated: same-value clean write on ticketID was deleted: %v", err)
+	}
+
+	// Verify ReviewItems have OVERLAP (ConflictColumns=["Tier"]) and EDITED_INSERT.
+	items, err := resolve.ListReviews(ctx, client, incidentID)
+	if err != nil {
+		t.Fatalf("ListReviews: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("ListReviews len = %d, want 2", len(items))
+	}
+	byTable := make(map[string]resolve.ReviewItem, len(items))
+	for _, it := range items {
+		byTable[it.TableName] = it
+	}
+	if it := byTable["Customers"]; it.Reason != store.ReviewReasonOverlap || !reflect.DeepEqual(it.ConflictColumns, []string{"Tier"}) {
+		t.Fatalf("unexpected Customers review: %+v", it)
+	}
+	if it := byTable["Tickets"]; it.Reason != store.ReviewReasonEditedInsert {
+		t.Fatalf("unexpected Tickets review: %+v", it)
+	}
+
+	// Resolve both reviews with keep_current -> incident reaches RESOLVED with both rows intact.
+	if _, err := resolve.ResolveReview(ctx, client, incidentID, resolve.ResolveReviewRequest{
+		TableName:  "Customers",
+		RowKey:     rkCust,
+		Choice:     store.ReviewChoiceKeepCurrent,
+		ResolvedBy: "ops-reviewer",
+	}); err != nil {
+		t.Fatalf("ResolveReview Customers: %v", err)
+	}
+	rrFinal, err := resolve.ResolveReview(ctx, client, incidentID, resolve.ResolveReviewRequest{
+		TableName:  "Tickets",
+		RowKey:     rkTicket,
+		Choice:     store.ReviewChoiceKeepCurrent,
+		ResolvedBy: "ops-reviewer",
+	})
+	if err != nil {
+		t.Fatalf("ResolveReview Tickets: %v", err)
+	}
+	if rrFinal.IncidentPhase != store.IncidentPhaseResolved {
+		t.Fatalf("expected RESOLVED after resolving both reviews, got %q", rrFinal.IncidentPhase)
+	}
+}
