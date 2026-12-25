@@ -21,8 +21,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "Creating BigQuery dataset ${PROJECT}:${DATASET} in ${REGION} (if needed)..."
-bq --project_id="${PROJECT}" --location="${REGION}" mk --dataset --exists_ok "${PROJECT}:${DATASET}" >/dev/null 2>&1 || \
-  bq --project_id="${PROJECT}" --location="${REGION}" mk --dataset "${PROJECT}:${DATASET}"
+bq --project_id="${PROJECT}" --location="${REGION}" mk --dataset --force "${PROJECT}:${DATASET}"
 
 echo "Applying BigQuery audit schema to ${PROJECT}.${DATASET}..."
 sed "s|\${DATASET}|${PROJECT}.${DATASET}|g" "${SCRIPT_DIR}/schema.sql" | \

@@ -2,6 +2,7 @@ package drift
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -181,7 +182,8 @@ func (a *BigQueryArchiver) Archive(ctx context.Context, rows []ArchiveRow) error
 }
 
 func isHTTPStatus(err error, code int) bool {
-	if gerr, ok := err.(*googleapi.Error); ok {
+	var gerr *googleapi.Error
+	if errors.As(err, &gerr) {
 		return gerr.Code == code
 	}
 	return false
