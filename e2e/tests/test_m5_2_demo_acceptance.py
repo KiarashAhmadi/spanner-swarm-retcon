@@ -123,7 +123,7 @@ def _wait_for_drift_event(
 ) -> list[tuple[str, str, datetime]]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        with database.snapshot() as snap:
+        with database.snapshot(multi_use=True) as snap:
             events = list(snap.execute_sql("SELECT TableName, RowKey, CommitTs FROM DriftEvents"))
             parts = list(
                 snap.execute_sql("SELECT Watermark FROM StreamPartitions WHERE State = 'RUNNING'")
@@ -245,6 +245,29 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             mid_thread.start()
             assert mid_read_done.wait(timeout=15.0)
 
+            # 7b. Verify escrowed ActionQueue rows & pending HandoffQueue row EXIST right before flag (Check #3).
+            with database.snapshot(multi_use=True) as snap:
+                pre_aq = list(
+                    snap.execute_sql(
+                        "SELECT ActionId FROM ActionQueue WHERE ActionId IN UNNEST(@ids)",
+                        params={"ids": poison_res.escrowed_action_ids},
+                        param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
+                    )
+                )
+                pre_hq = list(
+                    snap.execute_sql(
+                        "SELECT HandoffId FROM HandoffQueue WHERE HandoffId = @hid",
+                        params={"hid": poison_res.pending_handoff_id},
+                        param_types={"hid": spanner.param_types.STRING},
+                    )
+                )
+            assert {r[0] for r in pre_aq} == set(poison_res.escrowed_action_ids), (
+                f"Expected both escrowed ActionQueue rows before flag, got {pre_aq}"
+            )
+            assert [r[0] for r in pre_hq] == [poison_res.pending_handoff_id], (
+                f"Expected pending HandoffQueue row before flag, got {pre_hq}"
+            )
+
             # 8. Flag Agent #7 via coordinator HTTP API!
             flag_resp = httpx.post(
                 f"{coord_url}/v1/incidents",
@@ -301,9 +324,16 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
         assert throughput.quarantined_errors == 0, (
             f"Healthy agents received QuarantinedError: {healthy.quarantined_errors}"
         )
+        assert throughput.total_commits > 0
+        other_err_rate = throughput.other_errors / throughput.total_commits
+        assert other_err_rate <= 0.01, (
+            f"Healthy agents other_errors exceeded 1%: "
+            f"{throughput.other_errors}/{throughput.total_commits} ({other_err_rate * 100:.2f}%): "
+            f"{healthy.other_errors[:5]}"
+        )
 
         healthy_step_ids = [c.step_id for c in healthy.snapshot_commits()]
-        with database.snapshot() as snap:
+        with database.snapshot(multi_use=True) as snap:
             q_healthy_rows = list(
                 snap.execute_sql(
                     "SELECT COUNT(*) FROM AgentSteps WHERE StepId IN UNNEST(@ids) AND Status = 'QUARANTINED'",
@@ -337,7 +367,7 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
         # ------------------------------------------------------------------
         # CHECK 3: 2 escrowed refunds CANCELLED & never sent; 1 already-sent -> COMPENSATION_REQUIRED
         # ------------------------------------------------------------------
-        with database.snapshot() as snap:
+        with database.snapshot(multi_use=True) as snap:
             action_rows = {
                 row[0]: (row[1], row[2])
                 for row in snap.execute_sql(
@@ -353,6 +383,23 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
                     param_types={"hid": spanner.param_types.STRING},
                 )
             )
+            post_aq = list(
+                snap.execute_sql(
+                    "SELECT ActionId FROM ActionQueue WHERE ActionId IN UNNEST(@ids)",
+                    params={"ids": poison_res.escrowed_action_ids},
+                    param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
+                )
+            )
+            post_hq = list(
+                snap.execute_sql(
+                    "SELECT HandoffId FROM HandoffQueue WHERE HandoffId = @hid",
+                    params={"hid": poison_res.pending_handoff_id},
+                    param_types={"hid": spanner.param_types.STRING},
+                )
+            )
+
+        assert post_aq == [], f"Escrowed ActionQueue rows not deleted by containment: {post_aq}"
+        assert post_hq == [], f"Pending HandoffQueue row not deleted by containment: {post_hq}"
 
         instant_status, instant_sent_at = action_rows[poison_res.instant_action_id]
         assert instant_status == "COMPENSATION_REQUIRED"
@@ -383,7 +430,7 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             f"Resolve failed: {resolve_resp.text}\n{stack.dump_logs()}"
         )
 
-        with database.snapshot() as snap:
+        with database.snapshot(multi_use=True) as snap:
             review_rows = list(
                 snap.execute_sql(
                     "SELECT TableName, RowKey, Reason, ConflictColumns, Status "
@@ -414,6 +461,29 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
         assert c42_after is not None
         assert c42_after["Notes"] == human_notes
         assert c42_after["Tier"] == "VIP"
+
+        # Verify every row written by a RETCON step belongs strictly to the contaminated set (I6).
+        with database.snapshot() as snap:
+            retcon_write_rows = list(
+                snap.execute_sql(
+                    "SELECT rw.TableName, rw.RowKey "
+                    "FROM RowWrites rw "
+                    "JOIN AgentSteps s ON rw.StepId = s.StepId "
+                    "WHERE s.Kind = 'RETCON'"
+                )
+            )
+        contaminated_row_set = {
+            (ref.table, _encode_row_key(ref.key)) for ref in poison_res.all_poisoned_rows
+        }
+        assert len(retcon_write_rows) > 0, "Expected RETCON step RowWrites after resolve"
+        for rw_table, rw_key in retcon_write_rows:
+            assert (rw_table, rw_key) in contaminated_row_set, (
+                f"RETCON step modified row outside contaminated set (violates I6): "
+                f"({rw_table}, {rw_key})"
+            )
+            assert not (
+                rw_table == "Customers" and rw_key == _encode_row_key((ids.target_customer,))
+            ), "RETCON step modified Customers[c42] despite OPEN human overlap review (violates I7)"
 
         # Verify every OTHER poisoned cone row equals its exact pre-poison state!
         restored_count = 0
@@ -476,15 +546,22 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             quarantined_steps=quarantined_poison_steps,
             baseline_commits=throughput.baseline_commits,
             baseline_rate_cps=throughput.baseline_rate,
+            baseline_p50_ms=throughput.baseline_p50_ms,
+            baseline_p95_ms=throughput.baseline_p95_ms,
             during_commits=throughput.during_commits,
             during_rate_cps=throughput.during_rate,
+            during_p50_ms=throughput.during_p50_ms,
+            during_p95_ms=throughput.during_p95_ms,
             throughput_ratio=throughput.ratio,
+            total_healthy_commits=throughput.total_commits,
+            healthy_other_errors=throughput.other_errors,
             quarantined_healthy_steps=quarantined_healthy_steps,
             mid_thought_rejected=True,
             cancelled_actions=len(poison_res.escrowed_action_ids),
             compensation_actions=1,
             payment_server_requests=len(payment_server.requests()),
             restored_rows=restored_count,
+            retcon_written_rows=len(retcon_write_rows),
             open_review_items=len(review_rows),
             rogue_drift_events=len(rogue_events),
             false_positive_drift_events=len(false_positives),

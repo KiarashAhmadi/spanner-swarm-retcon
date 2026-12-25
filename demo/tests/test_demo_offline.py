@@ -327,6 +327,7 @@ def test_throughput_report_calculation() -> None:
                     "step_id": f"b-{i}",
                     "commit_ts": base + timedelta(milliseconds=i * 100),
                     "wall_time": 0.0,
+                    "commit_latency_ms": 20.0 + (i % 10),
                 },
             )()
         )
@@ -342,6 +343,7 @@ def test_throughput_report_calculation() -> None:
                     "step_id": f"d-{i}",
                     "commit_ts": flag_ts + timedelta(milliseconds=i * 105),
                     "wall_time": 0.0,
+                    "commit_latency_ms": 22.0 + (i % 10),
                 },
             )()
         )
@@ -350,6 +352,10 @@ def test_throughput_report_calculation() -> None:
     assert rep.baseline_commits == 100
     assert rep.during_commits == 22
     assert rep.ratio >= 0.80
+    assert rep.baseline_p50_ms > 0
+    assert rep.baseline_p95_ms >= rep.baseline_p50_ms
+    assert rep.during_p50_ms > 0
+    assert rep.during_p95_ms >= rep.during_p50_ms
 
 
 def test_gemini_client_parses_structured_output_and_retries() -> None:

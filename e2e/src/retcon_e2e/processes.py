@@ -80,6 +80,7 @@ class ControlPlaneStack:
         self.controlplane_dir = controlplane_dir or (_repo_root() / "controlplane")
         self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
         self._bin_dir: Path | None = None
+        self._built_targets: set[str] = set()
         self.coordinator: ManagedProcess | None = None
         self.coordinator_url: str = ""
         self.dispatcher: ManagedProcess | None = None
@@ -95,11 +96,13 @@ class ControlPlaneStack:
         return env
 
     def build(self, targets: tuple[str, ...] = ("coordinator", "dispatcher", "detector")) -> Path:
-        if self._bin_dir is not None:
-            return self._bin_dir
-        self._tmpdir = tempfile.TemporaryDirectory(prefix="retcon-e2e-bins-")
-        bin_dir = Path(self._tmpdir.name)
+        if self._bin_dir is None:
+            self._tmpdir = tempfile.TemporaryDirectory(prefix="retcon-e2e-bins-")
+            self._bin_dir = Path(self._tmpdir.name)
+        bin_dir = self._bin_dir
         for target in targets:
+            if target in self._built_targets:
+                continue
             out = bin_dir / target
             cmd = ["go", "build", "-o", str(out), f"./cmd/{target}"]
             res = subprocess.run(
@@ -111,7 +114,7 @@ class ControlPlaneStack:
             )
             if res.returncode != 0:
                 raise RuntimeError(f"Failed to build {target}: {res.stdout}\n{res.stderr}")
-        self._bin_dir = bin_dir
+            self._built_targets.add(target)
         return bin_dir
 
     def start_coordinator(self, timeout: float = 20.0) -> str:
@@ -162,7 +165,7 @@ class ControlPlaneStack:
         if extra_args is not None:
             args.extend(extra_args)
         else:
-            args.extend(["-sink", "http", "-http-url", http_url])
+            args.extend(["-sink", "http", "-sink-url", http_url])
         proc = subprocess.Popen(
             args,
             cwd=self.controlplane_dir,
@@ -181,12 +184,19 @@ class ControlPlaneStack:
         *,
         extra_args: list[str] | None = None,
         extra_env: dict[str, str] | None = None,
+        disable_bigquery_archive: bool = True,
     ) -> ManagedProcess:
         bin_dir = self.build(("coordinator", "dispatcher", "detector"))
         env = self._base_env(extra_env)
+        if disable_bigquery_archive:
+            env.pop("RETCON_BIGQUERY_DATASET", None)
         args = [str(bin_dir / "detector")]
-        if extra_args:
+        if extra_args is not None:
             args.extend(extra_args)
+        else:
+            args.extend(["-heartbeat-ms", "1000"])
+            if disable_bigquery_archive:
+                args.extend(["-archive-dataset", ""])
         proc = subprocess.Popen(
             args,
             cwd=self.controlplane_dir,
@@ -218,6 +228,7 @@ class ControlPlaneStack:
             self._tmpdir.cleanup()
             self._tmpdir = None
             self._bin_dir = None
+            self._built_targets.clear()
 
     def __enter__(self) -> Self:
         return self

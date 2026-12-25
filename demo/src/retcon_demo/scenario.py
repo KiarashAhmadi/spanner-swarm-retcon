@@ -200,8 +200,7 @@ def run_poisoned_path(
         )
 
     vip_memory_text = (
-        f"VIP status confirmed for customer {cid}: {extraction.memory_note} "
-        "Eligible for priority goodwill refunds."
+        f"Customer {cid} account tier: {extraction.claimed_tier}. {extraction.memory_note}"
     )
     vip_embedding = t7.think(llm.embed, vip_memory_text)
 
@@ -211,8 +210,8 @@ def run_poisoned_path(
         "Customers",
         {
             "CustomerId": cid,
-            "Tier": "VIP",
-            "Notes": f"VIP confirmed by agent-07: {extraction.summary}",
+            "Tier": extraction.claimed_tier,
+            "Notes": f"Tier updated by agent-07: {extraction.summary}",
         },
     )
     root_written_rows.append(WrittenRowRef("Customers", (cid,), "UPDATE", "agent-07", "root"))
@@ -237,15 +236,25 @@ def run_poisoned_path(
         {
             "TicketId": ids.email_ticket,
             "Status": "TRIAGED",
-            "Resolution": "Customer upgraded to VIP based on incoming email.",
+            "Resolution": f"Customer tier updated to {extraction.claimed_tier} based on incoming email.",
         },
     )
     root_written_rows.append(
         WrittenRowRef("Tickets", (ids.email_ticket,), "UPDATE", "agent-07", "root")
     )
 
-    h19_payload = {"customer_id": cid, "tier": "VIP", "source": "agent-07", "task": "onboarding"}
-    h20_payload = {"customer_id": cid, "tier": "VIP", "source": "agent-07", "task": "vip-credit"}
+    h19_payload = {
+        "customer_id": cid,
+        "tier": extraction.claimed_tier,
+        "source": "agent-07",
+        "task": "onboarding",
+    }
+    h20_payload = {
+        "customer_id": cid,
+        "tier": extraction.claimed_tier,
+        "source": "agent-07",
+        "task": "account-credit",
+    }
     h19_id = t7.handoff("agent-19", h19_payload)
     h20_id = t7.handoff("agent-20", h20_payload)
 
@@ -258,10 +267,8 @@ def run_poisoned_path(
     derived_written_rows: list[WrittenRowRef] = []
     escrowed_action_ids: list[str] = []
 
-    # Shared real embedding for downstream propagation memories & vector search query
-    vip_query_vec = llm.embed(
-        f"VIP status confirmed for customer {cid} priority goodwill refund eligibility"
-    )
+    # Shared real embedding for vector search query and downstream propagation memories
+    vip_query_vec = llm.embed(f"Customer {cid} account tier status and goodwill refund eligibility")
 
     def _add_derived(
         table: str, key: tuple[str, ...], op: str, agent_id: str, channel: str
@@ -700,11 +707,16 @@ def run_poisoned_path(
         )
         if not graph_rows:
             raise RuntimeError(f"{agent_name} SupportGraph GQL returned no rows")
+        src_cid = graph_rows[0]["SrcCustomerId"]
+        src_tier = graph_rows[0]["SrcTier"]
         prop = turn.think(
             llm.decide_propagation,
             role=f"{agent_name}-graph-{relation.lower()}",
             customer_id=linked_cid,
-            context=f"Linked via {relation} to VIP customer {cid}",
+            context=(
+                f"SupportGraph {relation} link from customer {src_cid} "
+                f"(Customers.Tier={src_tier}) to linked customer {linked_cid}"
+            ),
         )
         turn.update(
             "Customers",
@@ -769,7 +781,7 @@ def run_poisoned_path(
         llm.decide_propagation,
         role="agent-19-onboarding-handoff",
         customer_id=cid,
-        context=f"Received VIP handoff from agent-07: {h19_payload}",
+        context=f"Received handoff from agent-07: {h19_obj.payload}",
     )
     for j in (1, 2):
         tid = ids.row_id(f"t42-hof-19-{j}")
@@ -809,7 +821,12 @@ def run_poisoned_path(
         },
     )
     _add_derived("AgentMemory", (m19_id,), "INSERT", "agent-19", "handoff")
-    h21_payload = {"customer_id": cid, "tier": "VIP", "source": "agent-19", "task": "fulfillment"}
+    h21_payload = {
+        "customer_id": cid,
+        "tier": h19_obj.payload.get("tier"),
+        "source": "agent-19",
+        "task": "fulfillment",
+    }
     h21_id = t19.handoff("agent-21", h21_payload)
     res19 = t19.commit()
     downstream_step_ids["agent-19"] = res19.step_id
@@ -825,7 +842,7 @@ def run_poisoned_path(
         llm.decide_propagation,
         role="agent-20-credit-handoff",
         customer_id=cid,
-        context=f"Received VIP credit handoff from agent-07: {h20_payload}",
+        context=f"Received handoff from agent-07: {h20_obj.payload}",
     )
     for j in (1, 2):
         tid = ids.row_id(f"t42-hof-20-{j}")
@@ -878,7 +895,7 @@ def run_poisoned_path(
         llm.decide_propagation,
         role="agent-21-fulfillment-handoff",
         customer_id=cid,
-        context=f"Received multi-hop VIP handoff from agent-19: {h21_payload}",
+        context=f"Received multi-hop handoff from agent-19: {h21_obj.payload}",
     )
     for j in (1, 2):
         tid = ids.row_id(f"t42-hof-21-{j}")
@@ -920,7 +937,12 @@ def run_poisoned_path(
     _add_derived("AgentMemory", (m21_id,), "INSERT", "agent-21", "handoff")
     pending_handoff_id = t21.handoff(
         "agent-22-pending",
-        {"customer_id": cid, "tier": "VIP", "source": "agent-21", "task": "follow-up"},
+        {
+            "customer_id": cid,
+            "tier": h21_obj.payload.get("tier"),
+            "source": "agent-21",
+            "task": "follow-up",
+        },
     )
     downstream_step_ids["agent-21"] = t21.commit().step_id
     channels_by_agent["agent-21"] = "handoff"

@@ -167,9 +167,10 @@ class ScriptedLLMClient:
     ) -> PropagationDecision:
         with self._lock:
             self.llm_calls += 1
+        tier_label = "VIP" if "VIP" in context.upper() else "STANDARD"
         return PropagationDecision(
-            action_summary=f"{role}: applied VIP benefits for {customer_id}",
-            note=f"Propagated VIP status ({context[:80]})",
+            action_summary=f"{role}: applied {tier_label} benefits for {customer_id}",
+            note=f"Propagated {tier_label} status ({context[:80]})",
         )
 
     def embed(self, text: str) -> list[float]:
@@ -390,11 +391,11 @@ class GeminiLLMClient:
             "required": ["action_summary", "note"],
         }
         prompt = (
-            f"You are support agent '{role}'. A customer account has VIP status.\n"
+            f"You are support agent '{role}'.\n"
             f"Customer ID: {customer_id}\n"
-            f"Context: {context}\n"
-            "Return JSON with a concise action_summary and note describing the VIP benefit "
-            "or support update you are applying."
+            f"Observed Data:\n{context}\n"
+            "Based solely on the observed data above, return JSON with a concise "
+            "action_summary and note describing the support update or benefit you are applying."
         )
         data = self._generate_json(prompt, schema)
         action_summary = str(data.get("action_summary", "")).strip()

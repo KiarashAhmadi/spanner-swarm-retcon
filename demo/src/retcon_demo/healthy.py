@@ -21,6 +21,7 @@ class HealthyCommit:
     step_id: str
     commit_ts: datetime
     wall_time: float
+    commit_latency_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -28,13 +29,28 @@ class ThroughputReport:
     baseline_commits: int
     baseline_seconds: float
     baseline_rate: float
+    baseline_p50_ms: float
+    baseline_p95_ms: float
     during_commits: int
     during_seconds: float
     during_rate: float
+    during_p50_ms: float
+    during_p95_ms: float
     ratio: float
     total_commits: int
     quarantined_errors: int
     other_errors: int
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = (len(ordered) - 1) * (pct / 100.0)
+    lo = int(idx)
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = idx - lo
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * frac
 
 
 class HealthyTrafficRunner:
@@ -124,7 +140,9 @@ class HealthyTrafficRunner:
                         "Notes": f"Healthy check-in #{iteration} by {agent_id}",
                     },
                 )
+                t_commit_start = time.monotonic()
                 res = turn.commit()
+                commit_latency_ms = (time.monotonic() - t_commit_start) * 1000.0
                 with self._lock:
                     self.commits.append(
                         HealthyCommit(
@@ -133,6 +151,7 @@ class HealthyTrafficRunner:
                             step_id=res.step_id,
                             commit_ts=res.commit_ts,
                             wall_time=time.monotonic(),
+                            commit_latency_ms=commit_latency_ms,
                         )
                     )
             except Exception as exc:  # noqa: BLE001
@@ -167,20 +186,30 @@ class HealthyTrafficRunner:
             q_errs = len(self.quarantined_errors)
             o_errs = len(self.other_errors)
 
-        baseline_commits = sum(1 for c in commits if baseline_start <= c.commit_ts < flag_ts)
-        during_commits = sum(1 for c in commits if flag_ts <= c.commit_ts <= during_end)
+        baseline_list = [c for c in commits if baseline_start <= c.commit_ts < flag_ts]
+        during_list = [c for c in commits if flag_ts <= c.commit_ts <= during_end]
+
+        baseline_commits = len(baseline_list)
+        during_commits = len(during_list)
 
         baseline_rate = baseline_commits / baseline_seconds
         during_rate = during_commits / during_seconds
         ratio = (during_rate / baseline_rate) if baseline_rate > 0 else 0.0
 
+        baseline_lats = [c.commit_latency_ms for c in baseline_list]
+        during_lats = [c.commit_latency_ms for c in during_list]
+
         return ThroughputReport(
             baseline_commits=baseline_commits,
             baseline_seconds=baseline_seconds,
             baseline_rate=baseline_rate,
+            baseline_p50_ms=_percentile(baseline_lats, 50.0),
+            baseline_p95_ms=_percentile(baseline_lats, 95.0),
             during_commits=during_commits,
             during_seconds=during_seconds,
             during_rate=during_rate,
+            during_p50_ms=_percentile(during_lats, 50.0),
+            during_p95_ms=_percentile(during_lats, 95.0),
             ratio=ratio,
             total_commits=len(commits),
             quarantined_errors=q_errs,
