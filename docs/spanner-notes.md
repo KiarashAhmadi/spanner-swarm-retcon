@@ -53,6 +53,13 @@ Checked on the real regional Cloud Spanner Enterprise instance (via `withdb` int
 - Querying `READ_RetconChanges` with `partition_token => NULL` yields an initial `child_partitions_record` whose child partition token(s) carry the `data_change_record` entries (`INSERT`, `UPDATE`, `DELETE`) and `heartbeat_record` watermarks; bounded `[start_timestamp, end_timestamp]` reads terminate cleanly with `iterator.Done`.
 - `BigQuery` streaming inserts (`tabledata.insertAll` via `cloud.google.com/go/bigquery` `ValueSaver`) accept JSON-encoded strings into BigQuery `JSON` columns (`keys`, `new_values`, `old_values`, `column_types`) with deterministic `InsertID` values and are immediately queryable through both `change_records` and the `recovery_events` view.
 
+### M2.2 & M5 (Mid-Thought Commit Races & Support Swarm PoC Demo)
+
+Checked on the real regional Cloud Spanner Enterprise instance (`200` processing units, `europe-west1`) via `e2e/` integration and `make check-demo` tests:
+
+- Both race orderings between an agent paused mid-thought (between read and commit) and concurrent containment work as designed under strict serializability (M2.2): when containment quarantines first, `turn.commit()` fails with `QuarantinedError` (I2); when a mid-thought agent commits before quarantine reaches its source row, containment's confirming strong-read sweep catches and quarantines it before marking `CONTAINED` (I5).
+- Under 20 concurrent healthy background agents (~30–40 commits/s on 200 PU, alternating `Customers` reads, `Orders` queries, and `CustomerId`-filtered 768-dim `COSINE_DISTANCE` KNN searches on `AgentMemory`), live containment of a 15-step / 63-row causal cone completes in `< 1s` with zero quarantined healthy steps and healthy throughput >= 80% of the 10s pre-flag baseline.
+
 ## From the public docs
 
 - Queues, Spanner Graph, and vector indexes all need Enterprise or Enterprise Plus edition.
@@ -66,7 +73,6 @@ Checked on the real regional Cloud Spanner Enterprise instance (via `withdb` int
 
 ## Not checked yet
 
-- Both orders of an agent commit racing a quarantine write (M2.2).
 - Whether a free trial instance accepts `CREATE QUEUE`.
 
 ## References

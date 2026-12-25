@@ -1,12 +1,12 @@
 # M5 — Replay and Demo
 
-- [ ] **M5.1 E-commerce support swarm scenario**
+- [x] **M5.1 E-commerce support swarm scenario**
   - **Needs:** M1.3, M3.4
   - **Files:** `demo/`
   - **Scope:** Build the proof-of-concept workload from [design.md](../docs/design.md) §8: a prompt-injected email makes Agent #7 grant fake VIP status, propagating via SQL, vector memory, and graph links to 14 downstream agents and 3 refunds (real Gemini calls on the poisoned path, simulated healthy background load per D3).
   - **Done when:** The scenario runs cleanly against Spanner and reproduces the poisoned causal cone alongside healthy background traffic.
 
-- [ ] **M5.2 Five PoC demo acceptance checks on real Spanner**
+- [x] **M5.2 Five PoC demo acceptance checks on real Spanner**
   - **Needs:** M5.1, M3.3, M4.1, Q6 ([open-questions.md](../docs/open-questions.md))
   - **Files:** `e2e/`, `infra/`
   - **Scope:** Size the instance from M0.0 for the demo load (with owner approval) and automate the five checks from [design.md](../docs/design.md) §8:

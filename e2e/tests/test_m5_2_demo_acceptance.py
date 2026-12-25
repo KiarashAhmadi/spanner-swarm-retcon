@@ -184,7 +184,6 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             think_seconds=0.35,
         )
         healthy.start()
-        healthy_started_at = time.monotonic()
 
         try:
             # 3. Run the poisoned path with real Gemini (Agent #7 -> 14 downstream -> 60 derived rows, 3 refunds).
@@ -202,11 +201,10 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             # 5. Apply a clean HUMAN overlapping edit on Customers[c42] Notes (I7).
             human_step_id, _, human_notes = run_human_overlapping_edit(client, ids)
 
-            # 6. Ensure at least 11s of steady healthy background traffic before flagging
-            #    so the 10s baseline window [CreatedAt - 10s, CreatedAt) is fully populated.
-            elapsed = time.monotonic() - healthy_started_at
-            if elapsed < 11.5:
-                time.sleep(11.5 - elapsed)
+            # 6. Collect a clean 10.5s steady-state healthy baseline window right before flagging
+            #    so [CreatedAt - 10s, CreatedAt) is an apples-to-apples comparison against
+            #    [CreatedAt, ContainedAt + 2s].
+            time.sleep(10.5)
 
             # 7. Pause a mid-thought agent reading poisoned state (Check #2).
             mid_read_done = threading.Event()

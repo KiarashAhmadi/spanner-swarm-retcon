@@ -6,7 +6,7 @@
   - **Scope:** Quarantine contaminated steps in small batches, delete their pending queue messages in the same transaction, and repeat sweeps with strong reads until nothing new is found.
   - **Done when:** Tests naming I4, I5, and I6 pass and verify batched quarantine, atomic pending-message deletion, convergence on strong reads, and untouched healthy state.
 
-- [ ] **M2.2 Mid-thought commit-gate race test**
+- [x] **M2.2 Mid-thought commit-gate race test**
   - **Needs:** M2.1
   - **Files:** `e2e/`
   - **Scope:** Exercise an agent paused between read and commit against concurrent containment in both orderings: rejected at commit when quarantine lands first, caught by the next sweep when the agent commits first.
