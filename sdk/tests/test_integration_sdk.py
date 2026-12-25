@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from google.cloud import spanner
 from google.cloud.spanner_v1 import param_types
+from google.cloud.spanner_v1.types import ExecuteSqlRequest
 
 import retcon
 from retcon import (
@@ -25,6 +26,8 @@ from retcon import (
     UnboundedQueryError,
     encode_row_key,
 )
+from retcon.committer import QUARANTINED_ROWS_GATE_SQL
+from retcon.reader import EARLY_QUARANTINED_ROWS_BRANCH_SQL
 
 
 def _uid(prefix: str) -> str:
@@ -675,3 +678,125 @@ def test_I2_handoff_receive_and_exactly_once_consume(retcon_client: Client) -> N
     consumer_cancelled = retcon_client.agent(target_agent).turn(handoff=h2)
     with pytest.raises(QuarantinedError):
         consumer_cancelled.commit()
+
+
+def _quarantined_rows_scan_nodes(plan_nodes: list[Any]) -> list[Any]:
+    return [
+        node
+        for node in plan_nodes
+        if node.metadata and dict(node.metadata).get("scan_target") == "QuarantinedRows"
+    ]
+
+
+@pytest.mark.integration
+def test_I2_quarantined_rows_gate_query_plan_no_full_scan(retcon_client: Client) -> None:
+    """I2: Verify via Spanner PLAN and PROFILE that both commit-gate and early-read
+    QuarantinedRows queries seek by primary key (APPLY_JOIN) with no full table scan."""
+    db = retcon_client.database
+    now = datetime.datetime.now(datetime.UTC)
+    inc_id = _uid("inc-plan")
+    missing_key = encode_row_key([_uid("clean-row")])
+
+    # Seed unrelated quarantined rows so PROFILE proves zero unrelated rows are scanned.
+    def _seed(txn: spanner.transaction.Transaction) -> None:
+        txn.insert(
+            "QuarantinedRows",
+            columns=["TableName", "RowKey", "IncidentId", "PoisonTs", "RestoredTs"],
+            values=[
+                ["Customers", encode_row_key([_uid(f"other-{i}")]), inc_id, now, None]
+                for i in range(25)
+            ],
+        )
+
+    db.run_in_transaction(_seed)
+
+    # Sanity check: a genuine full scan IS flagged with Full scan='true' in Spanner PLAN.
+    with db.snapshot() as snap:
+        baseline = snap.execute_sql(
+            "SELECT TableName, RowKey FROM QuarantinedRows WHERE PoisonTs <= @snapshot_ts",
+            params={"snapshot_ts": now},
+            param_types={"snapshot_ts": param_types.TIMESTAMP},
+            query_mode=ExecuteSqlRequest.QueryMode.PLAN,
+        )
+        list(baseline)
+        baseline_scans = _quarantined_rows_scan_nodes(baseline.stats.query_plan.plan_nodes)
+        assert baseline_scans
+        assert any(dict(n.metadata).get("Full scan") == "true" for n in baseline_scans)
+
+    # 1. Commit-gate query (committer.QUARANTINED_ROWS_GATE_SQL)
+    commit_params = {
+        "tables": ["Customers"],
+        "keys": [missing_key],
+        "snapshot_ts": now,
+    }
+    commit_ptypes = {
+        "tables": param_types.Array(param_types.STRING),
+        "keys": param_types.Array(param_types.STRING),
+        "snapshot_ts": param_types.TIMESTAMP,
+    }
+    for mode in (ExecuteSqlRequest.QueryMode.PLAN, ExecuteSqlRequest.QueryMode.PROFILE):
+        with db.snapshot() as snap:
+            res = snap.execute_sql(
+                QUARANTINED_ROWS_GATE_SQL,
+                params=commit_params,
+                param_types=commit_ptypes,
+                query_mode=mode,
+            )
+            assert list(res) == []
+            plan_nodes = res.stats.query_plan.plan_nodes
+            display_names = {n.display_name for n in plan_nodes}
+            assert "Distributed Cross Apply" in display_names
+            assert "KeyRangeAccumulator" in display_names
+            scans = _quarantined_rows_scan_nodes(plan_nodes)
+            assert scans
+            for scan in scans:
+                meta = dict(scan.metadata)
+                assert meta.get("Full scan") != "true", f"Unexpected full scan in plan: {meta}"
+                if mode == ExecuteSqlRequest.QueryMode.PROFILE:
+                    scanned = dict(scan.execution_stats.get("scanned_rows", {}))
+                    assert scanned.get("total") == "0", f"Scanned unrelated rows: {scanned}"
+
+    # 2. Early-read combined query (reader.EARLY_QUARANTINED_ROWS_BRANCH_SQL + AgentSteps branch)
+    early_sql = (
+        "SELECT 'STEP' AS Kind, StepId AS Id "
+        "FROM AgentSteps "
+        "WHERE StepId IN UNNEST(@q_step_ids) AND Status = @q_status "
+        "UNION ALL "
+        f"{EARLY_QUARANTINED_ROWS_BRANCH_SQL} "
+        "LIMIT 1"
+    )
+    early_params = {
+        "q_step_ids": [_uid("clean-step")],
+        "q_status": "QUARANTINED",
+        "q_tables": ["Customers"],
+        "q_keys": [missing_key],
+        "q_snapshot_ts": now,
+    }
+    early_ptypes = {
+        "q_step_ids": param_types.Array(param_types.STRING),
+        "q_status": param_types.STRING,
+        "q_tables": param_types.Array(param_types.STRING),
+        "q_keys": param_types.Array(param_types.STRING),
+        "q_snapshot_ts": param_types.TIMESTAMP,
+    }
+    for mode in (ExecuteSqlRequest.QueryMode.PLAN, ExecuteSqlRequest.QueryMode.PROFILE):
+        with db.snapshot() as snap:
+            res = snap.execute_sql(
+                early_sql,
+                params=early_params,
+                param_types=early_ptypes,
+                query_mode=mode,
+            )
+            assert list(res) == []
+            plan_nodes = res.stats.query_plan.plan_nodes
+            display_names = {n.display_name for n in plan_nodes}
+            assert "Distributed Cross Apply" in display_names
+            assert "KeyRangeAccumulator" in display_names
+            scans = _quarantined_rows_scan_nodes(plan_nodes)
+            assert scans
+            for scan in scans:
+                meta = dict(scan.metadata)
+                assert meta.get("Full scan") != "true", f"Unexpected full scan in plan: {meta}"
+                if mode == ExecuteSqlRequest.QueryMode.PROFILE:
+                    scanned = dict(scan.execution_stats.get("scanned_rows", {}))
+                    assert scanned.get("total") == "0", f"Scanned unrelated rows: {scanned}"

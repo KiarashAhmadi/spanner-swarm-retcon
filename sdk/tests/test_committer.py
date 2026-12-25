@@ -207,7 +207,7 @@ class _FakeSpannerDB:
                 return [[status, sender]]
             return []
 
-        if "FROM QuarantinedRows" in sql:
+        if "QuarantinedRows" in sql:
             snap = params["snapshot_ts"]
             for t, k in zip(params["tables"], params["keys"], strict=True):
                 for qt, qk, pts, rts in self.quarantined_rows:
