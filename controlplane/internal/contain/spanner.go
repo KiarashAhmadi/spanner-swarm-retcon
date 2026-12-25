@@ -308,11 +308,55 @@ func (s *spannerBackend) ListIncompleteIncidents(ctx context.Context) ([]Inciden
 	}
 }
 
+const (
+	sqlLoadIncidentByStep = `SELECT IncidentId, FlaggedStepId, Reason, FlaggedBy, Phase, Sweeps, CreatedAt, ContainedAt, ResolvedAt
+		      FROM Incidents@{FORCE_INDEX=IncidentsByStep}
+		      WHERE FlaggedStepId = @stepID`
+	sqlActionsByStep = `SELECT ActionId, Status, IncidentId
+		      FROM Actions@{FORCE_INDEX=ActionsByStep}
+		      WHERE StepId IN UNNEST(@stepIDs)`
+	sqlHandoffsByStep = `SELECT HandoffId, Status, IncidentId
+		      FROM Handoffs@{FORCE_INDEX=HandoffsByStep}
+		      WHERE StepId IN UNNEST(@stepIDs)`
+	sqlRowWritesByStep = `SELECT TableName, RowKey, CommitTs
+		      FROM RowWrites
+		      WHERE StepId IN UNNEST(@stepIDs)`
+	sqlQuarantinedRowsByIncident = `SELECT TableName, RowKey, PoisonTs
+		      FROM QuarantinedRows@{FORCE_INDEX=QuarantinedRowsByIncident}
+		      WHERE IncidentId = @incidentID`
+)
+
+// QueryStatementsForPlanCheck returns the exact SQL statements executed by
+// containment on Actions, Handoffs, Incidents, RowWrites, and QuarantinedRows
+// so integration tests can inspect their real Spanner query plans.
+func QueryStatementsForPlanCheck() map[string]spanner.Statement {
+	return map[string]spanner.Statement{
+		"IncidentsByStep": {
+			SQL:    sqlLoadIncidentByStep,
+			Params: map[string]any{"stepID": "step-1"},
+		},
+		"ActionsByStep": {
+			SQL:    sqlActionsByStep,
+			Params: map[string]any{"stepIDs": []string{"step-1", "step-2"}},
+		},
+		"HandoffsByStep": {
+			SQL:    sqlHandoffsByStep,
+			Params: map[string]any{"stepIDs": []string{"step-1", "step-2"}},
+		},
+		"RowWritesByStep": {
+			SQL:    sqlRowWritesByStep,
+			Params: map[string]any{"stepIDs": []string{"step-1", "step-2"}},
+		},
+		"QuarantinedRowsByIncident": {
+			SQL:    sqlQuarantinedRowsByIncident,
+			Params: map[string]any{"incidentID": "inc-1"},
+		},
+	}
+}
+
 func (s *spannerBackend) loadIncidentByStepStrong(ctx context.Context, stepID string) (Incident, bool, error) {
 	stmt := spanner.Statement{
-		SQL: `SELECT IncidentId, FlaggedStepId, Reason, FlaggedBy, Phase, Sweeps, CreatedAt, ContainedAt, ResolvedAt
-		      FROM Incidents
-		      WHERE FlaggedStepId = @stepID`,
+		SQL:    sqlLoadIncidentByStep,
 		Params: map[string]any{"stepID": stepID},
 	}
 	iter := s.client.Single().WithTimestampBound(spanner.StrongRead()).Query(ctx, stmt)
@@ -443,7 +487,7 @@ func quarantineStepsInTxn(
 	//    PENDING -> CANCELLED + Ack/delete ActionQueue in same txn (I4).
 	//    SENDING/SENT -> COMPENSATION_REQUIRED.
 	actStmt := spanner.Statement{
-		SQL:    `SELECT ActionId, Status, IncidentId FROM Actions WHERE StepId IN UNNEST(@stepIDs)`,
+		SQL:    sqlActionsByStep,
 		Params: map[string]any{"stepIDs": stepIDs},
 	}
 	actIter := txn.Query(ctx, actStmt)
@@ -485,7 +529,7 @@ func quarantineStepsInTxn(
 	// 4. Re-read Handoffs for stepIDs inside the write txn:
 	//    QUEUED -> CANCELLED + Ack/delete HandoffQueue in same txn (I4).
 	hStmt := spanner.Statement{
-		SQL:    `SELECT HandoffId, Status, IncidentId FROM Handoffs WHERE StepId IN UNNEST(@stepIDs)`,
+		SQL:    sqlHandoffsByStep,
 		Params: map[string]any{"stepIDs": stepIDs},
 	}
 	hIter := txn.Query(ctx, hStmt)
@@ -533,7 +577,7 @@ func readStepRowWritesMinInTxn(ctx context.Context, txn *spanner.ReadWriteTransa
 
 func readStepsRowWritesMinInTxn(ctx context.Context, txn *spanner.ReadWriteTransaction, stepIDs []string) (map[lineage.RowRef]time.Time, error) {
 	stmt := spanner.Statement{
-		SQL:    `SELECT TableName, RowKey, CommitTs FROM RowWrites WHERE StepId IN UNNEST(@stepIDs)`,
+		SQL:    sqlRowWritesByStep,
 		Params: map[string]any{"stepIDs": stepIDs},
 	}
 	iter := txn.Query(ctx, stmt)
@@ -562,7 +606,7 @@ func readStepsRowWritesMinInTxn(ctx context.Context, txn *spanner.ReadWriteTrans
 
 func loadQuarantinedRowsInRO(ctx context.Context, ro *spanner.ReadOnlyTransaction, incidentID string) (map[lineage.RowRef]time.Time, error) {
 	stmt := spanner.Statement{
-		SQL:    `SELECT TableName, RowKey, PoisonTs FROM QuarantinedRows WHERE IncidentId = @incidentID`,
+		SQL:    sqlQuarantinedRowsByIncident,
 		Params: map[string]any{"incidentID": incidentID},
 	}
 	iter := ro.Query(ctx, stmt)
@@ -593,9 +637,7 @@ var incidentColumns = []string{
 
 func loadIncidentByStepInTxn(ctx context.Context, txn *spanner.ReadWriteTransaction, stepID string) (Incident, bool, error) {
 	stmt := spanner.Statement{
-		SQL: `SELECT IncidentId, FlaggedStepId, Reason, FlaggedBy, Phase, Sweeps, CreatedAt, ContainedAt, ResolvedAt
-		      FROM Incidents
-		      WHERE FlaggedStepId = @stepID`,
+		SQL:    sqlLoadIncidentByStep,
 		Params: map[string]any{"stepID": stepID},
 	}
 	iter := txn.Query(ctx, stmt)

@@ -464,6 +464,65 @@ func TestI8_CrashAfterFirstBatchAndResumeFreshCoordinator(t *testing.T) {
 	}
 }
 
+func TestContainmentQueryPlans_NoFullTableScan(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Client(t)
+
+	expectedIndex := map[string]string{
+		"IncidentsByStep":           "IncidentsByStep",
+		"ActionsByStep":             "ActionsByStep",
+		"HandoffsByStep":            "HandoffsByStep",
+		"QuarantinedRowsByIncident": "QuarantinedRowsByIncident",
+		"RowWritesByStep":           "", // PK prefix seek on RowWrites
+	}
+
+	// Sanity-check that our full-scan detector actually flags a known full table scan.
+	probePlan, err := client.Single().AnalyzeQuery(ctx, spanner.Statement{
+		SQL:    `SELECT ActionId FROM Actions WHERE ActionType = @t`,
+		Params: map[string]any{"t": "issue_refund"},
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeQuery(probe) error: %v", err)
+	}
+	probeFullScan := false
+	for _, node := range probePlan.GetPlanNodes() {
+		md := node.GetMetadata().AsMap()
+		if v, ok := md["Full scan"]; ok && fmt.Sprint(v) == "true" {
+			probeFullScan = true
+		}
+	}
+	if !probeFullScan {
+		t.Fatal("expected unindexed probe query to report Full scan=true in Spanner query plan")
+	}
+
+	for name, stmt := range contain.QueryStatementsForPlanCheck() {
+		t.Run(name, func(t *testing.T) {
+			plan, err := client.Single().AnalyzeQuery(ctx, stmt)
+			if err != nil {
+				t.Fatalf("AnalyzeQuery(%s) error: %v", name, err)
+			}
+			wantIdx := expectedIndex[name]
+			foundIndexScan := false
+			for _, node := range plan.GetPlanNodes() {
+				md := node.GetMetadata().AsMap()
+				for _, k := range []string{"Full scan", "full_scan"} {
+					if fullScan, ok := md[k]; ok && fmt.Sprint(fullScan) == "true" {
+						t.Errorf("%s plan has %s=true on node %s (%v)", name, k, node.GetDisplayName(), md)
+					}
+				}
+				if scanType, _ := md["scan_type"].(string); scanType == "IndexScan" {
+					if target, _ := md["scan_target"].(string); wantIdx != "" && target == wantIdx {
+						foundIndexScan = true
+					}
+				}
+			}
+			if wantIdx != "" && !foundIndexScan {
+				t.Errorf("%s plan did not include IndexScan on %s", name, wantIdx)
+			}
+		})
+	}
+}
+
 func assertStepStatus(t *testing.T, ctx context.Context, ro *spanner.ReadOnlyTransaction, stepID, wantStatus, wantIncident string) {
 	t.Helper()
 	row, err := ro.ReadRow(ctx, "AgentSteps", spanner.Key{stepID}, []string{"Status", "IncidentId"})

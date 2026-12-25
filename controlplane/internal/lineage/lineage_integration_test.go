@@ -4,6 +4,7 @@ package lineage_test
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -333,5 +334,45 @@ func TestM1_4_BlastRadius_CarriedTaintAndRestoredBound(t *testing.T) {
 	}
 	if cone.HasStep(sPostRestore.StepID) {
 		t.Fatal("post-restore reader (SnapshotTs >= RestoredTs) must NOT be contaminated")
+	}
+}
+
+func TestLineageQueryPlans_NoFullTableScan(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Client(t)
+
+	expectedIndex := map[string]string{
+		"LineageActionsByStep":             "ActionsByStep",
+		"LineageHandoffsByStep":            "HandoffsByStep",
+		"LineageQuarantinedRowsByIncident": "QuarantinedRowsByIncident",
+		"LineageRowCarryOpen":              "StepInputsByRow",
+		"LineageRowCarryBounded":           "StepInputsByRow",
+	}
+
+	for name, stmt := range lineage.QueryStatementsForPlanCheck() {
+		t.Run(name, func(t *testing.T) {
+			plan, err := client.Single().AnalyzeQuery(ctx, stmt)
+			if err != nil {
+				t.Fatalf("AnalyzeQuery(%s) error: %v", name, err)
+			}
+			wantIdx := expectedIndex[name]
+			foundIndexScan := false
+			for _, node := range plan.GetPlanNodes() {
+				md := node.GetMetadata().AsMap()
+				for _, k := range []string{"Full scan", "full_scan"} {
+					if fullScan, ok := md[k]; ok && fmt.Sprint(fullScan) == "true" {
+						t.Errorf("%s plan has %s=true on node %s (%v)", name, k, node.GetDisplayName(), md)
+					}
+				}
+				if scanType, _ := md["scan_type"].(string); scanType == "IndexScan" {
+					if target, _ := md["scan_target"].(string); wantIdx != "" && target == wantIdx {
+						foundIndexScan = true
+					}
+				}
+			}
+			if wantIdx != "" && !foundIndexScan {
+				t.Errorf("%s plan did not include IndexScan on %s", name, wantIdx)
+			}
+		})
 	}
 }
