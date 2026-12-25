@@ -7,8 +7,9 @@ Status: scaffold only, nothing is implemented yet.
 
 1. [docs/design.md](docs/design.md) — high-level design snapshot (source of truth is the owner's Google Doc).
 2. [docs/invariants.md](docs/invariants.md) — system invariants (I1–I12) that every change must preserve.
-3. [tasks/README.md](tasks/README.md) and your assigned milestone file in `tasks/`.
-4. Before any Spanner schema, query, queue, or change-stream work: [docs/spanner-notes.md](docs/spanner-notes.md).
+3. [docs/contracts.md](docs/contracts.md) — binding schema, row-key, Go package, HTTP API, Python SDK, and operational contracts.
+4. [tasks/README.md](tasks/README.md) and your assigned milestone file in `tasks/`.
+5. Before any Spanner schema, query, queue, or change-stream work: [docs/spanner-notes.md](docs/spanner-notes.md).
 
 ## Repository Layout
 

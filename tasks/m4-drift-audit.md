@@ -12,6 +12,8 @@
   - **Scope:** Stream change-stream records and recovery audit events to BigQuery for retention beyond Spanner's 7-day MVCC window.
   - **Done when:** Archive pipeline and BigQuery table definitions exist and tests verify change records are formatted and written cleanly.
 
+## Deferred past MVP: don't start
+
 - [ ] **M4.3 Post-retention archive recovery**
   - **Needs:** M3.2, M4.2
   - **Files:** `controlplane/internal/resolve/`

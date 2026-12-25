@@ -1,0 +1,363 @@
+# Retcon Contracts
+
+Binding shared contract across the Go control plane (`controlplane/`), Python agent SDK (`sdk/`), schema (`schema/`), demo (`demo/`), and end-to-end tests (`e2e/`). Do not deviate without agreement across all affected components.
+
+## 1. Row Key Encoding
+
+- `RowKey` is a compact JSON array of primary-key parts encoded as strings, in primary-key ordinal order: e.g. `["c42"]`, `["42","a"]`.
+- Only `STRING` and `INT64` primary-key columns are supported.
+- No HTML escaping and no extra whitespace:
+  - Go: `json.Encoder` with `SetEscapeHTML(false)` (trimmed of trailing newline).
+  - Python: `json.dumps(parts, separators=(",", ":"), ensure_ascii=False)`.
+- Shared golden test vectors live in `schema/rowkey_vectors.json` (covering quotes, backslashes, `<&>`, non-ASCII `é`, and `INT64` keys) and are tested by both Go and Python.
+
+## 2. Business Tables
+
+- A **business table** is any table in the database that has a `RetconStepId` column.
+- Every business table carries two tracking columns (D2):
+  - `RetconStepId STRING(36)` — last writer step ID.
+  - `RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)`.
+- Both Go and Python discover business tables, primary keys, and columns dynamically from `INFORMATION_SCHEMA` (no hardcoded table registry).
+- Skip generated columns when reading/restoring. Tracking columns (`RetconStepId`, `RetconCommitTs`) are never counted in column diffs.
+
+## 3. Schema & Migrations
+
+- Migrations live in `schema/migrations/*.sql`, applied in lexical order.
+- Statements are `;`-separated with `--` line comments; `${DATABASE}` is replaced by the migration loader with the target database ID.
+- Migrations are applied together in a single create-database call so tables, indexes, queues, property graphs, and change streams are created in one operation.
+
+### `0001_retcon_core.sql`
+
+```sql
+ALTER DATABASE `${DATABASE}` SET OPTIONS (version_retention_period = '7d');
+
+CREATE TABLE AgentSteps (
+  StepId STRING(36) NOT NULL,
+  AgentId STRING(64) NOT NULL,
+  RunId STRING(64) NOT NULL,
+  TurnSeq INT64 NOT NULL,
+  Kind STRING(16) NOT NULL,            -- AGENT | HUMAN | RETCON | IMPORT
+  PrevStepId STRING(36),
+  SnapshotTs TIMESTAMP,                -- snapshot the step read (D6)
+  CommitTs TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+  Status STRING(16) NOT NULL,          -- CLEAN | QUARANTINED
+  IncidentId STRING(36),
+  QuarantinedAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
+  CONSTRAINT StepKindCheck CHECK (Kind IN ('AGENT','HUMAN','RETCON','IMPORT')),
+  CONSTRAINT StepStatusCheck CHECK (Status IN ('CLEAN','QUARANTINED'))
+) PRIMARY KEY (StepId);
+CREATE UNIQUE INDEX AgentStepsByConversation ON AgentSteps(AgentId, RunId, TurnSeq);
+CREATE NULL_FILTERED INDEX AgentStepsByIncident ON AgentSteps(IncidentId);
+
+CREATE TABLE RowWrites (
+  StepId STRING(36) NOT NULL,
+  TableName STRING(128) NOT NULL,
+  RowKey STRING(1024) NOT NULL,
+  Op STRING(8) NOT NULL,               -- INSERT | UPDATE | DELETE
+  CommitTs TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (StepId, TableName, RowKey), INTERLEAVE IN PARENT AgentSteps ON DELETE NO ACTION;
+CREATE INDEX RowWritesByRow ON RowWrites(TableName, RowKey, CommitTs) STORING (Op);
+
+CREATE TABLE StepInputs (              -- causal edges: SourceStepId fed StepId
+  SourceStepId STRING(36) NOT NULL,    -- 'untracked' if the row had no RetconStepId
+  StepId STRING(36) NOT NULL,
+  Kind STRING(8) NOT NULL,             -- READ | TURN | HANDOFF
+  TableName STRING(128) NOT NULL,      -- '' unless READ
+  RowKey STRING(1024) NOT NULL,        -- READ: row key; TURN: StepId; HANDOFF: HandoffId
+  SnapshotTs TIMESTAMP NOT NULL
+) PRIMARY KEY (SourceStepId, StepId, Kind, TableName, RowKey);
+CREATE INDEX StepInputsByRow ON StepInputs(TableName, RowKey, SnapshotTs);
+CREATE INDEX StepInputsByStep ON StepInputs(StepId);
+
+CREATE TABLE StepScopes (
+  StepId STRING(36) NOT NULL,
+  ScopeSeq INT64 NOT NULL,
+  TableName STRING(128) NOT NULL,
+  Kind STRING(16) NOT NULL,            -- GET | QUERY | AGGREGATE | VECTOR | SQL
+  Filters JSON NOT NULL,               -- equality filters only
+  RowLimit INT64,
+  SnapshotTs TIMESTAMP NOT NULL
+) PRIMARY KEY (StepId, ScopeSeq), INTERLEAVE IN PARENT AgentSteps ON DELETE NO ACTION;
+
+CREATE TABLE Handoffs (
+  HandoffId STRING(36) NOT NULL,
+  StepId STRING(36) NOT NULL,          -- step that sent it
+  ToAgent STRING(64) NOT NULL,
+  Payload JSON NOT NULL,
+  Status STRING(16) NOT NULL,          -- QUEUED | CONSUMED | CANCELLED
+  ConsumedByStepId STRING(36),
+  ReplayOf STRING(36),
+  IncidentId STRING(36),
+  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (HandoffId);
+CREATE INDEX HandoffsByStep ON Handoffs(StepId);
+CREATE NULL_FILTERED INDEX HandoffsByConsumer ON Handoffs(ConsumedByStepId);
+CREATE UNIQUE NULL_FILTERED INDEX HandoffsByReplayOf ON Handoffs(ReplayOf);
+CREATE QUEUE HandoffQueue (
+  HandoffId STRING(36) NOT NULL,
+  Payload JSON NOT NULL                -- {"to_agent": "..."} only
+) PRIMARY KEY (HandoffId), INTERLEAVE IN PARENT Handoffs ON DELETE CASCADE;
+
+CREATE TABLE EscrowPolicies (
+  ActionType STRING(64) NOT NULL,
+  RiskTier STRING(16) NOT NULL,        -- LOW | MEDIUM | HIGH
+  HoldSeconds INT64 NOT NULL
+) PRIMARY KEY (ActionType);
+CREATE TABLE Actions (
+  ActionId STRING(36) NOT NULL,        -- also the idempotency key
+  StepId STRING(36) NOT NULL,
+  ActionType STRING(64) NOT NULL,
+  Payload JSON NOT NULL,
+  Status STRING(24) NOT NULL,          -- PENDING | SENDING | SENT | CANCELLED | COMPENSATION_REQUIRED
+  HoldUntil TIMESTAMP NOT NULL,
+  SendingAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
+  SentAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
+  IncidentId STRING(36),
+  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (ActionId);
+CREATE INDEX ActionsByStep ON Actions(StepId);
+CREATE INDEX ActionsByStatus ON Actions(Status, SendingAt);
+CREATE QUEUE ActionQueue (
+  ActionId STRING(36) NOT NULL,
+  Payload JSON NOT NULL                -- {"action_type": "..."} only
+) PRIMARY KEY (ActionId), INTERLEAVE IN PARENT Actions ON DELETE CASCADE;
+
+CREATE TABLE Incidents (
+  IncidentId STRING(36) NOT NULL,
+  FlaggedStepId STRING(36) NOT NULL,
+  Reason STRING(1024),
+  FlaggedBy STRING(128) NOT NULL,
+  Phase STRING(16) NOT NULL,           -- FLAGGED | CONTAINING | CONTAINED | RESOLVING | REVIEW | RESOLVED
+  Sweeps INT64 NOT NULL,
+  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+  ContainedAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
+  ResolvedAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (IncidentId);
+CREATE UNIQUE INDEX IncidentsByStep ON Incidents(FlaggedStepId);
+
+CREATE TABLE QuarantinedRows (         -- row is poisoned for snapshots in [PoisonTs, RestoredTs)
+  TableName STRING(128) NOT NULL,
+  RowKey STRING(1024) NOT NULL,
+  IncidentId STRING(36) NOT NULL,
+  PoisonTs TIMESTAMP NOT NULL,
+  RestoredTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (TableName, RowKey, IncidentId);
+CREATE INDEX QuarantinedRowsByIncident ON QuarantinedRows(IncidentId);
+
+CREATE TABLE ReviewItems (
+  IncidentId STRING(36) NOT NULL,
+  TableName STRING(128) NOT NULL,
+  RowKey STRING(1024) NOT NULL,
+  Reason STRING(24) NOT NULL,          -- OVERLAP | EDITED_INSERT | RETENTION_EXPIRED
+  ConflictColumns ARRAY<STRING(128)>,
+  BaseImage JSON, PoisonImage JSON, CurrentImage JSON,
+  Status STRING(16) NOT NULL,          -- OPEN | RESOLVED
+  Choice STRING(16),                   -- keep_current | restore_base
+  ResolvedBy STRING(128),
+  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+  ResolvedAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (IncidentId, TableName, RowKey);
+
+CREATE TABLE DriftEvents (
+  TableName STRING(128) NOT NULL,
+  RowKey STRING(1024) NOT NULL,
+  CommitTs TIMESTAMP NOT NULL,
+  ModType STRING(8) NOT NULL,
+  ServerTransactionId STRING(MAX),
+  DetectedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (TableName, RowKey, CommitTs);
+CREATE TABLE StreamPartitions (
+  StreamName STRING(128) NOT NULL,
+  PartitionToken STRING(MAX) NOT NULL,
+  ParentTokens ARRAY<STRING(MAX)>,
+  StartTs TIMESTAMP NOT NULL,
+  Watermark TIMESTAMP NOT NULL,
+  State STRING(16) NOT NULL            -- CREATED | RUNNING | FINISHED
+) PRIMARY KEY (StreamName, PartitionToken);
+
+CREATE PROPERTY GRAPH RetconGraph
+  NODE TABLES (
+    AgentSteps KEY (StepId) LABEL Step PROPERTIES (StepId, AgentId, RunId, Kind, Status, IncidentId, CommitTs),
+    RowWrites AS WrittenRows KEY (StepId, TableName, RowKey) LABEL WrittenRow PROPERTIES (TableName, RowKey, Op, CommitTs),
+    Handoffs KEY (HandoffId) LABEL Handoff PROPERTIES (HandoffId, ToAgent, Status),
+    Actions KEY (ActionId) LABEL Action PROPERTIES (ActionId, ActionType, Status)
+  )
+  EDGE TABLES (
+    StepInputs AS Fed KEY (SourceStepId, StepId, Kind, TableName, RowKey)
+      SOURCE KEY (SourceStepId) REFERENCES AgentSteps (StepId)
+      DESTINATION KEY (StepId) REFERENCES AgentSteps (StepId)
+      LABEL Fed PROPERTIES (Kind, SnapshotTs),
+    RowWrites AS Wrote KEY (StepId, TableName, RowKey)
+      SOURCE KEY (StepId) REFERENCES AgentSteps (StepId)
+      DESTINATION KEY (StepId, TableName, RowKey) REFERENCES WrittenRows (StepId, TableName, RowKey)
+      LABEL Wrote NO PROPERTIES,
+    Handoffs AS SentHandoff KEY (HandoffId)
+      SOURCE KEY (StepId) REFERENCES AgentSteps (StepId)
+      DESTINATION KEY (HandoffId) REFERENCES Handoffs (HandoffId)
+      LABEL SentHandoff NO PROPERTIES,
+    Actions AS QueuedAction KEY (ActionId)
+      SOURCE KEY (StepId) REFERENCES AgentSteps (StepId)
+      DESTINATION KEY (ActionId) REFERENCES Actions (ActionId)
+      LABEL QueuedAction NO PROPERTIES
+  );
+```
+
+### `0002_support_swarm.sql`
+
+Demo business tables, each carrying `RetconStepId` and `RetconCommitTs`:
+
+- `Customers(CustomerId, Name, Email, Tier, Notes)`
+- `CustomerLinks(CustomerId, LinkedCustomerId, Relation)`
+- `Tickets(TicketId, CustomerId, Subject, Body, Status, Resolution)`
+- `Orders(OrderId, CustomerId, AmountCents INT64, DiscountPct INT64, Status)`
+- `Refunds(RefundId, OrderId, CustomerId, AmountCents, Status)`
+- `AgentMemory(MemoryId, CustomerId, AgentId, Content, Embedding ARRAY<FLOAT32>(vector_length=>768))`
+
+Plus:
+- Secondary index on `CustomerId` for each non-`Customers` table.
+- Property graph `SupportGraph` (`Customers` nodes, `CustomerLinks` edges).
+- `CREATE CHANGE STREAM RetconChanges FOR Customers, CustomerLinks, Tickets, Orders, Refunds, AgentMemory, Incidents, Actions, ReviewItems, QuarantinedRows OPTIONS (retention_period='7d', value_capture_type='NEW_ROW_AND_OLD_VALUES')`. Never watch `StreamPartitions` or `DriftEvents` (prevents a self-feeding loop).
+- Vector search uses exact KNN with `COSINE_DISTANCE` (no vector index).
+
+## 4. Contamination Semantics
+
+Starting from the flagged step, repeat until a fixed point (nothing added):
+
+1. **Step edge:** any step with a `StepInputs` row whose `SourceStepId` is contaminated.
+2. **Row carry:** any step with a `READ` input on `(TableName, RowKey)` that a contaminated step wrote, where `SnapshotTs >=` that contaminated write's `CommitTs` and (if the incident already recorded `RestoredTs` for the row) `SnapshotTs < RestoredTs`. This catches readers after a clean partial update overwrote `RetconStepId` while poisoned columns remained.
+
+A clean step that blindly updates a poisoned row without reading poisoned state is **not** contaminated; it is a healthy edit subject to I7.
+
+Known MVP limitation: readers of a scope from which poison *removed* a row are not detected yet; scopes are still recorded in `StepScopes`, and M2.4 tracks adding scope-based matching.
+
+Blast-radius traversal uses hop-by-hop BFS (not quantified path patterns, which enumerate walks).
+
+## 5. SDK Commit Gate
+
+Executed first inside the read-write transaction (and therefore re-executed on every Spanner retry), under default serializable isolation. Reject with `QuarantinedError` if any of the following holds:
+
+1. Any read source step (`SourceStepId`), the agent's previous turn (`PrevStepId`), or the consumed handoff's sender step has `Status = 'QUARANTINED'`.
+2. The consumed handoff has `Status = 'CANCELLED'`.
+3. Any row read has a `QuarantinedRows` entry with `PoisonTs <= SnapshotTs AND (RestoredTs IS NULL OR SnapshotTs < RestoredTs)`.
+
+The half-open interval `[PoisonTs, RestoredTs)` guarantees that a slow agent that read poisoned data and commits after undo is still rejected, while an agent that read the clean pre-poison or post-restore version is not rejected.
+
+## 6. Containment Protocol
+
+1. Quarantine the flagged step alone first.
+2. Run hop-by-hop BFS (`BlastRadius`) on a fresh strong read-only transaction (running queries of a BFS level concurrently on the same read-only transaction to minimize round trips).
+3. Quarantine everything in the cone not yet `QUARANTINED`, in batches of up to 25 steps, one read-write transaction per batch.
+4. Repeat from step 2; terminate only when a strong-read BFS finds nothing new (I5), then mark the incident `CONTAINED` with `ContainedAt`.
+
+Each batch transaction atomically performs (I4):
+- Update `AgentSteps`: set `Status = 'QUARANTINED'`, `IncidentId`, `QuarantinedAt` (never overwrite another incident's existing `IncidentId`).
+- Upsert `QuarantinedRows` for rows written by the batch with the minimum `PoisonTs`.
+- For `PENDING` actions from the batch: set `Status = 'CANCELLED'`, `IncidentId`, and delete their `ActionQueue` message.
+- For `SENDING` or `SENT` actions from the batch: set `Status = 'COMPENSATION_REQUIRED'`, `IncidentId`.
+- For `QUEUED` handoffs from the batch: set `Status = 'CANCELLED'`, `IncidentId`, and delete their `HandoffQueue` message.
+
+All containment operations are idempotent; no leases or locks between coordinator instances are required (I8).
+
+## 7. Escrow Dispatcher (D10, I9)
+
+1. Receive ready messages from `ActionQueue` via `RECEIVE_ActionQueue(...)` using a strong read.
+2. In one read-write transaction: check that the action is `PENDING`, `HoldUntil` has passed, and the source step is `CLEAN`. If so, set `Status = 'SENDING'`, `SendingAt = PENDING_COMMIT_TIMESTAMP()`, and ack/delete the `ActionQueue` message. If the source step is `QUARANTINED` while the action is still `PENDING`, do nothing (containment deletes the message).
+3. Outside the transaction, invoke the external sink (`log` or `http` POST) with `ActionId` as the `Idempotency-Key`.
+4. Update the action: if still `SENDING`, set `Status = 'SENT'` and `SentAt`; if containment already moved it to `COMPENSATION_REQUIRED`, keep `COMPENSATION_REQUIRED` and only set `SentAt`.
+5. Crash recovery: periodically scan `Actions` stuck in `SENDING` for more than 30 seconds and re-send with the same `ActionId` idempotency key.
+
+## 8. Surgical Undo & Review (D7, D9, I6, I7, I12)
+
+For each `(TableName, RowKey)` written by contaminated steps with contaminated commit timestamps $C_1 < C_2 < \dots < C_n$:
+
+- `base` = row version at $C_1 - 1\mu\text{s}$.
+- `poisonCols` = union of column diffs `(row@(Ci - 1µs) -> row@Ci)` across $i = 1..n$ (excluding tracking columns).
+- `healthyCols` = union of column diffs `(row@Ci -> row@(C(i+1) - 1µs))` for $i = 1..n-1$ and `(row@Cn -> current)` (excluding tracking columns). Diffing against `current` also detects rogue writes that bypassed the SDK.
+
+Decision rules (implemented as one pure planner function shared by dry-run preview and resolve):
+- `base` absent and `healthyCols` empty → delete the row.
+- `base` absent and `healthyCols` non-empty → route to human review (`EDITED_INSERT`), row stays untouched and quarantined.
+- Poison deleted the row and it is still absent → re-insert `base`.
+- A healthy write deleted the row after poison → leave it deleted.
+- Both `base` and `current` present, `poisonCols ∩ healthyCols == ∅` → set `poisonCols` to `base` values while keeping `healthyCols`.
+- Both `base` and `current` present, `poisonCols ∩ healthyCols != ∅` → route to human review (`OVERLAP`), row stays untouched and quarantined.
+- Any required historical version is older than version retention → route to human review (`RETENTION_EXPIRED`).
+
+Execution:
+- Historical MVCC images are immutable and may be read outside the write transaction.
+- `current` rows must be read inside the read-write transaction that writes the undo.
+- Each undo write is recorded as a step with `AgentId = 'retcon'`, `Kind = 'RETCON'`, `RowWrites`, updated business-table tracking columns, and `QuarantinedRows.RestoredTs = PENDING_COMMIT_TIMESTAMP()`, all in the same transaction.
+
+## 9. Healing Replay (D6)
+
+For a `RESOLVED` incident:
+- Find handoffs consumed by contaminated steps whose sender step is outside the contaminated cone, excluding the handoff consumed by `FlaggedStepId` unless `include_root = true`.
+- In one transaction, create a `RETCON` step, insert new `Handoffs` rows with `ReplayOf = <original HandoffId>`, and send corresponding `HandoffQueue` messages.
+- The unique index on `ReplayOf` makes replay idempotent.
+
+## 10. Drift Detection & BigQuery Audit
+
+- For every business-table data change record from `RetconChanges`, verify there is a `RowWrites` row with matching `(TableName, RowKey, CommitTs)`. If missing, insert a `DriftEvents` row.
+- Stream all change stream records to BigQuery table `change_records` using a stable insert ID.
+- Define a BigQuery view `recovery_events` over `change_records` for `Incidents`, `Actions`, `ReviewItems`, and `QuarantinedRows`.
+- Checkpoint partitions and parent/child transitions in `StreamPartitions`.
+
+## 11. Go Packages & Coordinator HTTP API
+
+Packages under `controlplane/`:
+- `internal/store`: status/kind constants, `RowKey`, `ParseRowKey`, `LoadCatalog(ctx, client) (map[string]Table, error)`, `RetconStep(stepID, runID string, writes []Write) []*spanner.Mutation`.
+- `internal/migrate` & `cmd/migrate`: create database with all migrations / drop database.
+- `internal/testdb`: `Client(t)`, `Commit(t, StepSpec)` fixture matching SDK writes, and `cmd` `internal/testdb/withdb`.
+- `internal/lineage`: `BlastRadius(ctx, txn *spanner.ReadOnlyTransaction, stepID, incidentID string) (*Cone, error)` returning `Cone` (`Steps`, `Rows` with contaminated commit times, `Handoffs`, `Actions`).
+- `internal/contain`, `internal/api` + `cmd/coordinator` (`internal/api/resolve.go` and `internal/api/replay.go` wire resolve/replay).
+- `internal/resolve`, `internal/replay`.
+- `internal/escrow` + `cmd/dispatcher`, `internal/drift` + `cmd/detector`.
+
+Every Go binary reads `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, `RETCON_DATABASE`.
+
+Coordinator HTTP API (JSON, listens on `PORT`, default `8080`; `/healthz` is reserved by Cloud Run):
+- `GET /health`
+- `POST /v1/incidents` `{step_id, reason, flagged_by}` — runs containment synchronously and returns `{incident_id, phase, steps, sweeps, created_at, contained_at}` (flagging the same step twice returns the existing incident).
+- `GET /v1/incidents/{id}`
+- `POST /v1/preview` `{step_id}`
+- `POST /v1/incidents/{id}/resolve`
+- `GET /v1/incidents/{id}/reviews`
+- `POST /v1/incidents/{id}/reviews` `{table, row_key, choice, resolved_by}`
+- `POST /v1/incidents/{id}/replay` `{include_root}`
+- `POST /v1/resume` — resumes every incident in `FLAGGED`, `CONTAINING`, or `RESOLVING`. Also runs on startup.
+
+## 12. Python SDK (`retcon`)
+
+```python
+client = retcon.Client(project, instance, database)
+agent = client.agent(agent_id, run_id=None, kind="AGENT")  # resumes the conversation's last step
+turn = agent.turn(handoff=None)
+turn.get(table, key) -> dict | None
+turn.query(table, where={...}, order_by=None, limit=50) -> list[dict]
+turn.aggregate(table, "COUNT"|"SUM"|"MIN"|"MAX"|"AVG", column=None, where={...})  # filter required; reads rows (cap 1000) and computes locally so every row is recorded
+turn.vector_search(table, column, vector, k=5, where=None) -> list[dict]
+turn.sql(statement, params, param_types, sources=[RowSource(table, key=[...], step="RetconStepId")])  # SQL or GQL; aggregates/GROUP BY rejected; must return keys and step id
+turn.think(fn, *args)  # LLM call; raises if a commit is running
+turn.insert(table, row)
+turn.update(table, row)
+turn.delete(table, key)
+turn.handoff(to_agent, payload) -> str
+turn.action(action_type, payload) -> str
+turn.commit() -> CommitResult(step_id, commit_ts)
+client.receive_handoffs(max_duration) -> Iterator[Handoff]
+# Errors: QuarantinedError, UnboundedQueryError, HandoffConsumedError
+```
+
+- All reads in a turn share one snapshot timestamp: the first read is a strong single-use read that captures the read timestamp; subsequent reads use single-use reads at that exact timestamp, so no transaction stays open during `think()` (I3).
+- Every read performs a strong quarantine check and raises `QuarantinedError` early (D8).
+- `commit()` uses mutations only (no DML) in order: gate reads, escrow policy + `CURRENT_TIMESTAMP`, then writes (`AgentSteps` / `Handoffs` / `Actions` parent mutations before interleaved child/queue `send` mutations).
+- `HoldUntil` = queue `deliver_time` = `now + HoldSeconds` (default `900s` for unknown action types).
+- Writing the same `(table, key)` twice in one turn raises an error.
+
+## 13. Testing Conventions
+
+- Integration tests use Go build tag `integration` and pytest marker `integration`.
+- `make check` runs offline checks plus `go vet -tags integration ./...`.
+- `go run ./internal/testdb/withdb -- <cmd>` creates `rt_<random>` (max 30 chars), sets `RETCON_TEST_DATABASE`, runs `<cmd>`, drops the database on success, failure, `SIGINT`, and `SIGTERM`, and waits/retries if the instance is at its database limit.
+- Go integration tests run with `-p 1`. Because tests share one database, every test uses fresh UUIDs and asserts only on its own IDs.
+- Test names/docstrings explicitly name the invariant IDs they verify (e.g. `TestI4_...`).

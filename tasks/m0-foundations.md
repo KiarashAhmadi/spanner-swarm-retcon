@@ -10,8 +10,8 @@ Added by the scaffold because both the Go control plane and the Python SDK depen
 
 - [ ] **M0.1 Schema**
   - **Needs:** M0.0, Q2 ([open-questions.md](../docs/open-questions.md))
-  - **Files:** `schema/`
-  - **Scope:** Author DDL migrations for lineage tables (including a column on each step row for the timestamp of the snapshot it read per D6), quarantine state, business-table tracking columns (D2), Spanner queues, property graph, change stream, and `version_retention_period='7d'`.
+  - **Files:** `schema/`, `controlplane/internal/store/`, `controlplane/internal/migrate/`, `controlplane/cmd/migrate/`
+  - **Scope:** Author DDL migrations for lineage tables (including a column on each step row for the timestamp of the snapshot it read per D6), quarantine state, business-table tracking columns (D2), Spanner queues, property graph, change stream, and `version_retention_period='7d'`, plus shared row-key test vectors, `internal/store`, and `internal/migrate` / `cmd/migrate`.
   - **Done when:** Migrations apply cleanly to a new database on the test instance and [schema/README.md](../schema/README.md) describes every schema object.
 
 - [ ] **M0.2 Integration test setup in Go and Python**

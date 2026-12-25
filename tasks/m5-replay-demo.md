@@ -19,7 +19,7 @@
 
 - [ ] **M5.4 Healing replay**
   - **Needs:** M3.2
-  - **Files:** `controlplane/internal/replay/`
+  - **Files:** `controlplane/internal/replay/`, `controlplane/internal/api/replay.go`
   - **Scope:** Re-queue legitimate affected work (such as a real customer ticket) so agents re-execute it against current clean data. Last v1 task (D6); the M5.2 demo checks do not depend on it.
   - **Done when:** A test shows re-queued legitimate work executes against clean current state and commits new clean lineage.
 

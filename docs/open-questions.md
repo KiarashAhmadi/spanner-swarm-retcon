@@ -8,30 +8,20 @@ Resolved, see D6 in [decisions.md](decisions.md).
 
 ## Q2 — How do the coordinator's own writes appear in lineage?
 
-- **Why it matters:** Restoring a row during resolution is a write that does not go through the agent SDK. Without a recorded step ID, the drift detector would flag Retcon's own recovery writes as rogue drift.
-- **Suggestion:** Record each restore as a step authored by a reserved `retcon` agent.
-- **Blocks:** M0.1
+Resolved, see D7 in [decisions.md](decisions.md).
 
 ## Q3 — What does an agent see when it reads a quarantined row?
 
-- **Why it matters:** The design rejects a commit that depends on quarantined data, but does not specify whether the read phase hides quarantined rows, fails immediately, or returns them and lets commit reject.
-- **Suggestion:** Fail the read early with a clear error, and keep the in-transaction commit check as the strict guarantee.
-- **Blocks:** M1.1
+Resolved, see D8 in [decisions.md](decisions.md).
 
 ## Q4 — Which version is the pre-image when several contaminated steps wrote the same row?
 
-- **Why it matters:** The design says "just before the poisoned commit", which is ambiguous when multiple contaminated steps updated the same row, possibly with healthy writes interleaved.
-- **Suggestion:** Use the version just before the earliest contaminated write, and treat any healthy writes that landed in between as overlapping edits (subject to I7).
-- **Blocks:** M3.2
+Resolved, see D9 in [decisions.md](decisions.md).
 
 ## Q5 — What if quarantine lands while the dispatcher is already sending?
 
-- **Why it matters:** Spanner queue delivery is at least once, and a received message can still be deleted before ack. Without an atomic handoff point, an external side effect could race with quarantine.
-- **Suggestion:** Before calling the external API, the dispatcher checks quarantine, marks the action as `sending`, and acks the queue message in one transaction; anything quarantined after that point goes to compensation. A crash between marking `sending` and the external call then requires an idempotency key.
-- **Blocks:** M3.4
+Resolved, see D10 in [decisions.md](decisions.md).
 
 ## Q6 — Which GCP project, Spanner instance, and budget should the tests and the demo use?
 
-- **Why it matters:** There is no emulator (D5), so nothing that touches Spanner can be tested until an instance exists.
-- **Suggestion:** A regional Enterprise edition instance at 100 processing units (up to 10 databases) for development, scaled up only for the M5.2 demo run. A free trial instance costs nothing for 90 days and includes Enterprise features, but it allows 5 databases, has fixed compute, and is limited to one per project. Whether it accepts queues is not confirmed.
-- **Blocks:** M0.0, M5.2
+Resolved, see D11 in [decisions.md](decisions.md).
