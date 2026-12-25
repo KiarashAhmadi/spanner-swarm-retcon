@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"sync"
 
+	"cloud.google.com/go/spanner"
+
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/contain"
 )
 
@@ -36,6 +38,8 @@ var (
 // registerExtension is called by init() in sibling files (resolve.go, replay.go)
 // so their routes and ResumeResolver hook wire automatically into NewServer
 // without editing server.go or cmd/coordinator/main.go.
+// Extensions should guard on `if s.Client() == nil { return }` when creating
+// Spanner-backed handlers so offline unit tests with a nil client stay clean.
 func registerExtension(ext ServerExtension) {
 	extMu.Lock()
 	defer extMu.Unlock()
@@ -52,6 +56,14 @@ func WithContainment(svc ContainmentService) ServerOption {
 	}
 }
 
+// WithContainOptions passes options to the default contain.Runner created by
+// NewServer when a non-nil Spanner client is provided.
+func WithContainOptions(opts ...contain.Option) ServerOption {
+	return func(s *Server) {
+		s.containOpts = append(s.containOpts, opts...)
+	}
+}
+
 // WithResumeResolver sets the callback used by Resume for incidents in RESOLVING.
 func WithResumeResolver(fn ResumeResolverFunc) ServerOption {
 	return func(s *Server) {
@@ -62,8 +74,23 @@ func WithResumeResolver(fn ResumeResolverFunc) ServerOption {
 // Server serves the Retcon coordinator HTTP JSON API.
 type Server struct {
 	mux            *http.ServeMux
+	client         *spanner.Client
 	containment    ContainmentService
+	containOpts    []contain.Option
 	resumeResolver ResumeResolverFunc
+}
+
+// NewServer constructs a coordinator HTTP server backed by the given Spanner
+// client. Any sibling extensions registered via registerExtension (e.g.
+// resolve.go and replay.go) are automatically applied.
+func NewServer(client *spanner.Client, opts ...ServerOption) *Server {
+	s := newBaseServer(opts...)
+	s.client = client
+	if s.containment == nil && client != nil {
+		s.containment = contain.NewRunner(client, s.containOpts...)
+	}
+	s.applyExtensions()
+	return s
 }
 
 func newBaseServer(opts ...ServerOption) *Server {
@@ -98,6 +125,11 @@ func (s *Server) registerCoreRoutes() {
 // Mux returns the underlying ServeMux for sibling route registration.
 func (s *Server) Mux() *http.ServeMux {
 	return s.mux
+}
+
+// Client returns the Spanner client backing this Server (may be nil in offline tests).
+func (s *Server) Client() *spanner.Client {
+	return s.client
 }
 
 // Containment returns the configured ContainmentService.

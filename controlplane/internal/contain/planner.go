@@ -4,29 +4,30 @@ import (
 	"time"
 
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/lineage"
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
-// Status and phase values matching docs/contracts.md §3.
+// Status and phase aliases referencing store constants (docs/contracts.md §3).
 const (
-	stepStatusClean       = "CLEAN"
-	stepStatusQuarantined = "QUARANTINED"
+	stepStatusClean       = store.StepStatusClean
+	stepStatusQuarantined = store.StepStatusQuarantined
 
-	actionStatusPending              = "PENDING"
-	actionStatusSending              = "SENDING"
-	actionStatusSent                 = "SENT"
-	actionStatusCancelled            = "CANCELLED"
-	actionStatusCompensationRequired = "COMPENSATION_REQUIRED"
+	actionStatusPending              = store.ActionStatusPending
+	actionStatusSending              = store.ActionStatusSending
+	actionStatusSent                 = store.ActionStatusSent
+	actionStatusCancelled            = store.ActionStatusCancelled
+	actionStatusCompensationRequired = store.ActionStatusCompensationRequired
 
-	handoffStatusQueued    = "QUEUED"
-	handoffStatusConsumed  = "CONSUMED"
-	handoffStatusCancelled = "CANCELLED"
+	handoffStatusQueued    = store.HandoffStatusQueued
+	handoffStatusConsumed  = store.HandoffStatusConsumed
+	handoffStatusCancelled = store.HandoffStatusCancelled
 
-	incidentPhaseFlagged    = "FLAGGED"
-	incidentPhaseContaining = "CONTAINING"
-	incidentPhaseContained  = "CONTAINED"
-	incidentPhaseResolving  = "RESOLVING"
-	incidentPhaseReview     = "REVIEW"
-	incidentPhaseResolved   = "RESOLVED"
+	incidentPhaseFlagged    = store.IncidentPhaseFlagged
+	incidentPhaseContaining = store.IncidentPhaseContaining
+	incidentPhaseContained  = store.IncidentPhaseContained
+	incidentPhaseResolving  = store.IncidentPhaseResolving
+	incidentPhaseReview     = store.IncidentPhaseReview
+	incidentPhaseResolved   = store.IncidentPhaseResolved
 )
 
 // PlanSweep inspects a strong-read blast-radius Cone and the incident's current

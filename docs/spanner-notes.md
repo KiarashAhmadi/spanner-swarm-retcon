@@ -16,6 +16,14 @@ Checked on a regional Cloud Spanner Enterprise instance (`200` processing units,
 - Reading at a step's commit timestamp minus 1 microsecond (`spanner.ReadTimestamp(commitTs.Add(-time.Microsecond))`) returned the previous row version; reading at `commitTs` returned the updated version.
 - `INFORMATION_SCHEMA.COLUMNS` + `INFORMATION_SCHEMA.TABLES` + `INFORMATION_SCHEMA.INDEX_COLUMNS` dynamically discover business tables (`RetconStepId` column), non-generated columns (`IS_GENERATED = 'NEVER'`), and primary keys.
 
+### M1.4 & M2 (Lineage Graph, Containment & Queue Cancellation)
+
+Checked on the real Cloud Spanner Enterprise instance via `withdb` integration tests:
+
+- Concurrent hop-by-hop queries (`GRAPH RetconGraph MATCH (src:Step)-[:Fed]->(dst:Step)`, `GRAPH RetconGraph MATCH (s:Step)-[:Wrote]->(w:WrittenRow)`, `StepInputs@{FORCE_INDEX=StepInputsByRow}` row-carry range scans, `Handoffs`, and `Actions`) execute safely in parallel on a single `*spanner.ReadOnlyTransaction` with `spanner.StrongRead()`.
+- Calling `spanner.Ack(queue, spanner.Key{id}, spanner.WithIgnoreNotFound(true))` in the same `ReadWriteTransaction` as `AgentSteps`, `QuarantinedRows`, `Actions`, and `Handoffs` updates atomically cancels pending `ActionQueue` and `HandoffQueue` messages; subsequent `RECEIVE_ActionQueue(max_duration=>'2s')` and `RECEIVE_HandoffQueue(max_duration=>'2s')` calls do not deliver cancelled messages while continuing to deliver untouched healthy messages.
+- Scanned `TIMESTAMP` columns from Spanner rows may carry a non-canonical UTC `*time.Location` pointer (breaking `reflect.DeepEqual` against `time.UTC` values); normalize with `.UTC()` or compare with `time.Time.Equal`.
+
 ## To confirm on a real instance
 
 Seen once on a local emulator during scaffolding, which the project no longer uses. Confirm each one when a task first relies on it, then move it up.
