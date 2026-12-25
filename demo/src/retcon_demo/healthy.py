@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -62,13 +63,13 @@ class HealthyTrafficRunner:
         customer_ids: list[str],
         query_vector: list[float],
         *,
-        run_id: str = "demo-healthy",
+        run_id: str | None = None,
         think_seconds: float = 0.35,
     ) -> None:
         self._client = client
         self._customer_ids = list(customer_ids)
         self._query_vector = list(query_vector)
-        self._run_id = run_id
+        self._run_id = run_id or f"demo-healthy-{uuid.uuid4().hex[:8]}"
         self._think_seconds = think_seconds
 
         self._stop = threading.Event()

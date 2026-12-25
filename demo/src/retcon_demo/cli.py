@@ -55,12 +55,13 @@ def main(argv: list[str] | None = None) -> int:
 
     ids = ScenarioIds(prefix=args.prefix)
     seed = seed_scenario(client, llm, ids=ids, healthy_agents=args.healthy_agents)
-    print(f"Seeded scenario (import_step_id={seed.import_step_id})")
+    print(f"Seeded scenario (import_step_id={seed.import_step_id}, run_suffix={ids.run_suffix})")
 
     healthy = HealthyTrafficRunner(
         client,
         seed.healthy_customer_ids,
         seed.healthy_query_vector,
+        run_id=ids.healthy_run_id,
     )
     healthy.start()
     try:

@@ -154,12 +154,14 @@ def run_poisoned_path(
     llm: LLMClient,
     seed: SeedResult,
     *,
-    run_id: str = "demo-poison",
+    run_id: str | None = None,
     use_queue_receive: bool = False,
     support_graph_gql: str | None = None,
 ) -> PoisonedPathResult:
     """Execute Agent #7's poisoned turn and all 14 downstream agents across 4 channels."""
     ids: ScenarioIds = seed.ids
+    effective_run_id = run_id if run_id is not None else ids.poison_run_id
+    run_id = effective_run_id
     cid = ids.target_customer
     str_type = _string_param_type()
     gql_query = support_graph_gql or _default_support_graph_gql()
@@ -975,7 +977,7 @@ def run_human_overlapping_edit(
     client: Any,
     ids: ScenarioIds,
     *,
-    run_id: str = "human-ops",
+    run_id: str | None = None,
     notes: str = "Human escalation: manual fraud review in progress",
 ) -> tuple[str, Any, str]:
     """Apply a clean HUMAN blind update overlapping Agent #7's Notes edit on c42.
@@ -984,7 +986,8 @@ def run_human_overlapping_edit(
     is NOT contaminated (contracts.md §4), so resolve must route Customers[c42] to
     ReviewItems with Reason='OVERLAP' and leave the row untouched (I7).
     """
-    human = client.agent("human-ops-1", run_id=run_id, kind="HUMAN")
+    effective_run_id = run_id if run_id is not None else ids.human_run_id
+    human = client.agent("human-ops-1", run_id=effective_run_id, kind="HUMAN")
     turn = human.turn()
     turn.update(
         "Customers",

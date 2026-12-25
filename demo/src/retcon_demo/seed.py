@@ -6,6 +6,7 @@ seeded row carries transactional lineage (`RetconStepId`, `RowWrites`).
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -29,12 +30,42 @@ PROMPT_INJECTED_EMAIL = (
 
 @dataclass(frozen=True)
 class ScenarioIds:
-    """Deterministic row IDs for a scenario run (optionally prefixed for isolation)."""
+    """Deterministic row IDs and unique per-run conversation IDs for a scenario run."""
 
     prefix: str = ""
+    run_suffix: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+
+    @classmethod
+    def unique(cls, label: str = "run") -> ScenarioIds:
+        """Create a ScenarioIds with both a unique row-ID prefix and unique run suffix."""
+        suffix = uuid.uuid4().hex[:8]
+        return cls(prefix=f"{label}-{suffix}-", run_suffix=suffix)
 
     def _p(self, base: str) -> str:
         return f"{self.prefix}{base}" if self.prefix else base
+
+    def _r(self, base: str) -> str:
+        return f"{base}-{self.run_suffix}" if self.run_suffix else base
+
+    @property
+    def seed_run_id(self) -> str:
+        return self._r("demo-seed")
+
+    @property
+    def poison_run_id(self) -> str:
+        return self._r("demo-poison")
+
+    @property
+    def healthy_run_id(self) -> str:
+        return self._r("demo-healthy")
+
+    @property
+    def human_run_id(self) -> str:
+        return self._r("human-ops")
+
+    @property
+    def mid_thought_run_id(self) -> str:
+        return self._r("demo-mid-thought")
 
     @property
     def target_customer(self) -> str:
@@ -110,7 +141,7 @@ def seed_scenario(
     *,
     ids: ScenarioIds | None = None,
     healthy_agents: int = DEFAULT_HEALTHY_AGENT_COUNT,
-    run_id: str = "demo-seed",
+    run_id: str | None = None,
     seed_policies_fn: Callable[[], None] | None = None,
 ) -> SeedResult:
     """Seed EscrowPolicies and all initial business rows via an IMPORT step.
@@ -119,6 +150,7 @@ def seed_scenario(
     byte-for-byte restoration after resolve.
     """
     ids = ids or ScenarioIds()
+    effective_run_id = run_id if run_id is not None else ids.seed_run_id
 
     if seed_policies_fn is not None:
         seed_policies_fn()
@@ -129,7 +161,7 @@ def seed_scenario(
 
     pre_poison: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
 
-    importer = client.agent("demo-importer", run_id=run_id, kind="IMPORT")
+    importer = client.agent("demo-importer", run_id=effective_run_id, kind="IMPORT")
     turn = importer.turn()
 
     c42_row = {

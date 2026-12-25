@@ -20,6 +20,7 @@ from retcon_demo import (
     EXPECTED_DERIVED_ROWS,
     GeminiLLMClient,
     HealthyTrafficRunner,
+    ScenarioIds,
     ScriptedLLMClient,
     build_llm_client,
     run_human_overlapping_edit,
@@ -450,3 +451,20 @@ def test_gemini_client_fails_loudly_after_three_retries() -> None:
     with pytest.raises(RuntimeError, match="failed after 3 attempts"):
         gem.decide_propagation(role="agent-10", customer_id="c42", context="VIP")
     assert calls["count"] == 3
+
+
+def test_scenario_ids_generate_unique_per_run_ids() -> None:
+    a = ScenarioIds()
+    b = ScenarioIds()
+    assert a.target_customer == "c42"
+    assert a.run_suffix != b.run_suffix
+    assert a.seed_run_id != b.seed_run_id
+    assert a.poison_run_id != b.poison_run_id
+    assert a.healthy_run_id != b.healthy_run_id
+    assert a.human_run_id != b.human_run_id
+    assert a.mid_thought_run_id != b.mid_thought_run_id
+
+    u1 = ScenarioIds.unique("smoke")
+    u2 = ScenarioIds.unique("smoke")
+    assert u1.target_customer != u2.target_customer
+    assert u1.poison_run_id != u2.poison_run_id

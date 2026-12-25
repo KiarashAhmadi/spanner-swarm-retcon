@@ -181,6 +181,7 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             client,
             seed.healthy_customer_ids,
             seed.healthy_query_vector,
+            run_id=ids.healthy_run_id,
             think_seconds=0.35,
         )
         healthy.start()
@@ -213,7 +214,7 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
 
             def _mid_thought() -> None:
                 try:
-                    ag = client.agent("agent-mid-thought", run_id="demo-mid-thought")
+                    ag = client.agent("agent-mid-thought", run_id=ids.mid_thought_run_id)
                     turn = ag.turn()
                     c_row = turn.get("Customers", [ids.target_customer])
                     m_row = turn.get("AgentMemory", [ids.row_id("mem-c42-vip")])
