@@ -1,0 +1,35 @@
+[project]
+name = "retcon-demo"
+version = "0.0.0"
+description = "E-commerce support swarm proof-of-concept scenario for Retcon."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "retcon-sdk",
+  "google-genai>=3.12.0",
+]
+
+[dependency-groups]
+dev = [
+  "pytest",
+  "ruff",
+]
+
+[tool.uv.sources]
+retcon-sdk = { path = "../sdk", editable = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/retcon_demo"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "integration: tests requiring a real Cloud Spanner instance",
+]

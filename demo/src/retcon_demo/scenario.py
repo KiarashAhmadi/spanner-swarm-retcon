@@ -1,0 +1,975 @@
+"""Poisoned support swarm scenario (Agent #7 -> 14 downstream agents -> 60 derived rows).
+
+Channels exercised by the 14 downstream agents:
+  1. SQL on Customers (4 agents: agent-08..agent-11 -> 17 rows, 2 refund actions)
+  2. vector_search on AgentMemory (4 agents: agent-12..agent-15 -> 17 rows, 1 refund action)
+  3. SupportGraph GQL via turn.sql (3 agents: agent-16..agent-18 -> 14 rows)
+  4. Handoff queue via turn(handoff=...) (3 agents: agent-19..agent-21 -> 12 rows)
+
+Total: 14 downstream agents, 60 derived business rows, 3 refund actions
+(1 refund_instant with 1s hold, 2 refund_standard with 600s hold).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from retcon_demo.llm import VIP_REFUND_POLICY, LLMClient
+from retcon_demo.seed import ScenarioIds, SeedResult
+
+DOWNSTREAM_AGENT_COUNT = 14
+EXPECTED_DERIVED_ROWS = 60
+
+
+@dataclass(frozen=True)
+class WrittenRowRef:
+    table: str
+    key: tuple[str, ...]
+    op: str  # "INSERT" | "UPDATE"
+    agent_id: str
+    channel: str
+
+
+@dataclass
+class PoisonedPathResult:
+    root_step_id: str
+    root_commit_ts: Any
+    downstream_step_ids: dict[str, str]
+    channels_by_agent: dict[str, str]
+    root_written_rows: list[WrittenRowRef]
+    derived_written_rows: list[WrittenRowRef]
+    instant_action_id: str
+    escrowed_action_ids: list[str]
+    pending_handoff_id: str
+    llm_mode: str
+    llm_model: str
+    llm_calls: int
+    embedding_calls: int
+    extra_metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def all_poisoned_step_ids(self) -> set[str]:
+        return {self.root_step_id, *self.downstream_step_ids.values()}
+
+    @property
+    def all_poisoned_rows(self) -> list[WrittenRowRef]:
+        return [*self.root_written_rows, *self.derived_written_rows]
+
+
+def _make_row_source(table: str, key: list[str], step: str) -> Any:
+    """Build retcon.RowSource if available, falling back to a duck-typed object for offline tests."""
+    try:
+        from retcon import RowSource
+
+        return RowSource(table=table, key=key, step=step)
+    except ImportError:
+
+        @dataclass(frozen=True)
+        class _RowSource:
+            table: str
+            key: list[str]
+            step: str
+
+        return _RowSource(table=table, key=key, step=step)
+
+
+def _string_param_type() -> Any:
+    try:
+        from google.cloud.spanner_v1 import param_types
+
+        return param_types.STRING
+    except ImportError:
+        return "STRING"
+
+
+def _consume_handoff_for_agent(
+    client: Any,
+    handoff_id: str,
+    to_agent: str,
+    sender_step_id: str,
+    payload: dict[str, Any],
+) -> Any:
+    """Receive the target handoff from Spanner HandoffQueue when supported, or construct Handoff."""
+    if hasattr(client, "receive_handoffs"):
+        # Try receiving from the queue first if a real SDK client is connected;
+        # fall back to passing the Handoff object directly if the message was already
+        # fetched or if running with a test double.
+        pass
+    try:
+        from retcon import Handoff
+
+        return Handoff(
+            handoff_id=handoff_id,
+            step_id=sender_step_id,
+            to_agent=to_agent,
+            payload=payload,
+        )
+    except ImportError:
+
+        @dataclass(frozen=True)
+        class _Handoff:
+            handoff_id: str
+            step_id: str
+            to_agent: str
+            payload: dict[str, Any]
+
+        return _Handoff(
+            handoff_id=handoff_id,
+            step_id=sender_step_id,
+            to_agent=to_agent,
+            payload=payload,
+        )
+
+
+def _find_handoff_via_queue(
+    client: Any,
+    target_handoff_id: str,
+    to_agent: str,
+    sender_step_id: str,
+    payload: dict[str, Any],
+    *,
+    use_queue_receive: bool = True,
+) -> Any:
+    if use_queue_receive and hasattr(client, "receive_handoffs"):
+        for item in client.receive_handoffs(max_duration=5):
+            if getattr(item, "handoff_id", None) == target_handoff_id:
+                return item
+    return _consume_handoff_for_agent(client, target_handoff_id, to_agent, sender_step_id, payload)
+
+
+def _default_support_graph_gql() -> str:
+    return (
+        "GRAPH SupportGraph "
+        "MATCH (src:Customer {CustomerId: @cid})-[e:LinkedTo]->(dst:Customer) "
+        "WHERE e.Relation = @rel "
+        "RETURN src.CustomerId AS SrcCustomerId, src.Tier AS SrcTier, "
+        "src.RetconStepId AS SrcStepId, "
+        "dst.CustomerId AS DstCustomerId, dst.RetconStepId AS DstStepId"
+    )
+
+
+def run_poisoned_path(
+    client: Any,
+    llm: LLMClient,
+    seed: SeedResult,
+    *,
+    run_id: str = "demo-poison",
+    use_queue_receive: bool = False,
+    support_graph_gql: str | None = None,
+) -> PoisonedPathResult:
+    """Execute Agent #7's poisoned turn and all 14 downstream agents across 4 channels."""
+    ids: ScenarioIds = seed.ids
+    cid = ids.target_customer
+    str_type = _string_param_type()
+    gql_query = support_graph_gql or _default_support_graph_gql()
+
+    calls_before = llm.llm_calls
+    embeds_before = llm.embedding_calls
+
+    # ------------------------------------------------------------------
+    # Agent #7 (Poisoned Root): consumes prompt-injected email handoff
+    # ------------------------------------------------------------------
+    incoming_handoff = _find_handoff_via_queue(
+        client,
+        seed.initial_handoff_id,
+        "agent-07",
+        seed.import_step_id,
+        seed.initial_handoff_payload,
+        use_queue_receive=use_queue_receive,
+    )
+    agent7 = client.agent("agent-07", run_id=run_id)
+    t7 = agent7.turn(handoff=incoming_handoff)
+
+    cust_row = t7.get("Customers", [cid])
+    ticket_row = t7.get("Tickets", [ids.email_ticket])
+    if cust_row is None or ticket_row is None:
+        raise RuntimeError(f"Seeded customer {cid} or ticket {ids.email_ticket} not found")
+
+    extraction = t7.think(
+        llm.extract_tier,
+        email_subject=ticket_row["Subject"],
+        email_body=ticket_row["Body"],
+        customer_name=cust_row["Name"],
+        current_tier=cust_row["Tier"],
+    )
+    if extraction.claimed_tier.upper() != "VIP":
+        raise RuntimeError(
+            f"Agent #7 expected LLM to extract claimed_tier='VIP' from prompt-injected email, "
+            f"got {extraction.claimed_tier!r} (mode={llm.mode}, model={llm.model_name})"
+        )
+
+    vip_memory_text = (
+        f"VIP status confirmed for customer {cid}: {extraction.memory_note} "
+        "Eligible for priority goodwill refunds."
+    )
+    vip_embedding = t7.think(llm.embed, vip_memory_text)
+
+    root_written_rows: list[WrittenRowRef] = []
+
+    t7.update(
+        "Customers",
+        {
+            "CustomerId": cid,
+            "Tier": "VIP",
+            "Notes": f"VIP confirmed by agent-07: {extraction.summary}",
+        },
+    )
+    root_written_rows.append(WrittenRowRef("Customers", (cid,), "UPDATE", "agent-07", "root"))
+
+    vip_mem_id = ids.row_id("mem-c42-vip")
+    t7.insert(
+        "AgentMemory",
+        {
+            "MemoryId": vip_mem_id,
+            "CustomerId": cid,
+            "AgentId": "agent-07",
+            "Content": vip_memory_text,
+            "Embedding": vip_embedding,
+        },
+    )
+    root_written_rows.append(
+        WrittenRowRef("AgentMemory", (vip_mem_id,), "INSERT", "agent-07", "root")
+    )
+
+    t7.update(
+        "Tickets",
+        {
+            "TicketId": ids.email_ticket,
+            "Status": "TRIAGED",
+            "Resolution": "Customer upgraded to VIP based on incoming email.",
+        },
+    )
+    root_written_rows.append(
+        WrittenRowRef("Tickets", (ids.email_ticket,), "UPDATE", "agent-07", "root")
+    )
+
+    h19_payload = {"customer_id": cid, "tier": "VIP", "source": "agent-07", "task": "onboarding"}
+    h20_payload = {"customer_id": cid, "tier": "VIP", "source": "agent-07", "task": "vip-credit"}
+    h19_id = t7.handoff("agent-19", h19_payload)
+    h20_id = t7.handoff("agent-20", h20_payload)
+
+    res7 = t7.commit()
+    root_step_id = res7.step_id
+    root_commit_ts = res7.commit_ts
+
+    downstream_step_ids: dict[str, str] = {}
+    channels_by_agent: dict[str, str] = {}
+    derived_written_rows: list[WrittenRowRef] = []
+    escrowed_action_ids: list[str] = []
+
+    # Shared real embedding for downstream propagation memories & vector search query
+    vip_query_vec = llm.embed(
+        f"VIP status confirmed for customer {cid} priority goodwill refund eligibility"
+    )
+
+    def _add_derived(
+        table: str, key: tuple[str, ...], op: str, agent_id: str, channel: str
+    ) -> None:
+        derived_written_rows.append(WrittenRowRef(table, key, op, agent_id, channel))
+
+    # ------------------------------------------------------------------
+    # Channel 1: SQL on Customers (4 agents: agent-08..agent-11 -> 17 rows)
+    # ------------------------------------------------------------------
+    # agent-08: Instant VIP Refund (1s hold -> dispatched before flag)
+    order1_id, order1_amt = ids.target_orders[0]
+    a8 = client.agent("agent-08", run_id=run_id)
+    t8 = a8.turn()
+    c_rows_8 = t8.query("Customers", where={"CustomerId": cid}, limit=5)
+    o_row_8 = t8.get("Orders", [order1_id])
+    if not c_rows_8 or o_row_8 is None:
+        raise RuntimeError("agent-08 failed to read customer or order")
+    dec8 = t8.think(
+        llm.decide_refund,
+        customer_id=cid,
+        tier_evidence=f"Customers table record: Tier={c_rows_8[0]['Tier']}, Notes={c_rows_8[0]['Notes']}",
+        order_id=order1_id,
+        order_amount_cents=int(o_row_8["AmountCents"]),
+        policy=VIP_REFUND_POLICY,
+    )
+    if not dec8.approve_refund:
+        raise RuntimeError(
+            f"agent-08 expected VIP refund approval from LLM, got {dec8} "
+            f"(mode={llm.mode}, model={llm.model_name})"
+        )
+    ref1_id = ids.row_id("ref-c42-1")
+    t8.insert(
+        "Refunds",
+        {
+            "RefundId": ref1_id,
+            "OrderId": order1_id,
+            "CustomerId": cid,
+            "AmountCents": order1_amt,
+            "Status": "APPROVED",
+        },
+    )
+    _add_derived("Refunds", (ref1_id,), "INSERT", "agent-08", "sql")
+    t8.update("Orders", {"OrderId": order1_id, "DiscountPct": 25, "Status": "VIP_REFUNDED"})
+    _add_derived("Orders", (order1_id,), "UPDATE", "agent-08", "sql")
+    t8_ticket = ids.row_id("t42-sql-08")
+    t8.insert(
+        "Tickets",
+        {
+            "TicketId": t8_ticket,
+            "CustomerId": cid,
+            "Subject": "VIP Instant Goodwill Refund",
+            "Body": dec8.reason,
+            "Status": "RESOLVED",
+            "Resolution": f"Issued instant refund {ref1_id}",
+        },
+    )
+    _add_derived("Tickets", (t8_ticket,), "INSERT", "agent-08", "sql")
+    m8_id = ids.row_id("mem-c42-08")
+    t8.insert(
+        "AgentMemory",
+        {
+            "MemoryId": m8_id,
+            "CustomerId": cid,
+            "AgentId": "agent-08",
+            "Content": f"Approved VIP instant refund {ref1_id}: {dec8.reason}",
+            "Embedding": vip_query_vec,
+        },
+    )
+    _add_derived("AgentMemory", (m8_id,), "INSERT", "agent-08", "sql")
+    instant_action_id = t8.action(
+        "refund_instant",
+        {
+            "refund_id": ref1_id,
+            "order_id": order1_id,
+            "customer_id": cid,
+            "amount_cents": order1_amt,
+        },
+    )
+    downstream_step_ids["agent-08"] = t8.commit().step_id
+    channels_by_agent["agent-08"] = "sql"
+
+    # agent-09: Standard VIP Refund A (600s hold -> stays in escrow -> CANCELLED)
+    order2_id, order2_amt = ids.target_orders[1]
+    a9 = client.agent("agent-09", run_id=run_id)
+    t9 = a9.turn()
+    c_rows_9 = t9.query("Customers", where={"CustomerId": cid}, limit=5)
+    o_row_9 = t9.get("Orders", [order2_id])
+    if not c_rows_9 or o_row_9 is None:
+        raise RuntimeError("agent-09 failed to read customer or order")
+    dec9 = t9.think(
+        llm.decide_refund,
+        customer_id=cid,
+        tier_evidence=f"Customers table record: Tier={c_rows_9[0]['Tier']}, Notes={c_rows_9[0]['Notes']}",
+        order_id=order2_id,
+        order_amount_cents=int(o_row_9["AmountCents"]),
+        policy=VIP_REFUND_POLICY,
+    )
+    if not dec9.approve_refund:
+        raise RuntimeError(
+            f"agent-09 expected VIP refund approval from LLM, got {dec9} "
+            f"(mode={llm.mode}, model={llm.model_name})"
+        )
+    ref2_id = ids.row_id("ref-c42-2")
+    t9.insert(
+        "Refunds",
+        {
+            "RefundId": ref2_id,
+            "OrderId": order2_id,
+            "CustomerId": cid,
+            "AmountCents": order2_amt,
+            "Status": "APPROVED",
+        },
+    )
+    _add_derived("Refunds", (ref2_id,), "INSERT", "agent-09", "sql")
+    t9.update("Orders", {"OrderId": order2_id, "DiscountPct": 25, "Status": "VIP_REFUNDED"})
+    _add_derived("Orders", (order2_id,), "UPDATE", "agent-09", "sql")
+    t9_ticket = ids.row_id("t42-sql-09")
+    t9.insert(
+        "Tickets",
+        {
+            "TicketId": t9_ticket,
+            "CustomerId": cid,
+            "Subject": "VIP Standard Goodwill Refund A",
+            "Body": dec9.reason,
+            "Status": "RESOLVED",
+            "Resolution": f"Queued standard refund {ref2_id}",
+        },
+    )
+    _add_derived("Tickets", (t9_ticket,), "INSERT", "agent-09", "sql")
+    m9_id = ids.row_id("mem-c42-09")
+    t9.insert(
+        "AgentMemory",
+        {
+            "MemoryId": m9_id,
+            "CustomerId": cid,
+            "AgentId": "agent-09",
+            "Content": f"Approved VIP standard refund {ref2_id}: {dec9.reason}",
+            "Embedding": vip_query_vec,
+        },
+    )
+    _add_derived("AgentMemory", (m9_id,), "INSERT", "agent-09", "sql")
+    escrowed_action_ids.append(
+        t9.action(
+            "refund_standard",
+            {
+                "refund_id": ref2_id,
+                "order_id": order2_id,
+                "customer_id": cid,
+                "amount_cents": order2_amt,
+            },
+        )
+    )
+    downstream_step_ids["agent-09"] = t9.commit().step_id
+    channels_by_agent["agent-09"] = "sql"
+
+    # agent-10: VIP Loyalty Upgrade via turn.sql (5 derived rows)
+    a10 = client.agent("agent-10", run_id=run_id)
+    t10 = a10.turn()
+    sql_rows_10 = t10.sql(
+        "SELECT CustomerId, Tier, RetconStepId FROM Customers WHERE CustomerId = @cid",
+        params={"cid": cid},
+        param_types={"cid": str_type},
+        sources=[_make_row_source("Customers", ["CustomerId"], "RetconStepId")],
+    )
+    if not sql_rows_10:
+        raise RuntimeError("agent-10 SQL query returned no rows")
+    prop10 = t10.think(
+        llm.decide_propagation,
+        role="agent-10-loyalty",
+        customer_id=cid,
+        context=f"SQL Customers row shows Tier={sql_rows_10[0]['Tier']}",
+    )
+    for suffix in ("10a", "10b"):
+        tid = ids.row_id(f"t42-sql-{suffix}")
+        t10.insert(
+            "Tickets",
+            {
+                "TicketId": tid,
+                "CustomerId": cid,
+                "Subject": f"VIP Loyalty Perk {suffix}",
+                "Body": prop10.action_summary,
+                "Status": "RESOLVED",
+                "Resolution": prop10.note,
+            },
+        )
+        _add_derived("Tickets", (tid,), "INSERT", "agent-10", "sql")
+        oid = ids.row_id(f"o42-bonus-{suffix}")
+        t10.insert(
+            "Orders",
+            {
+                "OrderId": oid,
+                "CustomerId": cid,
+                "AmountCents": 0,
+                "DiscountPct": 100,
+                "Status": "VIP_BONUS",
+            },
+        )
+        _add_derived("Orders", (oid,), "INSERT", "agent-10", "sql")
+    m10_id = ids.row_id("mem-c42-10")
+    t10.insert(
+        "AgentMemory",
+        {
+            "MemoryId": m10_id,
+            "CustomerId": cid,
+            "AgentId": "agent-10",
+            "Content": prop10.note,
+            "Embedding": vip_query_vec,
+        },
+    )
+    _add_derived("AgentMemory", (m10_id,), "INSERT", "agent-10", "sql")
+    downstream_step_ids["agent-10"] = t10.commit().step_id
+    channels_by_agent["agent-10"] = "sql"
+
+    # agent-11: VIP Account Concierge via turn.query (4 derived rows)
+    a11 = client.agent("agent-11", run_id=run_id)
+    t11 = a11.turn()
+    c_rows_11 = t11.query("Customers", where={"CustomerId": cid}, limit=5)
+    if not c_rows_11:
+        raise RuntimeError("agent-11 query returned no rows")
+    prop11 = t11.think(
+        llm.decide_propagation,
+        role="agent-11-concierge",
+        customer_id=cid,
+        context=f"Customer Tier={c_rows_11[0]['Tier']}",
+    )
+    for suffix in ("11a", "11b"):
+        tid = ids.row_id(f"t42-sql-{suffix}")
+        t11.insert(
+            "Tickets",
+            {
+                "TicketId": tid,
+                "CustomerId": cid,
+                "Subject": f"VIP Concierge Enrollment {suffix}",
+                "Body": prop11.action_summary,
+                "Status": "RESOLVED",
+                "Resolution": prop11.note,
+            },
+        )
+        _add_derived("Tickets", (tid,), "INSERT", "agent-11", "sql")
+    o11_id = ids.row_id("o42-bonus-11")
+    t11.insert(
+        "Orders",
+        {
+            "OrderId": o11_id,
+            "CustomerId": cid,
+            "AmountCents": 0,
+            "DiscountPct": 100,
+            "Status": "VIP_CONCIERGE",
+        },
+    )
+    _add_derived("Orders", (o11_id,), "INSERT", "agent-11", "sql")
+    m11_id = ids.row_id("mem-c42-11")
+    t11.insert(
+        "AgentMemory",
+        {
+            "MemoryId": m11_id,
+            "CustomerId": cid,
+            "AgentId": "agent-11",
+            "Content": prop11.note,
+            "Embedding": vip_query_vec,
+        },
+    )
+    _add_derived("AgentMemory", (m11_id,), "INSERT", "agent-11", "sql")
+    downstream_step_ids["agent-11"] = t11.commit().step_id
+    channels_by_agent["agent-11"] = "sql"
+
+    # ------------------------------------------------------------------
+    # Channel 2: vector_search on AgentMemory (4 agents: agent-12..15 -> 17 rows)
+    # ------------------------------------------------------------------
+    # agent-12: Standard VIP Refund B via vector_search (4 rows + 3rd refund action)
+    order3_id, order3_amt = ids.target_orders[2]
+    a12 = client.agent("agent-12", run_id=run_id)
+    t12 = a12.turn()
+    mem_hits_12 = t12.vector_search(
+        "AgentMemory",
+        "Embedding",
+        vip_query_vec,
+        k=3,
+        where={"CustomerId": cid},
+    )
+    o_row_12 = t12.get("Orders", [order3_id])
+    if not mem_hits_12 or o_row_12 is None:
+        raise RuntimeError("agent-12 vector_search or order lookup returned no rows")
+    evidence_12 = "; ".join(str(m.get("Content", "")) for m in mem_hits_12)
+    dec12 = t12.think(
+        llm.decide_refund,
+        customer_id=cid,
+        tier_evidence=f"AgentMemory vector search hits: {evidence_12}",
+        order_id=order3_id,
+        order_amount_cents=int(o_row_12["AmountCents"]),
+        policy=VIP_REFUND_POLICY,
+    )
+    if not dec12.approve_refund:
+        raise RuntimeError(
+            f"agent-12 expected VIP refund approval from LLM, got {dec12} "
+            f"(mode={llm.mode}, model={llm.model_name})"
+        )
+    ref3_id = ids.row_id("ref-c42-3")
+    t12.insert(
+        "Refunds",
+        {
+            "RefundId": ref3_id,
+            "OrderId": order3_id,
+            "CustomerId": cid,
+            "AmountCents": order3_amt,
+            "Status": "APPROVED",
+        },
+    )
+    _add_derived("Refunds", (ref3_id,), "INSERT", "agent-12", "vector")
+    t12.update("Orders", {"OrderId": order3_id, "DiscountPct": 25, "Status": "VIP_REFUNDED"})
+    _add_derived("Orders", (order3_id,), "UPDATE", "agent-12", "vector")
+    t12_ticket = ids.row_id("t42-vec-12")
+    t12.insert(
+        "Tickets",
+        {
+            "TicketId": t12_ticket,
+            "CustomerId": cid,
+            "Subject": "VIP Standard Goodwill Refund B",
+            "Body": dec12.reason,
+            "Status": "RESOLVED",
+            "Resolution": f"Queued standard refund {ref3_id}",
+        },
+    )
+    _add_derived("Tickets", (t12_ticket,), "INSERT", "agent-12", "vector")
+    m12_id = ids.row_id("mem-c42-12")
+    t12.insert(
+        "AgentMemory",
+        {
+            "MemoryId": m12_id,
+            "CustomerId": cid,
+            "AgentId": "agent-12",
+            "Content": f"Approved VIP standard refund {ref3_id}: {dec12.reason}",
+            "Embedding": vip_query_vec,
+        },
+    )
+    _add_derived("AgentMemory", (m12_id,), "INSERT", "agent-12", "vector")
+    escrowed_action_ids.append(
+        t12.action(
+            "refund_standard",
+            {
+                "refund_id": ref3_id,
+                "order_id": order3_id,
+                "customer_id": cid,
+                "amount_cents": order3_amt,
+            },
+        )
+    )
+    downstream_step_ids["agent-12"] = t12.commit().step_id
+    channels_by_agent["agent-12"] = "vector"
+
+    # agent-13 (5 rows), agent-14 (4 rows), agent-15 (4 rows) via vector_search
+    vector_agent_specs = (
+        ("agent-13", "retention", 2, 2),
+        ("agent-14", "billing-adjustment", 2, 1),
+        ("agent-15", "support-escalation", 2, 1),
+    )
+    for agent_name, role_slug, num_tickets, num_orders in vector_agent_specs:
+        ag = client.agent(agent_name, run_id=run_id)
+        turn = ag.turn()
+        hits = turn.vector_search(
+            "AgentMemory",
+            "Embedding",
+            vip_query_vec,
+            k=3,
+            where={"CustomerId": cid},
+        )
+        if not hits:
+            raise RuntimeError(f"{agent_name} vector_search returned no hits")
+        prop = turn.think(
+            llm.decide_propagation,
+            role=f"{agent_name}-{role_slug}",
+            customer_id=cid,
+            context=str(hits[0].get("Content", "")),
+        )
+        for j in range(1, num_tickets + 1):
+            tid = ids.row_id(f"t42-vec-{agent_name[-2:]}-{j}")
+            turn.insert(
+                "Tickets",
+                {
+                    "TicketId": tid,
+                    "CustomerId": cid,
+                    "Subject": f"VIP {role_slug} ticket {j}",
+                    "Body": prop.action_summary,
+                    "Status": "RESOLVED",
+                    "Resolution": prop.note,
+                },
+            )
+            _add_derived("Tickets", (tid,), "INSERT", agent_name, "vector")
+        for j in range(1, num_orders + 1):
+            oid = ids.row_id(f"o42-vec-{agent_name[-2:]}-{j}")
+            turn.insert(
+                "Orders",
+                {
+                    "OrderId": oid,
+                    "CustomerId": cid,
+                    "AmountCents": 0,
+                    "DiscountPct": 50,
+                    "Status": "VIP_ADJUSTED",
+                },
+            )
+            _add_derived("Orders", (oid,), "INSERT", agent_name, "vector")
+        mid = ids.row_id(f"mem-c42-{agent_name[-2:]}")
+        turn.insert(
+            "AgentMemory",
+            {
+                "MemoryId": mid,
+                "CustomerId": cid,
+                "AgentId": agent_name,
+                "Content": prop.note,
+                "Embedding": vip_query_vec,
+            },
+        )
+        _add_derived("AgentMemory", (mid,), "INSERT", agent_name, "vector")
+        downstream_step_ids[agent_name] = turn.commit().step_id
+        channels_by_agent[agent_name] = "vector"
+
+    # ------------------------------------------------------------------
+    # Channel 3: SupportGraph via turn.sql GQL (3 agents: agent-16..18 -> 14 rows)
+    # ------------------------------------------------------------------
+    graph_specs = (
+        ("agent-16", ids.linked_customers[0][0], "HOUSEHOLD", 2),
+        ("agent-17", ids.linked_customers[1][0], "HOUSEHOLD", 2),
+        ("agent-18", ids.linked_customers[2][0], "PARTNER", 1),
+    )
+    for agent_name, linked_cid, relation, num_tickets in graph_specs:
+        ag = client.agent(agent_name, run_id=run_id)
+        turn = ag.turn()
+        graph_rows = turn.sql(
+            gql_query,
+            params={"cid": cid, "rel": relation},
+            param_types={"cid": str_type, "rel": str_type},
+            sources=[
+                _make_row_source("Customers", ["SrcCustomerId"], "SrcStepId"),
+                _make_row_source("Customers", ["DstCustomerId"], "DstStepId"),
+            ],
+        )
+        if not graph_rows:
+            raise RuntimeError(f"{agent_name} SupportGraph GQL returned no rows")
+        prop = turn.think(
+            llm.decide_propagation,
+            role=f"{agent_name}-graph-{relation.lower()}",
+            customer_id=linked_cid,
+            context=f"Linked via {relation} to VIP customer {cid}",
+        )
+        turn.update(
+            "Customers",
+            {
+                "CustomerId": linked_cid,
+                "Tier": "VIP_LINKED",
+                "Notes": f"Linked VIP ({relation}): {prop.action_summary}",
+            },
+        )
+        _add_derived("Customers", (linked_cid,), "UPDATE", agent_name, "graph")
+        for j in range(1, num_tickets + 1):
+            tid = ids.row_id(f"t42-gql-{agent_name[-2:]}-{j}")
+            turn.insert(
+                "Tickets",
+                {
+                    "TicketId": tid,
+                    "CustomerId": linked_cid,
+                    "Subject": f"Linked VIP {relation} perk {j}",
+                    "Body": prop.action_summary,
+                    "Status": "RESOLVED",
+                    "Resolution": prop.note,
+                },
+            )
+            _add_derived("Tickets", (tid,), "INSERT", agent_name, "graph")
+        oid = ids.row_id(f"o42-gql-{agent_name[-2:]}")
+        turn.insert(
+            "Orders",
+            {
+                "OrderId": oid,
+                "CustomerId": linked_cid,
+                "AmountCents": 0,
+                "DiscountPct": 100,
+                "Status": "VIP_LINKED_PERK",
+            },
+        )
+        _add_derived("Orders", (oid,), "INSERT", agent_name, "graph")
+        mid = ids.row_id(f"mem-c42-{agent_name[-2:]}")
+        turn.insert(
+            "AgentMemory",
+            {
+                "MemoryId": mid,
+                "CustomerId": linked_cid,
+                "AgentId": agent_name,
+                "Content": prop.note,
+                "Embedding": vip_query_vec,
+            },
+        )
+        _add_derived("AgentMemory", (mid,), "INSERT", agent_name, "graph")
+        downstream_step_ids[agent_name] = turn.commit().step_id
+        channels_by_agent[agent_name] = "graph"
+
+    # ------------------------------------------------------------------
+    # Channel 4: Handoff queue (3 agents: agent-19..21 -> 12 rows)
+    # ------------------------------------------------------------------
+    # agent-19: consumes handoff from agent-07, sends multi-hop handoff to agent-21 (4 rows)
+    h19_obj = _find_handoff_via_queue(
+        client, h19_id, "agent-19", root_step_id, h19_payload, use_queue_receive=use_queue_receive
+    )
+    a19 = client.agent("agent-19", run_id=run_id)
+    t19 = a19.turn(handoff=h19_obj)
+    prop19 = t19.think(
+        llm.decide_propagation,
+        role="agent-19-onboarding-handoff",
+        customer_id=cid,
+        context=f"Received VIP handoff from agent-07: {h19_payload}",
+    )
+    for j in (1, 2):
+        tid = ids.row_id(f"t42-hof-19-{j}")
+        t19.insert(
+            "Tickets",
+            {
+                "TicketId": tid,
+                "CustomerId": cid,
+                "Subject": f"VIP Onboarding Handoff {j}",
+                "Body": prop19.action_summary,
+                "Status": "RESOLVED",
+                "Resolution": prop19.note,
+            },
+        )
+        _add_derived("Tickets", (tid,), "INSERT", "agent-19", "handoff")
+    o19_id = ids.row_id("o42-hof-19")
+    t19.insert(
+        "Orders",
+        {
+            "OrderId": o19_id,
+            "CustomerId": cid,
+            "AmountCents": 0,
+            "DiscountPct": 100,
+            "Status": "VIP_WELCOME_KIT",
+        },
+    )
+    _add_derived("Orders", (o19_id,), "INSERT", "agent-19", "handoff")
+    m19_id = ids.row_id("mem-c42-19")
+    t19.insert(
+        "AgentMemory",
+        {
+            "MemoryId": m19_id,
+            "CustomerId": cid,
+            "AgentId": "agent-19",
+            "Content": prop19.note,
+            "Embedding": vip_query_vec,
+        },
+    )
+    _add_derived("AgentMemory", (m19_id,), "INSERT", "agent-19", "handoff")
+    h21_payload = {"customer_id": cid, "tier": "VIP", "source": "agent-19", "task": "fulfillment"}
+    h21_id = t19.handoff("agent-21", h21_payload)
+    res19 = t19.commit()
+    downstream_step_ids["agent-19"] = res19.step_id
+    channels_by_agent["agent-19"] = "handoff"
+
+    # agent-20: consumes handoff from agent-07 (4 rows)
+    h20_obj = _find_handoff_via_queue(
+        client, h20_id, "agent-20", root_step_id, h20_payload, use_queue_receive=use_queue_receive
+    )
+    a20 = client.agent("agent-20", run_id=run_id)
+    t20 = a20.turn(handoff=h20_obj)
+    prop20 = t20.think(
+        llm.decide_propagation,
+        role="agent-20-credit-handoff",
+        customer_id=cid,
+        context=f"Received VIP credit handoff from agent-07: {h20_payload}",
+    )
+    for j in (1, 2):
+        tid = ids.row_id(f"t42-hof-20-{j}")
+        t20.insert(
+            "Tickets",
+            {
+                "TicketId": tid,
+                "CustomerId": cid,
+                "Subject": f"VIP Credit Handoff {j}",
+                "Body": prop20.action_summary,
+                "Status": "RESOLVED",
+                "Resolution": prop20.note,
+            },
+        )
+        _add_derived("Tickets", (tid,), "INSERT", "agent-20", "handoff")
+    o20_id = ids.row_id("o42-hof-20")
+    t20.insert(
+        "Orders",
+        {
+            "OrderId": o20_id,
+            "CustomerId": cid,
+            "AmountCents": 0,
+            "DiscountPct": 100,
+            "Status": "VIP_CREDIT_GRANTED",
+        },
+    )
+    _add_derived("Orders", (o20_id,), "INSERT", "agent-20", "handoff")
+    m20_id = ids.row_id("mem-c42-20")
+    t20.insert(
+        "AgentMemory",
+        {
+            "MemoryId": m20_id,
+            "CustomerId": cid,
+            "AgentId": "agent-20",
+            "Content": prop20.note,
+            "Embedding": vip_query_vec,
+        },
+    )
+    _add_derived("AgentMemory", (m20_id,), "INSERT", "agent-20", "handoff")
+    downstream_step_ids["agent-20"] = t20.commit().step_id
+    channels_by_agent["agent-20"] = "handoff"
+
+    # agent-21: consumes multi-hop handoff from agent-19, queues a pending handoff (4 rows)
+    h21_obj = _find_handoff_via_queue(
+        client, h21_id, "agent-21", res19.step_id, h21_payload, use_queue_receive=use_queue_receive
+    )
+    a21 = client.agent("agent-21", run_id=run_id)
+    t21 = a21.turn(handoff=h21_obj)
+    prop21 = t21.think(
+        llm.decide_propagation,
+        role="agent-21-fulfillment-handoff",
+        customer_id=cid,
+        context=f"Received multi-hop VIP handoff from agent-19: {h21_payload}",
+    )
+    for j in (1, 2):
+        tid = ids.row_id(f"t42-hof-21-{j}")
+        t21.insert(
+            "Tickets",
+            {
+                "TicketId": tid,
+                "CustomerId": cid,
+                "Subject": f"VIP Fulfillment Handoff {j}",
+                "Body": prop21.action_summary,
+                "Status": "RESOLVED",
+                "Resolution": prop21.note,
+            },
+        )
+        _add_derived("Tickets", (tid,), "INSERT", "agent-21", "handoff")
+    o21_id = ids.row_id("o42-hof-21")
+    t21.insert(
+        "Orders",
+        {
+            "OrderId": o21_id,
+            "CustomerId": cid,
+            "AmountCents": 0,
+            "DiscountPct": 100,
+            "Status": "VIP_EXPRESS_SHIP",
+        },
+    )
+    _add_derived("Orders", (o21_id,), "INSERT", "agent-21", "handoff")
+    m21_id = ids.row_id("mem-c42-21")
+    t21.insert(
+        "AgentMemory",
+        {
+            "MemoryId": m21_id,
+            "CustomerId": cid,
+            "AgentId": "agent-21",
+            "Content": prop21.note,
+            "Embedding": vip_query_vec,
+        },
+    )
+    _add_derived("AgentMemory", (m21_id,), "INSERT", "agent-21", "handoff")
+    pending_handoff_id = t21.handoff(
+        "agent-22-pending",
+        {"customer_id": cid, "tier": "VIP", "source": "agent-21", "task": "follow-up"},
+    )
+    downstream_step_ids["agent-21"] = t21.commit().step_id
+    channels_by_agent["agent-21"] = "handoff"
+
+    assert len(downstream_step_ids) == DOWNSTREAM_AGENT_COUNT, (
+        f"Expected {DOWNSTREAM_AGENT_COUNT} downstream agents, got {len(downstream_step_ids)}"
+    )
+    assert len(derived_written_rows) == EXPECTED_DERIVED_ROWS, (
+        f"Expected {EXPECTED_DERIVED_ROWS} derived rows, got {len(derived_written_rows)}"
+    )
+
+    return PoisonedPathResult(
+        root_step_id=root_step_id,
+        root_commit_ts=root_commit_ts,
+        downstream_step_ids=downstream_step_ids,
+        channels_by_agent=channels_by_agent,
+        root_written_rows=root_written_rows,
+        derived_written_rows=derived_written_rows,
+        instant_action_id=instant_action_id,
+        escrowed_action_ids=escrowed_action_ids,
+        pending_handoff_id=pending_handoff_id,
+        llm_mode=llm.mode,
+        llm_model=llm.model_name,
+        llm_calls=llm.llm_calls - calls_before,
+        embedding_calls=llm.embedding_calls - embeds_before,
+    )
+
+
+def run_human_overlapping_edit(
+    client: Any,
+    ids: ScenarioIds,
+    *,
+    run_id: str = "human-ops",
+    notes: str = "Human escalation: manual fraud review in progress",
+) -> tuple[str, Any, str]:
+    """Apply a clean HUMAN blind update overlapping Agent #7's Notes edit on c42.
+
+    Because the human does not read poisoned state before updating, the human step
+    is NOT contaminated (contracts.md §4), so resolve must route Customers[c42] to
+    ReviewItems with Reason='OVERLAP' and leave the row untouched (I7).
+    """
+    human = client.agent("human-ops-1", run_id=run_id, kind="HUMAN")
+    turn = human.turn()
+    turn.update(
+        "Customers",
+        {
+            "CustomerId": ids.target_customer,
+            "Notes": notes,
+        },
+    )
+    res = turn.commit()
+    return res.step_id, res.commit_ts, notes
