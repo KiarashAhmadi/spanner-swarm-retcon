@@ -43,11 +43,76 @@ func (r *spannerGraphReader) GetStep(ctx context.Context, stepID string) (Step, 
 	return s, true, nil
 }
 
+const (
+	sqlRestoredRows = `SELECT TableName, RowKey, RestoredTs
+		      FROM QuarantinedRows@{FORCE_INDEX=QuarantinedRowsByIncident}
+		      WHERE IncidentId = @incidentID AND RestoredTs IS NOT NULL`
+	sqlLineageHandoffsByStep = `SELECT HandoffId, StepId, ToAgent, Status, ConsumedByStepId, ReplayOf, IncidentId, CreatedAt
+		      FROM Handoffs@{FORCE_INDEX=HandoffsByStep}
+		      WHERE StepId IN UNNEST(@stepIDs)`
+	sqlLineageActionsByStep = `SELECT ActionId, StepId, ActionType, Status, HoldUntil, SendingAt, SentAt, IncidentId, CreatedAt
+		      FROM Actions@{FORCE_INDEX=ActionsByStep}
+		      WHERE StepId IN UNNEST(@stepIDs)`
+	sqlRowCarryWithUpper = `SELECT DISTINCT s.StepId, s.AgentId, s.RunId, s.Kind, s.Status, s.IncidentId, s.CommitTs
+		      FROM StepInputs@{FORCE_INDEX=StepInputsByRow} AS si
+		      JOIN AgentSteps AS s ON s.StepId = si.StepId
+		      WHERE si.TableName = @tableName
+		        AND si.RowKey = @rowKey
+		        AND si.Kind = @kind
+		        AND si.SnapshotTs >= @minTs
+		        AND si.SnapshotTs < @upperBound`
+	sqlRowCarryOpen = `SELECT DISTINCT s.StepId, s.AgentId, s.RunId, s.Kind, s.Status, s.IncidentId, s.CommitTs
+		      FROM StepInputs@{FORCE_INDEX=StepInputsByRow} AS si
+		      JOIN AgentSteps AS s ON s.StepId = si.StepId
+		      WHERE si.TableName = @tableName
+		        AND si.RowKey = @rowKey
+		        AND si.Kind = @kind
+		        AND si.SnapshotTs >= @minTs`
+)
+
+// QueryStatementsForPlanCheck returns the exact SQL statements executed by
+// lineage on Actions, Handoffs, QuarantinedRows, and StepInputs so integration
+// tests can inspect their real Spanner query plans.
+func QueryStatementsForPlanCheck() map[string]spanner.Statement {
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	return map[string]spanner.Statement{
+		"LineageActionsByStep": {
+			SQL:    sqlLineageActionsByStep,
+			Params: map[string]any{"stepIDs": []string{"step-1", "step-2"}},
+		},
+		"LineageHandoffsByStep": {
+			SQL:    sqlLineageHandoffsByStep,
+			Params: map[string]any{"stepIDs": []string{"step-1", "step-2"}},
+		},
+		"LineageQuarantinedRowsByIncident": {
+			SQL:    sqlRestoredRows,
+			Params: map[string]any{"incidentID": "inc-1"},
+		},
+		"LineageRowCarryOpen": {
+			SQL: sqlRowCarryOpen,
+			Params: map[string]any{
+				"tableName": "Customers",
+				"rowKey":    `["c42"]`,
+				"kind":      store.InputKindRead,
+				"minTs":     t0,
+			},
+		},
+		"LineageRowCarryBounded": {
+			SQL: sqlRowCarryWithUpper,
+			Params: map[string]any{
+				"tableName":  "Customers",
+				"rowKey":     `["c42"]`,
+				"kind":       store.InputKindRead,
+				"minTs":      t0,
+				"upperBound": t0.Add(time.Minute),
+			},
+		},
+	}
+}
+
 func (r *spannerGraphReader) GetRestoredRows(ctx context.Context, incidentID string) (map[RowRef]time.Time, error) {
 	stmt := spanner.Statement{
-		SQL: `SELECT TableName, RowKey, RestoredTs
-		      FROM QuarantinedRows
-		      WHERE IncidentId = @incidentID AND RestoredTs IS NOT NULL`,
+		SQL: sqlRestoredRows,
 		Params: map[string]any{
 			"incidentID": incidentID,
 		},
@@ -119,9 +184,7 @@ func (r *spannerGraphReader) QueryWroteRows(ctx context.Context, stepIDs []strin
 
 func (r *spannerGraphReader) QueryHandoffs(ctx context.Context, stepIDs []string) ([]Handoff, error) {
 	stmt := spanner.Statement{
-		SQL: `SELECT HandoffId, StepId, ToAgent, Status, ConsumedByStepId, ReplayOf, IncidentId, CreatedAt
-		      FROM Handoffs
-		      WHERE StepId IN UNNEST(@stepIDs)`,
+		SQL: sqlLineageHandoffsByStep,
 		Params: map[string]any{
 			"stepIDs": stepIDs,
 		},
@@ -166,9 +229,7 @@ func (r *spannerGraphReader) QueryHandoffs(ctx context.Context, stepIDs []string
 
 func (r *spannerGraphReader) QueryActions(ctx context.Context, stepIDs []string) ([]Action, error) {
 	stmt := spanner.Statement{
-		SQL: `SELECT ActionId, StepId, ActionType, Status, HoldUntil, SendingAt, SentAt, IncidentId, CreatedAt
-		      FROM Actions
-		      WHERE StepId IN UNNEST(@stepIDs)`,
+		SQL: sqlLineageActionsByStep,
 		Params: map[string]any{
 			"stepIDs": stepIDs,
 		},
@@ -216,14 +277,7 @@ func (r *spannerGraphReader) QueryRowCarrySteps(ctx context.Context, q rowCarryQ
 	var stmt spanner.Statement
 	if q.HasUpper {
 		stmt = spanner.Statement{
-			SQL: `SELECT DISTINCT s.StepId, s.AgentId, s.RunId, s.Kind, s.Status, s.IncidentId, s.CommitTs
-			      FROM StepInputs@{FORCE_INDEX=StepInputsByRow} AS si
-			      JOIN AgentSteps AS s ON s.StepId = si.StepId
-			      WHERE si.TableName = @tableName
-			        AND si.RowKey = @rowKey
-			        AND si.Kind = @kind
-			        AND si.SnapshotTs >= @minTs
-			        AND si.SnapshotTs < @upperBound`,
+			SQL: sqlRowCarryWithUpper,
 			Params: map[string]any{
 				"tableName":  q.Ref.TableName,
 				"rowKey":     q.Ref.RowKey,
@@ -234,13 +288,7 @@ func (r *spannerGraphReader) QueryRowCarrySteps(ctx context.Context, q rowCarryQ
 		}
 	} else {
 		stmt = spanner.Statement{
-			SQL: `SELECT DISTINCT s.StepId, s.AgentId, s.RunId, s.Kind, s.Status, s.IncidentId, s.CommitTs
-			      FROM StepInputs@{FORCE_INDEX=StepInputsByRow} AS si
-			      JOIN AgentSteps AS s ON s.StepId = si.StepId
-			      WHERE si.TableName = @tableName
-			        AND si.RowKey = @rowKey
-			        AND si.Kind = @kind
-			        AND si.SnapshotTs >= @minTs`,
+			SQL: sqlRowCarryOpen,
 			Params: map[string]any{
 				"tableName": q.Ref.TableName,
 				"rowKey":    q.Ref.RowKey,
