@@ -104,6 +104,8 @@ Checked on the real regional Cloud Spanner Enterprise instance (`200` processing
 - Explicit `SELECT RetconStepId, RetconCommitTs` and `ReadRow` / `snap.read(..., columns=[...])` return them (`NULL` on pre-existing rows; populated after `UpdateMap` with `spanner.CommitTimestamp`).
 - Change streams still emit written `HIDDEN` columns in `mods[].new_values`.
 - `INFORMATION_SCHEMA.COLUMNS` exposes `HIDDEN` columns with `IS_GENERATED = 'NEVER'` and a `BOOL` column `IS_HIDDEN` (`true`/`false`, **not** `'YES'`/`'NO'`).
+- `CREATE PROPERTY GRAPH ... PROPERTIES (..., RetconStepId, RetconCommitTs)` and GQL queries referencing those columns (with explicit aliases when selecting the same property from multiple node variables) succeed cleanly when `RetconStepId` and `RetconCommitTs` are `HIDDEN` columns (verified on the live 200 PU Enterprise instance during `support-swarm` brownfield attach).
+- `UpdateDatabaseDdl` executes the full 44-statement `retcon attach` batch and ordered `retcon detach` batches (`DROP CHANGE STREAM`, `DROP PROPERTY GRAPH`, `DROP QUEUE`, `DROP INDEX`, interleaved + standalone `DROP TABLE`, `DROP SCHEMA`, and `ALTER TABLE ... DROP COLUMN`) cleanly on populated databases without recreating the database or losing customer rows (verified via `TestM6_4_AttachInspectDetachLifecycle` and live `support-swarm` rollout).
 
 #### Referential-Integrity Metadata in `INFORMATION_SCHEMA` (M6.3)
 
