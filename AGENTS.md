@@ -14,6 +14,7 @@ Status: MVP implemented (M0–M5 complete; deferred post-MVP tasks are M0.3, M2.
 ## Repository Layout
 
 - `controlplane/` — Go control plane: coordinator, escrow dispatcher, drift detector, and internal packages.
+- `dashboard/` — Standalone operator dashboard: Go IAP-verifying reverse proxy and React/Vite/TypeScript SPA (`dashboard/web/`).
 - `sdk/` — Python agent SDK (`retcon-sdk`) for snapshot reads, lineage capture, and gated commits.
 - `schema/` — Cloud Spanner DDL migrations; the sole contract shared between Go and Python.
 - `demo/` — E-commerce support swarm proof-of-concept workload.
@@ -24,7 +25,7 @@ Status: MVP implemented (M0–M5 complete; deferred post-MVP tasks are M0.3, M2.
 
 ## Commands
 
-- `make check` — run formatting, linting, build, and offline unit tests for Go (including `go vet -tags integration ./...`) and Python across `sdk/`, `demo/`, and `e2e/`. Run before every commit.
+- `make check` — run formatting, linting, build, and offline unit tests for Go (`controlplane/`, including `go vet -tags integration ./...`, and `dashboard/`), Python across `sdk/`, `demo/`, and `e2e/`, and the dashboard frontend in `dashboard/web/` (requires `node_modules`). Run before every commit.
 - `make check-integration` — creates one temporary Cloud Spanner database via `controlplane/internal/testdb/withdb`, applies `schema/migrations/`, runs Go (`-p 1 -tags integration`), `sdk/`, `demo/`, and `e2e/` integration tests against the real instance configured by `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE`, and drops the database on exit.
 - `make check-demo` — runs the M5.2 five PoC acceptance checks with real Vertex AI Gemini and real Cloud Spanner inside a temporary database via `withdb`.
 - `make smoke-deployed` — runs the end-to-end deployed smoke test against a live Cloud Run coordinator, worker pools, Spanner database (`RETCON_DATABASE`), and BigQuery dataset (`RETCON_BIGQUERY_DATASET`) without starting local binaries or creating/dropping databases.

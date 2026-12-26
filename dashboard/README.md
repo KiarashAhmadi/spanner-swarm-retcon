@@ -1,0 +1,86 @@
+# Retcon Dashboard
+
+Standalone operator dashboard for Retcon: a Go HTTP server/reverse proxy in `dashboard/` that serves the built React/Vite SPA from `dashboard/web/dist` and proxies authenticated `/api/*` requests to the Retcon recovery coordinator.
+
+## Architecture
+
+- **No direct Spanner or BigQuery access**: the dashboard only talks to the coordinator over HTTP using a dedicated least-privilege service account (`roles/run.invoker` on the coordinator).
+- **No `go:embed`**: static assets are served from `RETCON_STATIC_DIR` so the Go module builds and tests independently of `dashboard/web/dist`.
+- **Fail-closed IAP authentication**: in production (behind Cloud Run `--iap`), every `/api/*` request must present a valid `X-Goog-IAP-JWT-Assertion` ES256 JWT signed by Google IAP (`https://www.gstatic.com/iap/verify/public_key-jwk`) with `iss = https://cloud.google.com/iap`, matching `RETCON_IAP_AUDIENCE`, and a non-empty `email` claim.
+- **Server-side identity stamping**: the proxy never trusts browser-supplied actor fields. It overwrites `flagged_by` on `POST /api/incidents` and `resolved_by` on `POST /api/incidents/{id}/reviews` with the verified operator email (removing any case-folding duplicate keys), preserving unknown JSON fields.
+- **Credential isolation**: incoming `Authorization` and `X-Goog-IAP-JWT-Assertion` headers are stripped before proxying. When OIDC mode is enabled, the proxy attaches an auto-refreshed Google OIDC ID token with `aud = RETCON_COORDINATOR_URL`.
+
+## Routes
+
+| Route | Behavior |
+| --- | --- |
+| `GET /health` | Returns `200 {"status":"ok"}` for Cloud Run startup/liveness probes (bypasses IAP JWT check). |
+| `GET /api/me` | Returns `200 {"email":"<verified>","auth_mode":"iap"\|"dev"}` (`401` if unauthenticated). |
+| `GET /api/health` | Proxies to coordinator `GET /health`. |
+| `POST /api/incidents` | Stamps `flagged_by` with verified email and proxies to coordinator `POST /v1/incidents`. |
+| `POST /api/incidents/{id}/reviews` | Stamps `resolved_by` with verified email and proxies to coordinator `POST /v1/incidents/{id}/reviews`. |
+| `/api/*` | Proxies to coordinator `/v1/*` preserving method, query string, `Content-Type`, body (up to 2 MiB), streaming, and status code. |
+| `/*` (`GET`/`HEAD`) | Serves static files from `RETCON_STATIC_DIR` (`immutable` cache for `/assets/*`, `no-cache` for `index.html`) with SPA fallback to `index.html`. |
+
+All responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `X-Frame-Options: DENY`.
+
+## Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PORT` | `8081` | Listening TCP port (Cloud Run sets `8080`). |
+| `RETCON_COORDINATOR_URL` | *(required)* | Base coordinator URL (trailing slashes are trimmed). |
+| `RETCON_STATIC_DIR` | `./web/dist` if present, else `/srv/web` | Directory containing built SPA assets (`index.html`, `assets/`). |
+| `RETCON_IAP_AUDIENCE` | *(empty)* | Expected Cloud IAP JWT `aud` claim. Enables IAP verification when set. |
+| `RETCON_IAP_DISABLED` | `false` | Set to `true` (with `RETCON_IAP_AUDIENCE` empty) only for local dev. Startup fails fast if neither `RETCON_IAP_AUDIENCE` nor `RETCON_IAP_DISABLED=true` is set. |
+| `RETCON_DEV_USER` | `dev@localhost` | Operator email used when `RETCON_IAP_DISABLED=true`. |
+| `RETCON_COORDINATOR_AUTH` | `auto` | Outbound coordinator auth: `auto`, `oidc`, or `none`. `auto` chooses `oidc` when `K_SERVICE` is non-empty or `RETCON_COORDINATOR_URL` uses `https://`, otherwise `none`. |
+
+## Local Development
+
+Run the three components in separate terminals:
+
+1. **Coordinator** (on `:8080`):
+   ```bash
+   cd controlplane
+   RETCON_SPANNER_PROJECT=... RETCON_SPANNER_INSTANCE=... RETCON_DATABASE=... \
+     go run ./cmd/coordinator
+   ```
+
+2. **Dashboard proxy** (on `:8081`, IAP disabled locally):
+   ```bash
+   cd dashboard
+   RETCON_COORDINATOR_URL=http://localhost:8080 \
+   RETCON_IAP_DISABLED=true \
+   RETCON_DEV_USER=you@example.com \
+     go run .
+   ```
+
+3. **Vite dev server** (proxies `/api` to `http://localhost:8081`):
+   ```bash
+   cd dashboard/web
+   npm install
+   npm run dev
+   ```
+
+To serve a production frontend build directly from the Go proxy, run `npm run build` in `dashboard/web` first; the proxy will pick up `./web/dist` automatically.
+
+## Verification
+
+```bash
+cd dashboard
+gofmt -w .
+go vet ./...
+go build ./...
+go test -v ./...
+```
+
+## Container Build
+
+`Dockerfile` performs a multi-stage build (Node 24 builds `web/dist`, Go 1.27 builds a static binary, final image is `gcr.io/distroless/static-debian12:nonroot`):
+
+```bash
+docker build -t retcon-dashboard:local ./dashboard
+```
+
+Cloud Build uses `dashboard/cloudbuild.yaml` with `_IMAGE` and `_IMAGE_LATEST` substitutions and `CLOUD_LOGGING_ONLY` logging (invoked by `infra/deploy.sh`).

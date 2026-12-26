@@ -67,8 +67,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RUNTIME_SA="retcon-runtime@${PROJECT}.iam.gserviceaccount.com"
 BUILD_SA="retcon-build@${PROJECT}.iam.gserviceaccount.com"
 SCHEDULER_SA="retcon-scheduler@${PROJECT}.iam.gserviceaccount.com"
+DASHBOARD_SA="retcon-dashboard@${PROJECT}.iam.gserviceaccount.com"
 
 COORDINATOR_SVC="retcon-coordinator"
+DASHBOARD_SVC="retcon-dashboard"
 DETECTOR_POOL="retcon-detector"
 DISPATCHER_POOL="retcon-dispatcher"
 SCHEDULER_JOB="retcon-coordinator-resume"
@@ -109,6 +111,7 @@ if [[ "${PAUSE_ONLY}" == true ]]; then
   fi
 
   echo "Paused: worker pools scaled to 0 instances and '${SCHEDULER_JOB}' paused."
+  echo "Note: '${COORDINATOR_SVC}' and '${DASHBOARD_SVC}' already scale to 0 when idle."
   echo "Re-run ./infra/deploy.sh to resume."
   exit 0
 fi
@@ -116,10 +119,10 @@ fi
 echo "About to tear down Retcon deployment resources in project '${PROJECT}' (${REGION}):"
 echo "  - Cloud Scheduler job:    ${SCHEDULER_JOB}"
 echo "  - Cloud Run worker pools: ${DETECTOR_POOL}, ${DISPATCHER_POOL}"
-echo "  - Cloud Run service:      ${COORDINATOR_SVC}"
+echo "  - Cloud Run services:     ${COORDINATOR_SVC}, ${DASHBOARD_SVC}"
 echo "  - Artifact Registry repo: ${AR_REPO}"
 echo "  - Cloud Build bucket:     gs://${BUILD_BUCKET}"
-echo "  - Service accounts:       ${RUNTIME_SA}, ${BUILD_SA}, ${SCHEDULER_SA}"
+echo "  - Service accounts:       ${RUNTIME_SA}, ${BUILD_SA}, ${SCHEDULER_SA}, ${DASHBOARD_SA}"
 if [[ "${DELETE_BIGQUERY}" == true ]]; then
   echo "  - BigQuery dataset:       ${BQ_DATASET} (--delete-bigquery)"
 fi
@@ -160,16 +163,18 @@ for pool in "${DETECTOR_POOL}" "${DISPATCHER_POOL}"; do
   fi
 done
 
-echo "[3/7] Deleting Cloud Run service '${COORDINATOR_SVC}'..."
-if gcloud run services describe "${COORDINATOR_SVC}" \
-  --region="${REGION}" \
-  --project="${PROJECT}" \
-  --quiet >/dev/null 2>&1; then
-  gcloud run services delete "${COORDINATOR_SVC}" \
+echo "[3/7] Deleting Cloud Run services '${DASHBOARD_SVC}' and '${COORDINATOR_SVC}'..."
+for svc in "${DASHBOARD_SVC}" "${COORDINATOR_SVC}"; do
+  if gcloud run services describe "${svc}" \
     --region="${REGION}" \
     --project="${PROJECT}" \
-    --quiet
-fi
+    --quiet >/dev/null 2>&1; then
+    gcloud run services delete "${svc}" \
+      --region="${REGION}" \
+      --project="${PROJECT}" \
+      --quiet
+  fi
+done
 
 echo "[4/7] Deleting Artifact Registry repository '${AR_REPO}'..."
 if gcloud artifacts repositories describe "${AR_REPO}" \
@@ -198,7 +203,7 @@ gcloud projects remove-iam-policy-binding "${PROJECT}" \
   --condition=None \
   --quiet >/dev/null 2>&1 || true
 
-for sa in "${RUNTIME_SA}" "${BUILD_SA}" "${SCHEDULER_SA}"; do
+for sa in "${RUNTIME_SA}" "${BUILD_SA}" "${SCHEDULER_SA}" "${DASHBOARD_SA}"; do
   if gcloud iam service-accounts describe "${sa}" \
     --project="${PROJECT}" \
     --quiet >/dev/null 2>&1; then

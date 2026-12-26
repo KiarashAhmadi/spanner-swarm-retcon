@@ -2,18 +2,19 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
 
-.PHONY: help check check-go check-python check-integration check-demo smoke-deployed
+.PHONY: help check check-go check-python check-dashboard check-integration check-demo smoke-deployed
 
 help: ## Show available targets
 	@echo "Retcon workflow targets:"
-	@echo "  make check              Run Go and Python formatting, lint, build, and tests (offline)"
+	@echo "  make check              Run Go, Python, and dashboard formatting, lint, build, and tests (offline)"
 	@echo "  make check-go           Run gofmt, go vet (incl. integration tag), go build, and go test in controlplane/"
 	@echo "  make check-python       Run ruff check, ruff format --check, and offline pytest in sdk/, demo/, and e2e/"
+	@echo "  make check-dashboard    Run gofmt/vet/build/test in dashboard/ and typecheck/build/test in dashboard/web/"
 	@echo "  make check-integration  Run Go, Python, demo, and e2e integration tests on a real Spanner instance"
 	@echo "  make check-demo         Run the M5.2 five PoC acceptance checks with real Gemini and real Spanner"
 	@echo "  make smoke-deployed     Run the deployed Cloud Run + Spanner + BigQuery smoke test"
 
-check: check-go check-python ## Run all offline Go and Python checks
+check: check-go check-python check-dashboard ## Run all offline Go, Python, and dashboard checks
 
 check-go: ## Verify Go formatting, vet, build, and unit tests
 	cd controlplane && \
@@ -41,6 +42,28 @@ check-python: ## Verify Python lint, formatting, and offline tests across sdk/, 
 		uv run ruff check . && \
 		uv run ruff format --check . && \
 		uv run pytest -q -m "not integration and not demo and not deployed"
+
+check-dashboard: ## Verify dashboard Go proxy and React frontend (offline; requires dashboard/web/node_modules)
+	cd dashboard && \
+		unformatted="$$(find . -path './web/node_modules' -prune -o -path './web/dist' -prune -o -name '*.go' -exec gofmt -l {} +)" && \
+		if [ -n "$$unformatted" ]; then \
+			echo "Unformatted Go files in dashboard/:"; \
+			echo "$$unformatted"; \
+			exit 1; \
+		fi && \
+		go vet ./... && \
+		go build -o /dev/null . && \
+		go test ./...
+	cd dashboard/web && \
+		if [ ! -d node_modules ]; then \
+			echo "dashboard/web/node_modules is missing; run 'cd dashboard/web && npm ci' first." >&2; \
+			exit 1; \
+		fi && \
+		npm run typecheck && \
+		npm run build && \
+		if node -e 'const s = require("./package.json").scripts || {}; process.exit(s.test && !s.test.includes("no test specified") ? 0 : 1)'; then \
+			npm test; \
+		fi
 
 check-integration: ## Run Go, Python, demo, and e2e integration tests in one temporary Spanner DB
 	cd controlplane && \

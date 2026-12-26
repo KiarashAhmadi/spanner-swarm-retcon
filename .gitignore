@@ -8,3 +8,6 @@ dist/
 .terraform/
 *.tfstate*
 uv.lock
+dashboard/dashboard
+dashboard/web/node_modules/
+dashboard/web/dist/

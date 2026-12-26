@@ -1,6 +1,6 @@
 # Retcon Contracts
 
-Binding shared contract across the Go control plane (`controlplane/`), Python agent SDK (`sdk/`), schema (`schema/`), demo (`demo/`), and end-to-end tests (`e2e/`). Do not deviate without agreement across all affected components.
+Binding shared contract across the Go control plane (`controlplane/`), operator dashboard (`dashboard/`), Python agent SDK (`sdk/`), schema (`schema/`), demo (`demo/`), and end-to-end tests (`e2e/`). Do not deviate without agreement across all affected components.
 
 ## 1. Row Key Encoding
 
@@ -313,7 +313,8 @@ Packages under `controlplane/`:
 - `internal/migrate` & `cmd/migrate`: create database with all migrations / drop database.
 - `internal/testdb`: `Client(t)`, `Commit(t, StepSpec)` fixture matching SDK writes, and `cmd` `internal/testdb/withdb`.
 - `internal/lineage`: `BlastRadius(ctx, txn *spanner.ReadOnlyTransaction, stepID, incidentID string) (*Cone, error)` returning `Cone` (`Steps`, `Rows` with contaminated commit times, `Handoffs`, `Actions`).
-- `internal/contain`, `internal/api` + `cmd/coordinator` (`internal/api/resolve.go` and `internal/api/replay.go` wire resolve/replay).
+- `internal/contain`, `internal/api` + `cmd/coordinator` (`internal/api/resolve.go`, `internal/api/replay.go`, and `internal/api/dashboard.go` wire resolve, replay, and read-only dashboard routes).
+- `internal/dashboard`: read-only Spanner queries powering the operator dashboard endpoints.
 - `internal/resolve`, `internal/replay`.
 - `internal/escrow` + `cmd/dispatcher`, `internal/drift` + `cmd/detector`.
 
@@ -329,6 +330,27 @@ Coordinator HTTP API (JSON, listens on `PORT`, default `8080`; `/healthz` is res
 - `POST /v1/incidents/{id}/reviews` `{table, row_key, choice, resolved_by}`
 - `POST /v1/incidents/{id}/replay` `{include_root}`
 - `POST /v1/resume` — resumes every incident in `FLAGGED`, `CONTAINING`, or `RESOLVING`. Also runs on startup.
+
+Read-only dashboard inspection endpoints (D15; Spanner-only via lock-free strong read-only transactions — single-use strong read for `GET /v1/steps`, one consistent strong `ReadOnlyTransaction` per multi-query endpoint so sub-queries share a snapshot timestamp, and two single-use MVCC `ReadTimestamp` reads for `diff` — `schema/` completely untouched, no BigQuery queries, zero new mutations, preserving I6/I12). Common conventions: timestamps are normalized to UTC; empty JSON slices encode as `[]` (never `null`); list endpoints default to `limit=50` (clamped at max `200`) and `offset=0`, fetching `limit+1` rows to return `has_more` and `next_offset`; `/v1/tables/{table}/*` validates `{table}` strictly against `store.LoadCatalog` (`404` if absent) and backtick-quotes validated identifiers; large numeric vector columns (`ARRAY<FLOAT32>` or `ARRAY<FLOAT64>` with length `> 8`, e.g. `AgentMemory.Embedding`) are summarized as `{"__retcon_vector__": true, "length": N, "element_type": "FLOAT32"|"FLOAT64"}`:
+
+- `GET /v1/overview` — returns `{as_of, incidents_by_phase, open_reviews, actions_by_status, active_quarantined_rows, total_drift_events, total_steps, quarantined_steps, compensation_actions, recent_drift, partitions}` (`compensation_actions` and `recent_drift` capped at 25 newest; `partitions` entries carry `{stream_name, partition_token, state, start_ts, watermark, lag_seconds}`, with `lag_seconds = 0` for `FINISHED` partitions).
+- `GET /v1/incidents?phase=&limit=50&offset=0` — returns `{incidents, has_more, next_offset}` (`contain.Incident` fields plus `open_reviews`, with `steps` counted via `AgentStepsByIncident`), ordered by `CreatedAt DESC, IncidentId DESC`.
+- `GET /v1/steps?agent_id=&run_id=&kind=&status=&incident_id=&limit=50&offset=0` — returns `{steps, has_more, next_offset}` (each step: `{step_id, agent_id, run_id, turn_seq, kind, prev_step_id, snapshot_ts, commit_ts, status, incident_id, quarantined_at}`), ordered by `CommitTs DESC, StepId DESC`.
+- `GET /v1/steps/{id}` — returns `{step, next_step_ids, inputs, scopes, writes, handoffs, actions}` (`404` if missing).
+- `GET /v1/lineage/{step_id}?direction=both&max_depth=10&max_nodes=200` — bounded lineage graph (`direction` in `both|forward|upstream`; caps `max_depth<=25`, `max_nodes<=500`; `404` if root missing). Returns `{root_step_id, direction, truncated, nodes, edges, rows, handoffs, actions}`, where `nodes` include `depth` (`0` root, `+k` downstream, `-k` upstream) and `relation` (`root|downstream|upstream`), and `edges` carry `kind` (`READ|TURN|HANDOFF|ROW_CARRY`). Forward traversal follows §4 (including row-carry with `SnapshotTs >= CommitTs` and `< RestoredTs` when set); upstream walks `StepInputs` and reverse row-carry (`RowWritesByRow` with `CommitTs <= input.SnapshotTs`).
+- `GET /v1/tables` — returns dynamically discovered business tables `{tables: [{name, primary_keys, columns: [{name, type, nullable, is_vector}]}]}` (`columns` lists non-generated data columns, excluding tracking columns).
+- `GET /v1/tables/{table}/rows?pk=&step_id=&quarantined=&limit=50&offset=0` — returns `{table, primary_keys, columns, rows: [{row_key, values, retcon_step_id, retcon_commit_ts, quarantined, incident_ids}], has_more, next_offset}` (`pk` matches exact `RowKey` or first PK column cast to `STRING`).
+- `GET /v1/tables/{table}/history?row_key=...` — returns `{table, row_key, quarantine_intervals: [{incident_id, poison_ts, restored_ts}], writes: [{step_id, agent_id, kind, status, incident_id, op, commit_ts}]}` ordered by `CommitTs DESC` (`RowWrites@{FORCE_INDEX=RowWritesByRow}`).
+- `GET /v1/tables/{table}/diff?row_key=...&commit_ts=...` — returns `{table, row_key, commit_ts, retention_expired, before, after, changed_columns}` using single-use MVCC reads at `commit_ts - 1µs` and `commit_ts` (absent row -> `null`; expired version retention -> HTTP `200` with `retention_expired: true`; diffs compare exact full column values before summarizing vectors; tracking columns excluded from `changed_columns`).
+
+Dashboard proxy contract (`dashboard/`, D14; listens on `PORT`, default `8081`, Cloud Run sets `8080`):
+- `GET /health` — returns `200 {"status":"ok"}` (bypasses IAP JWT verification for probes).
+- `GET /api/me` — returns `200 {"email":"<verified>","auth_mode":"iap"|"dev"}` (`401` if unauthenticated).
+- `GET /api/health` — proxies to coordinator `GET /health`.
+- All other `/api/*` — reverse-proxies to coordinator `/v1/*` (stripping incoming `Authorization` and `X-Goog-IAP-JWT-Assertion` headers and attaching a Google OIDC ID token in `oidc`/`auto` mode).
+- Non-`/api/`, non-`/health` `GET`/`HEAD` paths serve static files from `RETCON_STATIC_DIR` with SPA fallback to `index.html`.
+- Fails closed at startup unless `RETCON_IAP_AUDIENCE` is configured (`/projects/<PROJECT_NUMBER>/locations/<REGION>/services/retcon-dashboard`) or `RETCON_IAP_DISABLED=true` with an empty audience (local dev only). When IAP is enabled, every `/api/*` request must carry a valid `X-Goog-IAP-JWT-Assertion` header (ES256 JWK, `iss == "https://cloud.google.com/iap"`, matching `aud`).
+- Server-side identity stamping (D16): overwrites `flagged_by` on `POST /api/incidents` and `resolved_by` on `POST /api/incidents/{id}/reviews` with the verified operator email before forwarding (removing case-folding duplicate keys; client-supplied values are never trusted).
 
 ## 12. Python SDK (`retcon`)
 

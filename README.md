@@ -11,6 +11,7 @@ Retcon provides live, surgical causal recovery for AI agent swarms sharing a Clo
 ## Layout
 
 - `controlplane/` — Go control plane (`coordinator`, `dispatcher`, `detector`, `migrate`), `Dockerfile`, and `cloudbuild.yaml`
+- `dashboard/` — Standalone operator dashboard: Go IAP-verifying reverse proxy, React/Vite/TypeScript SPA (`dashboard/web/`), `Dockerfile`, and `cloudbuild.yaml`
 - `sdk/` — Python agent SDK (`retcon-sdk`) for single-snapshot reads, lineage capture, and quarantine-gated commits
 - `schema/` — Cloud Spanner DDL migrations and shared golden row-key vectors (`rowkey_vectors.json`)
 - `demo/` — E-commerce support swarm proof-of-concept scenario (real Gemini on poisoned path + healthy background load)
@@ -21,22 +22,28 @@ Retcon provides live, surgical causal recovery for AI agent swarms sharing a Clo
 
 ## Quick Start
 
-Requirements: Go 1.27+ and `uv`. Integration, demo, and deployment commands also require a Cloud Spanner Enterprise instance (see [infra/README.md](infra/README.md)), application default credentials, and `RETCON_SPANNER_PROJECT` / `RETCON_SPANNER_INSTANCE` exported in the environment.
+Requirements: Go 1.27+, `uv`, and Node.js 22+ (for dashboard frontend checks/development). Integration, demo, and deployment commands also require a Cloud Spanner Enterprise instance (see [infra/README.md](infra/README.md)), application default credentials, and `RETCON_SPANNER_PROJECT` / `RETCON_SPANNER_INSTANCE` exported in the environment.
 
 ```bash
-make check              # Offline Go and Python formatting, lint, build, and unit tests
+make check              # Offline Go, Python, and dashboard formatting, lint, build, and unit tests
 make check-integration  # Create a temp Spanner DB, run Go/Python/demo/e2e integration tests, and drop it
 make check-demo         # Run the M5.2 five PoC acceptance checks (real Gemini + real Spanner) in a temp DB
 make smoke-deployed     # Smoke-test a live Cloud Run + Spanner + BigQuery deployment (see infra/README.md)
 ```
 
-To deploy, pause, or tear down the Cloud Run control plane and BigQuery archive:
+To deploy, pause, or tear down the Cloud Run control plane, dashboard, and BigQuery archive:
 
 ```bash
-./infra/deploy.sh          # Build image via Cloud Build and deploy coordinator, worker pools, and scheduler
+./infra/deploy.sh          # Build images via Cloud Build and deploy coordinator, IAP dashboard, worker pools, and scheduler
 ./infra/teardown.sh --pause # Scale worker pools to 0 and pause scheduler
 ./infra/teardown.sh        # Tear down deployed resources (leaves Spanner instance intact)
 ```
+
+## Operator Dashboard
+
+`dashboard/` provides a standalone five-view operator console (**Overview**, **Incidents & recovery**, **Lineage graph**, **Steps & runs**, and **Dynamic table browser**) backed by read-only Spanner endpoints on the coordinator and reusing its existing containment, resolve, review, and replay mutations (`schema/` stays untouched).
+
+In production, `./infra/deploy.sh` deploys `retcon-dashboard` on Cloud Run (`--min-instances=0`) behind native Identity-Aware Proxy (`--iap`) with a dedicated service account holding only `roles/run.invoker` on `retcon-coordinator` (zero Spanner or BigQuery IAM). The Go proxy verifies `X-Goog-IAP-JWT-Assertion` on `/api/*` and stamps `flagged_by` and `resolved_by` server-side from the verified operator email. See [dashboard/README.md](dashboard/README.md) and [infra/README.md](infra/README.md) for local development and IAP setup details.
 
 ## Documentation
 

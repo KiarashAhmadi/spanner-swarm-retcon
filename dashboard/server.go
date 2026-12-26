@@ -1,0 +1,406 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"path"
+	"strings"
+	"time"
+)
+
+const (
+	maxProxyBodyBytes int64 = 2 << 20 // 2 MiB
+)
+
+type emailContextKey struct{}
+
+// ServerDeps holds optional injectable dependencies for NewServer.
+type ServerDeps struct {
+	IAPValidator  IAPValidator
+	TokenProvider TokenProvider
+	Transport     http.RoundTripper
+	Logger        *log.Logger
+}
+
+// NewServer constructs the dashboard HTTP handler combining health, IAP auth,
+// identity-stamped coordinator reverse proxying, and SPA static serving.
+func NewServer(cfg Config, deps ServerDeps) (http.Handler, error) {
+	if cfg.CoordinatorURL == nil {
+		return nil, errors.New("coordinator URL is required")
+	}
+	if cfg.AuthMode == AuthModeIAP && deps.IAPValidator == nil {
+		return nil, errors.New("IAP validator is required when auth mode is iap")
+	}
+	if cfg.AuthMode != AuthModeIAP && cfg.AuthMode != AuthModeDev {
+		return nil, fmt.Errorf("unsupported auth mode %q", cfg.AuthMode)
+	}
+	if cfg.AuthMode == AuthModeDev && strings.TrimSpace(cfg.DevUser) == "" {
+		return nil, errors.New("dev user is required when auth mode is dev")
+	}
+	if cfg.CoordinatorAuth == CoordinatorAuthOIDC && deps.TokenProvider == nil {
+		return nil, errors.New("OIDC token provider is required when coordinator auth is oidc")
+	}
+
+	logger := deps.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+
+	baseTransport := deps.Transport
+	if baseTransport == nil {
+		baseTransport = defaultProxyTransport()
+	}
+
+	var transport http.RoundTripper = baseTransport
+	if cfg.CoordinatorAuth == CoordinatorAuthOIDC {
+		transport = &oidcRoundTripper{
+			base:   baseTransport,
+			tokens: deps.TokenProvider,
+		}
+	}
+
+	s := &server{
+		cfg:       cfg,
+		validator: deps.IAPValidator,
+		logger:    logger,
+		staticFS:  http.Dir(cfg.StaticDir),
+		proxy:     newCoordinatorProxy(cfg.CoordinatorURL, transport, logger),
+	}
+
+	mux := http.NewServeMux()
+	// /health bypasses IAP JWT verification for Cloud Run startup/liveness probes.
+	mux.HandleFunc("GET /health", s.handleHealth)
+
+	// Authenticated API routes.
+	mux.Handle("GET /api/me", s.requireAuth(http.HandlerFunc(s.handleMe)))
+	mux.Handle("GET /api/health", s.requireAuth(s.proxyWithBodyLimit()))
+	mux.Handle("POST /api/incidents", s.requireAuth(s.stampActorAndProxy("flagged_by")))
+	mux.Handle("POST /api/incidents/{$}", s.requireAuth(s.stampActorAndProxy("flagged_by")))
+	mux.Handle("POST /api/incidents/{id}/reviews", s.requireAuth(s.stampActorAndProxy("resolved_by")))
+	mux.Handle("POST /api/incidents/{id}/reviews/{$}", s.requireAuth(s.stampActorAndProxy("resolved_by")))
+	mux.Handle("/api", s.requireAuth(s.proxyWithBodyLimit()))
+	mux.Handle("/api/", s.requireAuth(s.proxyWithBodyLimit()))
+
+	// SPA static files and fallback routing.
+	mux.HandleFunc("/", s.handleSPA)
+
+	return securityHeadersMiddleware(mux), nil
+}
+
+type server struct {
+	cfg       Config
+	validator IAPValidator
+	logger    *log.Logger
+	staticFS  http.Dir
+	proxy     *httputil.ReverseProxy
+}
+
+func defaultProxyTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   20,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+func newCoordinatorProxy(targetURL *url.URL, transport http.RoundTripper, logger *log.Logger) *httputil.ReverseProxy {
+	target := *targetURL
+	basePath := strings.TrimRight(target.Path, "/")
+	baseRawPath := strings.TrimRight(target.RawPath, "/")
+
+	return &httputil.ReverseProxy{
+		Transport:     transport,
+		FlushInterval: -1,
+		ErrorLog:      logger,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			inPath := pr.In.URL.Path
+			inRawPath := pr.In.URL.RawPath
+			mappedPath, mappedRawPath := rewriteAPIPath(inPath, inRawPath)
+
+			pr.SetURL(&target)
+			pr.Out.URL.Path = basePath + mappedPath
+			if baseRawPath != "" || mappedRawPath != "" {
+				bp := baseRawPath
+				if bp == "" {
+					bp = basePath
+				}
+				mp := mappedRawPath
+				if mp == "" {
+					mp = mappedPath
+				}
+				pr.Out.URL.RawPath = bp + mp
+			} else {
+				pr.Out.URL.RawPath = ""
+			}
+			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+			pr.SetXForwarded()
+
+			// Strip browser-supplied credentials before forwarding; oidcRoundTripper
+			// attaches the server-to-server OIDC token when enabled.
+			pr.Out.Header.Del("Authorization")
+			pr.Out.Header.Del(iapJWTHeader)
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			// Ensure security headers set by securityHeadersMiddleware are not duplicated
+			// or overridden by upstream headers.
+			resp.Header.Del("X-Content-Type-Options")
+			resp.Header.Del("Referrer-Policy")
+			resp.Header.Del("X-Frame-Options")
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+				return
+			}
+			logger.Printf("dashboard: coordinator proxy error method=%s path=%s err=%v", r.Method, r.URL.Path, err)
+			writeError(w, http.StatusBadGateway, "coordinator unreachable")
+		},
+	}
+}
+
+func rewriteAPIPath(inPath, inRawPath string) (string, string) {
+	if inPath == "/api/health" {
+		return "/health", ""
+	}
+	if inPath == "/api" {
+		return "/v1", ""
+	}
+	if strings.HasPrefix(inPath, "/api/") {
+		outPath := "/v1" + strings.TrimPrefix(inPath, "/api")
+		if strings.HasPrefix(inRawPath, "/") {
+			if rawSeg, rawTail, ok := strings.Cut(inRawPath[1:], "/"); ok {
+				if decoded, err := url.PathUnescape(rawSeg); err == nil && decoded == "api" {
+					return outPath, "/v1/" + rawTail
+				}
+			}
+		}
+		return outPath, ""
+	}
+	return inPath, inRawPath
+}
+
+func (s *server) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var email string
+		switch s.cfg.AuthMode {
+		case AuthModeDev:
+			email = s.cfg.DevUser
+		case AuthModeIAP:
+			jwt := strings.TrimSpace(r.Header.Get(iapJWTHeader))
+			if jwt == "" {
+				writeError(w, http.StatusUnauthorized, "missing IAP authentication header")
+				return
+			}
+			verified, err := s.validator.Validate(r.Context(), jwt)
+			if err != nil {
+				s.logger.Printf("dashboard: iap validation failed path=%s err=%v", r.URL.Path, err)
+				writeError(w, http.StatusUnauthorized, "invalid IAP authentication header")
+				return
+			}
+			verified = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(verified), iapEmailPrefix))
+			if verified == "" {
+				writeError(w, http.StatusUnauthorized, "missing email in IAP token")
+				return
+			}
+			email = verified
+		default:
+			writeError(w, http.StatusUnauthorized, "authentication not configured")
+			return
+		}
+		ctx := context.WithValue(r.Context(), emailContextKey{}, email)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func verifiedEmail(ctx context.Context) string {
+	email, _ := ctx.Value(emailContextKey{}).(string)
+	return email
+}
+
+func (s *server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *server) handleMe(w http.ResponseWriter, r *http.Request) {
+	email := verifiedEmail(r.Context())
+	if email == "" {
+		writeError(w, http.StatusUnauthorized, "unauthenticated")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]string{
+		"email":     email,
+		"auth_mode": string(s.cfg.AuthMode),
+	})
+}
+
+func (s *server) proxyWithBodyLimit() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > maxProxyBodyBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxProxyBodyBytes)
+		}
+		s.proxy.ServeHTTP(w, r)
+	})
+}
+
+// stampActorAndProxy parses the JSON object body, removes any case-folding
+// duplicates of field, sets field to the verified caller email, and forwards
+// the rewritten body to the coordinator.
+func (s *server) stampActorAndProxy(field string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		email := verifiedEmail(r.Context())
+		if email == "" {
+			writeError(w, http.StatusUnauthorized, "unauthenticated")
+			return
+		}
+		if r.ContentLength > maxProxyBodyBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		if r.Body == nil {
+			writeError(w, http.StatusBadRequest, "request body must be a JSON object")
+			return
+		}
+
+		raw, err := io.ReadAll(io.LimitReader(r.Body, maxProxyBodyBytes+1))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "failed to read request body")
+			return
+		}
+		if int64(len(raw)) > maxProxyBodyBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var payload map[string]any
+		if err := dec.Decode(&payload); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		if payload == nil {
+			writeError(w, http.StatusBadRequest, "JSON body must be an object")
+			return
+		}
+
+		for k := range payload {
+			if strings.EqualFold(k, field) {
+				delete(payload, k)
+			}
+		}
+		payload[field] = email
+
+		rewritten, err := json.Marshal(payload)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to encode request body")
+			return
+		}
+
+		outReq := r.Clone(r.Context())
+		outReq.Body = io.NopCloser(bytes.NewReader(rewritten))
+		outReq.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(rewritten)), nil
+		}
+		outReq.ContentLength = int64(len(rewritten))
+		outReq.TransferEncoding = nil
+		outReq.Header.Del("Transfer-Encoding")
+		outReq.Header.Del("Content-Encoding")
+		outReq.Header.Set("Content-Type", "application/json")
+
+		s.proxy.ServeHTTP(w, outReq)
+	})
+}
+
+func (s *server) handleSPA(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	clean := path.Clean("/" + r.URL.Path)
+	if clean != "/" && clean != "/index.html" {
+		if f, err := s.staticFS.Open(clean); err == nil {
+			defer func() { _ = f.Close() }()
+			if info, statErr := f.Stat(); statErr == nil && !info.IsDir() {
+				switch {
+				case strings.HasPrefix(clean, "/assets/"):
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				case strings.HasSuffix(clean, ".html"):
+					w.Header().Set("Cache-Control", "no-cache")
+				default:
+					w.Header().Set("Cache-Control", "public, max-age=3600")
+				}
+				http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+				return
+			}
+		}
+	}
+
+	idx, err := s.staticFS.Open("/index.html")
+	if err != nil {
+		writeError(w, http.StatusNotFound, "dashboard assets not found")
+		return
+	}
+	defer func() { _ = idx.Close() }()
+
+	info, err := idx.Stat()
+	if err != nil || info.IsDir() {
+		writeError(w, http.StatusNotFound, "dashboard assets not found")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	http.ServeContent(w, r, info.Name(), info.ModTime(), idx)
+}
+
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		h.Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

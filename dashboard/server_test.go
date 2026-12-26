@@ -1,0 +1,1104 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"cloud.google.com/go/auth/credentials/idtoken"
+)
+
+func mapEnv(m map[string]string) func(string) string {
+	return func(k string) string {
+		return m[k]
+	}
+}
+
+func discardLogger() *log.Logger {
+	return log.New(io.Discard, "", 0)
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse url %q: %v", raw, err)
+	}
+	return u
+}
+
+func newStaticDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<!doctype html><div id=root></div>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "assets", "app-123.js"), []byte("console.log('ok');"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "favicon.svg"), []byte("<svg/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func assertSecurityHeaders(t *testing.T, h http.Header) {
+	t.Helper()
+	checks := map[string]string{
+		"X-Content-Type-Options": "nosniff",
+		"Referrer-Policy":        "strict-origin-when-cross-origin",
+		"X-Frame-Options":        "DENY",
+	}
+	for k, want := range checks {
+		vals := h.Values(k)
+		if len(vals) != 1 || vals[0] != want {
+			t.Errorf("header %s = %v, want [%q]", k, vals, want)
+		}
+	}
+}
+
+func TestLoadConfig(t *testing.T) {
+	noDirs := func(string) bool { return false }
+	hasLocal := func(p string) bool { return p == "./web/dist" }
+
+	t.Run("missing coordinator url fails", func(t *testing.T) {
+		_, err := LoadConfig(mapEnv(map[string]string{
+			"RETCON_IAP_DISABLED": "true",
+		}), noDirs)
+		if err == nil {
+			t.Fatal("expected error for missing RETCON_COORDINATOR_URL")
+		}
+	})
+
+	t.Run("invalid coordinator url fails", func(t *testing.T) {
+		for _, bad := range []string{"localhost:8080", "ftp://example.com", "https://", "://bad"} {
+			_, err := LoadConfig(mapEnv(map[string]string{
+				"RETCON_COORDINATOR_URL": bad,
+				"RETCON_IAP_DISABLED":    "true",
+			}), noDirs)
+			if err == nil {
+				t.Errorf("expected error for RETCON_COORDINATOR_URL=%q", bad)
+			}
+		}
+	})
+
+	t.Run("fail closed without IAP audience or explicit disable", func(t *testing.T) {
+		for _, disabled := range []string{"", "false", "1", "TRUE", "yes"} {
+			_, err := LoadConfig(mapEnv(map[string]string{
+				"RETCON_COORDINATOR_URL": "http://localhost:8080",
+				"RETCON_IAP_DISABLED":    disabled,
+			}), noDirs)
+			if err == nil {
+				t.Errorf("expected fail-closed error for RETCON_IAP_DISABLED=%q", disabled)
+			}
+		}
+	})
+
+	t.Run("dev mode defaults", func(t *testing.T) {
+		cfg, err := LoadConfig(mapEnv(map[string]string{
+			"RETCON_COORDINATOR_URL": "http://localhost:8080///",
+			"RETCON_IAP_DISABLED":    "true",
+		}), noDirs)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Port != "8081" {
+			t.Errorf("Port = %q, want 8081", cfg.Port)
+		}
+		if cfg.CoordinatorURL.String() != "http://localhost:8080" {
+			t.Errorf("CoordinatorURL = %q, want http://localhost:8080", cfg.CoordinatorURL)
+		}
+		if cfg.StaticDir != "/srv/web" {
+			t.Errorf("StaticDir = %q, want /srv/web", cfg.StaticDir)
+		}
+		if cfg.AuthMode != AuthModeDev || cfg.DevUser != "dev@localhost" {
+			t.Errorf("AuthMode=%q DevUser=%q, want dev / dev@localhost", cfg.AuthMode, cfg.DevUser)
+		}
+		if cfg.CoordinatorAuth != CoordinatorAuthNone {
+			t.Errorf("CoordinatorAuth = %q, want none", cfg.CoordinatorAuth)
+		}
+	})
+
+	t.Run("local static dir chosen when present", func(t *testing.T) {
+		cfg, err := LoadConfig(mapEnv(map[string]string{
+			"RETCON_COORDINATOR_URL": "http://localhost:8080",
+			"RETCON_IAP_DISABLED":    "true",
+			"RETCON_DEV_USER":        "alice@example.com",
+		}), hasLocal)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.StaticDir != "./web/dist" {
+			t.Errorf("StaticDir = %q, want ./web/dist", cfg.StaticDir)
+		}
+		if cfg.DevUser != "alice@example.com" {
+			t.Errorf("DevUser = %q, want alice@example.com", cfg.DevUser)
+		}
+	})
+
+	t.Run("explicit static dir overrides auto detection", func(t *testing.T) {
+		cfg, err := LoadConfig(mapEnv(map[string]string{
+			"RETCON_COORDINATOR_URL": "http://localhost:8080",
+			"RETCON_IAP_DISABLED":    "true",
+			"RETCON_STATIC_DIR":      "/custom/web",
+		}), hasLocal)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.StaticDir != "/custom/web" {
+			t.Errorf("StaticDir = %q, want /custom/web", cfg.StaticDir)
+		}
+	})
+
+	t.Run("IAP audience takes precedence over IAP_DISABLED", func(t *testing.T) {
+		cfg, err := LoadConfig(mapEnv(map[string]string{
+			"PORT":                   "8080",
+			"RETCON_COORDINATOR_URL": "https://coord.run.app/",
+			"RETCON_IAP_AUDIENCE":    "/projects/123/locations/us/services/dash",
+			"RETCON_IAP_DISABLED":    "true",
+		}), noDirs)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.AuthMode != AuthModeIAP {
+			t.Errorf("AuthMode = %q, want iap", cfg.AuthMode)
+		}
+		if cfg.CoordinatorAuth != CoordinatorAuthOIDC {
+			t.Errorf("CoordinatorAuth = %q, want oidc", cfg.CoordinatorAuth)
+		}
+	})
+
+	t.Run("coordinator auth modes", func(t *testing.T) {
+		cases := []struct {
+			name string
+			env  map[string]string
+			want CoordinatorAuthMode
+			err  bool
+		}{
+			{
+				name: "auto with K_SERVICE on http uses oidc",
+				env:  map[string]string{"RETCON_COORDINATOR_URL": "http://localhost:8080", "K_SERVICE": "retcon-dashboard"},
+				want: CoordinatorAuthOIDC,
+			},
+			{
+				name: "auto with https uses oidc",
+				env:  map[string]string{"RETCON_COORDINATOR_URL": "https://coord.run.app"},
+				want: CoordinatorAuthOIDC,
+			},
+			{
+				name: "explicit oidc on http",
+				env:  map[string]string{"RETCON_COORDINATOR_URL": "http://localhost:8080", "RETCON_COORDINATOR_AUTH": "oidc"},
+				want: CoordinatorAuthOIDC,
+			},
+			{
+				name: "explicit none on https with K_SERVICE",
+				env:  map[string]string{"RETCON_COORDINATOR_URL": "https://coord.run.app", "K_SERVICE": "svc", "RETCON_COORDINATOR_AUTH": "NONE"},
+				want: CoordinatorAuthNone,
+			},
+			{
+				name: "invalid mode",
+				env:  map[string]string{"RETCON_COORDINATOR_URL": "http://localhost:8080", "RETCON_COORDINATOR_AUTH": "mtls"},
+				err:  true,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tc.env["RETCON_IAP_DISABLED"] = "true"
+				cfg, err := LoadConfig(mapEnv(tc.env), noDirs)
+				if tc.err {
+					if err == nil {
+						t.Fatal("expected error")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if cfg.CoordinatorAuth != tc.want {
+					t.Errorf("CoordinatorAuth = %q, want %q", cfg.CoordinatorAuth, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid port fails", func(t *testing.T) {
+		for _, bad := range []string{"0", "-1", "65536", "abc"} {
+			_, err := LoadConfig(mapEnv(map[string]string{
+				"PORT":                   bad,
+				"RETCON_COORDINATOR_URL": "http://localhost:8080",
+				"RETCON_IAP_DISABLED":    "true",
+			}), noDirs)
+			if err == nil {
+				t.Errorf("expected error for PORT=%q", bad)
+			}
+		}
+	})
+}
+
+func TestNewServerValidation(t *testing.T) {
+	coord := mustURL(t, "http://localhost:8080")
+	if _, err := NewServer(Config{}, ServerDeps{}); err == nil {
+		t.Error("expected error for nil CoordinatorURL")
+	}
+	if _, err := NewServer(Config{CoordinatorURL: coord, AuthMode: AuthModeIAP}, ServerDeps{}); err == nil {
+		t.Error("expected error for missing IAPValidator")
+	}
+	if _, err := NewServer(Config{CoordinatorURL: coord, AuthMode: AuthModeDev}, ServerDeps{}); err == nil {
+		t.Error("expected error for empty DevUser")
+	}
+	if _, err := NewServer(Config{CoordinatorURL: coord, AuthMode: AuthModeDev, DevUser: "dev@localhost", CoordinatorAuth: CoordinatorAuthOIDC}, ServerDeps{}); err == nil {
+		t.Error("expected error for missing TokenProvider")
+	}
+}
+
+func signES256JWT(t *testing.T, key *ecdsa.PrivateKey, kid string, claims map[string]any) string {
+	t.Helper()
+	headerBytes, err := json.Marshal(map[string]string{
+		"alg": "ES256",
+		"typ": "JWT",
+		"kid": kid,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimsBytes, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(headerBytes) + "." + base64.RawURLEncoding.EncodeToString(claimsBytes)
+	digest := sha256.Sum256([]byte(signingInput))
+	r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func TestGoogleIAPValidatorES256(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xBytes := make([]byte, 32)
+	yBytes := make([]byte, 32)
+	key.X.FillBytes(xBytes)
+	key.Y.FillBytes(yBytes)
+
+	jwks := map[string]any{
+		"keys": []map[string]string{
+			{
+				"kty": "EC",
+				"alg": "ES256",
+				"crv": "P-256",
+				"use": "sig",
+				"kid": "test-kid",
+				"x":   base64.RawURLEncoding.EncodeToString(xBytes),
+				"y":   base64.RawURLEncoding.EncodeToString(yBytes),
+			},
+		},
+	}
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_ = json.NewEncoder(w).Encode(jwks)
+	}))
+	defer jwksSrv.Close()
+
+	var rs256Fetches atomic.Int32
+	rs256Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rs256Fetches.Add(1)
+		http.Error(w, "unexpected RS256 cert fetch", http.StatusInternalServerError)
+	}))
+	defer rs256Srv.Close()
+
+	const aud = "/projects/12345/locations/europe-west1/services/retcon-dashboard"
+	v, err := NewIAPValidator(aud, &idtoken.ValidatorOptions{
+		Client:        jwksSrv.Client(),
+		ES256CertsURL: jwksSrv.URL,
+		RS256CertsURL: rs256Srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewIAPValidator: %v", err)
+	}
+
+	now := time.Now().Unix()
+
+	t.Run("valid token strips accounts.google.com prefix", func(t *testing.T) {
+		tok := signES256JWT(t, key, "test-kid", map[string]any{
+			"iss":   iapIssuer,
+			"aud":   aud,
+			"iat":   now - 10,
+			"exp":   now + 300,
+			"email": "accounts.google.com:operator@example.com",
+		})
+		email, err := v.Validate(context.Background(), tok)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if email != "operator@example.com" {
+			t.Errorf("email = %q, want operator@example.com", email)
+		}
+	})
+
+	t.Run("valid token without prefix", func(t *testing.T) {
+		tok := signES256JWT(t, key, "test-kid", map[string]any{
+			"iss":   iapIssuer,
+			"aud":   aud,
+			"iat":   now - 10,
+			"exp":   now + 300,
+			"email": "operator@example.com",
+		})
+		email, err := v.Validate(context.Background(), tok)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if email != "operator@example.com" {
+			t.Errorf("email = %q, want operator@example.com", email)
+		}
+	})
+
+	t.Run("rejects invalid claims", func(t *testing.T) {
+		badCases := []struct {
+			name   string
+			claims map[string]any
+		}{
+			{"wrong aud", map[string]any{"iss": iapIssuer, "aud": "/projects/999/other", "exp": now + 300, "email": "a@b.com"}},
+			{"wrong iss", map[string]any{"iss": "https://accounts.google.com", "aud": aud, "exp": now + 300, "email": "a@b.com"}},
+			{"expired", map[string]any{"iss": iapIssuer, "aud": aud, "exp": now - 60, "email": "a@b.com"}},
+			{"missing email", map[string]any{"iss": iapIssuer, "aud": aud, "exp": now + 300}},
+			{"empty email", map[string]any{"iss": iapIssuer, "aud": aud, "exp": now + 300, "email": "  "}},
+			{"prefix only", map[string]any{"iss": iapIssuer, "aud": aud, "exp": now + 300, "email": "accounts.google.com:"}},
+			{"non-string email", map[string]any{"iss": iapIssuer, "aud": aud, "exp": now + 300, "email": 42}},
+		}
+		for _, tc := range badCases {
+			tok := signES256JWT(t, key, "test-kid", tc.claims)
+			if _, err := v.Validate(context.Background(), tok); err == nil {
+				t.Errorf("%s: expected error", tc.name)
+			}
+		}
+	})
+
+	t.Run("rejects non-ES256 algorithms without fetching RS256 certs", func(t *testing.T) {
+		payloadSeg := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"https://cloud.google.com/iap","aud":"` + aud + `","exp":9999999999,"email":"a@b.com"}`))
+		sigSeg := base64.RawURLEncoding.EncodeToString([]byte("sig"))
+		for _, rawHdr := range []string{
+			`{"alg":"RS256","typ":"JWT","kid":"k1"}`,
+			`{"alg":"none","typ":"JWT"}`,
+			`{"alg":"HS256","typ":"JWT"}`,
+			`{"typ":"JWT"}`,
+			`null`,
+		} {
+			hdrSeg := base64.RawURLEncoding.EncodeToString([]byte(rawHdr))
+			tok := hdrSeg + "." + payloadSeg + "." + sigSeg
+			if _, err := v.Validate(context.Background(), tok); err == nil {
+				t.Errorf("header %s: expected rejection", rawHdr)
+			}
+		}
+		for _, malformed := range []string{"onlyone", "a.b", "a.b.c.d", "!!!.b.c"} {
+			if _, err := v.Validate(context.Background(), malformed); err == nil {
+				t.Errorf("malformed %q: expected rejection", malformed)
+			}
+		}
+		if rs256Fetches.Load() != 0 {
+			t.Errorf("RS256 cert endpoint fetched %d times, want 0", rs256Fetches.Load())
+		}
+	})
+
+	t.Run("rejects wrong key signature", func(t *testing.T) {
+		otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok := signES256JWT(t, otherKey, "test-kid", map[string]any{
+			"iss":   iapIssuer,
+			"aud":   aud,
+			"exp":   now + 300,
+			"email": "a@b.com",
+		})
+		if _, err := v.Validate(context.Background(), tok); err == nil {
+			t.Fatal("expected signature verification error")
+		}
+	})
+}
+
+func TestHealthAndAuthMe(t *testing.T) {
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"coordinator-ok"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer coord.Close()
+
+	staticDir := newStaticDir(t)
+
+	iapSrv, err := NewServer(Config{
+		CoordinatorURL:  mustURL(t, coord.URL),
+		StaticDir:       staticDir,
+		AuthMode:        AuthModeIAP,
+		IAPAudience:     "aud",
+		CoordinatorAuth: CoordinatorAuthNone,
+	}, ServerDeps{
+		IAPValidator: IAPValidatorFunc(func(_ context.Context, jwt string) (string, error) {
+			switch jwt {
+			case "good-token":
+				return "accounts.google.com:alice@example.com", nil
+			case "empty-email":
+				return "accounts.google.com:", nil
+			default:
+				return "", errors.New("bad jwt")
+			}
+		}),
+		Logger: discardLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// /health bypasses IAP JWT verification.
+	rec := httptest.NewRecorder()
+	iapSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok"`) {
+		t.Fatalf("GET /health = %d %s", rec.Code, rec.Body.String())
+	}
+	assertSecurityHeaders(t, rec.Header())
+
+	// Missing, invalid, and empty-email IAP headers return 401 on /api/me and /api/health.
+	for _, path := range []string{"/api/me", "/api/health"} {
+		for _, hdr := range []string{"", "bad-token", "empty-email"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			if hdr != "" {
+				req.Header.Set(iapJWTHeader, hdr)
+			}
+			rec := httptest.NewRecorder()
+			iapSrv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Errorf("GET %s hdr=%q: status = %d, want 401", path, hdr, rec.Code)
+			}
+		}
+	}
+
+	// Valid IAP header returns verified email & auth_mode=iap.
+	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	req.Header.Set(iapJWTHeader, "good-token")
+	rec = httptest.NewRecorder()
+	iapSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/me = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+	}
+	var me map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatal(err)
+	}
+	if me["email"] != "alice@example.com" || me["auth_mode"] != "iap" {
+		t.Errorf("me = %v", me)
+	}
+
+	// GET /api/health proxies to coordinator GET /health (not /v1/health).
+	req = httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	req.Header.Set(iapJWTHeader, "good-token")
+	rec = httptest.NewRecorder()
+	iapSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != `{"status":"coordinator-ok"}` {
+		t.Fatalf("GET /api/health = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Dev mode /api/me.
+	devSrv, err := NewServer(Config{
+		CoordinatorURL:  mustURL(t, coord.URL),
+		StaticDir:       staticDir,
+		AuthMode:        AuthModeDev,
+		DevUser:         "dev@localhost",
+		CoordinatorAuth: CoordinatorAuthNone,
+	}, ServerDeps{Logger: discardLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	devSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/me", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dev GET /api/me = %d %s", rec.Code, rec.Body.String())
+	}
+	me = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatal(err)
+	}
+	if me["email"] != "dev@localhost" || me["auth_mode"] != "dev" {
+		t.Errorf("dev me = %v", me)
+	}
+}
+
+func TestProxyRoutingAuthStrippingAndOIDC(t *testing.T) {
+	type captured struct {
+		method      string
+		path        string
+		rawPath     string
+		rawQuery    string
+		authHeader  string
+		iapHeader   string
+		contentType string
+		body        string
+	}
+	var (
+		lastMu sync.Mutex
+		last   captured
+	)
+	getLast := func() captured {
+		lastMu.Lock()
+		defer lastMu.Unlock()
+		return last
+	}
+
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		lastMu.Lock()
+		last = captured{
+			method:      r.Method,
+			path:        r.URL.Path,
+			rawPath:     r.URL.EscapedPath(),
+			rawQuery:    r.URL.RawQuery,
+			authHeader:  r.Header.Get("Authorization"),
+			iapHeader:   r.Header.Get(iapJWTHeader),
+			contentType: r.Header.Get("Content-Type"),
+			body:        string(b),
+		}
+		lastMu.Unlock()
+		// Upstream sends its own X-Frame-Options; proxy should keep a single DENY.
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		if r.URL.Path == "/v1/unknown" || r.URL.Path == "/v1" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"upstream not found"}`))
+			return
+		}
+		if r.URL.Path == "/v1/stream" {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			_, _ = w.Write([]byte("chunk1\n"))
+			flusher.Flush()
+			_, _ = w.Write([]byte("chunk2\n"))
+			flusher.Flush()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"proxied":true}`))
+	}))
+	defer coord.Close()
+
+	staticDir := newStaticDir(t)
+
+	// Mode: none (strips browser Authorization and IAP JWT).
+	srvNone, err := NewServer(Config{
+		CoordinatorURL:  mustURL(t, coord.URL),
+		StaticDir:       staticDir,
+		AuthMode:        AuthModeDev,
+		DevUser:         "dev@localhost",
+		CoordinatorAuth: CoordinatorAuthNone,
+	}, ServerDeps{Logger: discardLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/preview?dry=1&row=a%2Fb", strings.NewReader(`{"step_id":"s1"}`))
+	req.Header.Set("Authorization", "Bearer browser-spoof")
+	req.Header.Set(iapJWTHeader, "browser-iap-spoof")
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	rec := httptest.NewRecorder()
+	srvNone.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (%s)", rec.Code, rec.Body.String())
+	}
+	assertSecurityHeaders(t, rec.Header())
+	got := getLast()
+	if got.method != http.MethodPost || got.path != "/v1/preview" || got.rawQuery != "dry=1&row=a%2Fb" {
+		t.Errorf("unexpected upstream request: %+v", got)
+	}
+	if got.authHeader != "" {
+		t.Errorf("expected Authorization stripped, got %q", got.authHeader)
+	}
+	if got.iapHeader != "" {
+		t.Errorf("expected IAP header stripped, got %q", got.iapHeader)
+	}
+	if got.contentType != "application/json; charset=utf-8" || got.body != `{"step_id":"s1"}` {
+		t.Errorf("unexpected content/body: %+v", got)
+	}
+
+	// Unknown /api/* and /api get coordinator 404, never index.html.
+	for _, p := range []string{"/api/unknown", "/api"} {
+		rec = httptest.NewRecorder()
+		srvNone.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "upstream not found") {
+			t.Errorf("GET %s = %d %s, want upstream 404", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Encoded path segment (%2F) is preserved.
+	rec = httptest.NewRecorder()
+	srvNone.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/incidents/inc%2F1", nil))
+	if got := getLast(); got.rawPath != "/v1/incidents/inc%2F1" {
+		t.Errorf("escaped path = %q, want /v1/incidents/inc%%2F1", got.rawPath)
+	}
+
+	// Streaming response works.
+	ts := httptest.NewServer(srvNone)
+	defer ts.Close()
+	resp, err := http.Get(ts.URL + "/api/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(streamBody) != "chunk1\nchunk2\n" {
+		t.Errorf("stream body = %q", string(streamBody))
+	}
+
+	// Oversized request body (> 2 MiB) returns 413 (known and chunked length).
+	big := bytes.Repeat([]byte("a"), int(maxProxyBodyBytes)+1)
+	rec = httptest.NewRecorder()
+	srvNone.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/preview", bytes.NewReader(big)))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("known big body status = %d, want 413", rec.Code)
+	}
+
+	chunkedReq := httptest.NewRequest(http.MethodPost, "/api/preview", io.NopCloser(bytes.NewReader(big)))
+	chunkedReq.ContentLength = -1
+	rec = httptest.NewRecorder()
+	srvNone.ServeHTTP(rec, chunkedReq)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("chunked big body status = %d, want 413", rec.Code)
+	}
+
+	// Mode: oidc (replaces browser Authorization with OIDC bearer token).
+	var tokenErr error
+	srvOIDC, err := NewServer(Config{
+		CoordinatorURL:  mustURL(t, coord.URL),
+		StaticDir:       staticDir,
+		AuthMode:        AuthModeDev,
+		DevUser:         "dev@localhost",
+		CoordinatorAuth: CoordinatorAuthOIDC,
+	}, ServerDeps{
+		TokenProvider: TokenProviderFunc(func(context.Context) (string, error) {
+			if tokenErr != nil {
+				return "", tokenErr
+			}
+			return "oidc-id-token-xyz", nil
+		}),
+		Logger: discardLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/overview", nil)
+	req.Header.Set("Authorization", "Bearer attacker")
+	rec = httptest.NewRecorder()
+	srvOIDC.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("oidc proxy status = %d", rec.Code)
+	}
+	if got := getLast(); got.authHeader != "Bearer oidc-id-token-xyz" {
+		t.Errorf("upstream Authorization = %q, want Bearer oidc-id-token-xyz", got.authHeader)
+	}
+
+	// OIDC token failure -> 502 coordinator unreachable.
+	tokenErr = errors.New("metadata server unavailable")
+	rec = httptest.NewRecorder()
+	srvOIDC.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("oidc error status = %d, want 502", rec.Code)
+	}
+}
+
+func TestActorStamping(t *testing.T) {
+	var (
+		hits       atomic.Int32
+		gotMu      sync.Mutex
+		gotPath    string
+		gotEscaped string
+		gotMethod  string
+		gotBody    []byte
+	)
+	readGot := func() (string, string, string, []byte) {
+		gotMu.Lock()
+		defer gotMu.Unlock()
+		return gotMethod, gotPath, gotEscaped, append([]byte(nil), gotBody...)
+	}
+
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotMu.Lock()
+		gotPath = r.URL.Path
+		gotEscaped = r.URL.EscapedPath()
+		gotMethod = r.Method
+		gotBody = b
+		gotMu.Unlock()
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer coord.Close()
+
+	srv, err := NewServer(Config{
+		CoordinatorURL:  mustURL(t, coord.URL),
+		StaticDir:       newStaticDir(t),
+		AuthMode:        AuthModeIAP,
+		IAPAudience:     "aud",
+		CoordinatorAuth: CoordinatorAuthNone,
+	}, ServerDeps{
+		IAPValidator: IAPValidatorFunc(func(_ context.Context, jwt string) (string, error) {
+			if jwt == "valid" {
+				return "verified.ops@example.com", nil
+			}
+			return "", errors.New("invalid")
+		}),
+		Logger: discardLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("POST /api/incidents overwrites flagged_by and preserves unknown fields", func(t *testing.T) {
+		body := `{"step_id":"s-1","reason":"bad refund","flagged_by":"spoof@evil","FLAGGED_BY":"spoof2@evil","extra":{"count":9007199254740993}}`
+		req := httptest.NewRequest(http.MethodPost, "/api/incidents", strings.NewReader(body))
+		req.Header.Set(iapJWTHeader, "valid")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d %s", rec.Code, rec.Body.String())
+		}
+		m, p, _, b := readGot()
+		if m != http.MethodPost || p != "/v1/incidents" {
+			t.Fatalf("upstream = %s %s", m, p)
+		}
+		dec := json.NewDecoder(bytes.NewReader(b))
+		dec.UseNumber()
+		var parsed map[string]any
+		if err := dec.Decode(&parsed); err != nil {
+			t.Fatalf("decode forwarded body: %v", err)
+		}
+		if parsed["flagged_by"] != "verified.ops@example.com" {
+			t.Errorf("flagged_by = %v, want verified.ops@example.com", parsed["flagged_by"])
+		}
+		if _, exists := parsed["FLAGGED_BY"]; exists {
+			t.Errorf("expected case-folding duplicate FLAGGED_BY removed: %v", parsed)
+		}
+		if parsed["step_id"] != "s-1" || parsed["reason"] != "bad refund" {
+			t.Errorf("lost standard fields: %v", parsed)
+		}
+		extra, _ := parsed["extra"].(map[string]any)
+		if extra["count"] != json.Number("9007199254740993") {
+			t.Errorf("extra.count = %#v, want preserved 64-bit json.Number", extra["count"])
+		}
+	})
+
+	t.Run("POST /api/incidents/{id}/reviews overwrites resolved_by", func(t *testing.T) {
+		body := `{"table":"Orders","row_key":"k1","choice":"restore_base","resolved_by":"attacker@evil","Resolved_By":"attacker2@evil","note":"checked"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/incidents/inc-42/reviews", strings.NewReader(body))
+		req.Header.Set(iapJWTHeader, "valid")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d %s", rec.Code, rec.Body.String())
+		}
+		m, p, _, b := readGot()
+		if m != http.MethodPost || p != "/v1/incidents/inc-42/reviews" {
+			t.Fatalf("upstream = %s %s", m, p)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(b, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if parsed["resolved_by"] != "verified.ops@example.com" {
+			t.Errorf("resolved_by = %v, want verified.ops@example.com", parsed["resolved_by"])
+		}
+		if _, exists := parsed["Resolved_By"]; exists {
+			t.Errorf("expected case-folding duplicate Resolved_By removed: %v", parsed)
+		}
+		if parsed["note"] != "checked" || parsed["choice"] != "restore_base" {
+			t.Errorf("unexpected fields: %v", parsed)
+		}
+	})
+
+	t.Run("GET /api/incidents and GET reviews still proxy normally", func(t *testing.T) {
+		for _, tc := range []struct{ in, out string }{
+			{"/api/incidents?phase=CONTAINED", "/v1/incidents"},
+			{"/api/incidents/inc-42/reviews", "/v1/incidents/inc-42/reviews"},
+		} {
+			req := httptest.NewRequest(http.MethodGet, tc.in, nil)
+			req.Header.Set(iapJWTHeader, "valid")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			m, p, _, _ := readGot()
+			if rec.Code != http.StatusOK || p != tc.out || m != http.MethodGet {
+				t.Errorf("GET %s -> %d (upstream %s %s)", tc.in, rec.Code, m, p)
+			}
+		}
+	})
+
+	t.Run("invalid JSON returns 400 without forwarding", func(t *testing.T) {
+		before := hits.Load()
+		for _, path := range []string{"/api/incidents", "/api/incidents/inc-1/reviews"} {
+			for _, bad := range []string{"", "{", "[]", "null", `"str"`, `{"a":1}{"b":2}`} {
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(bad))
+				req.Header.Set(iapJWTHeader, "valid")
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				if rec.Code != http.StatusBadRequest {
+					t.Errorf("POST %s body=%q: status = %d, want 400", path, bad, rec.Code)
+				}
+			}
+		}
+		if hits.Load() != before {
+			t.Errorf("upstream was hit %d times on invalid JSON", hits.Load()-before)
+		}
+	})
+
+	t.Run("unauthenticated invalid JSON returns 401 before parsing", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/incidents", strings.NewReader("{bad"))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("status = %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("oversized stamped body returns 413", func(t *testing.T) {
+		big := `{"pad":"` + strings.Repeat("x", int(maxProxyBodyBytes)) + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/incidents", strings.NewReader(big))
+		req.Header.Set(iapJWTHeader, "valid")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("status = %d, want 413", rec.Code)
+		}
+	})
+
+	t.Run("non-canonical path does not bypass stamping", func(t *testing.T) {
+		before := hits.Load()
+		req := httptest.NewRequest(http.MethodPost, "/api//incidents", strings.NewReader(`{"step_id":"s1","flagged_by":"evil"}`))
+		req.Header.Set(iapJWTHeader, "valid")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if hits.Load() != before {
+			t.Fatalf("non-canonical path reached upstream without canonical redirect (status=%d)", rec.Code)
+		}
+	})
+
+	t.Run("encoded id and encoded api prefix preserve RawPath and stamp", func(t *testing.T) {
+		for _, tc := range []struct {
+			in      string
+			wantEsc string
+		}{
+			{"/api/incidents/inc%2F1/reviews", "/v1/incidents/inc%2F1/reviews"},
+			{"/%61pi/incidents/inc%2F1/reviews", "/v1/incidents/inc%2F1/reviews"},
+		} {
+			req := httptest.NewRequest(http.MethodPost, tc.in, strings.NewReader(`{"table":"Orders","row_key":"k1","choice":"restore_base","resolved_by":"evil"}`))
+			req.Header.Set(iapJWTHeader, "valid")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST %s status = %d %s", tc.in, rec.Code, rec.Body.String())
+			}
+			_, _, esc, b := readGot()
+			if esc != tc.wantEsc {
+				t.Errorf("POST %s escaped upstream path = %q, want %q", tc.in, esc, tc.wantEsc)
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal(b, &parsed); err != nil {
+				t.Fatal(err)
+			}
+			if parsed["resolved_by"] != "verified.ops@example.com" {
+				t.Errorf("POST %s resolved_by = %v, want verified.ops@example.com", tc.in, parsed["resolved_by"])
+			}
+		}
+	})
+
+	t.Run("trailing slashes on stamped routes are also stamped without affecting sibling routes", func(t *testing.T) {
+		for _, tc := range []struct {
+			path    string
+			wantOut string
+			field   string
+		}{
+			{"/api/incidents/", "/v1/incidents/", "flagged_by"},
+			{"/api/incidents/inc-1/reviews/", "/v1/incidents/inc-1/reviews/", "resolved_by"},
+		} {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"`+tc.field+`":"evil"}`))
+			req.Header.Set(iapJWTHeader, "valid")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST %s status = %d %s", tc.path, rec.Code, rec.Body.String())
+			}
+			_, p, _, b := readGot()
+			if p != tc.wantOut {
+				t.Errorf("POST %s upstream path = %q, want %q", tc.path, p, tc.wantOut)
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal(b, &parsed); err != nil {
+				t.Fatal(err)
+			}
+			if parsed[tc.field] != "verified.ops@example.com" {
+				t.Errorf("POST %s %s = %v, want verified.ops@example.com", tc.path, tc.field, parsed[tc.field])
+			}
+		}
+
+		// Sibling POST /api/incidents/{id}/resolve still proxies untouched.
+		req := httptest.NewRequest(http.MethodPost, "/api/incidents/inc-1/resolve", nil)
+		req.Header.Set(iapJWTHeader, "valid")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/incidents/inc-1/resolve status = %d", rec.Code)
+		}
+		_, p, _, b := readGot()
+		if p != "/v1/incidents/inc-1/resolve" || len(b) != 0 {
+			t.Errorf("resolve upstream = %q body=%q", p, string(b))
+		}
+	})
+}
+
+func TestSPAStaticAndFallback(t *testing.T) {
+	coord := httptest.NewServer(http.NotFoundHandler())
+	defer coord.Close()
+	staticDir := newStaticDir(t)
+
+	srv, err := NewServer(Config{
+		CoordinatorURL:  mustURL(t, coord.URL),
+		StaticDir:       staticDir,
+		AuthMode:        AuthModeDev,
+		DevUser:         "dev@localhost",
+		CoordinatorAuth: CoordinatorAuthNone,
+	}, ServerDeps{Logger: discardLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		method    string
+		path      string
+		wantCode  int
+		wantCC    string
+		wantSub   string
+		emptyBody bool
+	}{
+		{http.MethodGet, "/", 200, "no-cache", "id=root", false},
+		{http.MethodGet, "/index.html", 200, "no-cache", "id=root", false},
+		{http.MethodGet, "/assets/app-123.js", 200, "public, max-age=31536000, immutable", "console.log", false},
+		{http.MethodGet, "/favicon.svg", 200, "public, max-age=3600", "<svg/>", false},
+		{http.MethodGet, "/incidents/inc-99", 200, "no-cache", "id=root", false},
+		{http.MethodHead, "/lineage", 200, "no-cache", "", true},
+		{http.MethodGet, "/api-docs", 200, "no-cache", "id=root", false},
+		{http.MethodPost, "/incidents/inc-99", 405, "", "method not allowed", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantCode, rec.Body.String())
+			}
+			assertSecurityHeaders(t, rec.Header())
+			if tc.wantCC != "" && rec.Header().Get("Cache-Control") != tc.wantCC {
+				t.Errorf("Cache-Control = %q, want %q", rec.Header().Get("Cache-Control"), tc.wantCC)
+			}
+			if tc.wantSub != "" && !strings.Contains(rec.Body.String(), tc.wantSub) {
+				t.Errorf("body = %q, want substring %q", rec.Body.String(), tc.wantSub)
+			}
+			if tc.emptyBody && rec.Body.Len() != 0 {
+				t.Errorf("expected empty HEAD body, got %q", rec.Body.String())
+			}
+		})
+	}
+
+	// Path traversal never escapes static dir.
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/../../etc/passwd", nil))
+	if strings.Contains(rec.Body.String(), "root:") {
+		t.Fatalf("path traversal leaked file content")
+	}
+
+	// Missing index.html returns 404 JSON cleanly.
+	emptySrv, err := NewServer(Config{
+		CoordinatorURL:  mustURL(t, coord.URL),
+		StaticDir:       t.TempDir(),
+		AuthMode:        AuthModeDev,
+		DevUser:         "dev@localhost",
+		CoordinatorAuth: CoordinatorAuthNone,
+	}, ServerDeps{Logger: discardLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	emptySrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("missing index.html status = %d, want 404", rec.Code)
+	}
+}
+
+func TestUpstreamUnreachableReturns502(t *testing.T) {
+	// Start and immediately close a test server to get an unreachable port.
+	coord := httptest.NewServer(http.NotFoundHandler())
+	deadURL := coord.URL
+	coord.Close()
+
+	srv, err := NewServer(Config{
+		CoordinatorURL:  mustURL(t, deadURL),
+		StaticDir:       newStaticDir(t),
+		AuthMode:        AuthModeDev,
+		DevUser:         "dev@localhost",
+		CoordinatorAuth: CoordinatorAuthNone,
+	}, ServerDeps{Logger: discardLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode 502 json: %v", err)
+	}
+	if payload["error"] != "coordinator unreachable" {
+		t.Errorf("error = %q, want coordinator unreachable", payload["error"])
+	}
+	assertSecurityHeaders(t, rec.Header())
+}
