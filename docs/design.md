@@ -129,10 +129,3 @@ An **e-commerce support swarm**. A prompt-injected email makes Agent #7 grant a 
 5. A rogue direct write is caught by the drift detector.
 
 **Milestones:** SDK and lineage, then live containment and kill-switch, then resolution and escrow, then drift detection and audit, then replay and demo.
-
-### 9. Open Questions
-
-1. Language: Python end-to-end, or a Go control plane with a Python agent SDK?  
-2. Is adding two small tracking columns to business tables acceptable, or should the design be zero-touch? Yes, it’s acceptable  
-3. Real Gemini calls for the poisoned path, with simulated agents for background load? yes  
-4. Replay in v1, or defer to v2?
