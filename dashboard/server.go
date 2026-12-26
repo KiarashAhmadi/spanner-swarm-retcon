@@ -153,10 +153,11 @@ func newCoordinatorProxy(targetURL *url.URL, transport http.RoundTripper, logger
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.SetXForwarded()
 
-			// Strip browser-supplied credentials before forwarding; oidcRoundTripper
-			// attaches the server-to-server OIDC token when enabled.
-			pr.Out.Header.Del("Authorization")
-			pr.Out.Header.Del(iapJWTHeader)
+			// Strip browser-supplied credentials and Google/IAP/Cloud Run proxy auth
+			// headers before forwarding (including Cloud Run's signature-stripped
+			// X-Serverless-Authorization, which Cloud Run checks before Authorization);
+			// oidcRoundTripper attaches the server-to-server OIDC token when enabled.
+			stripProxyAuthHeaders(pr.Out.Header)
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			// Ensure security headers set by securityHeadersMiddleware are not duplicated
@@ -178,6 +179,23 @@ func newCoordinatorProxy(targetURL *url.URL, transport http.RoundTripper, logger
 			logger.Printf("dashboard: coordinator proxy error method=%s path=%s err=%v", r.Method, r.URL.Path, err)
 			writeError(w, http.StatusBadGateway, "coordinator unreachable")
 		},
+	}
+}
+
+func stripProxyAuthHeaders(h http.Header) {
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	for _, k := range keys {
+		lower := strings.ToLower(k)
+		if lower == "authorization" ||
+			lower == "x-serverless-authorization" ||
+			lower == "proxy-authorization" ||
+			lower == "cookie" ||
+			strings.HasPrefix(lower, "x-goog-") {
+			delete(h, k)
+		}
 	}
 }
 

@@ -347,7 +347,7 @@ Dashboard proxy contract (`dashboard/`, D14; listens on `PORT`, default `8081`, 
 - `GET /health` — returns `200 {"status":"ok"}` (bypasses IAP JWT verification for probes).
 - `GET /api/me` — returns `200 {"email":"<verified>","auth_mode":"iap"|"dev"}` (`401` if unauthenticated).
 - `GET /api/health` — proxies to coordinator `GET /health`.
-- All other `/api/*` — reverse-proxies to coordinator `/v1/*` (stripping incoming `Authorization` and `X-Goog-IAP-JWT-Assertion` headers and attaching a Google OIDC ID token in `oidc`/`auto` mode).
+- All other `/api/*` — reverse-proxies to coordinator `/v1/*` (stripping incoming `Authorization`, `X-Serverless-Authorization`, `Proxy-Authorization`, `Cookie`, and all `X-Goog-*` headers, and attaching a Google OIDC ID token in `oidc`/`auto` mode).
 - Non-`/api/`, non-`/health` `GET`/`HEAD` paths serve static files from `RETCON_STATIC_DIR` with SPA fallback to `index.html`.
 - Fails closed at startup unless `RETCON_IAP_AUDIENCE` is configured (`/projects/<PROJECT_NUMBER>/locations/<REGION>/services/retcon-dashboard`) or `RETCON_IAP_DISABLED=true` with an empty audience (local dev only). When IAP is enabled, every `/api/*` request must carry a valid `X-Goog-IAP-JWT-Assertion` header (ES256 JWK, `iss == "https://cloud.google.com/iap"`, matching `aud`).
 - Server-side identity stamping (D16): overwrites `flagged_by` on `POST /api/incidents` and `resolved_by` on `POST /api/incidents/{id}/reviews` with the verified operator email before forwarding (removing case-folding duplicate keys; client-supplied values are never trusted).

@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	iapJWTHeader    = "X-Goog-IAP-JWT-Assertion"
-	iapJWTAlgorithm = "ES256"
-	iapIssuer       = "https://cloud.google.com/iap"
-	iapEmailPrefix  = "accounts.google.com:"
-	certHTTPTimeout = 10 * time.Second
+	iapJWTHeader         = "X-Goog-IAP-JWT-Assertion"
+	serverlessAuthHeader = "X-Serverless-Authorization"
+	iapJWTAlgorithm      = "ES256"
+	iapIssuer            = "https://cloud.google.com/iap"
+	iapEmailPrefix       = "accounts.google.com:"
+	certHTTPTimeout      = 10 * time.Second
 )
 
 // IAPValidator validates a Cloud IAP JWT assertion and returns the verified email.
@@ -197,6 +198,7 @@ func (t *oidcRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	out := req.Clone(req.Context())
 	out.Header.Del("Authorization")
+	out.Header.Del(serverlessAuthHeader)
 	if t.tokens != nil {
 		tok, err := t.tokens.Token(req.Context())
 		if err != nil {

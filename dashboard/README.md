@@ -8,7 +8,7 @@ Standalone operator dashboard for Retcon: a Go HTTP server/reverse proxy in `das
 - **No `go:embed`**: static assets are served from `RETCON_STATIC_DIR` so the Go module builds and tests independently of `dashboard/web/dist`.
 - **Fail-closed IAP authentication**: in production (behind Cloud Run `--iap`), every `/api/*` request must present a valid `X-Goog-IAP-JWT-Assertion` ES256 JWT signed by Google IAP (`https://www.gstatic.com/iap/verify/public_key-jwk`) with `iss = https://cloud.google.com/iap`, matching `RETCON_IAP_AUDIENCE`, and a non-empty `email` claim.
 - **Server-side identity stamping**: the proxy never trusts browser-supplied actor fields. It overwrites `flagged_by` on `POST /api/incidents` and `resolved_by` on `POST /api/incidents/{id}/reviews` with the verified operator email (removing any case-folding duplicate keys), preserving unknown JSON fields.
-- **Credential isolation**: incoming `Authorization` and `X-Goog-IAP-JWT-Assertion` headers are stripped before proxying. When OIDC mode is enabled, the proxy attaches an auto-refreshed Google OIDC ID token with `aud = RETCON_COORDINATOR_URL`.
+- **Credential isolation**: incoming `Authorization`, `X-Serverless-Authorization`, `Proxy-Authorization`, `Cookie`, and all `X-Goog-*` headers are stripped (case-insensitively) before proxying so Cloud Run's signature-stripped IAP `X-Serverless-Authorization` header and caller credentials are never forwarded to the coordinator. When OIDC mode is enabled, the proxy attaches an auto-refreshed Google OIDC ID token with `aud = RETCON_COORDINATOR_URL` (and also deletes `X-Serverless-Authorization` on the outbound request).
 
 ## Routes
 

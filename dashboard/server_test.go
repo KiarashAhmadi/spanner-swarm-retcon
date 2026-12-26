@@ -741,6 +741,195 @@ func TestProxyRoutingAuthStrippingAndOIDC(t *testing.T) {
 	}
 }
 
+func TestProxyStripsServerlessAndIAPHeaders(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		gotHdrs http.Header
+	)
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotHdrs = r.Header.Clone()
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer coord.Close()
+
+	staticDir := newStaticDir(t)
+	newReq := func(method, target, body string) *http.Request {
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, target, r)
+		req.Header.Set("Authorization", "Bearer browser-token")
+		req.Header.Set(serverlessAuthHeader, "Bearer header.payload.SIGNATURE_REMOVED_BY_GOOGLE")
+		req.Header["x-serverless-authorization"] = []string{"Bearer non-canonical-stripped"}
+		req.Header.Set("Proxy-Authorization", "Basic dXNlcjpwYXNz")
+		req.Header["proxy-authorization"] = []string{"Basic lower"}
+		req.Header.Set("Cookie", "__Host-GCP_IAP_AUTH_TOKEN=secret; session=abc")
+		req.Header.Set(iapJWTHeader, "valid-iap-jwt")
+		req.Header.Set("X-Goog-Authenticated-User-Email", "accounts.google.com:ops@example.com")
+		req.Header.Set("X-Goog-Authenticated-User-Id", "accounts.google.com:123456789")
+		req.Header.Set("X-Goog-Custom-Header", "should-be-stripped")
+		req.Header["x-goog-lower-custom"] = []string{"also-stripped"}
+		req.Header["X-GOOG-UPPER-CUSTOM"] = []string{"also-stripped"}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("X-Request-Id", "req-keep-me")
+		return req
+	}
+
+	assertStripped := func(t *testing.T, wantAuth string) {
+		t.Helper()
+		mu.Lock()
+		hdrs := gotHdrs.Clone()
+		mu.Unlock()
+
+		forbidden := []string{
+			"X-Serverless-Authorization",
+			"Proxy-Authorization",
+			"Cookie",
+			iapJWTHeader,
+			"X-Goog-Authenticated-User-Email",
+			"X-Goog-Authenticated-User-Id",
+			"X-Goog-Custom-Header",
+		}
+		for _, name := range forbidden {
+			if vals := hdrs.Values(name); len(vals) != 0 {
+				t.Errorf("expected header %s stripped, got %v", name, vals)
+			}
+		}
+		for k, vals := range hdrs {
+			lower := strings.ToLower(k)
+			if lower == "x-serverless-authorization" ||
+				lower == "proxy-authorization" ||
+				lower == "cookie" ||
+				strings.HasPrefix(lower, "x-goog-") {
+				t.Errorf("expected header %q stripped, got %v", k, vals)
+			}
+		}
+		if got := hdrs.Get("Authorization"); got != wantAuth {
+			t.Errorf("Authorization = %q, want %q", got, wantAuth)
+		}
+		if got := hdrs.Get("Accept"); got != "application/json" {
+			t.Errorf("Accept = %q, want application/json", got)
+		}
+		if got := hdrs.Get("X-Request-Id"); got != "req-keep-me" {
+			t.Errorf("X-Request-Id = %q, want req-keep-me", got)
+		}
+	}
+
+	t.Run("IAP and OIDC mode strips headers on GET and stamped POST while sending OIDC bearer", func(t *testing.T) {
+		srv, err := NewServer(Config{
+			CoordinatorURL:  mustURL(t, coord.URL),
+			StaticDir:       staticDir,
+			AuthMode:        AuthModeIAP,
+			IAPAudience:     "aud",
+			CoordinatorAuth: CoordinatorAuthOIDC,
+		}, ServerDeps{
+			IAPValidator: IAPValidatorFunc(func(_ context.Context, jwt string) (string, error) {
+				if jwt == "valid-iap-jwt" {
+					return "ops@example.com", nil
+				}
+				return "", errors.New("bad jwt")
+			}),
+			TokenProvider: TokenProviderFunc(func(context.Context) (string, error) {
+				return "fresh-oidc-token", nil
+			}),
+			Logger: discardLogger(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodGet, "/api/overview", ""},
+			{http.MethodGet, "/api/health", ""},
+			{http.MethodPost, "/api/incidents", `{"step_id":"s1","reason":"bad"}`},
+		} {
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, newReq(tc.method, tc.path, tc.body))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s status = %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+			assertStripped(t, "Bearer fresh-oidc-token")
+		}
+	})
+
+	t.Run("none auth mode strips all sensitive headers including Authorization", func(t *testing.T) {
+		srv, err := NewServer(Config{
+			CoordinatorURL:  mustURL(t, coord.URL),
+			StaticDir:       staticDir,
+			AuthMode:        AuthModeDev,
+			DevUser:         "dev@localhost",
+			CoordinatorAuth: CoordinatorAuthNone,
+		}, ServerDeps{Logger: discardLogger()})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, newReq(http.MethodGet, "/api/overview", ""))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d %s", rec.Code, rec.Body.String())
+		}
+		assertStripped(t, "")
+	})
+
+	t.Run("oidcRoundTripper deletes X-Serverless-Authorization as defense in depth", func(t *testing.T) {
+		var seen http.Header
+		rt := &oidcRoundTripper{
+			base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				seen = r.Header.Clone()
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("")),
+					Header:     make(http.Header),
+				}, nil
+			}),
+			tokens: TokenProviderFunc(func(context.Context) (string, error) {
+				return "rt-oidc-token", nil
+			}),
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "https://coord.example/v1/overview", nil)
+		req.Header.Set("Authorization", "Bearer stale")
+		req.Header.Set(serverlessAuthHeader, "Bearer stripped-by-cloud-run")
+		req.Header.Set("X-Keep", "yes")
+
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		if got := seen.Get("Authorization"); got != "Bearer rt-oidc-token" {
+			t.Errorf("outbound Authorization = %q, want Bearer rt-oidc-token", got)
+		}
+		if got := seen.Get(serverlessAuthHeader); got != "" {
+			t.Errorf("outbound %s = %q, want empty", serverlessAuthHeader, got)
+		}
+		if got := seen.Get("X-Keep"); got != "yes" {
+			t.Errorf("outbound X-Keep = %q, want yes", got)
+		}
+		// Original request headers remain untouched.
+		if got := req.Header.Get(serverlessAuthHeader); got != "Bearer stripped-by-cloud-run" {
+			t.Errorf("original request mutated: %s = %q", serverlessAuthHeader, got)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
 func TestActorStamping(t *testing.T) {
 	var (
 		hits       atomic.Int32
