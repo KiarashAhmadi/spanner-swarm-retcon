@@ -18,7 +18,7 @@ Retcon provides live, surgical causal recovery for AI agent swarms sharing a Clo
 - `e2e/` — Mid-thought race tests (M2.2), five PoC acceptance checks (M5.2), and deployed smoke test
 - `infra/` — GCP infrastructure scripts for Cloud Spanner, BigQuery audit archive, and Cloud Run deployment/pause/teardown
 - `docs/` — Design snapshot, invariants (I1–I12), binding contracts, Spanner notes, decisions, and open questions
-- `tasks/` — Milestone task backlog (M0–M5)
+- `tasks/` — Milestone task backlog (M0–M5 MVP complete; M6–M8 pluggable platform roadmap)
 
 ## Quick Start
 

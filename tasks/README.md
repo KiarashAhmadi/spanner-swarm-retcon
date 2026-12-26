@@ -2,7 +2,7 @@
 
 How to work this backlog:
 
-1. Pick the first unchecked task whose **Needs** are all done and whose referenced open questions (`Q1`–`Q6` in [docs/open-questions.md](../docs/open-questions.md)) are answered and recorded in [docs/decisions.md](../docs/decisions.md). Skip anything marked as deferred to v2.
+1. Pick the first unchecked task whose **Needs** are all done and whose referenced open questions (in [docs/open-questions.md](../docs/open-questions.md)) are answered and recorded in [docs/decisions.md](../docs/decisions.md). Skip anything marked as deferred to v2.
 2. Stay inside the task's **Files** scope (unless a shared schema change requires updating both sides per `AGENTS.md`).
 3. Tasks with no shared **Files** and no dependency between them may run in parallel.
 4. Tick the task's checkbox (`- [x]`) in the same commit as the implementation and tests.
