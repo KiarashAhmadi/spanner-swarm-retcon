@@ -151,19 +151,19 @@ func TestBlastRadius_BranchAndDiamondAndHealthyIsolation(t *testing.T) {
 			"healthy2": {StepID: "healthy2", AgentID: "h2", RunID: "rh2", Kind: "AGENT", Status: "CLEAN", CommitTs: ts(2)},
 		},
 		inputs: []fakeInput{
-			{SourceStepID: "s0", StepID: "s1", Kind: "READ", TableName: "Customers", RowKey: `["c42"]`, SnapshotTs: ts(1)},
+			{SourceStepID: "s0", StepID: "s1", Kind: "READ", TableName: "Entities", RowKey: `["e42"]`, SnapshotTs: ts(1)},
 			{SourceStepID: "s0", StepID: "s2", Kind: "HANDOFF", RowKey: "h0", SnapshotTs: ts(2)},
-			{SourceStepID: "s1", StepID: "s3", Kind: "READ", TableName: "Orders", RowKey: `["o1"]`, SnapshotTs: ts(3)},
-			{SourceStepID: "s2", StepID: "s3", Kind: "READ", TableName: "Tickets", RowKey: `["t1"]`, SnapshotTs: ts(3)},
+			{SourceStepID: "s1", StepID: "s3", Kind: "READ", TableName: "Records", RowKey: `["r1"]`, SnapshotTs: ts(3)},
+			{SourceStepID: "s2", StepID: "s3", Kind: "READ", TableName: "app.Assets", RowKey: `["a1"]`, SnapshotTs: ts(3)},
 			{SourceStepID: "s3", StepID: "s4", Kind: "TURN", RowKey: "s4", SnapshotTs: ts(4)},
-			{SourceStepID: "healthy1", StepID: "healthy2", Kind: "READ", TableName: "Customers", RowKey: `["c99"]`, SnapshotTs: ts(1)},
+			{SourceStepID: "healthy1", StepID: "healthy2", Kind: "READ", TableName: "Entities", RowKey: `["e99"]`, SnapshotTs: ts(1)},
 		},
 		writes: []RowWrite{
-			{StepID: "s0", TableName: "Customers", RowKey: `["c42"]`, Op: "UPDATE", CommitTs: ts(1)},
-			{StepID: "s1", TableName: "Orders", RowKey: `["o1"]`, Op: "INSERT", CommitTs: ts(2)},
-			{StepID: "s2", TableName: "Tickets", RowKey: `["t1"]`, Op: "UPDATE", CommitTs: ts(3)},
-			{StepID: "s3", TableName: "Customers", RowKey: `["c42"]`, Op: "UPDATE", CommitTs: ts(4)},
-			{StepID: "healthy1", TableName: "Customers", RowKey: `["c99"]`, Op: "UPDATE", CommitTs: ts(1)},
+			{StepID: "s0", TableName: "Entities", RowKey: `["e42"]`, Op: "UPDATE", CommitTs: ts(1)},
+			{StepID: "s1", TableName: "Records", RowKey: `["r1"]`, Op: "INSERT", CommitTs: ts(2)},
+			{StepID: "s2", TableName: "app.Assets", RowKey: `["a1"]`, Op: "UPDATE", CommitTs: ts(3)},
+			{StepID: "s3", TableName: "Entities", RowKey: `["e42"]`, Op: "UPDATE", CommitTs: ts(4)},
+			{StepID: "healthy1", TableName: "Entities", RowKey: `["e99"]`, Op: "UPDATE", CommitTs: ts(1)},
 		},
 		handoffs: []Handoff{
 			{HandoffID: "h0", StepID: "s0", ToAgent: "a3", Status: "CONSUMED", ConsumedByStepID: "s2", CreatedAt: ts(1)},
@@ -171,9 +171,9 @@ func TestBlastRadius_BranchAndDiamondAndHealthyIsolation(t *testing.T) {
 			{HandoffID: "hh", StepID: "healthy1", ToAgent: "h2", Status: "QUEUED", CreatedAt: ts(1)},
 		},
 		actions: []Action{
-			{ActionID: "act1", StepID: "s3", ActionType: "issue_refund", Status: "PENDING", HoldUntil: ts(60), CreatedAt: ts(4)},
-			{ActionID: "act2", StepID: "s4", ActionType: "send_email", Status: "SENT", HoldUntil: ts(10), CreatedAt: ts(5)},
-			{ActionID: "acth", StepID: "healthy2", ActionType: "issue_refund", Status: "PENDING", HoldUntil: ts(60), CreatedAt: ts(2)},
+			{ActionID: "act1", StepID: "s3", ActionType: "dispatch_webhook", Status: "PENDING", HoldUntil: ts(60), CreatedAt: ts(4)},
+			{ActionID: "act2", StepID: "s4", ActionType: "send_notice", Status: "SENT", HoldUntil: ts(10), CreatedAt: ts(5)},
+			{ActionID: "acth", StepID: "healthy2", ActionType: "dispatch_webhook", Status: "PENDING", HoldUntil: ts(60), CreatedAt: ts(2)},
 		},
 	}
 
@@ -193,13 +193,13 @@ func TestBlastRadius_BranchAndDiamondAndHealthyIsolation(t *testing.T) {
 	if len(cone.Rows) != 3 {
 		t.Fatalf("len(rows) = %d, want 3", len(cone.Rows))
 	}
-	c42, ok := cone.Row("Customers", `["c42"]`)
+	e42, ok := cone.Row("Entities", `["e42"]`)
 	if !ok {
-		t.Fatal("missing Customers [c42]")
+		t.Fatal("missing Entities [e42]")
 	}
-	wantC42Times := []time.Time{ts(1), ts(4)}
-	if !reflect.DeepEqual(c42.CommitTimes, wantC42Times) {
-		t.Fatalf("c42 CommitTimes = %v, want %v", c42.CommitTimes, wantC42Times)
+	wantE42Times := []time.Time{ts(1), ts(4)}
+	if !reflect.DeepEqual(e42.CommitTimes, wantE42Times) {
+		t.Fatalf("e42 CommitTimes = %v, want %v", e42.CommitTimes, wantE42Times)
 	}
 
 	if len(cone.Handoffs) != 2 || cone.Handoffs[0].HandoffID != "h0" || cone.Handoffs[1].HandoffID != "h1" {
@@ -214,14 +214,14 @@ func TestBlastRadius_CarriedTaintAndRestoredBound(t *testing.T) {
 	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 	ts := func(sec int) time.Time { return t0.Add(time.Duration(sec) * time.Second) }
 
-	// s_poison writes Customers["c42"] at t=10.
-	// s_clean_blind updates Customers["c42"] at t=15 WITHOUT reading it (healthy edit).
-	// s_reader_before read Customers["c42"] at t=5 (< 10) -> NOT contaminated.
-	// s_reader_carried read Customers["c42"] at t=20 (after s_clean_blind overwrote RetconStepId,
+	// s_poison writes Entities["e42"] at t=10.
+	// s_clean_blind updates Entities["e42"] at t=15 WITHOUT reading it (healthy edit).
+	// s_reader_before read Entities["e42"] at t=5 (< 10) -> NOT contaminated.
+	// s_reader_carried read Entities["e42"] at t=20 (after s_clean_blind overwrote RetconStepId,
 	//   so its SourceStepId is s_clean_blind, NOT s_poison!) -> MUST be contaminated via row carry!
 	// s_downstream fed by s_reader_carried -> MUST be contaminated!
 	// Row is restored at t=30 for incident "inc-1".
-	// s_reader_after_restore read Customers["c42"] at t=30 (>= RestoredTs) -> NOT contaminated!
+	// s_reader_after_restore read Entities["e42"] at t=30 (>= RestoredTs) -> NOT contaminated!
 	reader := &fakeGraphReader{
 		steps: map[string]Step{
 			"s_poison":               {StepID: "s_poison", CommitTs: ts(10)},
@@ -232,18 +232,18 @@ func TestBlastRadius_CarriedTaintAndRestoredBound(t *testing.T) {
 			"s_reader_after_restore": {StepID: "s_reader_after_restore", CommitTs: ts(32)},
 		},
 		inputs: []fakeInput{
-			{SourceStepID: "untracked", StepID: "s_reader_before", Kind: "READ", TableName: "Customers", RowKey: `["c42"]`, SnapshotTs: ts(5)},
-			{SourceStepID: "s_clean_blind", StepID: "s_reader_carried", Kind: "READ", TableName: "Customers", RowKey: `["c42"]`, SnapshotTs: ts(20)},
+			{SourceStepID: "untracked", StepID: "s_reader_before", Kind: "READ", TableName: "Entities", RowKey: `["e42"]`, SnapshotTs: ts(5)},
+			{SourceStepID: "s_clean_blind", StepID: "s_reader_carried", Kind: "READ", TableName: "Entities", RowKey: `["e42"]`, SnapshotTs: ts(20)},
 			{SourceStepID: "s_reader_carried", StepID: "s_downstream", Kind: "TURN", RowKey: "s_downstream", SnapshotTs: ts(22)},
-			{SourceStepID: "retcon-undo", StepID: "s_reader_after_restore", Kind: "READ", TableName: "Customers", RowKey: `["c42"]`, SnapshotTs: ts(30)},
+			{SourceStepID: "retcon-undo", StepID: "s_reader_after_restore", Kind: "READ", TableName: "Entities", RowKey: `["e42"]`, SnapshotTs: ts(30)},
 		},
 		writes: []RowWrite{
-			{StepID: "s_poison", TableName: "Customers", RowKey: `["c42"]`, Op: "UPDATE", CommitTs: ts(10)},
-			{StepID: "s_clean_blind", TableName: "Customers", RowKey: `["c42"]`, Op: "UPDATE", CommitTs: ts(15)},
+			{StepID: "s_poison", TableName: "Entities", RowKey: `["e42"]`, Op: "UPDATE", CommitTs: ts(10)},
+			{StepID: "s_clean_blind", TableName: "Entities", RowKey: `["e42"]`, Op: "UPDATE", CommitTs: ts(15)},
 		},
 		restoredRows: map[string]map[RowRef]time.Time{
 			"inc-1": {
-				{TableName: "Customers", RowKey: `["c42"]`}: ts(30),
+				{TableName: "Entities", RowKey: `["e42"]`}: ts(30),
 			},
 		},
 	}
@@ -287,11 +287,11 @@ func TestBlastRadius_EarlierWriteOnDeeperBranchRequeriesRowCarry(t *testing.T) {
 			{SourceStepID: "s0", StepID: "s_late", Kind: "TURN", RowKey: "s_late", SnapshotTs: ts(9)},
 			{SourceStepID: "s0", StepID: "s1", Kind: "TURN", RowKey: "s1", SnapshotTs: ts(1)},
 			{SourceStepID: "s1", StepID: "s_early", Kind: "TURN", RowKey: "s_early", SnapshotTs: ts(3)},
-			{SourceStepID: "clean_other", StepID: "s_mid", Kind: "READ", TableName: "Orders", RowKey: `["o9"]`, SnapshotTs: ts(6)},
+			{SourceStepID: "clean_other", StepID: "s_mid", Kind: "READ", TableName: "Records", RowKey: `["r9"]`, SnapshotTs: ts(6)},
 		},
 		writes: []RowWrite{
-			{StepID: "s_late", TableName: "Orders", RowKey: `["o9"]`, Op: "UPDATE", CommitTs: ts(10)},
-			{StepID: "s_early", TableName: "Orders", RowKey: `["o9"]`, Op: "UPDATE", CommitTs: ts(4)},
+			{StepID: "s_late", TableName: "Records", RowKey: `["r9"]`, Op: "UPDATE", CommitTs: ts(10)},
+			{StepID: "s_early", TableName: "Records", RowKey: `["r9"]`, Op: "UPDATE", CommitTs: ts(4)},
 		},
 	}
 
@@ -304,9 +304,9 @@ func TestBlastRadius_EarlierWriteOnDeeperBranchRequeriesRowCarry(t *testing.T) {
 	if !reflect.DeepEqual(cone.StepIDs(), want) {
 		t.Fatalf("steps = %v, want %v", cone.StepIDs(), want)
 	}
-	row, ok := cone.Row("Orders", `["o9"]`)
+	row, ok := cone.Row("Records", `["r9"]`)
 	if !ok {
-		t.Fatal("missing Orders [o9]")
+		t.Fatal("missing Records [r9]")
 	}
 	wantTimes := []time.Time{ts(4), ts(10)}
 	if !reflect.DeepEqual(row.CommitTimes, wantTimes) {
@@ -365,14 +365,14 @@ func TestBlastRadius_BatchesRowCarryPerLevel(t *testing.T) {
 			"s1": {StepID: "s1", CommitTs: t0.Add(2 * time.Second)},
 		},
 		writes: []RowWrite{
-			{StepID: "s0", TableName: "Customers", RowKey: `["c1"]`, Op: "UPDATE", CommitTs: t0},
-			{StepID: "s0", TableName: "Customers", RowKey: `["c2"]`, Op: "UPDATE", CommitTs: t0},
-			{StepID: "s0", TableName: "Orders", RowKey: `["o1"]`, Op: "INSERT", CommitTs: t0},
-			{StepID: "s0", TableName: "Tickets", RowKey: `["t1"]`, Op: "INSERT", CommitTs: t0},
-			{StepID: "s0", TableName: "Refunds", RowKey: `["r1"]`, Op: "INSERT", CommitTs: t0},
+			{StepID: "s0", TableName: "Entities", RowKey: `["e1"]`, Op: "UPDATE", CommitTs: t0},
+			{StepID: "s0", TableName: "Entities", RowKey: `["e2"]`, Op: "UPDATE", CommitTs: t0},
+			{StepID: "s0", TableName: "Records", RowKey: `["r1"]`, Op: "INSERT", CommitTs: t0},
+			{StepID: "s0", TableName: "Embeddings", RowKey: `["m1"]`, Op: "INSERT", CommitTs: t0},
+			{StepID: "s0", TableName: "app.Assets", RowKey: `["a1"]`, Op: "INSERT", CommitTs: t0},
 		},
 		inputs: []fakeInput{
-			{SourceStepID: "clean", StepID: "s1", Kind: "READ", TableName: "Refunds", RowKey: `["r1"]`, SnapshotTs: t0.Add(time.Second)},
+			{SourceStepID: "clean", StepID: "s1", Kind: "READ", TableName: "app.Assets", RowKey: `["a1"]`, SnapshotTs: t0.Add(time.Second)},
 		},
 	}
 

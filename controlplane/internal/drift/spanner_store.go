@@ -26,6 +26,26 @@ func BusinessPKsFromCatalog(catalog map[string]store.Table) map[string][]string 
 	return out
 }
 
+type spannerCatalogProvider struct {
+	client *spanner.Client
+}
+
+// NewSpannerCatalogProvider returns a CatalogProvider backed by store.LoadCatalog.
+func NewSpannerCatalogProvider(client *spanner.Client) CatalogProvider {
+	return &spannerCatalogProvider{client: client}
+}
+
+func (p *spannerCatalogProvider) LoadBusinessPKs(ctx context.Context) (map[string][]string, error) {
+	if p == nil || p.client == nil {
+		return nil, fmt.Errorf("spanner client is required")
+	}
+	catalog, err := store.LoadCatalog(ctx, p.client)
+	if err != nil {
+		return nil, err
+	}
+	return BusinessPKsFromCatalog(catalog), nil
+}
+
 // SpannerStore implements PartitionStore, StreamReader, and LineageChecker
 // backed by Cloud Spanner.
 type SpannerStore struct {
@@ -45,7 +65,7 @@ func NewSpannerStore(client *spanner.Client) (*SpannerStore, error) {
 func (s *SpannerStore) LoadActivePartitions(ctx context.Context, streamName string) ([]Partition, error) {
 	stmt := spanner.Statement{
 		SQL: `SELECT StreamName, PartitionToken, ParentTokens, StartTs, Watermark, State
-		      FROM StreamPartitions
+		      FROM retcon.StreamPartitions
 		      WHERE StreamName = @stream AND State != @finished
 		      ORDER BY StartTs ASC`,
 		Params: map[string]any{
@@ -85,7 +105,7 @@ func (s *SpannerStore) LoadActivePartitions(ctx context.Context, streamName stri
 // for streamName.
 func (s *SpannerStore) HasAnyPartition(ctx context.Context, streamName string) (bool, error) {
 	stmt := spanner.Statement{
-		SQL:    "SELECT 1 FROM StreamPartitions WHERE StreamName = @stream LIMIT 1",
+		SQL:    "SELECT 1 FROM retcon.StreamPartitions WHERE StreamName = @stream LIMIT 1",
 		Params: map[string]any{"stream": streamName},
 	}
 	iter := s.client.Single().WithTimestampBound(spanner.StrongRead()).Query(ctx, stmt)
@@ -109,7 +129,7 @@ func (s *SpannerStore) EnsurePartition(ctx context.Context, p Partition) (bool, 
 		created = false
 		_, err := txn.ReadRow(
 			ctx,
-			"StreamPartitions",
+			store.TableStreamPartitions,
 			spanner.Key{p.StreamName, p.PartitionToken},
 			[]string{"State"},
 		)
@@ -134,7 +154,7 @@ func (s *SpannerStore) EnsurePartition(ctx context.Context, p Partition) (bool, 
 		}
 
 		mut := spanner.Insert(
-			"StreamPartitions",
+			store.TableStreamPartitions,
 			[]string{"StreamName", "PartitionToken", "ParentTokens", "StartTs", "Watermark", "State"},
 			[]any{p.StreamName, p.PartitionToken, parents, p.StartTs.UTC(), watermark.UTC(), state},
 		)
@@ -153,7 +173,7 @@ func (s *SpannerStore) UpdatePartition(ctx context.Context, streamName, token, s
 	_, err := s.client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		row, err := txn.ReadRow(
 			ctx,
-			"StreamPartitions",
+			store.TableStreamPartitions,
 			spanner.Key{streamName, token},
 			[]string{"State", "Watermark"},
 		)
@@ -181,7 +201,7 @@ func (s *SpannerStore) UpdatePartition(ctx context.Context, streamName, token, s
 		}
 
 		mut := spanner.Update(
-			"StreamPartitions",
+			store.TableStreamPartitions,
 			[]string{"StreamName", "PartitionToken", "State", "Watermark"},
 			[]any{streamName, token, nextState, nextWatermark},
 		)
@@ -419,7 +439,7 @@ func spannerNullJSONToRaw(v spanner.NullJSON) (json.RawMessage, error) {
 func (s *SpannerStore) HasRowWrite(ctx context.Context, tableName, rowKey string, commitTs time.Time) (bool, error) {
 	stmt := spanner.Statement{
 		SQL: `SELECT 1
-		      FROM RowWrites@{FORCE_INDEX=RowWritesByRow}
+		      FROM retcon.RowWrites@{FORCE_INDEX=` + "`retcon.RowWritesByRow`" + `}
 		      WHERE TableName = @table_name
 		        AND RowKey = @row_key
 		        AND CommitTs = @commit_ts
@@ -445,7 +465,7 @@ func (s *SpannerStore) HasRowWrite(ctx context.Context, tableName, rowKey string
 // RecordDriftEvent idempotently inserts/updates a DriftEvents row.
 func (s *SpannerStore) RecordDriftEvent(ctx context.Context, ev DriftEvent) error {
 	mut := spanner.InsertOrUpdate(
-		"DriftEvents",
+		store.TableDriftEvents,
 		[]string{"TableName", "RowKey", "CommitTs", "ModType", "ServerTransactionId", "DetectedAt"},
 		[]any{
 			ev.TableName,

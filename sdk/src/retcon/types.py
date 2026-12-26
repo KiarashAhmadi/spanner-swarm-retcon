@@ -9,40 +9,91 @@ from typing import Any
 
 from google.api_core import datetime_helpers
 
-# Step kinds (AgentSteps.Kind)
+# Core namespace, tracking modes, and schema-qualified object names (M6.1)
+SCHEMA_RETCON = "retcon"
+SYSTEM_SCHEMAS = frozenset({"INFORMATION_SCHEMA", "SPANNER_SYS", SCHEMA_RETCON})
+
+TRACKING_MODE_INLINE = "INLINE"
+TRACKING_MODE_SIDECAR = "SIDECAR"
+VALID_TRACKING_MODES = frozenset({TRACKING_MODE_INLINE, TRACKING_MODE_SIDECAR})
+
+# Core tables (retcon named schema)
+TABLE_AGENT_STEPS = f"{SCHEMA_RETCON}.AgentSteps"
+TABLE_ROW_WRITES = f"{SCHEMA_RETCON}.RowWrites"
+TABLE_STEP_INPUTS = f"{SCHEMA_RETCON}.StepInputs"
+TABLE_STEP_SCOPES = f"{SCHEMA_RETCON}.StepScopes"
+TABLE_HANDOFFS = f"{SCHEMA_RETCON}.Handoffs"
+TABLE_ESCROW_POLICIES = f"{SCHEMA_RETCON}.EscrowPolicies"
+TABLE_ACTIONS = f"{SCHEMA_RETCON}.Actions"
+TABLE_INCIDENTS = f"{SCHEMA_RETCON}.Incidents"
+TABLE_QUARANTINED_ROWS = f"{SCHEMA_RETCON}.QuarantinedRows"
+TABLE_REVIEW_ITEMS = f"{SCHEMA_RETCON}.ReviewItems"
+TABLE_DRIFT_EVENTS = f"{SCHEMA_RETCON}.DriftEvents"
+TABLE_STREAM_PARTITIONS = f"{SCHEMA_RETCON}.StreamPartitions"
+TABLE_TRACKED_TABLES = f"{SCHEMA_RETCON}.TrackedTables"
+TABLE_ROW_HEADS = f"{SCHEMA_RETCON}.RowHeads"
+
+# Core secondary indexes (retcon named schema)
+INDEX_AGENT_STEPS_BY_CONVERSATION = f"{SCHEMA_RETCON}.AgentStepsByConversation"
+INDEX_AGENT_STEPS_BY_INCIDENT = f"{SCHEMA_RETCON}.AgentStepsByIncident"
+INDEX_ROW_WRITES_BY_ROW = f"{SCHEMA_RETCON}.RowWritesByRow"
+INDEX_STEP_INPUTS_BY_ROW = f"{SCHEMA_RETCON}.StepInputsByRow"
+INDEX_STEP_INPUTS_BY_STEP = f"{SCHEMA_RETCON}.StepInputsByStep"
+INDEX_HANDOFFS_BY_STEP = f"{SCHEMA_RETCON}.HandoffsByStep"
+INDEX_HANDOFFS_BY_CONSUMER = f"{SCHEMA_RETCON}.HandoffsByConsumer"
+INDEX_HANDOFFS_BY_REPLAY_OF = f"{SCHEMA_RETCON}.HandoffsByReplayOf"
+INDEX_ACTIONS_BY_STEP = f"{SCHEMA_RETCON}.ActionsByStep"
+INDEX_ACTIONS_BY_STATUS = f"{SCHEMA_RETCON}.ActionsByStatus"
+INDEX_INCIDENTS_BY_STEP = f"{SCHEMA_RETCON}.IncidentsByStep"
+INDEX_QUARANTINED_ROWS_BY_INCIDENT = f"{SCHEMA_RETCON}.QuarantinedRowsByIncident"
+
+# Core property graph (retcon named schema)
+GRAPH_RETCON = f"{SCHEMA_RETCON}.RetconGraph"
+
+# Core queues and TVFs (top-level non-interleaved; Spanner does not support queues in named schemas)
+QUEUE_HANDOFF = "retcon_HandoffQueue"
+QUEUE_ACTION = "retcon_ActionQueue"
+TVF_RECEIVE_HANDOFF_QUEUE = f"RECEIVE_{QUEUE_HANDOFF}"
+TVF_RECEIVE_ACTION_QUEUE = f"RECEIVE_{QUEUE_ACTION}"
+
+# Core change stream and TVF (top-level; Spanner does not support change streams in named schemas)
+DEFAULT_CHANGE_STREAM = "RetconChanges"
+TVF_READ_CHANGE_STREAM = f"READ_{DEFAULT_CHANGE_STREAM}"
+
+# Step kinds (retcon.AgentSteps.Kind)
 KIND_AGENT = "AGENT"
 KIND_HUMAN = "HUMAN"
 KIND_RETCON = "RETCON"
 KIND_IMPORT = "IMPORT"
 VALID_STEP_KINDS = frozenset({KIND_AGENT, KIND_HUMAN, KIND_RETCON, KIND_IMPORT})
 
-# Step statuses (AgentSteps.Status)
+# Step statuses (retcon.AgentSteps.Status)
 STATUS_CLEAN = "CLEAN"
 STATUS_QUARANTINED = "QUARANTINED"
 
-# StepInputs.Kind
+# retcon.StepInputs.Kind
 INPUT_READ = "READ"
 INPUT_TURN = "TURN"
 INPUT_HANDOFF = "HANDOFF"
 
-# StepScopes.Kind
+# retcon.StepScopes.Kind
 SCOPE_GET = "GET"
 SCOPE_QUERY = "QUERY"
 SCOPE_AGGREGATE = "AGGREGATE"
 SCOPE_VECTOR = "VECTOR"
 SCOPE_SQL = "SQL"
 
-# RowWrites.Op
+# retcon.RowWrites.Op
 OP_INSERT = "INSERT"
 OP_UPDATE = "UPDATE"
 OP_DELETE = "DELETE"
 
-# Handoffs.Status
+# retcon.Handoffs.Status
 HANDOFF_QUEUED = "QUEUED"
 HANDOFF_CONSUMED = "CONSUMED"
 HANDOFF_CANCELLED = "CANCELLED"
 
-# Actions.Status
+# retcon.Actions.Status
 ACTION_PENDING = "PENDING"
 ACTION_SENDING = "SENDING"
 ACTION_SENT = "SENT"
@@ -132,7 +183,7 @@ class CommitResult:
 
 @dataclass(frozen=True)
 class Handoff:
-    """A handoff message sent by an agent turn via Handoffs + HandoffQueue."""
+    """A handoff message sent by an agent turn via retcon.Handoffs + retcon_HandoffQueue."""
 
     handoff_id: str
     step_id: str
@@ -179,7 +230,7 @@ class WriteOp:
 
 @dataclass(frozen=True)
 class PendingHandoff:
-    """Staged handoff to be inserted into Handoffs and sent to HandoffQueue on commit."""
+    """Staged handoff to be inserted into retcon.Handoffs and sent to retcon_HandoffQueue on commit."""
 
     handoff_id: str
     to_agent: str
@@ -188,7 +239,7 @@ class PendingHandoff:
 
 @dataclass(frozen=True)
 class PendingAction:
-    """Staged external action to be inserted into Actions and sent to ActionQueue on commit."""
+    """Staged external action to be inserted into retcon.Actions and sent to retcon_ActionQueue on commit."""
 
     action_id: str
     action_type: str

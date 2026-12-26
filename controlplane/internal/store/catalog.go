@@ -20,13 +20,16 @@ type Column struct {
 	KeyOrdinal      int64
 }
 
-// Table describes a dynamically discovered business table (any base table
-// carrying the RetconStepId tracking column).
+// Table describes a dynamically discovered business table (either registered in
+// retcon.TrackedTables or a non-system base table carrying RetconStepId).
 type Table struct {
-	Name       string
-	Columns    []Column
-	PrimaryKey []Column
-	ByName     map[string]Column
+	Name         string // canonical name: "Table" (default schema) or "schema.Table"
+	Schema       string // empty for default schema
+	RawName      string // unqualified table name
+	TrackingMode string // TrackingModeInline or TrackingModeSidecar
+	Columns      []Column
+	PrimaryKey   []Column
+	ByName       map[string]Column
 }
 
 // DataColumns returns all non-generated columns excluding Retcon tracking columns.
@@ -83,7 +86,8 @@ func IsTrackingColumn(col string) bool {
 	return col == ColRetconStepID || col == ColRetconCommitTs
 }
 
-// LoadCatalog discovers all business tables (base tables with a RetconStepId column),
+// LoadCatalog discovers all business tables (rows registered in
+// retcon.TrackedTables plus non-system base tables with a RetconStepId column),
 // their non-generated columns, and primary keys from Spanner INFORMATION_SCHEMA.
 func LoadCatalog(ctx context.Context, client *spanner.Client) (map[string]Table, error) {
 	ro := client.ReadOnlyTransaction()
@@ -93,19 +97,41 @@ func LoadCatalog(ctx context.Context, client *spanner.Client) (map[string]Table,
 
 // LoadCatalogWithTx discovers all business tables using an existing ReadOnlyTransaction.
 func LoadCatalogWithTx(ctx context.Context, ro *spanner.ReadOnlyTransaction) (map[string]Table, error) {
+	trackedMode := make(map[string]string)
+	trackedIter := ro.Query(ctx, spanner.Statement{
+		SQL: `SELECT TableName, TrackingMode FROM ` + TableTrackedTables,
+	})
+	defer trackedIter.Stop()
+	for {
+		row, err := trackedIter.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("load tracked tables: %w", err)
+		}
+		var tableName, mode string
+		if err := row.Columns(&tableName, &mode); err != nil {
+			return nil, fmt.Errorf("scan tracked table: %w", err)
+		}
+		trackedMode[tableName] = mode
+	}
+
 	colStmt := spanner.Statement{
-		SQL: `SELECT c.TABLE_NAME, c.COLUMN_NAME, c.ORDINAL_POSITION, c.IS_NULLABLE, c.SPANNER_TYPE
+		SQL: `SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.ORDINAL_POSITION, c.IS_NULLABLE, c.SPANNER_TYPE
               FROM INFORMATION_SCHEMA.COLUMNS c
               JOIN INFORMATION_SCHEMA.TABLES t
                 ON c.TABLE_SCHEMA = t.TABLE_SCHEMA
                AND c.TABLE_NAME = t.TABLE_NAME
-              WHERE c.TABLE_SCHEMA = ''
+              WHERE c.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', 'retcon')
                 AND t.TABLE_TYPE = 'BASE TABLE'
                 AND c.IS_GENERATED = 'NEVER'
-              ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION`,
+              ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION`,
 	}
 
 	colsByTable := make(map[string][]Column)
+	schemaByTable := make(map[string]string)
+	rawByTable := make(map[string]string)
 	hasStepID := make(map[string]bool)
 
 	colIter := ro.Query(ctx, colStmt)
@@ -118,15 +144,18 @@ func LoadCatalogWithTx(ctx context.Context, ro *spanner.ReadOnlyTransaction) (ma
 		if err != nil {
 			return nil, fmt.Errorf("load catalog columns: %w", err)
 		}
-		var tableName, colName, isNullable, spannerType string
+		var tableSchema, tableName, colName, isNullable, spannerType string
 		var ordinal int64
-		if err := row.Columns(&tableName, &colName, &ordinal, &isNullable, &spannerType); err != nil {
+		if err := row.Columns(&tableSchema, &tableName, &colName, &ordinal, &isNullable, &spannerType); err != nil {
 			return nil, fmt.Errorf("scan catalog column: %w", err)
 		}
+		canonical := CanonicalTableName(tableSchema, tableName)
+		schemaByTable[canonical] = tableSchema
+		rawByTable[canonical] = tableName
 		if colName == ColRetconStepID {
-			hasStepID[tableName] = true
+			hasStepID[canonical] = true
 		}
-		colsByTable[tableName] = append(colsByTable[tableName], Column{
+		colsByTable[canonical] = append(colsByTable[canonical], Column{
 			Name:            colName,
 			SpannerType:     spannerType,
 			BaseType:        normalizeBaseType(spannerType),
@@ -135,13 +164,28 @@ func LoadCatalogWithTx(ctx context.Context, ro *spanner.ReadOnlyTransaction) (ma
 		})
 	}
 
+	included := make(map[string]string, len(trackedMode)+len(hasStepID))
+	for canonical, mode := range trackedMode {
+		if _, exists := colsByTable[canonical]; exists {
+			included[canonical] = mode
+		}
+	}
+	for canonical := range hasStepID {
+		if _, exists := included[canonical]; !exists {
+			included[canonical] = TrackingModeInline
+		}
+	}
+	if len(included) == 0 {
+		return map[string]Table{}, nil
+	}
+
 	pkStmt := spanner.Statement{
-		SQL: `SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION
+		SQL: `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION
               FROM INFORMATION_SCHEMA.INDEX_COLUMNS
-              WHERE TABLE_SCHEMA = ''
+              WHERE TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', 'retcon')
                 AND INDEX_TYPE = 'PRIMARY_KEY'
                 AND ORDINAL_POSITION IS NOT NULL
-              ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+              ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION`,
 	}
 
 	pkOrdinals := make(map[string]map[string]int64)
@@ -155,24 +199,25 @@ func LoadCatalogWithTx(ctx context.Context, ro *spanner.ReadOnlyTransaction) (ma
 		if err != nil {
 			return nil, fmt.Errorf("load catalog primary keys: %w", err)
 		}
-		var tableName, colName string
+		var tableSchema, tableName, colName string
 		var keyOrdinal int64
-		if err := row.Columns(&tableName, &colName, &keyOrdinal); err != nil {
+		if err := row.Columns(&tableSchema, &tableName, &colName, &keyOrdinal); err != nil {
 			return nil, fmt.Errorf("scan catalog primary key: %w", err)
 		}
-		if !hasStepID[tableName] {
+		canonical := CanonicalTableName(tableSchema, tableName)
+		if _, ok := included[canonical]; !ok {
 			continue
 		}
-		if pkOrdinals[tableName] == nil {
-			pkOrdinals[tableName] = make(map[string]int64)
+		if pkOrdinals[canonical] == nil {
+			pkOrdinals[canonical] = make(map[string]int64)
 		}
-		pkOrdinals[tableName][colName] = keyOrdinal
+		pkOrdinals[canonical][colName] = keyOrdinal
 	}
 
-	catalog := make(map[string]Table, len(hasStepID))
-	for tableName := range hasStepID {
-		cols := colsByTable[tableName]
-		pks := pkOrdinals[tableName]
+	catalog := make(map[string]Table, len(included))
+	for canonical, mode := range included {
+		cols := colsByTable[canonical]
+		pks := pkOrdinals[canonical]
 		byName := make(map[string]Column, len(cols))
 		pkCols := make([]Column, 0, len(pks))
 
@@ -188,11 +233,14 @@ func LoadCatalogWithTx(ctx context.Context, ro *spanner.ReadOnlyTransaction) (ma
 			return pkCols[i].KeyOrdinal < pkCols[j].KeyOrdinal
 		})
 
-		catalog[tableName] = Table{
-			Name:       tableName,
-			Columns:    cols,
-			PrimaryKey: pkCols,
-			ByName:     byName,
+		catalog[canonical] = Table{
+			Name:         canonical,
+			Schema:       schemaByTable[canonical],
+			RawName:      rawByTable[canonical],
+			TrackingMode: mode,
+			Columns:      cols,
+			PrimaryKey:   pkCols,
+			ByName:       byName,
 		}
 	}
 

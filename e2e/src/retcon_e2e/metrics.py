@@ -66,13 +66,13 @@ def format_metrics_report(m: DemoAcceptanceMetrics) -> str:
         ),
         f"Check 2 - Mid-thought:     rejected={m.mid_thought_rejected} [True]",
         (
-            f"Check 3 - Escrow actions:  {m.cancelled_actions} CANCELLED (ActionQueue + HandoffQueue deleted), "
+            f"Check 3 - Escrow actions:  {m.cancelled_actions} CANCELLED (retcon_ActionQueue + retcon_HandoffQueue deleted), "
             f"{m.compensation_actions} COMPENSATION_REQUIRED, "
             f"{m.payment_server_requests} external payment POST(s)"
         ),
         (
             f"Check 4 - Surgical undo:   {m.restored_rows} poisoned rows restored/removed "
-            f"({m.retcon_written_rows} RETCON RowWrites, all inside cone), {m.open_review_items} OPEN review item(s)"
+            f"({m.retcon_written_rows} RETCON retcon.RowWrites, all inside cone), {m.open_review_items} OPEN review item(s)"
         ),
         f"Check 5 - Drift detector:  {m.rogue_drift_events} rogue write(s) flagged, {m.false_positive_drift_events} false positive(s) [== 0]",
     ]

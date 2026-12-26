@@ -4,11 +4,11 @@ Python agent SDK (`retcon`) for consistent single-snapshot reads, transactional 
 
 ## Core Guarantees
 
-- **Atomic lineage (`I1`, `I10`):** Business writes, `AgentSteps`, `RowWrites`, `StepInputs`, `StepScopes`, `Handoffs`/`HandoffQueue`, and `Actions`/`ActionQueue` commit together in one mutations-only Spanner read-write transaction. Lineage rows store IDs, query scopes, and timestamps only (no payload copies).
-- **Serializable quarantine gate (`I2`, `D8`):** Every read performs an early strong quarantine check and raises `QuarantinedError` early; `commit()` re-checks every read source step, previous turn, consumed handoff, and `[PoisonTs, RestoredTs)` row interval inside the serializable commit transaction (and on every Spanner retry).
+- **Atomic lineage (`I1`, `I10`):** Business writes, `retcon.AgentSteps`, `retcon.RowWrites`, `retcon.StepInputs`, `retcon.StepScopes`, `retcon.Handoffs`/`retcon_HandoffQueue`, and `retcon.Actions`/`retcon_ActionQueue` commit together in one mutations-only Spanner read-write transaction. Lineage rows store IDs, query scopes, and timestamps only (no payload copies).
+- **Serializable quarantine gate (`I2`, `D8`):** Every read performs an early strong quarantine check and raises `QuarantinedError` early; `commit()` re-checks every read source step, previous turn, consumed handoff, and `[PoisonTs, RestoredTs)` row interval in `retcon.QuarantinedRows` inside the serializable commit transaction (and on every Spanner retry).
 - **Lock-free thinking (`I3`):** The first read in a turn captures a strong single-use snapshot timestamp; all subsequent reads reuse that exact timestamp, keeping no transaction open during `turn.think(...)`.
 - **Bounded queries (`I11`):** `turn.aggregate(...)` requires a `where` filter and caps rows locally (1,000 rows); `turn.sql(...)` rejects `GROUP BY`, `HAVING`, and SQL aggregate functions.
-- **Dynamic schema discovery:** Business tables (tables carrying `RetconStepId`), columns, and primary keys are discovered automatically from `INFORMATION_SCHEMA` (`client.refresh_catalog()` reloads after DDL changes).
+- **Multi-schema dynamic discovery:** Base tables outside `INFORMATION_SCHEMA`, `SPANNER_SYS`, and `retcon` are discovered automatically by merging `retcon.TrackedTables` with any remaining base tables carrying `RetconStepId` (`client.refresh_catalog()` reloads after DDL or tracking changes). Default-schema tables use their bare name (e.g. `Entities`); named-schema tables use `schema.table` (e.g. `app.Assets`).
 
 ## Usage
 
@@ -18,33 +18,35 @@ from retcon import QuarantinedError, RowSource
 
 with retcon.Client(project, instance, database) as client:
     agent = client.agent(
-        agent_id="support-agent", run_id="run-123"
+        agent_id="planner-agent", run_id="run-123"
     )  # resumes last turn if run_id exists
     turn = agent.turn()
 
     # 1. Read (all reads share one consistent snapshot; raises QuarantinedError if poisoned)
-    customer = turn.get("Customers", "c42")
-    orders = turn.query("Orders", where={"CustomerId": "c42"}, order_by="OrderId ASC", limit=20)
-    total_cents = turn.aggregate("Orders", "SUM", column="AmountCents", where={"CustomerId": "c42"})
-    memories = turn.vector_search(
-        "AgentMemory", "Embedding", embedding_vec, k=5, where={"CustomerId": "c42"}
+    entity = turn.get("Entities", "e42")
+    asset = turn.get("app.Assets", "a42")
+    records = turn.query("Records", where={"EntityId": "e42"}, order_by="RecordId ASC", limit=20)
+    total_amount = turn.aggregate("Records", "SUM", column="Amount", where={"EntityId": "e42"})
+    matches = turn.vector_search(
+        "Embeddings", "Embedding", embedding_vec, k=5, where={"EntityId": "e42"}
     )
 
     # Custom SQL or Spanner Graph GQL requires explicit RowSource provenance declarations
     linked = turn.sql(
-        "GRAPH SupportGraph MATCH (c:Customer {CustomerId: @cid})-[:LinkedTo]->(other:Customer) "
-        "RETURN other.CustomerId AS CustomerId, other.RetconStepId AS RetconStepId",
-        params={"cid": "c42"},
-        sources=[RowSource(table="Customers", key=["CustomerId"], step="RetconStepId")],
+        "GRAPH EntityGraph MATCH (e:Entity {EntityId: @eid})-[:LinkedTo]->(other:Entity) "
+        "RETURN other.EntityId AS EntityId, other.RetconStepId AS RetconStepId",
+        params={"eid": "e42"},
+        sources=[RowSource(table="Entities", key=["EntityId"], step="RetconStepId")],
     )
 
     # 2. Think (strictly outside any Spanner transaction; I3)
-    decision = turn.think(call_llm, customer, orders, memories, linked)
+    decision = turn.think(call_llm, entity, asset, records, matches, linked)
 
     # 3. Stage writes, handoffs, and escrowed external actions, then commit atomically
-    turn.update("Customers", {"CustomerId": "c42", "Notes": decision.note})
-    turn.handoff("billing-agent", {"customer_id": "c42", "reason": decision.reason})
-    turn.action("refund_standard", {"order_id": "o42-1", "amount_cents": 2500})
+    turn.update("Entities", {"EntityId": "e42", "Notes": decision.note})
+    turn.update("app.Assets", {"AssetId": "a42", "Status": decision.status})
+    turn.handoff("worker-agent", {"entity_id": "e42", "reason": decision.reason})
+    turn.action("notify_webhook", {"record_id": "r42-1", "amount": 2500})
 
     try:
         result = turn.commit()  # CommitResult(step_id=..., commit_ts=...)
@@ -53,13 +55,13 @@ with retcon.Client(project, instance, database) as client:
         ...
 ```
 
-Consuming queued handoffs from `HandoffQueue`:
+Consuming queued handoffs from `retcon_HandoffQueue`:
 
 ```python
-for handoff in client.receive_handoffs(max_duration="5s", to_agent="billing-agent"):
+for handoff in client.receive_handoffs(max_duration="5s", to_agent="worker-agent"):
     turn = agent.turn(handoff=handoff)
     ...
-    turn.commit()  # marks Handoffs.Status = 'CONSUMED' and acks HandoffQueue atomically
+    turn.commit()  # marks retcon.Handoffs.Status = 'CONSUMED' and acks retcon_HandoffQueue atomically
 ```
 
 ## Public API Summary

@@ -25,10 +25,20 @@ from retcon.types import (
     OP_DELETE,
     OP_INSERT,
     OP_UPDATE,
+    QUEUE_ACTION,
+    QUEUE_HANDOFF,
     RETCON_COMMIT_TS_COL,
     RETCON_STEP_ID_COL,
     STATUS_CLEAN,
     STATUS_QUARANTINED,
+    TABLE_ACTIONS,
+    TABLE_AGENT_STEPS,
+    TABLE_ESCROW_POLICIES,
+    TABLE_HANDOFFS,
+    TABLE_QUARANTINED_ROWS,
+    TABLE_ROW_WRITES,
+    TABLE_STEP_INPUTS,
+    TABLE_STEP_SCOPES,
     UNTRACKED_STEP_ID,
     CommitResult,
     Handoff,
@@ -40,9 +50,10 @@ from retcon.types import (
     normalize_timestamp,
 )
 
-# Primary-key-seeking commit-gate query against QuarantinedRows (PK: TableName, RowKey, IncidentId).
-# Keeping UNNEST on the left with APPLY_JOIN locks in Distributed Cross Apply + KeyRangeAccumulator
-# so Spanner never performs a full table scan or takes broad shared locks across QuarantinedRows.
+# Primary-key-seeking commit-gate query against retcon.QuarantinedRows
+# (PK: TableName, RowKey, IncidentId). Keeping UNNEST on the left with APPLY_JOIN locks in
+# Distributed Cross Apply + KeyRangeAccumulator so Spanner never performs a full table scan
+# or takes broad shared locks across retcon.QuarantinedRows.
 QUARANTINED_ROWS_GATE_SQL = (
     "SELECT q.TableName, q.RowKey "
     "FROM ("
@@ -50,7 +61,7 @@ QUARANTINED_ROWS_GATE_SQL = (
     "  FROM UNNEST(@tables) AS t WITH OFFSET pos "
     "  JOIN UNNEST(@keys) AS k WITH OFFSET pos2 ON pos = pos2"
     ") r "
-    "JOIN@{JOIN_METHOD=APPLY_JOIN} QuarantinedRows q "
+    f"JOIN@{{JOIN_METHOD=APPLY_JOIN}} {TABLE_QUARANTINED_ROWS} q "
     "  ON q.TableName = r.TableName AND q.RowKey = r.RowKey "
     "WHERE q.PoisonTs <= @snapshot_ts "
     "  AND (q.RestoredTs IS NULL OR @snapshot_ts < q.RestoredTs) "
@@ -126,7 +137,7 @@ class TurnCommitter:
                 sorted_steps = sorted(step_ids_to_check)
                 bad_steps = list(
                     txn.execute_sql(
-                        "SELECT StepId FROM AgentSteps "
+                        f"SELECT StepId FROM {TABLE_AGENT_STEPS} "
                         "WHERE StepId IN UNNEST(@step_ids) AND Status = @status "
                         "LIMIT 1",
                         params={"step_ids": sorted_steps, "status": STATUS_QUARANTINED},
@@ -145,7 +156,8 @@ class TurnCommitter:
             if consumed_handoff is not None:
                 handoff_rows = list(
                     txn.execute_sql(
-                        "SELECT Status, StepId FROM Handoffs WHERE HandoffId = @handoff_id",
+                        f"SELECT Status, StepId FROM {TABLE_HANDOFFS} "
+                        "WHERE HandoffId = @handoff_id",
                         params={"handoff_id": consumed_handoff.handoff_id},
                         param_types={"handoff_id": param_types.STRING},
                     )
@@ -160,7 +172,7 @@ class TurnCommitter:
                 if db_sender_step_id and db_sender_step_id not in step_ids_to_check:
                     bad_sender = list(
                         txn.execute_sql(
-                            "SELECT StepId FROM AgentSteps "
+                            f"SELECT StepId FROM {TABLE_AGENT_STEPS} "
                             "WHERE StepId = @step_id AND Status = @status "
                             "LIMIT 1",
                             params={"step_id": db_sender_step_id, "status": STATUS_QUARANTINED},
@@ -230,7 +242,7 @@ class TurnCommitter:
                 action_types = sorted({a.action_type for a in pending_actions})
                 policy_rows = list(
                     txn.execute_sql(
-                        "SELECT ActionType, HoldSeconds FROM EscrowPolicies "
+                        f"SELECT ActionType, HoldSeconds FROM {TABLE_ESCROW_POLICIES} "
                         "WHERE ActionType IN UNNEST(@action_types)",
                         params={"action_types": action_types},
                         param_types={"action_types": param_types.Array(param_types.STRING)},
@@ -242,9 +254,9 @@ class TurnCommitter:
             # ------------------------------------------------------------------
             # 3. Mutations only (no DML), strict parent-before-child ordering
             # ------------------------------------------------------------------
-            # 3a. AgentSteps (parent for RowWrites and StepScopes)
+            # 3a. retcon.AgentSteps (parent for retcon.RowWrites and retcon.StepScopes)
             txn.insert(
-                "AgentSteps",
+                TABLE_AGENT_STEPS,
                 columns=[
                     "StepId",
                     "AgentId",
@@ -275,10 +287,10 @@ class TurnCommitter:
                 ],
             )
 
-            # 3b. RowWrites (interleaved in AgentSteps)
+            # 3b. retcon.RowWrites (interleaved in retcon.AgentSteps)
             if writes:
                 txn.insert(
-                    "RowWrites",
+                    TABLE_ROW_WRITES,
                     columns=["StepId", "TableName", "RowKey", "Op", "CommitTs"],
                     values=[
                         [resolved_step_id, w.table, w.row_key, w.op, spanner.COMMIT_TIMESTAMP]
@@ -286,7 +298,7 @@ class TurnCommitter:
                     ],
                 )
 
-            # 3c. StepInputs (deduplicated by PK)
+            # 3c. retcon.StepInputs (deduplicated by PK)
             effective_input_ts = snapshot_ts if snapshot_ts is not None else now
             step_input_rows: list[list[Any]] = []
             seen_input_pks: set[tuple[str, str, str, str, str]] = set()
@@ -348,7 +360,7 @@ class TurnCommitter:
 
             if step_input_rows:
                 txn.insert(
-                    "StepInputs",
+                    TABLE_STEP_INPUTS,
                     columns=[
                         "SourceStepId",
                         "StepId",
@@ -360,10 +372,10 @@ class TurnCommitter:
                     values=step_input_rows,
                 )
 
-            # 3d. StepScopes (interleaved in AgentSteps)
+            # 3d. retcon.StepScopes (interleaved in retcon.AgentSteps)
             if scopes:
                 txn.insert(
-                    "StepScopes",
+                    TABLE_STEP_SCOPES,
                     columns=[
                         "StepId",
                         "ScopeSeq",
@@ -412,10 +424,10 @@ class TurnCommitter:
                 else:
                     raise ValueError(f"Unsupported WriteOp.op: {w.op!r}")
 
-            # 3f. Handoffs + HandoffQueue send (parent before queue send)
+            # 3f. retcon.Handoffs + retcon_HandoffQueue send (top-level non-interleaved queue)
             for h in pending_handoffs:
                 txn.insert(
-                    "Handoffs",
+                    TABLE_HANDOFFS,
                     columns=[
                         "HandoffId",
                         "StepId",
@@ -442,18 +454,18 @@ class TurnCommitter:
                     ],
                 )
                 txn.send(
-                    "HandoffQueue",
+                    QUEUE_HANDOFF,
                     key=[h.handoff_id],
                     payload=_to_json_value({"to_agent": h.to_agent}),
                 )
 
-            # 3g. Actions + ActionQueue send with deliver_time=HoldUntil (parent before queue send)
+            # 3g. retcon.Actions + retcon_ActionQueue send with deliver_time=HoldUntil
             for a in pending_actions:
                 assert now is not None
                 hold_seconds = policy_map.get(a.action_type, DEFAULT_HOLD_SECONDS)
                 hold_until = now + datetime.timedelta(seconds=hold_seconds)
                 txn.insert(
-                    "Actions",
+                    TABLE_ACTIONS,
                     columns=[
                         "ActionId",
                         "StepId",
@@ -482,21 +494,21 @@ class TurnCommitter:
                     ],
                 )
                 txn.send(
-                    "ActionQueue",
+                    QUEUE_ACTION,
                     key=[a.action_id],
                     payload=_to_json_value({"action_type": a.action_type}),
                     deliver_time=hold_until,
                 )
 
-            # 3h. Consumed handoff update + ack on HandoffQueue
+            # 3h. Consumed handoff update + ack on retcon_HandoffQueue
             if consumed_handoff is not None:
                 txn.update(
-                    "Handoffs",
+                    TABLE_HANDOFFS,
                     columns=["HandoffId", "Status", "ConsumedByStepId"],
                     values=[[consumed_handoff.handoff_id, HANDOFF_CONSUMED, resolved_step_id]],
                 )
                 txn.ack(
-                    "HandoffQueue",
+                    QUEUE_HANDOFF,
                     key=[consumed_handoff.handoff_id],
                     ignore_not_found=True,
                 )

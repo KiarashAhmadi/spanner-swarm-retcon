@@ -6,15 +6,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
 // RecoveryEventTables lists the Spanner tables surfaced by the BigQuery
 // recovery_events view (docs/contracts.md §10).
 var RecoveryEventTables = map[string]bool{
-	"Incidents":       true,
-	"Actions":         true,
-	"ReviewItems":     true,
-	"QuarantinedRows": true,
+	store.TableIncidents:       true,
+	store.TableActions:         true,
+	store.TableReviewItems:     true,
+	store.TableQuarantinedRows: true,
 }
 
 // IsRecoveryEventTable reports whether tableName is part of the recovery_events

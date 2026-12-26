@@ -100,14 +100,14 @@ def test_multi_run_isolation_after_quarantine(spanner_env: SpannerEnv) -> None:
     with database.snapshot(multi_use=True) as snap:
         r1_rows = list(
             snap.execute_sql(
-                "SELECT StepId, Status FROM AgentSteps WHERE StepId IN UNNEST(@ids)",
+                "SELECT StepId, Status FROM retcon.AgentSteps WHERE StepId IN UNNEST(@ids)",
                 params={"ids": run1_steps},
                 param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
             )
         )
         r2_rows = list(
             snap.execute_sql(
-                "SELECT StepId, Status, PrevStepId FROM AgentSteps WHERE StepId IN UNNEST(@ids)",
+                "SELECT StepId, Status, PrevStepId FROM retcon.AgentSteps WHERE StepId IN UNNEST(@ids)",
                 params={"ids": run2_steps},
                 param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
             )

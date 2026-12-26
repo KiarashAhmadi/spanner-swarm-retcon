@@ -90,7 +90,7 @@ def _consume_handoff_for_agent(
     sender_step_id: str,
     payload: dict[str, Any],
 ) -> Any:
-    """Receive the target handoff from Spanner HandoffQueue when supported, or construct Handoff."""
+    """Receive the target handoff from Spanner retcon_HandoffQueue when supported, or construct Handoff."""
     if hasattr(client, "receive_handoffs"):
         # Try receiving from the queue first if a real SDK client is connected;
         # fall back to passing the Handoff object directly if the message was already
@@ -984,7 +984,7 @@ def run_human_overlapping_edit(
 
     Because the human does not read poisoned state before updating, the human step
     is NOT contaminated (contracts.md §4), so resolve must route Customers[c42] to
-    ReviewItems with Reason='OVERLAP' and leave the row untouched (I7).
+    retcon.ReviewItems with Reason='OVERLAP' and leave the row untouched (I7).
     """
     effective_run_id = run_id if run_id is not None else ids.human_run_id
     human = client.agent("human-ops-1", run_id=effective_run_id, kind="HUMAN")

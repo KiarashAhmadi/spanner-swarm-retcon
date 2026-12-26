@@ -36,33 +36,33 @@ def test_i2_mid_thought_commit_rejected_when_quarantine_lands_first(
     from google.cloud import spanner
 
     uid = uuid.uuid4().hex[:8]
-    cid = f"c-race-a-{uid}"
-    ticket_id = f"t-race-a-{uid}"
+    eid = f"e-race-a-{uid}"
+    record_id = f"r-race-a-{uid}"
 
     client = retcon.Client(spanner_env.project, spanner_env.instance, spanner_env.database)
     sp_client = spanner.Client(project=spanner_env.project)
     database = sp_client.instance(spanner_env.instance).database(spanner_env.database)
 
-    # 1. Seed customer via IMPORT step.
+    # 1. Seed entity via IMPORT step.
     importer = client.agent(f"imp-a-{uid}", run_id=f"run-a-{uid}", kind="IMPORT")
     t_imp = importer.turn()
     t_imp.insert(
-        "Customers",
+        "Entities",
         {
-            "CustomerId": cid,
-            "Name": "Race Customer A",
-            "Email": f"{cid}@example.com",
-            "Tier": "STANDARD",
+            "EntityId": eid,
+            "Label": "Race Entity A",
+            "AttrA": f"{eid}@example.com",
+            "AttrB": "NORMAL",
             "Notes": "Initial",
         },
     )
     t_imp.commit()
 
-    # 2. Poison root updates customer to VIP.
+    # 2. Poison root updates entity to ELEVATED.
     root_agent = client.agent(f"agent-07-a-{uid}", run_id=f"run-a-{uid}")
     t_root = root_agent.turn()
-    assert t_root.get("Customers", [cid]) is not None
-    t_root.update("Customers", {"CustomerId": cid, "Tier": "VIP", "Notes": "Poisoned VIP"})
+    assert t_root.get("Entities", [eid]) is not None
+    t_root.update("Entities", {"EntityId": eid, "AttrB": "ELEVATED", "Notes": "Poisoned state"})
     root_step_id = t_root.commit().step_id
 
     # 3. Start coordinator and pause mid-thought agent between read and commit.
@@ -74,8 +74,8 @@ def test_i2_mid_thought_commit_rejected_when_quarantine_lands_first(
         try:
             ag = client.agent(f"mid-a-{uid}", run_id=f"run-a-{uid}")
             turn = ag.turn()
-            row = turn.get("Customers", [cid])
-            assert row is not None and row["Tier"] == "VIP"
+            row = turn.get("Entities", [eid])
+            assert row is not None and row["AttrB"] == "ELEVATED"
 
             def _pause() -> None:
                 read_done.set()
@@ -83,14 +83,14 @@ def test_i2_mid_thought_commit_rejected_when_quarantine_lands_first(
 
             turn.think(_pause)
             turn.insert(
-                "Tickets",
+                "Records",
                 {
-                    "TicketId": ticket_id,
-                    "CustomerId": cid,
-                    "Subject": "Mid-thought VIP perk",
+                    "RecordId": record_id,
+                    "EntityId": eid,
+                    "Amount": 100,
+                    "Score": 1,
+                    "State": "ACTIVE",
                     "Body": "Should be rejected by commit gate",
-                    "Status": "OPEN",
-                    "Resolution": "",
                 },
             )
             res = turn.commit()
@@ -133,14 +133,14 @@ def test_i2_mid_thought_commit_rejected_when_quarantine_lands_first(
         f"Expected QuarantinedError (I2), got {outcome.get('error')!r}"
     )
 
-    # Confirm the rejected ticket was never written to Spanner.
+    # Confirm the rejected record was never written to Spanner.
     row = _query_one(
         database,
-        "SELECT TicketId FROM Tickets WHERE TicketId = @tid",
-        {"tid": ticket_id},
-        {"tid": spanner.param_types.STRING},
+        "SELECT RecordId FROM Records WHERE RecordId = @rid",
+        {"rid": record_id},
+        {"rid": spanner.param_types.STRING},
     )
-    assert row is None, "Rejected mid-thought write leaked into Tickets"
+    assert row is None, "Rejected mid-thought write leaked into Records"
 
 
 @pytest.mark.integration
@@ -152,60 +152,60 @@ def test_i5_mid_thought_commit_before_quarantine_caught_by_next_sweep(
     from google.cloud import spanner
 
     uid = uuid.uuid4().hex[:8]
-    cid = f"c-race-b-{uid}"
+    eid = f"e-race-b-{uid}"
 
     client = retcon.Client(spanner_env.project, spanner_env.instance, spanner_env.database)
     sp_client = spanner.Client(project=spanner_env.project)
     database = sp_client.instance(spanner_env.instance).database(spanner_env.database)
 
-    # 1. Seed customer via IMPORT step.
+    # 1. Seed entity via IMPORT step.
     importer = client.agent(f"imp-b-{uid}", run_id=f"run-b-{uid}", kind="IMPORT")
     t_imp = importer.turn()
     t_imp.insert(
-        "Customers",
+        "Entities",
         {
-            "CustomerId": cid,
-            "Name": "Race Customer B",
-            "Email": f"{cid}@example.com",
-            "Tier": "STANDARD",
+            "EntityId": eid,
+            "Label": "Race Entity B",
+            "AttrA": f"{eid}@example.com",
+            "AttrB": "NORMAL",
             "Notes": "Initial",
         },
     )
     t_imp.commit()
 
-    # 2. Poison root updates customer.
+    # 2. Poison root updates entity.
     root_agent = client.agent(f"agent-07-b-{uid}", run_id=f"run-b-{uid}")
     t_root = root_agent.turn()
-    t_root.get("Customers", [cid])
-    t_root.update("Customers", {"CustomerId": cid, "Tier": "VIP", "Notes": "Poisoned VIP"})
+    t_root.get("Entities", [eid])
+    t_root.update("Entities", {"EntityId": eid, "AttrB": "ELEVATED", "Notes": "Poisoned state"})
     root_step_id = t_root.commit().step_id
 
     # 3. Create 28 downstream steps (> 1 batch of 25) so containment performs multiple batch txns.
-    leaf_ticket_id = ""
+    leaf_record_id = ""
     for i in range(1, 29):
         ag = client.agent(f"down-b-{uid}-{i:02d}", run_id=f"run-b-{uid}")
         turn = ag.turn()
-        turn.get("Customers", [cid])
-        tid = f"t-down-b-{uid}-{i:02d}"
+        turn.get("Entities", [eid])
+        rid = f"r-down-b-{uid}-{i:02d}"
         turn.insert(
-            "Tickets",
+            "Records",
             {
-                "TicketId": tid,
-                "CustomerId": cid,
-                "Subject": f"Downstream {i}",
-                "Body": "Derived from poisoned VIP",
-                "Status": "OPEN",
-                "Resolution": "",
+                "RecordId": rid,
+                "EntityId": eid,
+                "Amount": i * 10,
+                "Score": i,
+                "State": "ACTIVE",
+                "Body": "Derived from poisoned state",
             },
         )
         turn.commit()
-        leaf_ticket_id = tid
+        leaf_record_id = rid
 
-    # 4. Prepare 6 mid-thought agents that all read the leaf ticket BEFORE containment starts.
+    # 4. Prepare 6 mid-thought agents that all read the leaf record BEFORE containment starts.
     #    Stagger their commits across [0ms, 10ms, 25ms, 60ms, 120ms, 250ms] while containment runs:
-    #    - The earliest commits land BEFORE quarantine reaches the leaf ticket (Ordering B) and MUST
+    #    - The earliest commits land BEFORE quarantine reaches the leaf record (Ordering B) and MUST
     #      be caught by containment's strong-read sweep before CONTAINED (I5).
-    #    - Any commit landing AFTER quarantine reaches the leaf ticket MUST raise QuarantinedError (I2).
+    #    - Any commit landing AFTER quarantine reaches the leaf record MUST raise QuarantinedError (I2).
     delays_ms = (0, 10, 25, 60, 120, 250)
     ready_events = [threading.Event() for _ in delays_ms]
     go_event = threading.Event()
@@ -215,11 +215,11 @@ def test_i5_mid_thought_commit_before_quarantine_caught_by_next_sweep(
     unexpected_errors: list[tuple[int, Exception]] = []
 
     def _racer(idx: int, delay_ms: int) -> None:
-        tid = f"t-racer-b-{uid}-{idx}"
+        rid = f"r-racer-b-{uid}-{idx}"
         try:
             ag = client.agent(f"racer-b-{uid}-{idx}", run_id=f"run-b-{uid}")
             turn = ag.turn()
-            row = turn.get("Tickets", [leaf_ticket_id])
+            row = turn.get("Records", [leaf_record_id])
             assert row is not None
 
             def _wait_and_stagger() -> None:
@@ -230,19 +230,19 @@ def test_i5_mid_thought_commit_before_quarantine_caught_by_next_sweep(
 
             turn.think(_wait_and_stagger)
             turn.insert(
-                "Tickets",
+                "Records",
                 {
-                    "TicketId": tid,
-                    "CustomerId": cid,
-                    "Subject": f"Racer {idx}",
+                    "RecordId": rid,
+                    "EntityId": eid,
+                    "Amount": idx,
+                    "Score": 0,
+                    "State": "ACTIVE",
                     "Body": "Committed during containment race",
-                    "Status": "OPEN",
-                    "Resolution": "",
                 },
             )
             res = turn.commit()
             with results_lock:
-                committed_steps.append((idx, res.step_id, tid))
+                committed_steps.append((idx, res.step_id, rid))
         except retcon.QuarantinedError:
             with results_lock:
                 rejected_agents.append(idx)
@@ -305,15 +305,15 @@ def test_i5_mid_thought_commit_before_quarantine_caught_by_next_sweep(
     assert len(committed_steps) + len(rejected_agents) == len(delays_ms)
 
     # Every mid-thought agent that beat quarantine and committed MUST be QUARANTINED after CONTAINED (I5).
-    for idx, step_id, tid in committed_steps:
+    for idx, step_id, rid in committed_steps:
         step_row = _query_one(
             database,
-            "SELECT Status, IncidentId FROM AgentSteps WHERE StepId = @sid",
+            "SELECT Status, IncidentId FROM retcon.AgentSteps WHERE StepId = @sid",
             {"sid": step_id},
             {"sid": spanner.param_types.STRING},
         )
         assert step_row is not None
         assert step_row[0] == "QUARANTINED", (
-            f"Racer {idx} (step={step_id}, ticket={tid}) escaped containment with Status={step_row[0]!r} (violates I5)"
+            f"Racer {idx} (step={step_id}, record={rid}) escaped containment with Status={step_row[0]!r} (violates I5)"
         )
         assert step_row[1] == inc["incident_id"]

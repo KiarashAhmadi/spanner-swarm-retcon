@@ -22,8 +22,8 @@ describe('format helpers', () => {
   });
 
   it('formats JSON-array row keys cleanly', () => {
-    expect(formatRowKey('["ord-123"]')).toBe('ord-123');
-    expect(formatRowKey('["cust-1","42"]')).toBe('cust-1 / 42');
+    expect(formatRowKey('["rec-123"]')).toBe('rec-123');
+    expect(formatRowKey('["ent-1","42"]')).toBe('ent-1 / 42');
     expect(formatRowKey('raw-key')).toBe('raw-key');
   });
 
@@ -51,7 +51,7 @@ describe('format helpers', () => {
   });
 
   it('builds encoded table and lineage URLs', () => {
-    expect(tableRowUrl('Orders', '["o-1"]')).toBe('/tables?table=Orders&row=%5B%22o-1%22%5D');
+    expect(tableRowUrl('Records', '["r-1"]')).toBe('/tables?table=Records&row=%5B%22r-1%22%5D');
     expect(lineageUrl('step-1', 'upstream')).toBe('/lineage?step=step-1&direction=upstream');
   });
 });

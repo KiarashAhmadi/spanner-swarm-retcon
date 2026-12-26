@@ -980,7 +980,7 @@ func TestActorStamping(t *testing.T) {
 	}
 
 	t.Run("POST /api/incidents overwrites flagged_by and preserves unknown fields", func(t *testing.T) {
-		body := `{"step_id":"s-1","reason":"bad refund","flagged_by":"spoof@evil","FLAGGED_BY":"spoof2@evil","extra":{"count":9007199254740993}}`
+		body := `{"step_id":"s-1","reason":"bad action","flagged_by":"spoof@evil","FLAGGED_BY":"spoof2@evil","extra":{"count":9007199254740993}}`
 		req := httptest.NewRequest(http.MethodPost, "/api/incidents", strings.NewReader(body))
 		req.Header.Set(iapJWTHeader, "valid")
 		rec := httptest.NewRecorder()
@@ -1005,7 +1005,7 @@ func TestActorStamping(t *testing.T) {
 		if _, exists := parsed["FLAGGED_BY"]; exists {
 			t.Errorf("expected case-folding duplicate FLAGGED_BY removed: %v", parsed)
 		}
-		if parsed["step_id"] != "s-1" || parsed["reason"] != "bad refund" {
+		if parsed["step_id"] != "s-1" || parsed["reason"] != "bad action" {
 			t.Errorf("lost standard fields: %v", parsed)
 		}
 		extra, _ := parsed["extra"].(map[string]any)
@@ -1015,7 +1015,7 @@ func TestActorStamping(t *testing.T) {
 	})
 
 	t.Run("POST /api/incidents/{id}/reviews overwrites resolved_by", func(t *testing.T) {
-		body := `{"table":"Orders","row_key":"k1","choice":"restore_base","resolved_by":"attacker@evil","Resolved_By":"attacker2@evil","note":"checked"}`
+		body := `{"table":"Records","row_key":"k1","choice":"restore_base","resolved_by":"attacker@evil","Resolved_By":"attacker2@evil","note":"checked"}`
 		req := httptest.NewRequest(http.MethodPost, "/api/incidents/inc-42/reviews", strings.NewReader(body))
 		req.Header.Set(iapJWTHeader, "valid")
 		rec := httptest.NewRecorder()
@@ -1116,7 +1116,7 @@ func TestActorStamping(t *testing.T) {
 			{"/api/incidents/inc%2F1/reviews", "/v1/incidents/inc%2F1/reviews"},
 			{"/%61pi/incidents/inc%2F1/reviews", "/v1/incidents/inc%2F1/reviews"},
 		} {
-			req := httptest.NewRequest(http.MethodPost, tc.in, strings.NewReader(`{"table":"Orders","row_key":"k1","choice":"restore_base","resolved_by":"evil"}`))
+			req := httptest.NewRequest(http.MethodPost, tc.in, strings.NewReader(`{"table":"Records","row_key":"k1","choice":"restore_base","resolved_by":"evil"}`))
 			req.Header.Set(iapJWTHeader, "valid")
 			rec := httptest.NewRecorder()
 			srv.ServeHTTP(rec, req)

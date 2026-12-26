@@ -54,7 +54,7 @@ func ReplayWithCone(
 		}
 
 		// 1. All reads BEFORE buffering PENDING_COMMIT_TIMESTAMP() mutations.
-		incRow, err := txn.ReadRow(ctx, "Incidents", spanner.Key{incidentID}, []string{"Phase", "FlaggedStepId"})
+		incRow, err := txn.ReadRow(ctx, store.TableIncidents, spanner.Key{incidentID}, []string{"Phase", "FlaggedStepId"})
 		if err != nil {
 			if spanner.ErrCode(err) == codes.NotFound {
 				return fmt.Errorf("%w: incident %s", ErrNotFound, incidentID)
@@ -79,7 +79,7 @@ func ReplayWithCone(
 		// Find handoffs consumed by any contaminated step using HandoffsByConsumer.
 		consumedStmt := spanner.Statement{
 			SQL: `SELECT HandoffId, StepId, ConsumedByStepId, ToAgent, Payload
-			      FROM Handoffs
+			      FROM retcon.Handoffs
 			      WHERE ConsumedByStepId IN UNNEST(@stepIDs)`,
 			Params: map[string]any{"stepIDs": stepIDList},
 		}
@@ -131,7 +131,7 @@ func ReplayWithCone(
 		existingByOrig := make(map[string]string)
 		existStmt := spanner.Statement{
 			SQL: `SELECT ReplayOf, HandoffId
-			      FROM Handoffs
+			      FROM retcon.Handoffs
 			      WHERE ReplayOf IN UNNEST(@origIDs)`,
 			Params: map[string]any{"origIDs": candidateIDs},
 		}
@@ -188,7 +188,7 @@ func ReplayWithCone(
 			}
 
 			muts = append(muts, spanner.Insert(
-				"Handoffs",
+				store.TableHandoffs,
 				[]string{"HandoffId", "StepId", "ToAgent", "Payload", "Status", "ReplayOf", "IncidentId", "CreatedAt"},
 				[]any{
 					newHandoffID,

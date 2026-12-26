@@ -25,21 +25,21 @@ def test_load_spanner_config_missing_env(monkeypatch: pytest.MonkeyPatch) -> Non
 
 @pytest.mark.integration
 def test_spanner_smoke_write_and_read(spanner_database: Any) -> None:
-    """Write and read a Customers row on the real Cloud Spanner test database."""
+    """Write and read an Entities row on the real Cloud Spanner test database."""
     from google.cloud import spanner  # type: ignore[import-not-found]
 
-    customer_id = f"py-smoke-{uuid.uuid4()}"
+    entity_id = f"py-smoke-{uuid.uuid4()}"
 
     with spanner_database.batch() as batch:
         batch.insert(
-            table="Customers",
-            columns=("CustomerId", "Name", "Email", "Tier", "RetconCommitTs"),
+            table="Entities",
+            columns=("EntityId", "Label", "AttrA", "AttrB", "RetconCommitTs"),
             values=[
                 (
-                    customer_id,
+                    entity_id,
                     "Python Smoke",
                     "py-smoke@example.com",
-                    "STANDARD",
+                    "NORMAL",
                     spanner.COMMIT_TIMESTAMP,
                 )
             ],
@@ -48,10 +48,10 @@ def test_spanner_smoke_write_and_read(spanner_database: Any) -> None:
     with spanner_database.snapshot() as snapshot:
         rows = list(
             snapshot.read(
-                table="Customers",
-                columns=("CustomerId", "Name", "Tier"),
-                keyset=spanner.KeySet(keys=[[customer_id]]),
+                table="Entities",
+                columns=("EntityId", "Label", "AttrB"),
+                keyset=spanner.KeySet(keys=[[entity_id]]),
             )
         )
 
-    assert rows == [[customer_id, "Python Smoke", "STANDARD"]]
+    assert rows == [[entity_id, "Python Smoke", "NORMAL"]]

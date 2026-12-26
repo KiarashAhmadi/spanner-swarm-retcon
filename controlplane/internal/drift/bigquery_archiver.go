@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"cloud.google.com/go/bigquery"
 	"google.golang.org/api/googleapi"
@@ -145,12 +146,13 @@ func (a *BigQueryArchiver) EnsureSchema(ctx context.Context, location string) er
   transaction_tag,
   archived_at
 FROM `+"`%s.%s.%s`"+`
-WHERE table_name IN ('Incidents', 'Actions', 'ReviewItems', 'QuarantinedRows')`,
+WHERE table_name IN ('retcon.Incidents', 'retcon.Actions', 'retcon.ReviewItems', 'retcon.QuarantinedRows')`,
 		a.client.Project(), a.datasetID, a.tableID,
 	)
 
 	view := ds.Table(DefaultRecoveryEventsView)
-	if _, err := view.Metadata(ctx); err != nil {
+	existing, err := view.Metadata(ctx)
+	if err != nil {
 		if !isHTTPStatus(err, http.StatusNotFound) {
 			return fmt.Errorf("check bigquery view %s.%s: %w", a.datasetID, DefaultRecoveryEventsView, err)
 		}
@@ -160,6 +162,12 @@ WHERE table_name IN ('Incidents', 'Actions', 'ReviewItems', 'QuarantinedRows')`,
 		}
 		if err := view.Create(ctx, meta); err != nil && !isHTTPStatus(err, http.StatusConflict) {
 			return fmt.Errorf("create bigquery view %s.%s: %w", a.datasetID, DefaultRecoveryEventsView, err)
+		}
+	} else if strings.TrimSpace(existing.ViewQuery) != strings.TrimSpace(viewQuery) {
+		if _, err := view.Update(ctx, bigquery.TableMetadataToUpdate{
+			ViewQuery: viewQuery,
+		}, existing.ETag); err != nil && !isHTTPStatus(err, http.StatusPreconditionFailed) {
+			return fmt.Errorf("update bigquery view %s.%s: %w", a.datasetID, DefaultRecoveryEventsView, err)
 		}
 	}
 	return nil

@@ -101,7 +101,7 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 
 	run(func() error {
 		counts, e := queryGroupCounts(ctx, ro, spanner.Statement{
-			SQL: "SELECT Phase, COUNT(*) FROM Incidents GROUP BY Phase",
+			SQL: "SELECT Phase, COUNT(*) FROM retcon.Incidents GROUP BY Phase",
 		})
 		if e != nil {
 			return fmt.Errorf("overview incidents_by_phase: %w", e)
@@ -116,7 +116,7 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 
 	run(func() error {
 		n, e := querySingleCount(ctx, ro, spanner.Statement{
-			SQL:    "SELECT COUNT(*) FROM ReviewItems WHERE Status = @status",
+			SQL:    "SELECT COUNT(*) FROM retcon.ReviewItems WHERE Status = @status",
 			Params: map[string]any{"status": store.ReviewStatusOpen},
 		})
 		if e != nil {
@@ -130,7 +130,7 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 
 	run(func() error {
 		counts, e := queryGroupCounts(ctx, ro, spanner.Statement{
-			SQL: "SELECT Status, COUNT(*) FROM Actions GROUP BY Status",
+			SQL: "SELECT Status, COUNT(*) FROM retcon.Actions GROUP BY Status",
 		})
 		if e != nil {
 			return fmt.Errorf("overview actions_by_status: %w", e)
@@ -145,7 +145,7 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 
 	run(func() error {
 		n, e := querySingleCount(ctx, ro, spanner.Statement{
-			SQL: "SELECT COUNT(*) FROM QuarantinedRows WHERE RestoredTs IS NULL",
+			SQL: "SELECT COUNT(*) FROM retcon.QuarantinedRows WHERE RestoredTs IS NULL",
 		})
 		if e != nil {
 			return fmt.Errorf("overview active_quarantined_rows: %w", e)
@@ -158,7 +158,7 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 
 	run(func() error {
 		n, e := querySingleCount(ctx, ro, spanner.Statement{
-			SQL: "SELECT COUNT(*) FROM DriftEvents",
+			SQL: "SELECT COUNT(*) FROM retcon.DriftEvents",
 		})
 		if e != nil {
 			return fmt.Errorf("overview total_drift_events: %w", e)
@@ -171,7 +171,7 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 
 	run(func() error {
 		counts, e := queryGroupCounts(ctx, ro, spanner.Statement{
-			SQL: "SELECT Status, COUNT(*) FROM AgentSteps GROUP BY Status",
+			SQL: "SELECT Status, COUNT(*) FROM retcon.AgentSteps GROUP BY Status",
 		})
 		if e != nil {
 			return fmt.Errorf("overview step counts: %w", e)
@@ -193,7 +193,7 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 	run(func() error {
 		stmt := spanner.Statement{
 			SQL: `SELECT ActionId, StepId, ActionType, Payload, Status, HoldUntil, SendingAt, SentAt, IncidentId, CreatedAt
-			      FROM Actions@{FORCE_INDEX=ActionsByStatus}
+			      FROM retcon.Actions@{FORCE_INDEX=` + "`retcon.ActionsByStatus`" + `}
 			      WHERE Status = @status
 			      ORDER BY CreatedAt DESC, ActionId DESC
 			      LIMIT @limit`,
@@ -215,7 +215,7 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 	run(func() error {
 		stmt := spanner.Statement{
 			SQL: `SELECT TableName, RowKey, CommitTs, ModType, ServerTransactionId, DetectedAt
-			      FROM DriftEvents
+			      FROM retcon.DriftEvents
 			      ORDER BY DetectedAt DESC, CommitTs DESC, TableName ASC, RowKey ASC
 			      LIMIT @limit`,
 			Params: map[string]any{
@@ -256,7 +256,7 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 	run(func() error {
 		stmt := spanner.Statement{
 			SQL: `SELECT StreamName, PartitionToken, StartTs, Watermark, State
-			      FROM StreamPartitions
+			      FROM retcon.StreamPartitions
 			      ORDER BY StreamName ASC, StartTs DESC, PartitionToken ASC`,
 		}
 		iter := ro.Query(ctx, stmt)
@@ -338,7 +338,7 @@ func (s *Service) ListIncidents(ctx context.Context, filter IncidentFilter) (*In
 			"offset":     int64(page.Offset),
 		}
 	)
-	sqlBuf.WriteString(`SELECT IncidentId, FlaggedStepId, Reason, FlaggedBy, Phase, Sweeps, CreatedAt, ContainedAt, ResolvedAt FROM Incidents`)
+	sqlBuf.WriteString(`SELECT IncidentId, FlaggedStepId, Reason, FlaggedBy, Phase, Sweeps, CreatedAt, ContainedAt, ResolvedAt FROM retcon.Incidents`)
 	if filter.Phase != "" {
 		sqlBuf.WriteString(" WHERE Phase = @phase")
 		params["phase"] = filter.Phase
@@ -410,7 +410,7 @@ func (s *Service) ListIncidents(ctx context.Context, filter IncidentFilter) (*In
 		defer wg.Done()
 		stepCounts, stepErr = queryGroupCounts(ctx, ro, spanner.Statement{
 			SQL: `SELECT IncidentId, COUNT(*)
-			      FROM AgentSteps@{FORCE_INDEX=AgentStepsByIncident}
+			      FROM retcon.AgentSteps@{FORCE_INDEX=` + "`retcon.AgentStepsByIncident`" + `}
 			      WHERE IncidentId IS NOT NULL AND IncidentId IN UNNEST(@ids)
 			      GROUP BY IncidentId`,
 			Params: map[string]any{"ids": ids},
@@ -420,7 +420,7 @@ func (s *Service) ListIncidents(ctx context.Context, filter IncidentFilter) (*In
 		defer wg.Done()
 		reviewCount, reviewErr = queryGroupCounts(ctx, ro, spanner.Statement{
 			SQL: `SELECT IncidentId, COUNT(*)
-			      FROM ReviewItems
+			      FROM retcon.ReviewItems
 			      WHERE IncidentId IN UNNEST(@ids) AND Status = @status
 			      GROUP BY IncidentId`,
 			Params: map[string]any{"ids": ids, "status": store.ReviewStatusOpen},
@@ -461,12 +461,12 @@ func (s *Service) ListSteps(ctx context.Context, filter StepFilter) (*StepList, 
 		return nil, err
 	}
 
-	fromClause := "FROM AgentSteps"
+	fromClause := "FROM retcon.AgentSteps"
 	switch {
 	case filter.IncidentID != "":
-		fromClause = "FROM AgentSteps@{FORCE_INDEX=AgentStepsByIncident}"
+		fromClause = "FROM retcon.AgentSteps@{FORCE_INDEX=`retcon.AgentStepsByIncident`}"
 	case filter.AgentID != "":
-		fromClause = "FROM AgentSteps@{FORCE_INDEX=AgentStepsByConversation}"
+		fromClause = "FROM retcon.AgentSteps@{FORCE_INDEX=`retcon.AgentStepsByConversation`}"
 	}
 
 	var (
@@ -546,7 +546,7 @@ func (s *Service) GetStep(ctx context.Context, stepID string) (*StepDetail, erro
 	}
 	defer ro.Close()
 
-	row, err := ro.ReadRow(ctx, "AgentSteps", spanner.Key{stepID}, stepSummaryColumns)
+	row, err := ro.ReadRow(ctx, store.TableAgentSteps, spanner.Key{stepID}, stepSummaryColumns)
 	if err != nil {
 		if spanner.ErrCode(err) == codes.NotFound {
 			return nil, fmt.Errorf("%w: %s", ErrStepNotFound, stepID)
@@ -590,7 +590,7 @@ func (s *Service) GetStep(ctx context.Context, stepID string) (*StepDetail, erro
 	run(func() error {
 		iter := ro.Query(ctx, spanner.Statement{
 			SQL: `SELECT StepId
-			      FROM StepInputs
+			      FROM retcon.StepInputs
 			      WHERE SourceStepId = @stepID AND Kind = @kind
 			      ORDER BY StepId ASC`,
 			Params: map[string]any{"stepID": stepID, "kind": store.InputKindTurn},
@@ -620,7 +620,7 @@ func (s *Service) GetStep(ctx context.Context, stepID string) (*StepDetail, erro
 	run(func() error {
 		iter := ro.Query(ctx, spanner.Statement{
 			SQL: `SELECT SourceStepId, Kind, TableName, RowKey, SnapshotTs
-			      FROM StepInputs@{FORCE_INDEX=StepInputsByStep}
+			      FROM retcon.StepInputs@{FORCE_INDEX=` + "`retcon.StepInputsByStep`" + `}
 			      WHERE StepId = @stepID
 			      ORDER BY SnapshotTs ASC, Kind ASC, SourceStepId ASC, TableName ASC, RowKey ASC`,
 			Params: map[string]any{"stepID": stepID},
@@ -651,7 +651,7 @@ func (s *Service) GetStep(ctx context.Context, stepID string) (*StepDetail, erro
 	run(func() error {
 		iter := ro.Query(ctx, spanner.Statement{
 			SQL: `SELECT ScopeSeq, TableName, Kind, Filters, RowLimit, SnapshotTs
-			      FROM StepScopes
+			      FROM retcon.StepScopes
 			      WHERE StepId = @stepID
 			      ORDER BY ScopeSeq ASC`,
 			Params: map[string]any{"stepID": stepID},
@@ -691,7 +691,7 @@ func (s *Service) GetStep(ctx context.Context, stepID string) (*StepDetail, erro
 	run(func() error {
 		iter := ro.Query(ctx, spanner.Statement{
 			SQL: `SELECT TableName, RowKey, Op, CommitTs
-			      FROM RowWrites
+			      FROM retcon.RowWrites
 			      WHERE StepId = @stepID
 			      ORDER BY CommitTs ASC, TableName ASC, RowKey ASC`,
 			Params: map[string]any{"stepID": stepID},
@@ -722,7 +722,7 @@ func (s *Service) GetStep(ctx context.Context, stepID string) (*StepDetail, erro
 	run(func() error {
 		got, e := queryHandoffs(ctx, ro, spanner.Statement{
 			SQL: `SELECT HandoffId, StepId, ToAgent, Payload, Status, ConsumedByStepId, ReplayOf, IncidentId, CreatedAt
-			      FROM Handoffs@{FORCE_INDEX=HandoffsByStep}
+			      FROM retcon.Handoffs@{FORCE_INDEX=` + "`retcon.HandoffsByStep`" + `}
 			      WHERE StepId = @stepID
 			      ORDER BY CreatedAt ASC, HandoffId ASC`,
 			Params: map[string]any{"stepID": stepID},
@@ -739,7 +739,7 @@ func (s *Service) GetStep(ctx context.Context, stepID string) (*StepDetail, erro
 	run(func() error {
 		got, e := queryActions(ctx, ro, spanner.Statement{
 			SQL: `SELECT ActionId, StepId, ActionType, Payload, Status, HoldUntil, SendingAt, SentAt, IncidentId, CreatedAt
-			      FROM Actions@{FORCE_INDEX=ActionsByStep}
+			      FROM retcon.Actions@{FORCE_INDEX=` + "`retcon.ActionsByStep`" + `}
 			      WHERE StepId = @stepID
 			      ORDER BY CreatedAt ASC, ActionId ASC`,
 			Params: map[string]any{"stepID": stepID},
@@ -978,7 +978,7 @@ func (s *Service) GetTableRowHistory(ctx context.Context, tableName, rowKey stri
 		defer wg.Done()
 		iter := ro.Query(ctx, spanner.Statement{
 			SQL: `SELECT IncidentId, PoisonTs, RestoredTs
-			      FROM QuarantinedRows
+			      FROM retcon.QuarantinedRows
 			      WHERE TableName = @tableName AND RowKey = @rowKey
 			      ORDER BY PoisonTs DESC, IncidentId ASC`,
 			Params: map[string]any{"tableName": tbl.Name, "rowKey": rowKey},
@@ -1015,8 +1015,8 @@ func (s *Service) GetTableRowHistory(ctx context.Context, tableName, rowKey stri
 		defer wg.Done()
 		iter := ro.Query(ctx, spanner.Statement{
 			SQL: `SELECT rw.StepId, s.AgentId, s.Kind, s.Status, s.IncidentId, rw.Op, rw.CommitTs
-			      FROM RowWrites@{FORCE_INDEX=RowWritesByRow} AS rw
-			      JOIN@{JOIN_METHOD=APPLY_JOIN} AgentSteps AS s
+			      FROM retcon.RowWrites@{FORCE_INDEX=` + "`retcon.RowWritesByRow`" + `} AS rw
+			      JOIN@{JOIN_METHOD=APPLY_JOIN} retcon.AgentSteps AS s
 			        ON s.StepId = rw.StepId
 			      WHERE rw.TableName = @tableName AND rw.RowKey = @rowKey
 			      ORDER BY rw.CommitTs DESC, rw.StepId DESC`,
@@ -1332,7 +1332,7 @@ func unwrapJSON(nj spanner.NullJSON) any {
 }
 
 func lookupCatalogTable(ctx context.Context, ro *spanner.ReadOnlyTransaction, tableName string) (store.Table, error) {
-	if !IsValidIdent(tableName) {
+	if !IsValidTableName(tableName) {
 		return store.Table{}, fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}
 	catalog, err := store.LoadCatalogWithTx(ctx, ro)
@@ -1349,7 +1349,7 @@ func lookupCatalogTable(ctx context.Context, ro *spanner.ReadOnlyTransaction, ta
 func loadAllActiveQuarantinedForTable(ctx context.Context, ro *spanner.ReadOnlyTransaction, tableName string) (map[string][]string, error) {
 	return scanActiveQuarantinedByRowKey(ctx, ro, spanner.Statement{
 		SQL: `SELECT RowKey, IncidentId
-		      FROM QuarantinedRows
+		      FROM retcon.QuarantinedRows
 		      WHERE TableName = @tableName AND RestoredTs IS NULL
 		      ORDER BY RowKey ASC, IncidentId ASC`,
 		Params: map[string]any{"tableName": tableName},
@@ -1362,7 +1362,7 @@ func loadActiveQuarantinedForKeys(ctx context.Context, ro *spanner.ReadOnlyTrans
 	}
 	return scanActiveQuarantinedByRowKey(ctx, ro, spanner.Statement{
 		SQL: `SELECT RowKey, IncidentId
-		      FROM QuarantinedRows
+		      FROM retcon.QuarantinedRows
 		      WHERE TableName = @tableName
 		        AND RowKey IN UNNEST(@rowKeys)
 		        AND RestoredTs IS NULL
@@ -1403,7 +1403,7 @@ func (r *spannerLineageReader) GetSteps(ctx context.Context, stepIDs []string) (
 	for _, chunk := range chunkStrings(stepIDs, lineageStepChunkSize) {
 		iter := r.txn.Query(ctx, spanner.Statement{
 			SQL: `SELECT StepId, AgentId, RunId, TurnSeq, Kind, PrevStepId, SnapshotTs, CommitTs, Status, IncidentId, QuarantinedAt
-			      FROM AgentSteps
+			      FROM retcon.AgentSteps
 			      WHERE StepId IN UNNEST(@stepIDs)`,
 			Params: map[string]any{"stepIDs": chunk},
 		})
@@ -1431,7 +1431,7 @@ func (r *spannerLineageReader) GetSteps(ctx context.Context, stepIDs []string) (
 func (r *spannerLineageReader) GetRestoredRows(ctx context.Context, incidentID string) (map[rowRef]time.Time, error) {
 	iter := r.txn.Query(ctx, spanner.Statement{
 		SQL: `SELECT TableName, RowKey, RestoredTs
-		      FROM QuarantinedRows@{FORCE_INDEX=QuarantinedRowsByIncident}
+		      FROM retcon.QuarantinedRows@{FORCE_INDEX=` + "`retcon.QuarantinedRowsByIncident`" + `}
 		      WHERE IncidentId = @incidentID AND RestoredTs IS NOT NULL`,
 		Params: map[string]any{"incidentID": incidentID},
 	})
@@ -1463,7 +1463,7 @@ func (r *spannerLineageReader) QueryOutgoingInputs(ctx context.Context, sourceSt
 	for _, chunk := range chunkStrings(sourceStepIDs, lineageStepChunkSize) {
 		got, err := scanStepInputRecords(ctx, r.txn, spanner.Statement{
 			SQL: `SELECT SourceStepId, StepId, Kind, TableName, RowKey, SnapshotTs
-			      FROM StepInputs
+			      FROM retcon.StepInputs
 			      WHERE SourceStepId IN UNNEST(@stepIDs)`,
 			Params: map[string]any{"stepIDs": chunk},
 		})
@@ -1480,7 +1480,7 @@ func (r *spannerLineageReader) QueryIncomingInputs(ctx context.Context, stepIDs 
 	for _, chunk := range chunkStrings(stepIDs, lineageStepChunkSize) {
 		got, err := scanStepInputRecords(ctx, r.txn, spanner.Statement{
 			SQL: `SELECT SourceStepId, StepId, Kind, TableName, RowKey, SnapshotTs
-			      FROM StepInputs@{FORCE_INDEX=StepInputsByStep}
+			      FROM retcon.StepInputs@{FORCE_INDEX=` + "`retcon.StepInputsByStep`" + `}
 			      WHERE StepId IN UNNEST(@stepIDs)`,
 			Params: map[string]any{"stepIDs": chunk},
 		})
@@ -1497,7 +1497,7 @@ func (r *spannerLineageReader) QueryRowWritesBySteps(ctx context.Context, stepID
 	for _, chunk := range chunkStrings(stepIDs, lineageStepChunkSize) {
 		got, err := scanRowWriteRecords(ctx, r.txn, spanner.Statement{
 			SQL: `SELECT StepId, TableName, RowKey, Op, CommitTs
-			      FROM RowWrites
+			      FROM retcon.RowWrites
 			      WHERE StepId IN UNNEST(@stepIDs)`,
 			Params: map[string]any{"stepIDs": chunk},
 		})
@@ -1540,7 +1540,7 @@ func (r *spannerLineageReader) QueryForwardRowCarry(ctx context.Context, queries
 		      )
 		      SELECT si.SourceStepId, si.StepId, si.Kind, si.TableName, si.RowKey, si.SnapshotTs
 		      FROM targets AS r
-		      JOIN@{JOIN_METHOD=APPLY_JOIN} StepInputs@{FORCE_INDEX=StepInputsByRow} AS si
+		      JOIN@{JOIN_METHOD=APPLY_JOIN} retcon.StepInputs@{FORCE_INDEX=` + "`retcon.StepInputsByRow`" + `} AS si
 		        ON si.TableName = r.TableName
 		       AND si.RowKey = r.RowKey
 		       AND si.SnapshotTs >= r.MinTs
@@ -1588,7 +1588,7 @@ func (r *spannerLineageReader) QueryUpstreamRowCarry(ctx context.Context, querie
 		      )
 		      SELECT rw.StepId, rw.TableName, rw.RowKey, rw.Op, rw.CommitTs
 		      FROM targets AS r
-		      JOIN@{JOIN_METHOD=APPLY_JOIN} RowWrites@{FORCE_INDEX=RowWritesByRow} AS rw
+		      JOIN@{JOIN_METHOD=APPLY_JOIN} retcon.RowWrites@{FORCE_INDEX=` + "`retcon.RowWritesByRow`" + `} AS rw
 		        ON rw.TableName = r.TableName
 		       AND rw.RowKey = r.RowKey
 		       AND rw.CommitTs <= r.MaxTs
@@ -1622,7 +1622,7 @@ func (r *spannerLineageReader) QueryActiveQuarantinedRows(ctx context.Context, r
 		      )
 		      SELECT q.TableName, q.RowKey, q.IncidentId
 		      FROM targets AS r
-		      JOIN@{JOIN_METHOD=APPLY_JOIN} QuarantinedRows AS q
+		      JOIN@{JOIN_METHOD=APPLY_JOIN} retcon.QuarantinedRows AS q
 		        ON q.TableName = r.TableName
 		       AND q.RowKey = r.RowKey
 		      WHERE q.RestoredTs IS NULL`,
@@ -1652,7 +1652,7 @@ func (r *spannerLineageReader) QueryActiveQuarantinedRows(ctx context.Context, r
 func (r *spannerLineageReader) QueryHandoffsBySteps(ctx context.Context, stepIDs []string) ([]HandoffSummary, error) {
 	return queryHandoffs(ctx, r.txn, spanner.Statement{
 		SQL: `SELECT HandoffId, StepId, ToAgent, Payload, Status, ConsumedByStepId, ReplayOf, IncidentId, CreatedAt
-		      FROM Handoffs@{FORCE_INDEX=HandoffsByStep}
+		      FROM retcon.Handoffs@{FORCE_INDEX=` + "`retcon.HandoffsByStep`" + `}
 		      WHERE StepId IN UNNEST(@stepIDs)`,
 		Params: map[string]any{"stepIDs": stepIDs},
 	})
@@ -1661,7 +1661,7 @@ func (r *spannerLineageReader) QueryHandoffsBySteps(ctx context.Context, stepIDs
 func (r *spannerLineageReader) QueryActionsBySteps(ctx context.Context, stepIDs []string) ([]ActionSummary, error) {
 	return queryActions(ctx, r.txn, spanner.Statement{
 		SQL: `SELECT ActionId, StepId, ActionType, Payload, Status, HoldUntil, SendingAt, SentAt, IncidentId, CreatedAt
-		      FROM Actions@{FORCE_INDEX=ActionsByStep}
+		      FROM retcon.Actions@{FORCE_INDEX=` + "`retcon.ActionsByStep`" + `}
 		      WHERE StepId IN UNNEST(@stepIDs)`,
 		Params: map[string]any{"stepIDs": stepIDs},
 	})

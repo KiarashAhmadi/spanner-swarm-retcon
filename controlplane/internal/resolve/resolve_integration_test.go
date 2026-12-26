@@ -18,8 +18,8 @@ import (
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/testdb"
 )
 
-// seedContainedIncident creates a CONTAINED incident and QuarantinedRows directly
-// for testing resolve engine behavior against real Cloud Spanner.
+// seedContainedIncident creates a CONTAINED incident and retcon.QuarantinedRows
+// directly for testing resolve engine behavior against real Cloud Spanner.
 func seedContainedIncident(
 	t *testing.T,
 	client *spanner.Client,
@@ -33,7 +33,7 @@ func seedContainedIncident(
 
 	_, err := client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		muts := []*spanner.Mutation{
-			spanner.InsertMap("Incidents", map[string]any{
+			spanner.InsertMap(store.TableIncidents, map[string]any{
 				"IncidentId":    incidentID,
 				"FlaggedStepId": flaggedStepID,
 				"Reason":        "integration test",
@@ -45,7 +45,7 @@ func seedContainedIncident(
 			}),
 		}
 		for _, sid := range quarantinedSteps {
-			muts = append(muts, spanner.UpdateMap("AgentSteps", map[string]any{
+			muts = append(muts, spanner.UpdateMap(store.TableAgentSteps, map[string]any{
 				"StepId":        sid,
 				"Status":        store.StepStatusQuarantined,
 				"IncidentId":    incidentID,
@@ -53,7 +53,7 @@ func seedContainedIncident(
 			}))
 		}
 		for rk, poisonTs := range rows {
-			muts = append(muts, spanner.InsertMap("QuarantinedRows", map[string]any{
+			muts = append(muts, spanner.InsertMap(store.TableQuarantinedRows, map[string]any{
 				"TableName":  rk.table,
 				"RowKey":     rk.rowKey,
 				"IncidentId": incidentID,
@@ -73,37 +73,37 @@ type rowKeyPair struct {
 	rowKey string
 }
 
-func readCustomer(t *testing.T, client *spanner.Client, id string) (found bool, tier, notes, stepID string) {
+func readEntity(t *testing.T, client *spanner.Client, id string) (found bool, attrB, notes, stepID string) {
 	t.Helper()
-	row, err := client.Single().ReadRow(context.Background(), "Customers", spanner.Key{id}, []string{"Tier", "Notes", store.ColRetconStepID})
+	row, err := client.Single().ReadRow(context.Background(), "Entities", spanner.Key{id}, []string{"AttrB", "Notes", store.ColRetconStepID})
 	if err != nil {
 		if spanner.ErrCode(err) == codes.NotFound {
 			return false, "", "", ""
 		}
-		t.Fatalf("readCustomer(%s): %v", id, err)
+		t.Fatalf("readEntity(%s): %v", id, err)
 	}
-	var tierNS, notesNS, stepNS spanner.NullString
-	if err := row.Columns(&tierNS, &notesNS, &stepNS); err != nil {
-		t.Fatalf("scan customer(%s): %v", id, err)
+	var attrBNS, notesNS, stepNS spanner.NullString
+	if err := row.Columns(&attrBNS, &notesNS, &stepNS); err != nil {
+		t.Fatalf("scan entity(%s): %v", id, err)
 	}
-	return true, tierNS.StringVal, notesNS.StringVal, stepNS.StringVal
+	return true, attrBNS.StringVal, notesNS.StringVal, stepNS.StringVal
 }
 
-func readOrder(t *testing.T, client *spanner.Client, id string) (found bool, amount, discount int64, status, stepID string) {
+func readRecord(t *testing.T, client *spanner.Client, id string) (found bool, amount, score int64, state, stepID string) {
 	t.Helper()
-	row, err := client.Single().ReadRow(context.Background(), "Orders", spanner.Key{id}, []string{"AmountCents", "DiscountPct", "Status", store.ColRetconStepID})
+	row, err := client.Single().ReadRow(context.Background(), "Records", spanner.Key{id}, []string{"Amount", "Score", "State", store.ColRetconStepID})
 	if err != nil {
 		if spanner.ErrCode(err) == codes.NotFound {
 			return false, 0, 0, "", ""
 		}
-		t.Fatalf("readOrder(%s): %v", id, err)
+		t.Fatalf("readRecord(%s): %v", id, err)
 	}
-	var amt, disc spanner.NullInt64
+	var amt, sc spanner.NullInt64
 	var st, sid spanner.NullString
-	if err := row.Columns(&amt, &disc, &st, &sid); err != nil {
-		t.Fatalf("scan order(%s): %v", id, err)
+	if err := row.Columns(&amt, &sc, &st, &sid); err != nil {
+		t.Fatalf("scan record(%s): %v", id, err)
 	}
-	return true, amt.Int64, disc.Int64, st.StringVal, sid.StringVal
+	return true, amt.Int64, sc.Int64, st.StringVal, sid.StringVal
 }
 
 func TestI6_I12_PreviewAndSurgicalUndo_InsertUpdateDeleteAndUntouched(t *testing.T) {
@@ -111,17 +111,17 @@ func TestI6_I12_PreviewAndSurgicalUndo_InsertUpdateDeleteAndUntouched(t *testing
 	client := testdb.Client(t)
 
 	// Fresh IDs for this test.
-	custUpdateID := "c-upd-" + uuid.NewString()[:8]
-	custDeleteID := "c-del-" + uuid.NewString()[:8]
-	custHealthyID := "c-ok-" + uuid.NewString()[:8]
-	refundInsertID := "r-ins-" + uuid.NewString()[:8]
-	memInsertID := "m-ins-" + uuid.NewString()[:8]
+	entUpdateID := "e-upd-" + uuid.NewString()[:8]
+	entDeleteID := "e-del-" + uuid.NewString()[:8]
+	entHealthyID := "e-ok-" + uuid.NewString()[:8]
+	recInsertID := "r-ins-" + uuid.NewString()[:8]
+	embInsertID := "m-ins-" + uuid.NewString()[:8]
 
-	rkCustUpd := store.MustRowKey(custUpdateID)
-	rkCustDel := store.MustRowKey(custDeleteID)
-	rkCustOk := store.MustRowKey(custHealthyID)
-	rkRefund := store.MustRowKey(refundInsertID)
-	rkMem := store.MustRowKey(memInsertID)
+	rkEntUpd := store.MustRowKey(entUpdateID)
+	rkEntDel := store.MustRowKey(entDeleteID)
+	rkEntOk := store.MustRowKey(entHealthyID)
+	rkRec := store.MustRowKey(recInsertID)
+	rkEmb := store.MustRowKey(embInsertID)
 
 	// Seed clean rows (including an embedding vector to verify ARRAY<FLOAT32> MVCC handling).
 	seed := testdb.Commit(t, client, testdb.StepSpec{
@@ -129,45 +129,45 @@ func TestI6_I12_PreviewAndSurgicalUndo_InsertUpdateDeleteAndUntouched(t *testing
 		Kind:    store.StepKindImport,
 		Writes: []testdb.RowMutation{
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpInsert,
-				RowKey:    rkCustUpd,
+				RowKey:    rkEntUpd,
 				Columns: map[string]any{
-					"CustomerId": custUpdateID,
-					"Name":       "Alice",
-					"Email":      "alice@example.com",
-					"Tier":       "STANDARD",
-					"Notes":      "initial",
+					"EntityId": entUpdateID,
+					"Label":    "Alpha",
+					"AttrA":    "alpha@example.com",
+					"AttrB":    "BASE",
+					"Notes":    "initial",
 				},
 			},
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpInsert,
-				RowKey:    rkCustDel,
+				RowKey:    rkEntDel,
 				Columns: map[string]any{
-					"CustomerId": custDeleteID,
-					"Name":       "Bob",
-					"Email":      "bob@example.com",
-					"Tier":       "STANDARD",
-					"Notes":      "do not lose",
+					"EntityId": entDeleteID,
+					"Label":    "Beta",
+					"AttrA":    "beta@example.com",
+					"AttrB":    "BASE",
+					"Notes":    "do not lose",
 				},
 			},
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpInsert,
-				RowKey:    rkCustOk,
+				RowKey:    rkEntOk,
 				Columns: map[string]any{
-					"CustomerId": custHealthyID,
-					"Name":       "Carol",
-					"Email":      "carol@example.com",
-					"Tier":       "GOLD",
-					"Notes":      "healthy outside cone",
+					"EntityId": entHealthyID,
+					"Label":    "Gamma",
+					"AttrA":    "gamma@example.com",
+					"AttrB":    "TIER_B",
+					"Notes":    "healthy outside cone",
 				},
 			},
 		},
 	})
 
-	// Poison step: updates custUpdateID, deletes custDeleteID, inserts refundInsertID and AgentMemory with 768-dim vector.
+	// Poison step: updates entUpdateID, deletes entDeleteID, inserts recInsertID and Embeddings with 768-dim vector.
 	emb := make([]float32, 768)
 	emb[0] = 0.5
 	emb[767] = 0.25
@@ -175,42 +175,42 @@ func TestI6_I12_PreviewAndSurgicalUndo_InsertUpdateDeleteAndUntouched(t *testing
 		AgentID: "agent-7",
 		Writes: []testdb.RowMutation{
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpUpdate,
-				RowKey:    rkCustUpd,
+				RowKey:    rkEntUpd,
 				Columns: map[string]any{
-					"CustomerId": custUpdateID,
-					"Tier":       "VIP",
+					"EntityId": entUpdateID,
+					"AttrB":    "ELEVATED",
 				},
 			},
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpDelete,
-				RowKey:    rkCustDel,
-				Key:       spanner.Key{custDeleteID},
+				RowKey:    rkEntDel,
+				Key:       spanner.Key{entDeleteID},
 			},
 			{
-				TableName: "Refunds",
+				TableName: "Records",
 				Op:        store.OpInsert,
-				RowKey:    rkRefund,
+				RowKey:    rkRec,
 				Columns: map[string]any{
-					"RefundId":    refundInsertID,
-					"OrderId":     "o-fake",
-					"CustomerId":  custUpdateID,
-					"AmountCents": int64(9900),
-					"Status":      "ISSUED",
+					"RecordId": recInsertID,
+					"EntityId": entUpdateID,
+					"Amount":   int64(9900),
+					"Score":    int64(0),
+					"State":    "COMMITTED",
 				},
 			},
 			{
-				TableName: "AgentMemory",
+				TableName: "Embeddings",
 				Op:        store.OpInsert,
-				RowKey:    rkMem,
+				RowKey:    rkEmb,
 				Columns: map[string]any{
-					"MemoryId":   memInsertID,
-					"CustomerId": custUpdateID,
-					"AgentId":    "agent-7",
-					"Content":    "fake vip memory",
-					"Embedding":  emb,
+					"EmbeddingId": embInsertID,
+					"EntityId":    entUpdateID,
+					"OwnerId":     "agent-7",
+					"Content":     "invalid vector note",
+					"Embedding":   emb,
 				},
 			},
 		},
@@ -219,14 +219,14 @@ func TestI6_I12_PreviewAndSurgicalUndo_InsertUpdateDeleteAndUntouched(t *testing
 	cone := resolve.ConeInput{
 		Steps: []string{poison.StepID},
 		Rows: []resolve.RowTarget{
-			{TableName: "Customers", RowKey: rkCustUpd, CommitTimes: []time.Time{poison.CommitTs}},
-			{TableName: "Customers", RowKey: rkCustDel, CommitTimes: []time.Time{poison.CommitTs}},
-			{TableName: "Refunds", RowKey: rkRefund, CommitTimes: []time.Time{poison.CommitTs}},
-			{TableName: "AgentMemory", RowKey: rkMem, CommitTimes: []time.Time{poison.CommitTs}},
+			{TableName: "Entities", RowKey: rkEntUpd, CommitTimes: []time.Time{poison.CommitTs}},
+			{TableName: "Entities", RowKey: rkEntDel, CommitTimes: []time.Time{poison.CommitTs}},
+			{TableName: "Records", RowKey: rkRec, CommitTimes: []time.Time{poison.CommitTs}},
+			{TableName: "Embeddings", RowKey: rkEmb, CommitTimes: []time.Time{poison.CommitTs}},
 		},
 		Actions: []resolve.ActionPreview{
-			{ActionID: "a1", StepID: poison.StepID, ActionType: "refund", CurrentStatus: store.ActionStatusPending},
-			{ActionID: "a2", StepID: poison.StepID, ActionType: "refund", CurrentStatus: store.ActionStatusSent},
+			{ActionID: "a1", StepID: poison.StepID, ActionType: "dispatch_webhook", CurrentStatus: store.ActionStatusPending},
+			{ActionID: "a2", StepID: poison.StepID, ActionType: "dispatch_webhook", CurrentStatus: store.ActionStatusSent},
 		},
 	}
 
@@ -245,22 +245,22 @@ func TestI6_I12_PreviewAndSurgicalUndo_InsertUpdateDeleteAndUntouched(t *testing
 	}
 
 	// Verify DB state is completely unchanged after preview (I12).
-	if found, tier, _, _ := readCustomer(t, client, custUpdateID); !found || tier != "VIP" {
-		t.Fatalf("I12 violated: preview mutated custUpdateID (found=%v tier=%q)", found, tier)
+	if found, attrB, _, _ := readEntity(t, client, entUpdateID); !found || attrB != "ELEVATED" {
+		t.Fatalf("I12 violated: preview mutated entUpdateID (found=%v attrB=%q)", found, attrB)
 	}
-	if found, _, _, _ := readCustomer(t, client, custDeleteID); found {
-		t.Fatalf("I12 violated: preview reinserted custDeleteID")
+	if found, _, _, _ := readEntity(t, client, entDeleteID); found {
+		t.Fatalf("I12 violated: preview reinserted entDeleteID")
 	}
-	if _, err := client.Single().ReadRow(ctx, "Refunds", spanner.Key{refundInsertID}, []string{"RefundId"}); err != nil {
-		t.Fatalf("I12 violated: preview removed refundInsertID: %v", err)
+	if _, err := client.Single().ReadRow(ctx, "Records", spanner.Key{recInsertID}, []string{"RecordId"}); err != nil {
+		t.Fatalf("I12 violated: preview removed recInsertID: %v", err)
 	}
 
 	// 2. Seed contained incident and execute surgical resolve (I6).
 	incidentID := seedContainedIncident(t, client, poison.StepID, []string{poison.StepID}, map[rowKeyPair]time.Time{
-		{table: "Customers", rowKey: rkCustUpd}: poison.CommitTs,
-		{table: "Customers", rowKey: rkCustDel}: poison.CommitTs,
-		{table: "Refunds", rowKey: rkRefund}:    poison.CommitTs,
-		{table: "AgentMemory", rowKey: rkMem}:   poison.CommitTs,
+		{table: "Entities", rowKey: rkEntUpd}: poison.CommitTs,
+		{table: "Entities", rowKey: rkEntDel}: poison.CommitTs,
+		{table: "Records", rowKey: rkRec}:     poison.CommitTs,
+		{table: "Embeddings", rowKey: rkEmb}:  poison.CommitTs,
 	})
 
 	res, err := resolve.ResolveFromCone(ctx, client, incidentID, cone, resolve.Options{})
@@ -287,29 +287,29 @@ func TestI6_I12_PreviewAndSurgicalUndo_InsertUpdateDeleteAndUntouched(t *testing
 	}
 
 	// Verify exact restoration (I6):
-	// - Updated row restored to STANDARD with clean RETCON step ID.
-	if found, tier, notes, sid := readCustomer(t, client, custUpdateID); !found || tier != "STANDARD" || notes != "initial" || sid != res.RetconSteps[0] {
-		t.Fatalf("custUpdateID after resolve: found=%v tier=%q notes=%q stepID=%q (want retcon %q)", found, tier, notes, sid, res.RetconSteps[0])
+	// - Updated row restored to BASE with clean RETCON step ID.
+	if found, attrB, notes, sid := readEntity(t, client, entUpdateID); !found || attrB != "BASE" || notes != "initial" || sid != res.RetconSteps[0] {
+		t.Fatalf("entUpdateID after resolve: found=%v attrB=%q notes=%q stepID=%q (want retcon %q)", found, attrB, notes, sid, res.RetconSteps[0])
 	}
 	// - Deleted row re-inserted with exact pre-image.
-	if found, tier, notes, sid := readCustomer(t, client, custDeleteID); !found || tier != "STANDARD" || notes != "do not lose" || sid != res.RetconSteps[0] {
-		t.Fatalf("custDeleteID after resolve: found=%v tier=%q notes=%q stepID=%q", found, tier, notes, sid)
+	if found, attrB, notes, sid := readEntity(t, client, entDeleteID); !found || attrB != "BASE" || notes != "do not lose" || sid != res.RetconSteps[0] {
+		t.Fatalf("entDeleteID after resolve: found=%v attrB=%q notes=%q stepID=%q", found, attrB, notes, sid)
 	}
 	// - Poisoned inserts deleted.
-	if _, err := client.Single().ReadRow(ctx, "Refunds", spanner.Key{refundInsertID}, []string{"RefundId"}); spanner.ErrCode(err) != codes.NotFound {
-		t.Fatalf("refundInsertID should be deleted, got err=%v", err)
+	if _, err := client.Single().ReadRow(ctx, "Records", spanner.Key{recInsertID}, []string{"RecordId"}); spanner.ErrCode(err) != codes.NotFound {
+		t.Fatalf("recInsertID should be deleted, got err=%v", err)
 	}
-	if _, err := client.Single().ReadRow(ctx, "AgentMemory", spanner.Key{memInsertID}, []string{"MemoryId"}); spanner.ErrCode(err) != codes.NotFound {
-		t.Fatalf("memInsertID should be deleted, got err=%v", err)
+	if _, err := client.Single().ReadRow(ctx, "Embeddings", spanner.Key{embInsertID}, []string{"EmbeddingId"}); spanner.ErrCode(err) != codes.NotFound {
+		t.Fatalf("embInsertID should be deleted, got err=%v", err)
 	}
 	// - Healthy row outside cone completely untouched (same RetconStepId as seed, I6).
-	if found, tier, notes, sid := readCustomer(t, client, custHealthyID); !found || tier != "GOLD" || notes != "healthy outside cone" || sid != seed.StepID {
-		t.Fatalf("I6 violated: healthy row altered: found=%v tier=%q notes=%q stepID=%q (want %q)", found, tier, notes, sid, seed.StepID)
+	if found, attrB, notes, sid := readEntity(t, client, entHealthyID); !found || attrB != "TIER_B" || notes != "healthy outside cone" || sid != seed.StepID {
+		t.Fatalf("I6 violated: healthy row altered: found=%v attrB=%q notes=%q stepID=%q (want %q)", found, attrB, notes, sid, seed.StepID)
 	}
 
-	// Verify RETCON step lineage (D7) and QuarantinedRows.RestoredTs.
+	// Verify RETCON step lineage (D7).
 	var kind, agentID string
-	stepRow, err := client.Single().ReadRow(ctx, "AgentSteps", spanner.Key{res.RetconSteps[0]}, []string{"Kind", "AgentId"})
+	stepRow, err := client.Single().ReadRow(ctx, store.TableAgentSteps, spanner.Key{res.RetconSteps[0]}, []string{"Kind", "AgentId"})
 	if err != nil {
 		t.Fatalf("read RETCON step: %v", err)
 	}
@@ -334,57 +334,57 @@ func TestI7_D9_MergeOverlapRogueAndHumanReviewChoices(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Client(t)
 
-	// 1. Order with multiple contaminated writes + disjoint healthy edit in between -> MERGE.
-	orderMergeID := "o-mrg-" + uuid.NewString()[:8]
-	rkOrderMerge := store.MustRowKey(orderMergeID)
-	// 2. Customer with overlapping healthy edit -> OVERLAP review -> keep_current.
-	custKeepID := "c-keep-" + uuid.NewString()[:8]
-	rkCustKeep := store.MustRowKey(custKeepID)
-	// 3. Customer with rogue direct write on poisoned column -> OVERLAP review -> restore_base.
-	custRogueID := "c-rogue-" + uuid.NewString()[:8]
-	rkCustRogue := store.MustRowKey(custRogueID)
-	// 4. Ticket inserted by poison, then edited by healthy step -> EDITED_INSERT -> restore_base (deletes row).
-	ticketEditInsID := "t-edins-" + uuid.NewString()[:8]
-	rkTicketEditIns := store.MustRowKey(ticketEditInsID)
+	// 1. Record with multiple contaminated writes + disjoint healthy edit in between -> MERGE.
+	recMergeID := "r-mrg-" + uuid.NewString()[:8]
+	rkRecMerge := store.MustRowKey(recMergeID)
+	// 2. Entity with overlapping healthy edit -> OVERLAP review -> keep_current.
+	entKeepID := "e-keep-" + uuid.NewString()[:8]
+	rkEntKeep := store.MustRowKey(entKeepID)
+	// 3. Entity with rogue direct write on poisoned column -> OVERLAP review -> restore_base.
+	entRogueID := "e-rogue-" + uuid.NewString()[:8]
+	rkEntRogue := store.MustRowKey(entRogueID)
+	// 4. Record inserted by poison, then edited by healthy step -> EDITED_INSERT -> restore_base (deletes row).
+	recEditInsID := "r-edins-" + uuid.NewString()[:8]
+	rkRecEditIns := store.MustRowKey(recEditInsID)
 
 	testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "importer",
 		Kind:    store.StepKindImport,
 		Writes: []testdb.RowMutation{
 			{
-				TableName: "Orders",
+				TableName: "Records",
 				Op:        store.OpInsert,
-				RowKey:    rkOrderMerge,
+				RowKey:    rkRecMerge,
 				Columns: map[string]any{
-					"OrderId":     orderMergeID,
-					"CustomerId":  custKeepID,
-					"AmountCents": int64(1000),
-					"DiscountPct": int64(0),
-					"Status":      "OPEN",
+					"RecordId": recMergeID,
+					"EntityId": entKeepID,
+					"Amount":   int64(1000),
+					"Score":    int64(0),
+					"State":    "OPEN",
 				},
 			},
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpInsert,
-				RowKey:    rkCustKeep,
+				RowKey:    rkEntKeep,
 				Columns: map[string]any{
-					"CustomerId": custKeepID,
-					"Name":       "KeepUser",
-					"Email":      "keep@example.com",
-					"Tier":       "STANDARD",
-					"Notes":      "base-note",
+					"EntityId": entKeepID,
+					"Label":    "KeepEntity",
+					"AttrA":    "keep@example.com",
+					"AttrB":    "BASE",
+					"Notes":    "base-note",
 				},
 			},
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpInsert,
-				RowKey:    rkCustRogue,
+				RowKey:    rkEntRogue,
 				Columns: map[string]any{
-					"CustomerId": custRogueID,
-					"Name":       "RogueUser",
-					"Email":      "rogue@example.com",
-					"Tier":       "STANDARD",
-					"Notes":      "base-rogue",
+					"EntityId": entRogueID,
+					"Label":    "RogueEntity",
+					"AttrA":    "rogue@example.com",
+					"AttrB":    "BASE",
+					"Notes":    "base-rogue",
 				},
 			},
 		},
@@ -395,86 +395,84 @@ func TestI7_D9_MergeOverlapRogueAndHumanReviewChoices(t *testing.T) {
 		AgentID: "agent-7",
 		Writes: []testdb.RowMutation{
 			{
-				TableName: "Orders",
+				TableName: "Records",
 				Op:        store.OpUpdate,
-				RowKey:    rkOrderMerge,
-				Columns:   map[string]any{"OrderId": orderMergeID, "DiscountPct": int64(50)},
+				RowKey:    rkRecMerge,
+				Columns:   map[string]any{"RecordId": recMergeID, "Score": int64(50)},
 			},
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpUpdate,
-				RowKey:    rkCustKeep,
-				Columns:   map[string]any{"CustomerId": custKeepID, "Tier": "VIP"},
+				RowKey:    rkEntKeep,
+				Columns:   map[string]any{"EntityId": entKeepID, "AttrB": "ELEVATED"},
 			},
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpUpdate,
-				RowKey:    rkCustRogue,
-				Columns:   map[string]any{"CustomerId": custRogueID, "Tier": "VIP"},
+				RowKey:    rkEntRogue,
+				Columns:   map[string]any{"EntityId": entRogueID, "AttrB": "ELEVATED"},
 			},
 			{
-				TableName: "Tickets",
+				TableName: "Records",
 				Op:        store.OpInsert,
-				RowKey:    rkTicketEditIns,
+				RowKey:    rkRecEditIns,
 				Columns: map[string]any{
-					"TicketId":   ticketEditInsID,
-					"CustomerId": custKeepID,
-					"Subject":    "poison ticket",
-					"Body":       "body",
-					"Status":     "OPEN",
-					"Resolution": "",
+					"RecordId": recEditInsID,
+					"EntityId": entKeepID,
+					"State":    "OPEN",
+					"Body":     "",
 				},
 			},
 		},
 	})
 
 	// Interleaved healthy edits:
-	// - On orderMergeID: changes AmountCents (disjoint from poison1 DiscountPct and poison2 Status!).
-	// - On custKeepID: human edits Tier to GOLD (overlaps poison1 Tier!).
-	// - On ticketEditInsID: human edits Resolution (healthy edit on poisoned insert -> EDITED_INSERT).
+	// - On recMergeID: changes Amount (disjoint from poison1 Score and poison2 State!).
+	// - On entKeepID: human edits AttrB to TIER_B (overlaps poison1 AttrB!).
+	// - On recEditInsID: human edits Body (healthy edit on poisoned insert -> EDITED_INSERT).
 	healthy := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "human-ops",
 		Kind:    store.StepKindHuman,
 		Writes: []testdb.RowMutation{
 			{
-				TableName: "Orders",
+				TableName: "Records",
 				Op:        store.OpUpdate,
-				RowKey:    rkOrderMerge,
-				Columns:   map[string]any{"OrderId": orderMergeID, "AmountCents": int64(2500)},
+				RowKey:    rkRecMerge,
+				Columns:   map[string]any{"RecordId": recMergeID, "Amount": int64(2500)},
 			},
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpUpdate,
-				RowKey:    rkCustKeep,
-				Columns:   map[string]any{"CustomerId": custKeepID, "Tier": "GOLD", "Notes": "verified by human"},
+				RowKey:    rkEntKeep,
+				Columns:   map[string]any{"EntityId": entKeepID, "AttrB": "TIER_B", "Notes": "verified by human"},
 			},
 			{
-				TableName: "Tickets",
+				TableName: "Records",
 				Op:        store.OpUpdate,
-				RowKey:    rkTicketEditIns,
-				Columns:   map[string]any{"TicketId": ticketEditInsID, "Resolution": "human reviewed"},
+				RowKey:    rkRecEditIns,
+				Columns:   map[string]any{"RecordId": recEditInsID, "Body": "human reviewed"},
 			},
 		},
 	})
 
-	// Second contaminated commit C2 on orderMergeID (changes Status -> REFUNDED).
+	// Second contaminated commit C2 on recMergeID (changes State -> REVERTED).
 	poison2 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "agent-8",
 		Writes: []testdb.RowMutation{
 			{
-				TableName: "Orders",
+				TableName: "Records",
 				Op:        store.OpUpdate,
-				RowKey:    rkOrderMerge,
-				Columns:   map[string]any{"OrderId": orderMergeID, "Status": "REFUNDED"},
+				RowKey:    rkRecMerge,
+				Columns:   map[string]any{"RecordId": recMergeID, "State": "REVERTED"},
 			},
 		},
 	})
 
-	// Rogue direct Spanner mutation bypassing SDK on custRogueID (does NOT update RetconStepId!).
+	// Rogue direct Spanner mutation bypassing SDK on entRogueID (does NOT update RetconStepId!).
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.UpdateMap("Customers", map[string]any{
-			"CustomerId": custRogueID,
-			"Tier":       "ENTERPRISE",
+		spanner.UpdateMap("Entities", map[string]any{
+			"EntityId": entRogueID,
+			"AttrB":    "TIER_D",
 		}),
 	}); err != nil {
 		t.Fatalf("rogue direct write: %v", err)
@@ -483,18 +481,18 @@ func TestI7_D9_MergeOverlapRogueAndHumanReviewChoices(t *testing.T) {
 	cone := resolve.ConeInput{
 		Steps: []string{poison1.StepID, poison2.StepID},
 		Rows: []resolve.RowTarget{
-			{TableName: "Orders", RowKey: rkOrderMerge, CommitTimes: []time.Time{poison1.CommitTs, poison2.CommitTs}},
-			{TableName: "Customers", RowKey: rkCustKeep, CommitTimes: []time.Time{poison1.CommitTs}},
-			{TableName: "Customers", RowKey: rkCustRogue, CommitTimes: []time.Time{poison1.CommitTs}},
-			{TableName: "Tickets", RowKey: rkTicketEditIns, CommitTimes: []time.Time{poison1.CommitTs}},
+			{TableName: "Records", RowKey: rkRecMerge, CommitTimes: []time.Time{poison1.CommitTs, poison2.CommitTs}},
+			{TableName: "Entities", RowKey: rkEntKeep, CommitTimes: []time.Time{poison1.CommitTs}},
+			{TableName: "Entities", RowKey: rkEntRogue, CommitTimes: []time.Time{poison1.CommitTs}},
+			{TableName: "Records", RowKey: rkRecEditIns, CommitTimes: []time.Time{poison1.CommitTs}},
 		},
 	}
 
 	incidentID := seedContainedIncident(t, client, poison1.StepID, []string{poison1.StepID, poison2.StepID}, map[rowKeyPair]time.Time{
-		{table: "Orders", rowKey: rkOrderMerge}:     poison1.CommitTs,
-		{table: "Customers", rowKey: rkCustKeep}:    poison1.CommitTs,
-		{table: "Customers", rowKey: rkCustRogue}:   poison1.CommitTs,
-		{table: "Tickets", rowKey: rkTicketEditIns}: poison1.CommitTs,
+		{table: "Records", rowKey: rkRecMerge}:   poison1.CommitTs,
+		{table: "Entities", rowKey: rkEntKeep}:   poison1.CommitTs,
+		{table: "Entities", rowKey: rkEntRogue}:  poison1.CommitTs,
+		{table: "Records", rowKey: rkRecEditIns}: poison1.CommitTs,
 	})
 
 	res, err := resolve.ResolveFromCone(ctx, client, incidentID, cone, resolve.Options{})
@@ -508,17 +506,17 @@ func TestI7_D9_MergeOverlapRogueAndHumanReviewChoices(t *testing.T) {
 		t.Fatalf("OpenReviews = %d, want 3", res.OpenReviews)
 	}
 
-	// Verify orderMergeID merged cleanly: DiscountPct=0, Status=OPEN (from base), AmountCents=2500 (from healthy)!
-	if found, amt, disc, status, _ := readOrder(t, client, orderMergeID); !found || amt != 2500 || disc != 0 || status != "OPEN" {
-		t.Fatalf("I7 merge failed on orderMergeID: found=%v amt=%d disc=%d status=%q", found, amt, disc, status)
+	// Verify recMergeID merged cleanly: Score=0, State=OPEN (from base), Amount=2500 (from healthy)!
+	if found, amt, sc, state, _ := readRecord(t, client, recMergeID); !found || amt != 2500 || sc != 0 || state != "OPEN" {
+		t.Fatalf("I7 merge failed on recMergeID: found=%v amt=%d score=%d state=%q", found, amt, sc, state)
 	}
 
 	// Verify overlapping/edited-insert rows were NOT overwritten!
-	if found, tier, notes, sid := readCustomer(t, client, custKeepID); !found || tier != "GOLD" || notes != "verified by human" || sid != healthy.StepID {
-		t.Fatalf("I7 violated: custKeepID was overwritten: found=%v tier=%q notes=%q sid=%q", found, tier, notes, sid)
+	if found, attrB, notes, sid := readEntity(t, client, entKeepID); !found || attrB != "TIER_B" || notes != "verified by human" || sid != healthy.StepID {
+		t.Fatalf("I7 violated: entKeepID was overwritten: found=%v attrB=%q notes=%q sid=%q", found, attrB, notes, sid)
 	}
-	if found, tier, _, _ := readCustomer(t, client, custRogueID); !found || tier != "ENTERPRISE" {
-		t.Fatalf("I7 violated: rogue write on custRogueID was overwritten: found=%v tier=%q", found, tier)
+	if found, attrB, _, _ := readEntity(t, client, entRogueID); !found || attrB != "TIER_D" {
+		t.Fatalf("I7 violated: rogue write on entRogueID was overwritten: found=%v attrB=%q", found, attrB)
 	}
 
 	// Verify ListReviews returns all 3 OPEN review items with accurate reasons and conflict columns.
@@ -533,22 +531,22 @@ func TestI7_D9_MergeOverlapRogueAndHumanReviewChoices(t *testing.T) {
 	for _, it := range items {
 		byKey[it.TableName+":"+it.RowKey] = it
 	}
-	if it := byKey["Customers:"+rkCustKeep]; it.Reason != store.ReviewReasonOverlap || !reflect.DeepEqual(it.ConflictColumns, []string{"Tier"}) {
-		t.Fatalf("unexpected review for custKeep: %+v", it)
+	if it := byKey["Entities:"+rkEntKeep]; it.Reason != store.ReviewReasonOverlap || !reflect.DeepEqual(it.ConflictColumns, []string{"AttrB"}) {
+		t.Fatalf("unexpected review for entKeep: %+v", it)
 	}
-	if it := byKey["Customers:"+rkCustRogue]; it.Reason != store.ReviewReasonOverlap || !reflect.DeepEqual(it.ConflictColumns, []string{"Tier"}) {
-		t.Fatalf("unexpected review for custRogue: %+v", it)
+	if it := byKey["Entities:"+rkEntRogue]; it.Reason != store.ReviewReasonOverlap || !reflect.DeepEqual(it.ConflictColumns, []string{"AttrB"}) {
+		t.Fatalf("unexpected review for entRogue: %+v", it)
 	}
-	if it := byKey["Tickets:"+rkTicketEditIns]; it.Reason != store.ReviewReasonEditedInsert || !reflect.DeepEqual(it.ConflictColumns, []string{"Resolution"}) {
-		t.Fatalf("unexpected review for ticketEditIns: %+v", it)
+	if it := byKey["Records:"+rkRecEditIns]; it.Reason != store.ReviewReasonEditedInsert || !reflect.DeepEqual(it.ConflictColumns, []string{"Body"}) {
+		t.Fatalf("unexpected review for recEditIns: %+v", it)
 	}
 
-	// Resolve 1: keep_current on custKeepID -> incident still REVIEW, row untouched.
+	// Resolve 1: keep_current on entKeepID -> incident still REVIEW, row untouched.
 	rr1, err := resolve.ResolveReview(ctx, client, incidentID, resolve.ResolveReviewRequest{
-		TableName:  "Customers",
-		RowKey:     rkCustKeep,
+		TableName:  "Entities",
+		RowKey:     rkEntKeep,
 		Choice:     store.ReviewChoiceKeepCurrent,
-		ResolvedBy: "alice-ops",
+		ResolvedBy: "ops-reviewer",
 	})
 	if err != nil {
 		t.Fatalf("ResolveReview keep_current: %v", err)
@@ -556,16 +554,16 @@ func TestI7_D9_MergeOverlapRogueAndHumanReviewChoices(t *testing.T) {
 	if rr1.IncidentPhase != store.IncidentPhaseReview {
 		t.Fatalf("after 1/3 reviews, phase = %q, want REVIEW", rr1.IncidentPhase)
 	}
-	if found, tier, notes, _ := readCustomer(t, client, custKeepID); !found || tier != "GOLD" || notes != "verified by human" {
-		t.Fatalf("keep_current unexpectedly changed custKeepID: found=%v tier=%q notes=%q", found, tier, notes)
+	if found, attrB, notes, _ := readEntity(t, client, entKeepID); !found || attrB != "TIER_B" || notes != "verified by human" {
+		t.Fatalf("keep_current unexpectedly changed entKeepID: found=%v attrB=%q notes=%q", found, attrB, notes)
 	}
 
-	// Resolve 2: restore_base on custRogueID -> restores STANDARD + base-rogue via RETCON step.
+	// Resolve 2: restore_base on entRogueID -> restores BASE + base-rogue via RETCON step.
 	rr2, err := resolve.ResolveReview(ctx, client, incidentID, resolve.ResolveReviewRequest{
-		TableName:  "Customers",
-		RowKey:     rkCustRogue,
+		TableName:  "Entities",
+		RowKey:     rkEntRogue,
 		Choice:     store.ReviewChoiceRestoreBase,
-		ResolvedBy: "alice-ops",
+		ResolvedBy: "ops-reviewer",
 	})
 	if err != nil {
 		t.Fatalf("ResolveReview restore_base (overlap): %v", err)
@@ -573,16 +571,16 @@ func TestI7_D9_MergeOverlapRogueAndHumanReviewChoices(t *testing.T) {
 	if rr2.IncidentPhase != store.IncidentPhaseReview || rr2.RetconStepID == "" {
 		t.Fatalf("unexpected rr2: %+v", rr2)
 	}
-	if found, tier, notes, sid := readCustomer(t, client, custRogueID); !found || tier != "STANDARD" || notes != "base-rogue" || sid != rr2.RetconStepID {
-		t.Fatalf("restore_base on custRogueID failed: found=%v tier=%q notes=%q sid=%q", found, tier, notes, sid)
+	if found, attrB, notes, sid := readEntity(t, client, entRogueID); !found || attrB != "BASE" || notes != "base-rogue" || sid != rr2.RetconStepID {
+		t.Fatalf("restore_base on entRogueID failed: found=%v attrB=%q notes=%q sid=%q", found, attrB, notes, sid)
 	}
 
-	// Resolve 3 (final): restore_base on EDITED_INSERT ticket -> deletes ticket and transitions incident to RESOLVED!
+	// Resolve 3 (final): restore_base on EDITED_INSERT record -> deletes record and transitions incident to RESOLVED!
 	rr3, err := resolve.ResolveReview(ctx, client, incidentID, resolve.ResolveReviewRequest{
-		TableName:  "Tickets",
-		RowKey:     rkTicketEditIns,
+		TableName:  "Records",
+		RowKey:     rkRecEditIns,
 		Choice:     store.ReviewChoiceRestoreBase,
-		ResolvedBy: "alice-ops",
+		ResolvedBy: "ops-reviewer",
 	})
 	if err != nil {
 		t.Fatalf("ResolveReview restore_base (edited_insert): %v", err)
@@ -590,16 +588,16 @@ func TestI7_D9_MergeOverlapRogueAndHumanReviewChoices(t *testing.T) {
 	if rr3.IncidentPhase != store.IncidentPhaseResolved || rr3.RetconStepID == "" {
 		t.Fatalf("expected final review to transition incident to RESOLVED, got %+v", rr3)
 	}
-	if _, err := client.Single().ReadRow(ctx, "Tickets", spanner.Key{ticketEditInsID}, []string{"TicketId"}); spanner.ErrCode(err) != codes.NotFound {
-		t.Fatalf("restore_base on EDITED_INSERT should delete ticket, got err=%v", err)
+	if _, err := client.Single().ReadRow(ctx, "Records", spanner.Key{recEditInsID}, []string{"RecordId"}); spanner.ErrCode(err) != codes.NotFound {
+		t.Fatalf("restore_base on EDITED_INSERT should delete record, got err=%v", err)
 	}
 
 	// Idempotent re-application of same choice succeeds without error.
 	rr3Again, err := resolve.ResolveReview(ctx, client, incidentID, resolve.ResolveReviewRequest{
-		TableName:  "Tickets",
-		RowKey:     rkTicketEditIns,
+		TableName:  "Records",
+		RowKey:     rkRecEditIns,
 		Choice:     store.ReviewChoiceRestoreBase,
-		ResolvedBy: "alice-ops",
+		ResolvedBy: "ops-reviewer",
 	})
 	if err != nil || !rr3Again.AlreadyResolved {
 		t.Fatalf("expected idempotent AlreadyResolved on retry, got (%+v, %v)", rr3Again, err)
@@ -610,43 +608,43 @@ func TestI8_ResumeMidResolveCompletesCleanly(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Client(t)
 
-	c1 := "c-res1-" + uuid.NewString()[:8]
-	c2 := "c-res2-" + uuid.NewString()[:8]
-	c3 := "c-res3-" + uuid.NewString()[:8]
-	rk1, rk2, rk3 := store.MustRowKey(c1), store.MustRowKey(c2), store.MustRowKey(c3)
+	e1 := "e-res1-" + uuid.NewString()[:8]
+	e2 := "e-res2-" + uuid.NewString()[:8]
+	e3 := "e-res3-" + uuid.NewString()[:8]
+	rk1, rk2, rk3 := store.MustRowKey(e1), store.MustRowKey(e2), store.MustRowKey(e3)
 
 	testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "importer",
 		Kind:    store.StepKindImport,
 		Writes: []testdb.RowMutation{
-			{TableName: "Customers", Op: store.OpInsert, RowKey: rk1, Columns: map[string]any{"CustomerId": c1, "Name": "U1", "Email": "1@e.com", "Tier": "STANDARD"}},
-			{TableName: "Customers", Op: store.OpInsert, RowKey: rk2, Columns: map[string]any{"CustomerId": c2, "Name": "U2", "Email": "2@e.com", "Tier": "STANDARD"}},
-			{TableName: "Customers", Op: store.OpInsert, RowKey: rk3, Columns: map[string]any{"CustomerId": c3, "Name": "U3", "Email": "3@e.com", "Tier": "STANDARD"}},
+			{TableName: "Entities", Op: store.OpInsert, RowKey: rk1, Columns: map[string]any{"EntityId": e1, "Label": "U1", "AttrA": "1@e.com", "AttrB": "BASE"}},
+			{TableName: "Entities", Op: store.OpInsert, RowKey: rk2, Columns: map[string]any{"EntityId": e2, "Label": "U2", "AttrA": "2@e.com", "AttrB": "BASE"}},
+			{TableName: "Entities", Op: store.OpInsert, RowKey: rk3, Columns: map[string]any{"EntityId": e3, "Label": "U3", "AttrA": "3@e.com", "AttrB": "BASE"}},
 		},
 	})
 
 	poison := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "agent-7",
 		Writes: []testdb.RowMutation{
-			{TableName: "Customers", Op: store.OpUpdate, RowKey: rk1, Columns: map[string]any{"CustomerId": c1, "Tier": "VIP"}},
-			{TableName: "Customers", Op: store.OpUpdate, RowKey: rk2, Columns: map[string]any{"CustomerId": c2, "Tier": "VIP"}},
-			{TableName: "Customers", Op: store.OpUpdate, RowKey: rk3, Columns: map[string]any{"CustomerId": c3, "Tier": "VIP"}},
+			{TableName: "Entities", Op: store.OpUpdate, RowKey: rk1, Columns: map[string]any{"EntityId": e1, "AttrB": "ELEVATED"}},
+			{TableName: "Entities", Op: store.OpUpdate, RowKey: rk2, Columns: map[string]any{"EntityId": e2, "AttrB": "ELEVATED"}},
+			{TableName: "Entities", Op: store.OpUpdate, RowKey: rk3, Columns: map[string]any{"EntityId": e3, "AttrB": "ELEVATED"}},
 		},
 	})
 
 	cone := resolve.ConeInput{
 		Steps: []string{poison.StepID},
 		Rows: []resolve.RowTarget{
-			{TableName: "Customers", RowKey: rk1, CommitTimes: []time.Time{poison.CommitTs}},
-			{TableName: "Customers", RowKey: rk2, CommitTimes: []time.Time{poison.CommitTs}},
-			{TableName: "Customers", RowKey: rk3, CommitTimes: []time.Time{poison.CommitTs}},
+			{TableName: "Entities", RowKey: rk1, CommitTimes: []time.Time{poison.CommitTs}},
+			{TableName: "Entities", RowKey: rk2, CommitTimes: []time.Time{poison.CommitTs}},
+			{TableName: "Entities", RowKey: rk3, CommitTimes: []time.Time{poison.CommitTs}},
 		},
 	}
 
 	incidentID := seedContainedIncident(t, client, poison.StepID, []string{poison.StepID}, map[rowKeyPair]time.Time{
-		{table: "Customers", rowKey: rk1}: poison.CommitTs,
-		{table: "Customers", rowKey: rk2}: poison.CommitTs,
-		{table: "Customers", rowKey: rk3}: poison.CommitTs,
+		{table: "Entities", rowKey: rk1}: poison.CommitTs,
+		{table: "Entities", rowKey: rk2}: poison.CommitTs,
+		{table: "Entities", rowKey: rk3}: poison.CommitTs,
 	})
 
 	// Simulate coordinator crash after batch 0 (1 row per batch).
@@ -666,7 +664,7 @@ func TestI8_ResumeMidResolveCompletesCleanly(t *testing.T) {
 
 	// Verify incident is left in RESOLVING phase with 1 row restored and 2 remaining.
 	var phase string
-	row, err := client.Single().ReadRow(ctx, "Incidents", spanner.Key{incidentID}, []string{"Phase"})
+	row, err := client.Single().ReadRow(ctx, store.TableIncidents, spanner.Key{incidentID}, []string{"Phase"})
 	if err != nil {
 		t.Fatalf("read incident phase: %v", err)
 	}
@@ -690,10 +688,10 @@ func TestI8_ResumeMidResolveCompletesCleanly(t *testing.T) {
 		t.Fatalf("expected 2 remaining rows processed on resume, got %d", len(resumed.Rows))
 	}
 
-	// All 3 customers must now be STANDARD.
-	for _, cid := range []string{c1, c2, c3} {
-		if found, tier, _, _ := readCustomer(t, client, cid); !found || tier != "STANDARD" {
-			t.Fatalf("customer %s after resume: found=%v tier=%q, want STANDARD", cid, found, tier)
+	// All 3 entities must now be BASE.
+	for _, eid := range []string{e1, e2, e3} {
+		if found, attrB, _, _ := readEntity(t, client, eid); !found || attrB != "BASE" {
+			t.Fatalf("entity %s after resume: found=%v attrB=%q, want BASE", eid, found, attrB)
 		}
 	}
 }
@@ -702,74 +700,72 @@ func TestI7_SameValueCleanWriteAfterPoisonRoutesToReview(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Client(t)
 
-	custID := "c-sameval-" + uuid.NewString()[:8]
-	ticketID := "t-sameval-" + uuid.NewString()[:8]
-	rkCust := store.MustRowKey(custID)
-	rkTicket := store.MustRowKey(ticketID)
+	entID := "e-sameval-" + uuid.NewString()[:8]
+	recID := "r-sameval-" + uuid.NewString()[:8]
+	rkEnt := store.MustRowKey(entID)
+	rkRec := store.MustRowKey(recID)
 
-	// 1. Seed initial clean customer row (ticket does not exist yet).
+	// 1. Seed initial clean entity row (record does not exist yet).
 	testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "importer",
 		Kind:    store.StepKindImport,
 		Writes: []testdb.RowMutation{
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpInsert,
-				RowKey:    rkCust,
+				RowKey:    rkEnt,
 				Columns: map[string]any{
-					"CustomerId": custID,
-					"Name":       "SameValUser",
-					"Email":      "sameval@example.com",
-					"Tier":       "STANDARD",
-					"Notes":      "initial",
+					"EntityId": entID,
+					"Label":    "SameValEntity",
+					"AttrA":    "sameval@example.com",
+					"AttrB":    "BASE",
+					"Notes":    "initial",
 				},
 			},
 		},
 	})
 
-	// 2. Poison updates custID Tier -> "VIP" and inserts ticketID.
+	// 2. Poison updates entID AttrB -> "ELEVATED" and inserts recID.
 	poison := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "agent-7",
 		Writes: []testdb.RowMutation{
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpUpdate,
-				RowKey:    rkCust,
-				Columns:   map[string]any{"CustomerId": custID, "Tier": "VIP"},
+				RowKey:    rkEnt,
+				Columns:   map[string]any{"EntityId": entID, "AttrB": "ELEVATED"},
 			},
 			{
-				TableName: "Tickets",
+				TableName: "Records",
 				Op:        store.OpInsert,
-				RowKey:    rkTicket,
+				RowKey:    rkRec,
 				Columns: map[string]any{
-					"TicketId":   ticketID,
-					"CustomerId": custID,
-					"Subject":    "vip upgrade",
-					"Body":       "auto",
-					"Status":     "OPEN",
-					"Resolution": "approved",
+					"RecordId": recID,
+					"EntityId": entID,
+					"State":    "OPEN",
+					"Body":     "approved",
 				},
 			},
 		},
 	})
 
 	// 3. A clean human step (outside the cone) deliberately writes the EXACT SAME values
-	//    on both rows (zero column diff against poison, but recorded in RowWrites with CommitTs > C1!).
+	//    on both rows (zero column diff against poison, but recorded in retcon.RowWrites with CommitTs > C1!).
 	human := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "human-ops",
 		Kind:    store.StepKindHuman,
 		Writes: []testdb.RowMutation{
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpUpdate,
-				RowKey:    rkCust,
-				Columns:   map[string]any{"CustomerId": custID, "Tier": "VIP"},
+				RowKey:    rkEnt,
+				Columns:   map[string]any{"EntityId": entID, "AttrB": "ELEVATED"},
 			},
 			{
-				TableName: "Tickets",
+				TableName: "Records",
 				Op:        store.OpUpdate,
-				RowKey:    rkTicket,
-				Columns:   map[string]any{"TicketId": ticketID, "Resolution": "approved"},
+				RowKey:    rkRec,
+				Columns:   map[string]any{"RecordId": recID, "Body": "approved"},
 			},
 		},
 	})
@@ -785,8 +781,8 @@ func TestI7_SameValueCleanWriteAfterPoisonRoutesToReview(t *testing.T) {
 
 	// 5. Contain & resolve must route BOTH rows to REVIEW instead of silently reverting/deleting (I7).
 	incidentID := seedContainedIncident(t, client, poison.StepID, []string{poison.StepID}, map[rowKeyPair]time.Time{
-		{table: "Customers", rowKey: rkCust}: poison.CommitTs,
-		{table: "Tickets", rowKey: rkTicket}: poison.CommitTs,
+		{table: "Entities", rowKey: rkEnt}: poison.CommitTs,
+		{table: "Records", rowKey: rkRec}:  poison.CommitTs,
 	})
 	res, err := resolve.Resolve(ctx, client, incidentID)
 	if err != nil {
@@ -797,14 +793,14 @@ func TestI7_SameValueCleanWriteAfterPoisonRoutesToReview(t *testing.T) {
 	}
 
 	// Verify neither row was silently reverted or deleted (I7).
-	if found, tier, _, sid := readCustomer(t, client, custID); !found || tier != "VIP" || sid != human.StepID {
-		t.Fatalf("I7 violated: same-value clean write on custID was reverted: found=%v tier=%q sid=%q (want human %q)", found, tier, sid, human.StepID)
+	if found, attrB, _, sid := readEntity(t, client, entID); !found || attrB != "ELEVATED" || sid != human.StepID {
+		t.Fatalf("I7 violated: same-value clean write on entID was reverted: found=%v attrB=%q sid=%q (want human %q)", found, attrB, sid, human.StepID)
 	}
-	if _, err := client.Single().ReadRow(ctx, "Tickets", spanner.Key{ticketID}, []string{"TicketId"}); err != nil {
-		t.Fatalf("I7 violated: same-value clean write on ticketID was deleted: %v", err)
+	if _, err := client.Single().ReadRow(ctx, "Records", spanner.Key{recID}, []string{"RecordId"}); err != nil {
+		t.Fatalf("I7 violated: same-value clean write on recID was deleted: %v", err)
 	}
 
-	// Verify ReviewItems have OVERLAP (ConflictColumns=["Tier"]) and EDITED_INSERT.
+	// Verify retcon.ReviewItems have OVERLAP (ConflictColumns=["AttrB"]) and EDITED_INSERT.
 	items, err := resolve.ListReviews(ctx, client, incidentID)
 	if err != nil {
 		t.Fatalf("ListReviews: %v", err)
@@ -816,30 +812,30 @@ func TestI7_SameValueCleanWriteAfterPoisonRoutesToReview(t *testing.T) {
 	for _, it := range items {
 		byTable[it.TableName] = it
 	}
-	if it := byTable["Customers"]; it.Reason != store.ReviewReasonOverlap || !reflect.DeepEqual(it.ConflictColumns, []string{"Tier"}) {
-		t.Fatalf("unexpected Customers review: %+v", it)
+	if it := byTable["Entities"]; it.Reason != store.ReviewReasonOverlap || !reflect.DeepEqual(it.ConflictColumns, []string{"AttrB"}) {
+		t.Fatalf("unexpected Entities review: %+v", it)
 	}
-	if it := byTable["Tickets"]; it.Reason != store.ReviewReasonEditedInsert {
-		t.Fatalf("unexpected Tickets review: %+v", it)
+	if it := byTable["Records"]; it.Reason != store.ReviewReasonEditedInsert {
+		t.Fatalf("unexpected Records review: %+v", it)
 	}
 
 	// Resolve both reviews with keep_current -> incident reaches RESOLVED with both rows intact.
 	if _, err := resolve.ResolveReview(ctx, client, incidentID, resolve.ResolveReviewRequest{
-		TableName:  "Customers",
-		RowKey:     rkCust,
+		TableName:  "Entities",
+		RowKey:     rkEnt,
 		Choice:     store.ReviewChoiceKeepCurrent,
 		ResolvedBy: "ops-reviewer",
 	}); err != nil {
-		t.Fatalf("ResolveReview Customers: %v", err)
+		t.Fatalf("ResolveReview Entities: %v", err)
 	}
 	rrFinal, err := resolve.ResolveReview(ctx, client, incidentID, resolve.ResolveReviewRequest{
-		TableName:  "Tickets",
-		RowKey:     rkTicket,
+		TableName:  "Records",
+		RowKey:     rkRec,
 		Choice:     store.ReviewChoiceKeepCurrent,
 		ResolvedBy: "ops-reviewer",
 	})
 	if err != nil {
-		t.Fatalf("ResolveReview Tickets: %v", err)
+		t.Fatalf("ResolveReview Records: %v", err)
 	}
 	if rrFinal.IncidentPhase != store.IncidentPhaseResolved {
 		t.Fatalf("expected RESOLVED after resolving both reviews, got %q", rrFinal.IncidentPhase)

@@ -67,6 +67,85 @@ Checked on the real Cloud Spanner Enterprise instance via `withdb` integration t
 - On a freshly created temporary database with `version_retention_period = '7d'` (before version GC advances), a single-use `ReadRow` at a pre-creation timestamp (e.g. `2020-01-01T00:00:00Z`) returns `codes.NotFound` rather than `FailedPrecondition`/`OutOfRange`. Do not classify `NotFound` as expired retention; cover `IsRetentionExpiredError` / `retention_expired` mapping in offline unit tests rather than relying on a pre-creation read on a fresh database.
 - Forcing the `NULL_FILTERED` index `AgentSteps@{FORCE_INDEX=AgentStepsByIncident}` requires an explicit `IncidentId IS NOT NULL` predicate in the query (alongside equality/`IN UNNEST` predicates) so Spanner accepts the `FORCE_INDEX` hint.
 
+### M6 Pre-Flight (Named Schemas, `HIDDEN` Columns, RI Metadata & Universal PKs)
+
+Checked on the real regional Cloud Spanner Enterprise instance (`200` processing units, `europe-west1`, `cloud.google.com/go/spanner` v1.96.2, `google-cloud-spanner` 3.72.3) using throwaway temporary databases (dropped after each run):
+
+#### Named Schemas (`CREATE SCHEMA retcon`) & Fallbacks (M6.1)
+
+- **Tables, interleaved tables, and indexes:** `CREATE SCHEMA retcon`, `CREATE SCHEMA IF NOT EXISTS retcon`, `CREATE TABLE retcon.AgentSteps`, interleaved `retcon.RowWrites` (`INTERLEAVE IN PARENT retcon.AgentSteps ON DELETE NO ACTION`), and secondary indexes (`CREATE INDEX retcon.RowWritesByRow ON retcon.RowWrites(...) STORING (...)`, `UNIQUE`, `NULL_FILTERED`, and `UNIQUE NULL_FILTERED`) all apply cleanly inside a single `CreateDatabase` DDL batch alongside customer named schemas (e.g. `app`).
+- **Coexistence with default schema:** Default-schema `Actions` coexists with `retcon.Actions` with zero collision (identical primary keys, independent queries/mutations, separate `TABLE_SCHEMA` rows `""` vs `"retcon"`).
+- **Queues (fallback required):**
+  - `CREATE QUEUE retcon.HandoffQueue` is **rejected** (both interleaved and non-interleaved): `Unimplemented: queue not yet supported in named schema: retcon.HandoffQueue.`
+  - Cross-schema interleaving `CREATE QUEUE retcon_HandoffQueue ... INTERLEAVE IN PARENT retcon.Handoffs ON DELETE CASCADE` is **rejected**: `InvalidArgument: Table/Index/Queue retcon_HandoffQueue cannot INTERLEAVE IN table retcon.Handoffs which is in a different named schema.`
+  - **Fallback decision:** Create queues as **top-level, non-interleaved** objects with the `retcon_` prefix (`CREATE QUEUE retcon_HandoffQueue (...) PRIMARY KEY (HandoffId)` and `retcon_ActionQueue`). Because they are not interleaved in `retcon.Handoffs`/`retcon.Actions`, they do not get automatic `ON DELETE CASCADE` (Retcon writes/cancels them transactionally via `Send`/`Ack`). Verified working with `RECEIVE_retcon_HandoffQueue(max_duration => '2s')`, Go `spanner.Send`/`spanner.Ack`, and Python `txn.send`/`txn.ack` using `"retcon_HandoffQueue"`. In `INFORMATION_SCHEMA.TABLES`, queues appear with `TABLE_SCHEMA = ''`, `TABLE_TYPE = 'QUEUE'`, and `SPANNER_STATE = NULL` (so filtering `TABLE_TYPE = 'BASE TABLE'` excludes them cleanly).
+- **Property graphs (supported in named schema):** `CREATE PROPERTY GRAPH retcon.RetconGraph` over `retcon.*` tables works directly (including unaliased `retcon.AgentSteps` node declarations referenced via `REFERENCES AgentSteps`), as does `GRAPH retcon.RetconGraph MATCH (...)` (and top-level `CREATE PROPERTY GRAPH RetconGraph` over `retcon.*` also works). `INFORMATION_SCHEMA.PROPERTY_GRAPHS` reports `PROPERTY_GRAPH_SCHEMA = 'retcon'`, `PROPERTY_GRAPH_NAME = 'RetconGraph'`.
+- **Change streams (fallback required):**
+  - `CREATE CHANGE STREAM retcon.RetconChanges ...` is **rejected**: `Unimplemented: change stream not yet supported in named schema: retcon.RetconChanges.`
+  - **Fallback decision:** Keep the change stream at the **top level** (`CREATE CHANGE STREAM RetconChanges FOR retcon.Incidents, app.Assets OPTIONS (...)`). Both `CREATE CHANGE STREAM` and `ALTER CHANGE STREAM RetconChanges SET FOR ...` work across default-schema, `retcon.*`, and customer named-schema tables in one stream.
+  - Reading uses top-level `READ_RetconChanges(...)` (`retcon.READ_RetconChanges(...)` fails with `InvalidArgument: Table-valued function not found: retcon.READ_RetconChanges`).
+  - `data_change_record.table_name` emits unqualified names for default-schema tables (e.g. `"Actions"`, `"AllTypes"`) and `schema.table` for named-schema tables (e.g. `"retcon.Incidents"`, `"app.Assets"`), matching Retcon's canonical table-name format.
+  - `INFORMATION_SCHEMA.CHANGE_STREAM_TABLES` exposes separate `TABLE_SCHEMA` (`""`, `"app"`, `"retcon"`) and `TABLE_NAME` columns.
+- **`FORCE_INDEX` hint syntax for named-schema indexes:**
+  - Unquoted `FROM retcon.RowWrites@{FORCE_INDEX=retcon.RowWritesByRow}` **fails** (`InvalidArgument: Unrecognized name: retcon`).
+  - Unqualified `FROM retcon.RowWrites@{FORCE_INDEX=RowWritesByRow}` **fails** (`InvalidArgument: The table retcon.RowWrites does not have an index called RowWritesByRow`).
+  - Split backticks ``FROM retcon.RowWrites@{FORCE_INDEX=`retcon`.`RowWritesByRow`}`` **fails** (`InvalidArgument: Unrecognized name: retcon`).
+  - **Working syntax:** wrap the entire `schema.index` name in a **single** pair of backticks (or single quotes): ``FROM retcon.RowWrites@{FORCE_INDEX=`retcon.RowWritesByRow`}`` (also works with backticked table names `` `retcon`.`RowWrites` `` and `NULL_FILTERED` indexes such as ``retcon.AgentSteps@{FORCE_INDEX=`retcon.AgentStepsByIncident`}``; single-quoted `@{FORCE_INDEX='retcon.RowWritesByRow'}` also parses and plans). For `NULL_FILTERED` indexes, retain explicit `<col> IS NOT NULL` predicates for `IN UNNEST` queries (equality `= 'i1'` passes with or without it).
+- **Client mutations & reads:** Both Go (`spanner.InsertMap`, `UpdateMap`, `Delete`, `ReadRow`, `Read` with `KeySetFromKeys`) and Python (`txn.insert`, `txn.update`, `txn.delete`, `snap.read` with `KeySet`) accept schema-qualified string table names (`"retcon.AgentSteps"`, `"app.Assets"`).
+
+#### `HIDDEN` Tracking Columns (M6.4)
+
+- Adding nullable non-generated `HIDDEN` columns to **already-populated** default-schema and named-schema tables works (both individually and in a single `UpdateDatabaseDdl` batch, as well as in `CREATE TABLE`):
+  ```sql
+  ALTER TABLE app.Assets ADD COLUMN RetconStepId STRING(36) HIDDEN;
+  ALTER TABLE app.Assets ADD COLUMN RetconCommitTs TIMESTAMP HIDDEN OPTIONS (allow_commit_timestamp = true);
+  ```
+- `SELECT *` omits `HIDDEN` columns in both Go and Python.
+- Explicit `SELECT RetconStepId, RetconCommitTs` and `ReadRow` / `snap.read(..., columns=[...])` return them (`NULL` on pre-existing rows; populated after `UpdateMap` with `spanner.CommitTimestamp`).
+- Change streams still emit written `HIDDEN` columns in `mods[].new_values`.
+- `INFORMATION_SCHEMA.COLUMNS` exposes `HIDDEN` columns with `IS_GENERATED = 'NEVER'` and a `BOOL` column `IS_HIDDEN` (`true`/`false`, **not** `'YES'`/`'NO'`).
+
+#### Referential-Integrity Metadata in `INFORMATION_SCHEMA` (M6.3)
+
+- `INFORMATION_SCHEMA.TABLES.PARENT_TABLE_NAME` is **unqualified** even in named schemas (e.g. `app.ChildCascade` has `TABLE_SCHEMA = 'app'`, `PARENT_TABLE_NAME = 'Parent'`, `ON_DELETE_ACTION = 'CASCADE'`; `retcon.RowWrites` has `PARENT_TABLE_NAME = 'AgentSteps'`, `ON_DELETE_ACTION = 'NO ACTION'`; root tables have `NULL`). Because Spanner forbids cross-schema interleaving, prepend `TABLE_SCHEMA || '.'` when `TABLE_SCHEMA != ''`.
+- Foreign keys (same-schema, cross-schema, composite, `NO ACTION`, and `CASCADE`) resolve cleanly via the verified query below. **Always** join on `*_SCHEMA` (e.g. `PK_Actions` exists in both `''` and `'retcon'`):
+  ```sql
+  SELECT
+    rc.CONSTRAINT_SCHEMA, rc.CONSTRAINT_NAME, rc.DELETE_RULE,
+    kcu.TABLE_SCHEMA AS child_schema, kcu.TABLE_NAME AS child_table,
+    kcu.COLUMN_NAME AS child_column, kcu.ORDINAL_POSITION,
+    pkcu.TABLE_SCHEMA AS parent_schema, pkcu.TABLE_NAME AS parent_table,
+    pkcu.COLUMN_NAME AS parent_column
+  FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS rc
+  JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu
+    ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA
+   AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
+  JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE pkcu
+    ON rc.UNIQUE_CONSTRAINT_SCHEMA = pkcu.CONSTRAINT_SCHEMA
+   AND rc.UNIQUE_CONSTRAINT_NAME = pkcu.CONSTRAINT_NAME
+   AND kcu.POSITION_IN_UNIQUE_CONSTRAINT = pkcu.ORDINAL_POSITION
+  ORDER BY rc.CONSTRAINT_SCHEMA, rc.CONSTRAINT_NAME, kcu.ORDINAL_POSITION;
+  ```
+- `INFORMATION_SCHEMA.TABLE_CONSTRAINTS` reports `CONSTRAINT_TYPE` (`'FOREIGN KEY'`, `'PRIMARY KEY'`, `'CHECK'`) and `ENFORCED = 'YES'`; `REFERENTIAL_CONSTRAINTS.DELETE_RULE` is `'CASCADE'` or `'NO ACTION'`.
+
+#### Universal PK Types (`UUID`, `TIMESTAMP`, `DATE`, `BYTES`, `BOOL`, `INT64`, `STRING`) & `NUMERIC` (M6.2)
+
+- Composite PK `(k_uuid UUID, k_ts TIMESTAMP, k_date DATE, k_bytes BYTES(16), k_bool BOOL, k_int INT64, k_str STRING(32))` plus nullable `NUMERIC` works in tables and change streams. `INFORMATION_SCHEMA.COLUMNS.SPANNER_TYPE` reports `UUID`, `TIMESTAMP`, `DATE`, `BYTES(16)`, `BOOL`, `INT64`, `STRING(32)`, and `NUMERIC`.
+- **Go (`cloud.google.com/go/spanner` v1.96.2):**
+  - `spanner.InsertMap`, `ReadRow`, `spanner.Key`, and both non-empty and empty typed `UNNEST(@arr)` slices (`[]uuid.UUID`, `[]time.Time`, `[]civil.Date`, `[][]byte`, `[]bool`, `[]int64`, `[]string`) all work cleanly (`big.Rat` / `spanner.NullNumeric` for `NUMERIC`).
+  - `CAST(k_bytes AS STRING)` **fails** on non-UTF8 bytes (`InvalidArgument: Invalid cast of bytes to UTF8 string`); use `TO_BASE64(k_bytes)`.
+  - `CAST(k_ts AS STRING)` formats in Spanner's default session timezone (`America/Los_Angeles`, e.g. `"2026-12-26 04:00:00.123456789-08"`), **not** UTC; use `FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E*SZ', k_ts, 'UTC')` for UTC RFC3339Nano with trimmed trailing zeros (e.g. `"2026-12-26T12:00:00Z"`, `"2026-12-26T12:00:00.12345678Z"`).
+  - `GenericColumnValue` protobuf values encode `UUID` (lowercase string), `TIMESTAMP` (UTC RFC3339Nano `Z` string), `DATE` (`YYYY-MM-DD` string), `BYTES` (padded base64 string), `BOOL` (JSON/proto bool), `INT64` (string), `STRING` (string), and `NUMERIC` (decimal string).
+- **Python (`google-cloud-spanner` 3.72.3):**
+  - `param_types.UUID` exists; both `uuid.UUID` and `str` work in `txn.insert`, `KeySet`, scalar `params`, and `param_types.Array(param_types.UUID)`.
+  - Return types from `execute_sql` and `snap.read`: `uuid.UUID`, `google.api_core.datetime_helpers.DatetimeWithNanoseconds`, `datetime.date`, `bytes`, `bool`, `int`, `str`, and `decimal.Decimal`.
+  - **`BYTES` gotcha:** `google-cloud-spanner` 3.72.3 **rejects** raw non-base64 `bytes` in `txn.insert`, `KeySet`, and `params` (`ValueError: Received a bytes that is not base64 encoded...`). It expects standard base64-encoded `bytes` (e.g. `b"3q2+7w=="`) or base64 `str` (`"3q2+7w=="`), and **returns** base64-encoded `bytes` (`b"3q2+7w=="`, `b""` for empty) from reads/queries. Do **not** call `base64.b64encode` again on values returned by Spanner.
+  - **`DatetimeWithNanoseconds.rfc3339()` gotcha:** `.nanosecond` preserves full 9-digit precision (`123456789`), and `.rfc3339()` trims trailing zeros for non-zero fractional seconds (`'.12Z'`, `'.12345678Z'`), **except** when `nanosecond == 0` where it emits `'.000000Z'` (e.g. `'2026-12-26T12:00:00.000000Z'`). Always strip `.000000` / trailing fractional zeros explicitly when encoding canonical `RowKey`s.
+- **Change stream `column_types[].type` and `mods[].keys` / `new_values` JSON encoding:**
+  - `column_types[].type`: `{"code":"UUID"}`, `{"code":"TIMESTAMP"}`, `{"code":"DATE"}`, `{"code":"BYTES"}`, `{"code":"BOOL"}`, `{"code":"INT64"}`, `{"code":"STRING"}`, `{"code":"NUMERIC"}`.
+  - `mods[].keys`: `UUID` = lowercase hyphenated JSON string (`"550e8400-e29b-41d4-a716-446655440000"`); `TIMESTAMP` = UTC RFC3339Nano JSON string with `Z` and **all** trailing fractional zeros trimmed (no dot for whole seconds: `"2026-12-26T12:00:00Z"`, `"2026-12-26T12:00:00.12Z"`, `"2026-12-26T12:00:00.12345678Z"`, `"2026-12-26T12:00:00.123456789Z"`); `DATE` = `"YYYY-MM-DD"`; `BYTES` = standard padded RFC 4648 base64 JSON string (`"/w=="`, `"AAE="`, `"AQID"`, `"3q2+7w=="`, `""` for empty); `BOOL` = **JSON boolean** (`true`/`false`, not string); `INT64` = **JSON string** (`"9007199254740993"`, `"-42"`, `"0"`); `STRING` = JSON string.
+  - `mods[].new_values` (`NUMERIC`): JSON string (`"123456789.012345678"`, `"0"`, `"-0.05"`) or JSON `null`.
+
 ## From the public docs
 
 - Queues, Spanner Graph, and vector indexes all need Enterprise or Enterprise Plus edition.
@@ -80,8 +159,7 @@ Checked on the real Cloud Spanner Enterprise instance via `withdb` integration t
 
 ## Not checked yet
 
-- Whether `CREATE QUEUE`, `CREATE PROPERTY GRAPH`, and `CREATE CHANGE STREAM` work inside or across a Spanner named schema (`CREATE SCHEMA retcon`) (M6.1).
-- Whether `ALTER TABLE ... ADD COLUMN ... HIDDEN` works for nullable non-generated tracking columns in GoogleSQL so legacy `SELECT *` queries remain unaffected (M6.4).
+- None currently.
 
 ## References
 

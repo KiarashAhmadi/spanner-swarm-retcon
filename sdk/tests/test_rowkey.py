@@ -63,19 +63,19 @@ def test_parse_rowkey_validation() -> None:
 
 def test_extract_table_key_scalar_tuple_and_dict() -> None:
     single_pk = TableSchema(
-        name="Customers",
+        name="Entities",
         columns=(
-            ColumnSchema("CustomerId", "STRING(64)", False, False),
-            ColumnSchema("Name", "STRING(256)", True, False),
+            ColumnSchema("EntityId", "STRING(64)", False, False),
+            ColumnSchema("Label", "STRING(256)", True, False),
             ColumnSchema("RetconStepId", "STRING(36)", True, False),
         ),
-        pk_columns=(ColumnSchema("CustomerId", "STRING(64)", False, False),),
+        pk_columns=(ColumnSchema("EntityId", "STRING(64)", False, False),),
     )
-    assert extract_table_key(single_pk, "c1") == ('["c1"]', ("c1",))
-    assert extract_table_key(single_pk, ("c1",)) == ('["c1"]', ("c1",))
-    assert extract_table_key(single_pk, {"CustomerId": "c1", "Name": "Ada"}) == (
-        '["c1"]',
-        ("c1",),
+    assert extract_table_key(single_pk, "e1") == ('["e1"]', ("e1",))
+    assert extract_table_key(single_pk, ("e1",)) == ('["e1"]', ("e1",))
+    assert extract_table_key(single_pk, {"EntityId": "e1", "Label": "Ada"}) == (
+        '["e1"]',
+        ("e1",),
     )
 
     composite_pk = TableSchema(

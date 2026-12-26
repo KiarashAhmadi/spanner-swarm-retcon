@@ -23,7 +23,7 @@ func Replay(ctx context.Context, client *spanner.Client, incidentID string, incl
 	ro := client.ReadOnlyTransaction().WithTimestampBound(spanner.StrongRead())
 	defer ro.Close()
 
-	incRow, err := ro.ReadRow(ctx, "Incidents", spanner.Key{incidentID}, []string{"FlaggedStepId", "Phase"})
+	incRow, err := ro.ReadRow(ctx, store.TableIncidents, spanner.Key{incidentID}, []string{"FlaggedStepId", "Phase"})
 	if err != nil {
 		if spanner.ErrCode(err) == codes.NotFound {
 			return nil, fmt.Errorf("%w: incident %s", ErrNotFound, incidentID)

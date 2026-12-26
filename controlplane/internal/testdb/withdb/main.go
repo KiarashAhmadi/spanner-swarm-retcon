@@ -8,7 +8,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -32,13 +34,41 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
-func run(args []string) int {
-	cmdArgs := args
-	if len(cmdArgs) > 0 && cmdArgs[0] == "--" {
-		cmdArgs = cmdArgs[1:]
+const usageLine = "usage: withdb [--extra-ddl <path>]... -- <command> [args...]"
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	if strings.TrimSpace(val) == "" {
+		return errors.New("extra-ddl path must not be empty")
 	}
+	*s = append(*s, val)
+	return nil
+}
+
+func parseArgs(args []string) (extraDDL []string, cmdArgs []string, err error) {
+	fs := flag.NewFlagSet("withdb", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var extra stringSliceFlag
+	fs.Var(&extra, "extra-ddl", "additional DDL file or directory to apply after core migrations (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return nil, nil, err
+	}
+	cmdArgs = fs.Args()
 	if len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: withdb -- <command> [args...]")
+		return nil, nil, errors.New("missing command")
+	}
+	return extra, cmdArgs, nil
+}
+
+func run(args []string) int {
+	extraDDL, cmdArgs, err := parseArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, usageLine)
 		return 2
 	}
 
@@ -82,7 +112,7 @@ func run(args []string) int {
 	}()
 
 	fmt.Fprintf(os.Stderr, "withdb: creating temporary database %s...\n", dbID)
-	created, err := createWithLimitRetry(createCtx, project, instance, dbID)
+	created, err := createWithLimitRetry(createCtx, project, instance, dbID, extraDDL)
 	close(createDone)
 	<-watcherDone
 	cancelCreate()
@@ -147,9 +177,9 @@ func randomDBID() (string, error) {
 	return "rt_" + hex.EncodeToString(b[:]), nil
 }
 
-func createWithLimitRetry(ctx context.Context, project, instance, dbID string) (bool, error) {
+func createWithLimitRetry(ctx context.Context, project, instance, dbID string, extraDDL []string) (bool, error) {
 	for attempt := 1; ; attempt++ {
-		err := migrate.CreateDatabase(ctx, project, instance, dbID, "")
+		err := migrate.CreateDatabaseWithExtraDDL(ctx, project, instance, dbID, "", extraDDL)
 		if err == nil {
 			return true, nil
 		}

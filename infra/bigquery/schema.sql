@@ -40,4 +40,4 @@ SELECT
   transaction_tag,
   archived_at
 FROM `${DATASET}.change_records`
-WHERE table_name IN ('Incidents', 'Actions', 'ReviewItems', 'QuarantinedRows');
+WHERE table_name IN ('retcon.Incidents', 'retcon.Actions', 'retcon.ReviewItems', 'retcon.QuarantinedRows');

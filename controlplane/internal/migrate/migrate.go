@@ -163,9 +163,46 @@ func LoadMigrations(dir, databaseID string) ([]string, error) {
 	return all, nil
 }
 
+// LoadDDLPaths reads DDL statements from each path in order, substituting
+// ${DATABASE} with databaseID. Each path may be either a single file or a
+// directory (loaded via LoadMigrations in lexical *.sql order).
+func LoadDDLPaths(paths []string, databaseID string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	var all []string
+	for _, p := range paths {
+		info, err := os.Stat(p)
+		if err != nil {
+			return nil, fmt.Errorf("stat ddl path %s: %w", p, err)
+		}
+		if info.IsDir() {
+			stmts, err := LoadMigrations(p, databaseID)
+			if err != nil {
+				return nil, err
+			}
+			all = append(all, stmts...)
+			continue
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("read ddl file %s: %w", p, err)
+		}
+		all = append(all, SplitStatements(string(data), databaseID)...)
+	}
+	return all, nil
+}
+
 // CreateDatabase creates a Cloud Spanner database and applies all DDL migrations
 // from migrationsDir (or DefaultMigrationsDir if empty) in a single operation.
 func CreateDatabase(ctx context.Context, project, instance, databaseID, migrationsDir string) error {
+	return CreateDatabaseWithExtraDDL(ctx, project, instance, databaseID, migrationsDir, nil)
+}
+
+// CreateDatabaseWithExtraDDL creates a Cloud Spanner database and applies all DDL
+// migrations from migrationsDir (or DefaultMigrationsDir if empty) followed by any
+// extraPaths (files or directories, in order) in a single CreateDatabase operation.
+func CreateDatabaseWithExtraDDL(ctx context.Context, project, instance, databaseID, migrationsDir string, extraPaths []string) error {
 	if project == "" || instance == "" || databaseID == "" {
 		return fmt.Errorf("create database: project, instance, and databaseID are all required")
 	}
@@ -183,6 +220,13 @@ func CreateDatabase(ctx context.Context, project, instance, databaseID, migratio
 	stmts, err := LoadMigrations(migrationsDir, databaseID)
 	if err != nil {
 		return err
+	}
+	if len(extraPaths) > 0 {
+		extra, err := LoadDDLPaths(extraPaths, databaseID)
+		if err != nil {
+			return err
+		}
+		stmts = append(stmts, extra...)
 	}
 
 	adminClient, err := database.NewDatabaseAdminClient(ctx)

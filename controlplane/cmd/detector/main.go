@@ -99,6 +99,7 @@ func run() error {
 		StartTimestamp:  startTs,
 		HeartbeatMillis: *heartbeatMs,
 		Logger:          logger,
+		CatalogProvider: drift.NewSpannerCatalogProvider(client),
 	})
 	if err != nil {
 		return err

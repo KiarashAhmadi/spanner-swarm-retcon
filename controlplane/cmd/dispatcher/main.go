@@ -35,7 +35,7 @@ func run() error {
 
 	sinkMode := flag.String("sink", defaultSink, "external sink mode: log or http")
 	sinkURL := flag.String("sink-url", defaultSinkURL, "target URL when -sink=http")
-	receiveDur := flag.String("receive-duration", defaultReceive, "RECEIVE_ActionQueue max_duration (e.g. 20m)")
+	receiveDur := flag.String("receive-duration", defaultReceive, "RECEIVE_retcon_ActionQueue max_duration (e.g. 20m)")
 	stuckThreshold := flag.Duration("stuck-threshold", defaultStuck, "age after which SENDING actions are re-dispatched")
 	sweepInterval := flag.Duration("sweep-interval", defaultSweep, "interval between stuck SENDING sweeps")
 	flag.Parse()

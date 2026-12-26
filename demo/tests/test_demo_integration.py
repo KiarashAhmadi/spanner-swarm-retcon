@@ -68,7 +68,7 @@ def test_m5_1_support_swarm_scenario_on_spanner() -> None:
     with database.snapshot() as snap:
         step_rows = list(
             snap.execute_sql(
-                "SELECT COUNT(*) FROM AgentSteps WHERE StepId IN UNNEST(@ids)",
+                "SELECT COUNT(*) FROM retcon.AgentSteps WHERE StepId IN UNNEST(@ids)",
                 params={"ids": list(res.all_poisoned_step_ids)},
                 param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
             )

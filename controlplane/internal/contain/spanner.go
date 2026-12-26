@@ -36,7 +36,7 @@ func (s *spannerBackend) FlagStep(ctx context.Context, req FlagRequest, newIncid
 		createdNew = false
 
 		// 1. Verify the flagged step exists.
-		stepRow, err := txn.ReadRow(ctx, "AgentSteps", spanner.Key{req.StepID}, []string{"Status", "IncidentId"})
+		stepRow, err := txn.ReadRow(ctx, store.TableAgentSteps, spanner.Key{req.StepID}, []string{"Status", "IncidentId"})
 		if err != nil {
 			if spanner.ErrCode(err) == codes.NotFound {
 				return fmt.Errorf("%w: %s", ErrStepNotFound, req.StepID)
@@ -78,7 +78,7 @@ func (s *spannerBackend) FlagStep(ctx context.Context, req FlagRequest, newIncid
 
 		var muts []*spanner.Mutation
 		muts = append(muts, spanner.Insert(
-			"Incidents",
+			store.TableIncidents,
 			[]string{"IncidentId", "FlaggedStepId", "Reason", "FlaggedBy", "Phase", "Sweeps", "CreatedAt"},
 			[]any{
 				newIncidentID,
@@ -131,7 +131,7 @@ func (s *spannerBackend) FlagStep(ctx context.Context, req FlagRequest, newIncid
 
 func (s *spannerBackend) LoadIncident(ctx context.Context, incidentID string) (*Incident, error) {
 	ro := s.client.Single().WithTimestampBound(spanner.StrongRead())
-	row, err := ro.ReadRow(ctx, "Incidents", spanner.Key{incidentID}, incidentColumns)
+	row, err := ro.ReadRow(ctx, store.TableIncidents, spanner.Key{incidentID}, incidentColumns)
 	if err != nil {
 		if spanner.ErrCode(err) == codes.NotFound {
 			return nil, fmt.Errorf("%w: %s", ErrIncidentNotFound, incidentID)
@@ -186,7 +186,7 @@ func (s *spannerBackend) QuarantineBatch(ctx context.Context, incidentID string,
 
 		// Transition FLAGGED -> CONTAINING on the first batch without downgrading later phases,
 		// and increment Sweeps atomically on the final batch of a sweep.
-		incRow, err := txn.ReadRow(ctx, "Incidents", spanner.Key{incidentID}, []string{"Phase", "Sweeps"})
+		incRow, err := txn.ReadRow(ctx, store.TableIncidents, spanner.Key{incidentID}, []string{"Phase", "Sweeps"})
 		if err != nil {
 			if spanner.ErrCode(err) == codes.NotFound {
 				return fmt.Errorf("%w: %s", ErrIncidentNotFound, incidentID)
@@ -206,7 +206,7 @@ func (s *spannerBackend) QuarantineBatch(ctx context.Context, incidentID string,
 			if incrementSweep {
 				cols["Sweeps"] = sweeps + 1
 			}
-			muts = append(muts, spanner.UpdateMap("Incidents", cols))
+			muts = append(muts, spanner.UpdateMap(store.TableIncidents, cols))
 		}
 
 		qMuts, err := quarantineStepsInTxn(ctx, txn, incidentID, batch.StepIDs, batch.RowMinPoisonTs)
@@ -229,7 +229,7 @@ func (s *spannerBackend) MarkContained(ctx context.Context, incidentID string) (
 
 	commitTs, err := s.client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		transitioned = false
-		row, err := txn.ReadRow(ctx, "Incidents", spanner.Key{incidentID}, incidentColumns)
+		row, err := txn.ReadRow(ctx, store.TableIncidents, spanner.Key{incidentID}, incidentColumns)
 		if err != nil {
 			if spanner.ErrCode(err) == codes.NotFound {
 				return fmt.Errorf("%w: %s", ErrIncidentNotFound, incidentID)
@@ -252,7 +252,7 @@ func (s *spannerBackend) MarkContained(ctx context.Context, incidentID string) (
 
 		return txn.BufferWrite([]*spanner.Mutation{
 			spanner.Update(
-				"Incidents",
+				store.TableIncidents,
 				[]string{"IncidentId", "Phase", "Sweeps", "ContainedAt"},
 				[]any{incidentID, store.IncidentPhaseContained, inc.Sweeps + 1, spanner.CommitTimestamp},
 			),
@@ -272,7 +272,7 @@ func (s *spannerBackend) MarkContained(ctx context.Context, incidentID string) (
 func (s *spannerBackend) ListIncompleteIncidents(ctx context.Context) ([]Incident, error) {
 	stmt := spanner.Statement{
 		SQL: `SELECT IncidentId, FlaggedStepId, Reason, FlaggedBy, Phase, Sweeps, CreatedAt, ContainedAt, ResolvedAt
-		      FROM Incidents
+		      FROM retcon.Incidents
 		      WHERE Phase IN (@flagged, @containing, @resolving)
 		      ORDER BY CreatedAt ASC`,
 		Params: map[string]any{
@@ -303,19 +303,19 @@ func (s *spannerBackend) ListIncompleteIncidents(ctx context.Context) ([]Inciden
 
 const (
 	sqlLoadIncidentByStep = `SELECT IncidentId, FlaggedStepId, Reason, FlaggedBy, Phase, Sweeps, CreatedAt, ContainedAt, ResolvedAt
-		      FROM Incidents@{FORCE_INDEX=IncidentsByStep}
+		      FROM retcon.Incidents@{FORCE_INDEX=` + "`retcon.IncidentsByStep`" + `}
 		      WHERE FlaggedStepId = @stepID`
 	sqlActionsByStep = `SELECT ActionId, Status, IncidentId
-		      FROM Actions@{FORCE_INDEX=ActionsByStep}
+		      FROM retcon.Actions@{FORCE_INDEX=` + "`retcon.ActionsByStep`" + `}
 		      WHERE StepId IN UNNEST(@stepIDs)`
 	sqlHandoffsByStep = `SELECT HandoffId, Status, IncidentId
-		      FROM Handoffs@{FORCE_INDEX=HandoffsByStep}
+		      FROM retcon.Handoffs@{FORCE_INDEX=` + "`retcon.HandoffsByStep`" + `}
 		      WHERE StepId IN UNNEST(@stepIDs)`
 	sqlRowWritesByStep = `SELECT TableName, RowKey, CommitTs
-		      FROM RowWrites
+		      FROM retcon.RowWrites
 		      WHERE StepId IN UNNEST(@stepIDs)`
 	sqlQuarantinedRowsByIncident = `SELECT TableName, RowKey, PoisonTs
-		      FROM QuarantinedRows@{FORCE_INDEX=QuarantinedRowsByIncident}
+		      FROM retcon.QuarantinedRows@{FORCE_INDEX=` + "`retcon.QuarantinedRowsByIncident`" + `}
 		      WHERE IncidentId = @incidentID`
 )
 
@@ -398,7 +398,7 @@ func quarantineStepsInTxn(
 	for _, sid := range stepIDs {
 		stepKeys = append(stepKeys, spanner.Key{sid})
 	}
-	stepIter := txn.Read(ctx, "AgentSteps", spanner.KeySets(stepKeys...), []string{"StepId", "Status", "IncidentId"})
+	stepIter := txn.Read(ctx, store.TableAgentSteps, spanner.KeySets(stepKeys...), []string{"StepId", "Status", "IncidentId"})
 	defer stepIter.Stop()
 	for {
 		row, err := stepIter.Next()
@@ -427,7 +427,7 @@ func quarantineStepsInTxn(
 		if setInc {
 			cols["IncidentId"] = incidentID
 		}
-		muts = append(muts, spanner.UpdateMap("AgentSteps", cols))
+		muts = append(muts, spanner.UpdateMap(store.TableAgentSteps, cols))
 	}
 
 	// 2. Re-read QuarantinedRows for (TableName, RowKey, incidentID) and upsert minimum PoisonTs.
@@ -437,7 +437,7 @@ func quarantineStepsInTxn(
 			qrKeys = append(qrKeys, spanner.Key{ref.TableName, ref.RowKey, incidentID})
 		}
 		existingQR := make(map[lineage.RowRef]time.Time, len(rowMinPoisonTs))
-		qrIter := txn.Read(ctx, "QuarantinedRows", spanner.KeySets(qrKeys...), []string{"TableName", "RowKey", "PoisonTs"})
+		qrIter := txn.Read(ctx, store.TableQuarantinedRows, spanner.KeySets(qrKeys...), []string{"TableName", "RowKey", "PoisonTs"})
 		defer qrIter.Stop()
 		for {
 			row, err := qrIter.Next()
@@ -462,13 +462,13 @@ func quarantineStepsInTxn(
 			}
 			if !exists {
 				muts = append(muts, spanner.Insert(
-					"QuarantinedRows",
+					store.TableQuarantinedRows,
 					[]string{"TableName", "RowKey", "IncidentId", "PoisonTs"},
 					[]any{ref.TableName, ref.RowKey, incidentID, newMinTs},
 				))
 			} else {
 				muts = append(muts, spanner.Update(
-					"QuarantinedRows",
+					store.TableQuarantinedRows,
 					[]string{"TableName", "RowKey", "IncidentId", "PoisonTs"},
 					[]any{ref.TableName, ref.RowKey, incidentID, newMinTs},
 				))
@@ -509,7 +509,7 @@ func quarantineStepsInTxn(
 		if !existingInc.Valid || existingInc.StringVal == "" {
 			cols["IncidentId"] = incidentID
 		}
-		muts = append(muts, spanner.UpdateMap("Actions", cols))
+		muts = append(muts, spanner.UpdateMap(store.TableActions, cols))
 		if deleteQueue {
 			muts = append(muts, spanner.Ack(
 				store.QueueAction,
@@ -551,7 +551,7 @@ func quarantineStepsInTxn(
 		if !existingInc.Valid || existingInc.StringVal == "" {
 			cols["IncidentId"] = incidentID
 		}
-		muts = append(muts, spanner.UpdateMap("Handoffs", cols))
+		muts = append(muts, spanner.UpdateMap(store.TableHandoffs, cols))
 		if deleteQueue {
 			muts = append(muts, spanner.Ack(
 				store.QueueHandoff,

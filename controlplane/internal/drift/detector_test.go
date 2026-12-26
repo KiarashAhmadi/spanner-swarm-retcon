@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -196,9 +197,9 @@ func TestDetectorFlagsRogueWritesAndIgnoresTrackedWrites(t *testing.T) {
 	lineage := newMemLineage()
 	archiver := &memArchiver{}
 
-	// SDK write & retcon recovery write are tracked in RowWrites.
-	lineage.MarkTracked("Customers", `["c-sdk"]`, t1)
-	lineage.MarkTracked("Customers", `["c-retcon"]`, t2)
+	// SDK write & retcon recovery write are tracked in retcon.RowWrites.
+	lineage.MarkTracked("Entities", `["e-sdk"]`, t1)
+	lineage.MarkTracked("Entities", `["e-retcon"]`, t2)
 
 	reader := &memStreamReader{
 		streams: map[string][]ChangeRecord{
@@ -209,48 +210,48 @@ func TestDetectorFlagsRogueWritesAndIgnoresTrackedWrites(t *testing.T) {
 							CommitTimestamp:     t1,
 							RecordSequence:      "0001",
 							ServerTransactionID: "tx-sdk",
-							TableName:           "Customers",
+							TableName:           "Entities",
 							ModType:             "INSERT",
-							Mods:                []Mod{{Keys: json.RawMessage(`{"CustomerId":"c-sdk"}`)}},
+							Mods:                []Mod{{Keys: json.RawMessage(`{"EntityId":"e-sdk"}`)}},
 						},
 						{
 							CommitTimestamp:     t2,
 							RecordSequence:      "0002",
 							ServerTransactionID: "tx-retcon",
-							TableName:           "Customers",
+							TableName:           "Entities",
 							ModType:             "UPDATE",
-							Mods:                []Mod{{Keys: json.RawMessage(`{"CustomerId":"c-retcon"}`)}},
+							Mods:                []Mod{{Keys: json.RawMessage(`{"EntityId":"e-retcon"}`)}},
 						},
 						{
 							CommitTimestamp:     t3,
 							RecordSequence:      "0003",
 							ServerTransactionID: "tx-rogue-ins",
-							TableName:           "Customers",
+							TableName:           "Entities",
 							ModType:             "INSERT",
-							Mods:                []Mod{{Keys: json.RawMessage(`{"CustomerId":"c-rogue"}`)}},
+							Mods:                []Mod{{Keys: json.RawMessage(`{"EntityId":"e-rogue"}`)}},
 						},
 						{
 							CommitTimestamp:     t4,
 							RecordSequence:      "0004",
 							ServerTransactionID: "tx-rogue-upd",
-							TableName:           "Customers",
+							TableName:           "Entities",
 							ModType:             "UPDATE",
-							Mods:                []Mod{{Keys: json.RawMessage(`{"CustomerId":"c-rogue"}`)}},
+							Mods:                []Mod{{Keys: json.RawMessage(`{"EntityId":"e-rogue"}`)}},
 						},
 						{
 							CommitTimestamp:     t5,
 							RecordSequence:      "0005",
 							ServerTransactionID: "tx-rogue-del",
-							TableName:           "Customers",
+							TableName:           "Entities",
 							ModType:             "DELETE",
-							Mods:                []Mod{{Keys: json.RawMessage(`{"CustomerId":"c-rogue"}`)}},
+							Mods:                []Mod{{Keys: json.RawMessage(`{"EntityId":"e-rogue"}`)}},
 						},
 						{
 							// Non-business control table: archived, never flagged as drift.
 							CommitTimestamp:     t5,
 							RecordSequence:      "0006",
 							ServerTransactionID: "tx-inc",
-							TableName:           "Incidents",
+							TableName:           "retcon.Incidents",
 							ModType:             "INSERT",
 							ColumnTypes:         []ColumnType{{Name: "IncidentId", IsPrimaryKey: true, OrdinalPosition: 1}},
 							Mods:                []Mod{{Keys: json.RawMessage(`{"IncidentId":"inc-1"}`)}},
@@ -266,7 +267,7 @@ func TestDetectorFlagsRogueWritesAndIgnoresTrackedWrites(t *testing.T) {
 		reader,
 		lineage,
 		archiver,
-		map[string][]string{"Customers": {"CustomerId"}},
+		map[string][]string{"Entities": {"EntityId"}},
 		DetectorConfig{
 			StreamName:     DefaultStreamName,
 			StartTimestamp: t0,
@@ -284,11 +285,11 @@ func TestDetectorFlagsRogueWritesAndIgnoresTrackedWrites(t *testing.T) {
 		t.Fatalf("got %d drift events, want 3 (INSERT, UPDATE, DELETE): %+v", len(lineage.drifts), lineage.drifts)
 	}
 	for _, ts := range []time.Time{t3, t4, t5} {
-		if _, ok := lineage.drifts[lineageKey("Customers", `["c-rogue"]`, ts)]; !ok {
+		if _, ok := lineage.drifts[lineageKey("Entities", `["e-rogue"]`, ts)]; !ok {
 			t.Fatalf("missing drift event for rogue write at %v", ts)
 		}
 	}
-	// All 6 records (including Incidents) must be archived.
+	// All 6 records (including retcon.Incidents) must be archived.
 	if len(archiver.rows) != 6 {
 		t.Fatalf("got %d archived rows, want 6", len(archiver.rows))
 	}
@@ -314,9 +315,9 @@ func TestDetectorChildPartitionsAndCheckpointResume(t *testing.T) {
 							CommitTimestamp:     t1,
 							RecordSequence:      "0001",
 							ServerTransactionID: "tx-1",
-							TableName:           "Customers",
+							TableName:           "Entities",
 							ModType:             "INSERT",
-							Mods:                []Mod{{Keys: json.RawMessage(`{"CustomerId":"c1"}`)}},
+							Mods:                []Mod{{Keys: json.RawMessage(`{"EntityId":"e1"}`)}},
 						},
 					},
 					ChildPartitionsRecords: []ChildPartitionsRecord{
@@ -338,9 +339,9 @@ func TestDetectorChildPartitionsAndCheckpointResume(t *testing.T) {
 							CommitTimestamp:     t2,
 							RecordSequence:      "0001",
 							ServerTransactionID: "tx-a",
-							TableName:           "Customers",
+							TableName:           "Entities",
 							ModType:             "INSERT",
-							Mods:                []Mod{{Keys: json.RawMessage(`{"CustomerId":"ca"}`)}},
+							Mods:                []Mod{{Keys: json.RawMessage(`{"EntityId":"ea"}`)}},
 						},
 					},
 					HeartbeatRecords: []HeartbeatRecord{{Timestamp: t3}},
@@ -351,9 +352,9 @@ func TestDetectorChildPartitionsAndCheckpointResume(t *testing.T) {
 							CommitTimestamp:     t4,
 							RecordSequence:      "0002",
 							ServerTransactionID: "tx-a2",
-							TableName:           "Customers",
+							TableName:           "Entities",
 							ModType:             "UPDATE",
-							Mods:                []Mod{{Keys: json.RawMessage(`{"CustomerId":"ca"}`)}},
+							Mods:                []Mod{{Keys: json.RawMessage(`{"EntityId":"ea"}`)}},
 						},
 					},
 				},
@@ -371,7 +372,7 @@ func TestDetectorChildPartitionsAndCheckpointResume(t *testing.T) {
 	// Run 1: bounded up to t3. Root splits into child-a and child-b; root becomes FINISHED, children stay RUNNING at t3.
 	det1, err := NewDetector(
 		parts, reader, lineage, archiver,
-		map[string][]string{"Customers": {"CustomerId"}},
+		map[string][]string{"Entities": {"EntityId"}},
 		DetectorConfig{StartTimestamp: t0, EndTimestamp: t3},
 	)
 	if err != nil {
@@ -388,14 +389,14 @@ func TestDetectorChildPartitionsAndCheckpointResume(t *testing.T) {
 		t.Fatalf("child-a state = %q, want RUNNING", parts.parts[DefaultStreamName+"|child-a"].State)
 	}
 	if len(lineage.drifts) != 2 {
-		t.Fatalf("run 1 drifts = %d, want 2 (c1, ca@t2)", len(lineage.drifts))
+		t.Fatalf("run 1 drifts = %d, want 2 (e1, ea@t2)", len(lineage.drifts))
 	}
 
 	// Run 2 (simulated restart): bounded up to t4. Should resume ONLY child-a and child-b from t3 (not root!).
 	prevReads := len(reader.reads)
 	det2, err := NewDetector(
 		parts, reader, lineage, archiver,
-		map[string][]string{"Customers": {"CustomerId"}},
+		map[string][]string{"Entities": {"EntityId"}},
 		DetectorConfig{StartTimestamp: t0, EndTimestamp: t4},
 	)
 	if err != nil {
@@ -413,7 +414,7 @@ func TestDetectorChildPartitionsAndCheckpointResume(t *testing.T) {
 			t.Fatalf("partition %q resumed at %v, want %v", call.token, call.startTs, t3)
 		}
 	}
-	if _, ok := lineage.drifts[lineageKey("Customers", `["ca"]`, t4)]; !ok {
+	if _, ok := lineage.drifts[lineageKey("Entities", `["ea"]`, t4)]; !ok {
 		t.Fatal("missing drift event from resumed child-a at t4")
 	}
 }
@@ -462,9 +463,9 @@ func TestDetectorPartitionMergeDeduplicated(t *testing.T) {
 							CommitTimestamp:     t2,
 							RecordSequence:      "0001",
 							ServerTransactionID: "tx-merged",
-							TableName:           "Customers",
+							TableName:           "Entities",
 							ModType:             "INSERT",
-							Mods:                []Mod{{Keys: json.RawMessage(`{"CustomerId":"cm"}`)}},
+							Mods:                []Mod{{Keys: json.RawMessage(`{"EntityId":"em"}`)}},
 						},
 					},
 				},
@@ -476,7 +477,7 @@ func TestDetectorPartitionMergeDeduplicated(t *testing.T) {
 	archiver := &memArchiver{}
 	det, err := NewDetector(
 		parts, reader, lineage, archiver,
-		map[string][]string{"Customers": {"CustomerId"}},
+		map[string][]string{"Entities": {"EntityId"}},
 		DetectorConfig{StartTimestamp: t0, EndTimestamp: t2},
 	)
 	if err != nil {
@@ -510,10 +511,10 @@ func TestBigQuerySchemaDDLMatchesRecoveryTables(t *testing.T) {
 	for _, want := range []string{
 		"CREATE TABLE IF NOT EXISTS `${DATASET}.change_records`",
 		"CREATE OR REPLACE VIEW `${DATASET}.recovery_events`",
-		"'Incidents'",
-		"'Actions'",
-		"'ReviewItems'",
-		"'QuarantinedRows'",
+		"'retcon.Incidents'",
+		"'retcon.Actions'",
+		"'retcon.ReviewItems'",
+		"'retcon.QuarantinedRows'",
 		"commit_timestamp",
 		"server_transaction_id",
 		"record_sequence",
@@ -522,5 +523,224 @@ func TestBigQuerySchemaDDLMatchesRecoveryTables(t *testing.T) {
 		if !strings.Contains(sql, want) {
 			t.Fatalf("infra/bigquery/schema.sql missing expected clause %q", want)
 		}
+	}
+}
+
+type memCatalogProvider struct {
+	mu    sync.Mutex
+	pks   map[string][]string
+	calls atomic.Int64
+	onReq func()
+}
+
+func (p *memCatalogProvider) Set(pks map[string][]string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pks = copyBusinessPKs(pks)
+}
+
+func (p *memCatalogProvider) LoadBusinessPKs(_ context.Context) (map[string][]string, error) {
+	p.calls.Add(1)
+	p.mu.Lock()
+	out := copyBusinessPKs(p.pks)
+	cb := p.onReq
+	p.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	return out, nil
+}
+
+type blockingStreamReader struct {
+	started chan struct{}
+}
+
+func (r *blockingStreamReader) ReadPartition(ctx context.Context, _, _ string, _, _ time.Time, _ int64, _ func(ChangeRecord) error) error {
+	select {
+	case r.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestDetectorLiveCatalogRefresh(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	now := t0
+
+	provider := &memCatalogProvider{
+		pks: map[string][]string{
+			"Entities": {"EntityId"},
+		},
+	}
+	parts := newMemPartitionStore()
+	lineage := newMemLineage()
+	archiver := &memArchiver{}
+	reader := &memStreamReader{}
+
+	det, err := NewDetector(
+		parts, reader, lineage, archiver,
+		map[string][]string{"Entities": {"EntityId"}},
+		DetectorConfig{
+			CatalogProvider:        provider,
+			CatalogRefreshInterval: time.Hour,
+			CatalogMissCooldown:    5 * time.Second,
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewDetector: %v", err)
+	}
+	det.now = func() time.Time { return now }
+
+	// 1. Unknown retcon.* table must NOT trigger a cache-miss catalog refresh.
+	if err := det.handleDataChange(ctx, DataChangeRecord{
+		CommitTimestamp:     t0,
+		RecordSequence:      "0001",
+		ServerTransactionID: "tx-retcon",
+		TableName:           "retcon.Incidents",
+		ModType:             "INSERT",
+		ColumnTypes:         []ColumnType{{Name: "IncidentId", IsPrimaryKey: true, OrdinalPosition: 1}},
+		Mods:                []Mod{{Keys: json.RawMessage(`{"IncidentId":"inc-1"}`)}},
+	}); err != nil {
+		t.Fatalf("handleDataChange retcon.Incidents: %v", err)
+	}
+	if got := provider.calls.Load(); got != 0 {
+		t.Fatalf("retcon.* table triggered %d catalog refreshes, want 0", got)
+	}
+
+	// 2. Newly attached named-schema table app.Assets triggers cache-miss refresh and flags drift.
+	provider.Set(map[string][]string{
+		"Entities":   {"EntityId"},
+		"app.Assets": {"AssetId"},
+	})
+	if err := det.handleDataChange(ctx, DataChangeRecord{
+		CommitTimestamp:     t0.Add(time.Second),
+		RecordSequence:      "0002",
+		ServerTransactionID: "tx-asset",
+		TableName:           "app.Assets",
+		ModType:             "INSERT",
+		Mods:                []Mod{{Keys: json.RawMessage(`{"AssetId":"a1"}`)}},
+	}); err != nil {
+		t.Fatalf("handleDataChange app.Assets: %v", err)
+	}
+	if got := provider.calls.Load(); got != 1 {
+		t.Fatalf("provider calls after app.Assets miss = %d, want 1", got)
+	}
+	if _, ok := lineage.drifts[lineageKey("app.Assets", `["a1"]`, t0.Add(time.Second))]; !ok {
+		t.Fatalf("expected drift event for newly attached app.Assets, got %+v", lineage.drifts)
+	}
+
+	// 3. Another unknown table within CatalogMissCooldown is rate-limited (no immediate refresh).
+	provider.Set(map[string][]string{
+		"Entities":   {"EntityId"},
+		"app.Assets": {"AssetId"},
+		"NewTable":   {"Id"},
+	})
+	now = t0.Add(2 * time.Second)
+	if err := det.handleDataChange(ctx, DataChangeRecord{
+		CommitTimestamp:     now,
+		RecordSequence:      "0003",
+		ServerTransactionID: "tx-new-early",
+		TableName:           "NewTable",
+		ModType:             "INSERT",
+		ColumnTypes:         []ColumnType{{Name: "Id", IsPrimaryKey: true, OrdinalPosition: 1}},
+		Mods:                []Mod{{Keys: json.RawMessage(`{"Id":"n1"}`)}},
+	}); err != nil {
+		t.Fatalf("handleDataChange NewTable early: %v", err)
+	}
+	if got := provider.calls.Load(); got != 1 {
+		t.Fatalf("cooldown violated: provider calls = %d, want 1", got)
+	}
+	if _, ok := lineage.drifts[lineageKey("NewTable", `["n1"]`, now)]; ok {
+		t.Fatal("expected NewTable miss to be skipped while inside cooldown")
+	}
+
+	// 4. After cooldown expires, miss refresh runs again and picks up NewTable.
+	now = t0.Add(6 * time.Second)
+	if err := det.handleDataChange(ctx, DataChangeRecord{
+		CommitTimestamp:     now,
+		RecordSequence:      "0004",
+		ServerTransactionID: "tx-new-after",
+		TableName:           "NewTable",
+		ModType:             "INSERT",
+		Mods:                []Mod{{Keys: json.RawMessage(`{"Id":"n2"}`)}},
+	}); err != nil {
+		t.Fatalf("handleDataChange NewTable after cooldown: %v", err)
+	}
+	if got := provider.calls.Load(); got != 2 {
+		t.Fatalf("provider calls after cooldown = %d, want 2", got)
+	}
+	if _, ok := lineage.drifts[lineageKey("NewTable", `["n2"]`, now)]; !ok {
+		t.Fatalf("expected drift event for NewTable after cooldown, got %+v", lineage.drifts)
+	}
+
+	// 5. Explicit RefreshCatalog picks up a newly attached table without restarting Detector.
+	provider.Set(map[string][]string{
+		"Entities":   {"EntityId"},
+		"app.Assets": {"AssetId"},
+		"NewTable":   {"Id"},
+		"LateTable":  {"Key"},
+	})
+	if err := det.RefreshCatalog(ctx); err != nil {
+		t.Fatalf("RefreshCatalog: %v", err)
+	}
+	if got := provider.calls.Load(); got != 3 {
+		t.Fatalf("provider calls after RefreshCatalog = %d, want 3", got)
+	}
+	if err := det.handleDataChange(ctx, DataChangeRecord{
+		CommitTimestamp:     now.Add(time.Second),
+		RecordSequence:      "0005",
+		ServerTransactionID: "tx-late",
+		TableName:           "LateTable",
+		ModType:             "INSERT",
+		Mods:                []Mod{{Keys: json.RawMessage(`{"Key":"k1"}`)}},
+	}); err != nil {
+		t.Fatalf("handleDataChange LateTable: %v", err)
+	}
+	if _, ok := lineage.drifts[lineageKey("LateTable", `["k1"]`, now.Add(time.Second))]; !ok {
+		t.Fatalf("expected drift event for LateTable after RefreshCatalog, got %+v", lineage.drifts)
+	}
+
+	// 6. Periodic refresh during Run picks up a table on ticker without restart.
+	refreshed := make(chan struct{}, 4)
+	periodicProvider := &memCatalogProvider{
+		pks: map[string][]string{"Entities": {"EntityId"}, "PeriodicTable": {"Id"}},
+		onReq: func() {
+			select {
+			case refreshed <- struct{}{}:
+			default:
+			}
+		},
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	blk := &blockingStreamReader{started: make(chan struct{}, 1)}
+	periodicDet, err := NewDetector(
+		newMemPartitionStore(), blk, newMemLineage(), &memArchiver{},
+		map[string][]string{"Entities": {"EntityId"}},
+		DetectorConfig{
+			CatalogProvider:        periodicProvider,
+			CatalogRefreshInterval: 15 * time.Millisecond,
+			CatalogMissCooldown:    time.Hour,
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewDetector periodic: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- periodicDet.Run(runCtx) }()
+
+	<-blk.started
+	select {
+	case <-refreshed:
+	case <-runCtx.Done():
+		t.Fatal("timed out waiting for periodic catalog refresh")
+	}
+	cancel()
+	<-done
+
+	if pks, ok := periodicDet.lookupBusinessPKs("PeriodicTable"); !ok || len(pks) != 1 || pks[0] != "Id" {
+		t.Fatalf("PeriodicTable not populated by periodic refresh: pks=%v ok=%v", pks, ok)
 	}
 }

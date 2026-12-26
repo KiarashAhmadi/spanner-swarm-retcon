@@ -11,7 +11,7 @@ import pytest
 from retcon.catalog import Catalog
 from retcon.client import Client
 from retcon.errors import QuarantinedError, TransactionStateError, UnboundedQueryError
-from retcon.reader import SnapshotReader, check_sql_allowed
+from retcon.reader import SnapshotReader, _quote_table_name, check_sql_allowed
 from retcon.types import RowSource, normalize_timestamp
 
 
@@ -100,27 +100,34 @@ class _FakeDatabase:
 
 def _sample_catalog() -> Catalog:
     col_rows = [
-        ("Customers", "CustomerId", "STRING(64)", "NO", "NEVER"),
-        ("Customers", "Name", "STRING(256)", "YES", "NEVER"),
-        ("Customers", "Tier", "STRING(32)", "YES", "NEVER"),
-        ("Customers", "RetconStepId", "STRING(36)", "YES", "NEVER"),
-        ("Customers", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
-        ("Orders", "OrderId", "STRING(64)", "NO", "NEVER"),
-        ("Orders", "CustomerId", "STRING(64)", "NO", "NEVER"),
-        ("Orders", "AmountCents", "INT64", "NO", "NEVER"),
-        ("Orders", "RetconStepId", "STRING(36)", "YES", "NEVER"),
-        ("Orders", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
-        ("AgentMemory", "MemoryId", "STRING(64)", "NO", "NEVER"),
-        ("AgentMemory", "CustomerId", "STRING(64)", "YES", "NEVER"),
-        ("AgentMemory", "Content", "STRING(MAX)", "YES", "NEVER"),
-        ("AgentMemory", "Embedding", "ARRAY<FLOAT32>(vector_length=>3)", "YES", "NEVER"),
-        ("AgentMemory", "RetconStepId", "STRING(36)", "YES", "NEVER"),
-        ("AgentMemory", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+        ("", "Entities", "EntityId", "STRING(64)", "NO", "NEVER"),
+        ("", "Entities", "Label", "STRING(256)", "YES", "NEVER"),
+        ("", "Entities", "AttrB", "STRING(64)", "YES", "NEVER"),
+        ("", "Entities", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ("", "Entities", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+        ("", "Records", "RecordId", "STRING(64)", "NO", "NEVER"),
+        ("", "Records", "EntityId", "STRING(64)", "YES", "NEVER"),
+        ("", "Records", "Amount", "INT64", "YES", "NEVER"),
+        ("", "Records", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ("", "Records", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+        ("", "Embeddings", "EmbeddingId", "STRING(64)", "NO", "NEVER"),
+        ("", "Embeddings", "EntityId", "STRING(64)", "YES", "NEVER"),
+        ("", "Embeddings", "Content", "STRING(MAX)", "YES", "NEVER"),
+        ("", "Embeddings", "Embedding", "ARRAY<FLOAT32>(vector_length=>3)", "YES", "NEVER"),
+        ("", "Embeddings", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ("", "Embeddings", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+        ("app", "Assets", "AssetId", "STRING(64)", "NO", "NEVER"),
+        ("app", "Assets", "OwnerEntityId", "STRING(64)", "YES", "NEVER"),
+        ("app", "Assets", "Status", "STRING(32)", "YES", "NEVER"),
+        ("app", "Assets", "Value", "INT64", "YES", "NEVER"),
+        ("app", "Assets", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ("app", "Assets", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
     ]
     pk_rows = [
-        ("Customers", "CustomerId", 1),
-        ("Orders", "OrderId", 1),
-        ("AgentMemory", "MemoryId", 1),
+        ("", "Entities", "EntityId", 1),
+        ("", "Records", "RecordId", 1),
+        ("", "Embeddings", "EmbeddingId", 1),
+        ("app", "Assets", "AssetId", 1),
     ]
     return Catalog.from_rows(col_rows, pk_rows)
 
@@ -135,23 +142,23 @@ def test_I3_single_snapshot_and_no_open_txn_during_think() -> None:
     catalog = _sample_catalog()
 
     def handle_read(table: str, columns: list[str], keys: list[Any]) -> list[list[Any]]:
-        assert table == "Customers"
-        return [["c1", "Ada", "STANDARD", "step-0", snap_ts]]
+        assert table == "Entities"
+        return [["e1", "Ada", "NORMAL", "step-0", snap_ts]]
 
     def handle_sql(
         sql: str, params: dict[str, Any], read_ts: datetime.datetime | None
     ) -> tuple[list[list[Any]], list[str]]:
-        if "QuarantinedRows" in sql or "AgentSteps" in sql:
+        if "retcon.QuarantinedRows" in sql or "retcon.AgentSteps" in sql:
             # Early quarantine check MUST be a strong read (read_timestamp is None).
             assert read_ts is None
             return [], ["Kind", "Id"]
-        if "FROM `Orders`" in sql:
+        if "FROM `Records`" in sql:
             # Subsequent data read MUST pin the exact SnapshotTs from the first read.
             assert read_ts == snap_ts
-            return [["o1", "c1", 5000, "step-1", snap_ts]], [
-                "OrderId",
-                "CustomerId",
-                "AmountCents",
+            return [["r1", "e1", 5000, "step-1", snap_ts]], [
+                "RecordId",
+                "EntityId",
+                "Amount",
                 "RetconStepId",
                 "RetconCommitTs",
             ]
@@ -164,26 +171,26 @@ def test_I3_single_snapshot_and_no_open_txn_during_think() -> None:
     agent = client.agent("agent-1")
     turn = agent.turn()
 
-    cust = turn.get("Customers", "c1")
-    assert cust is not None and cust["Name"] == "Ada"
+    entity = turn.get("Entities", "e1")
+    assert entity is not None and entity["Label"] == "Ada"
     assert turn.snapshot_ts == snap_ts
     assert db.open_snapshots == 0
 
-    orders = turn.query("Orders", where={"CustomerId": "c1"}, limit=10)
-    assert len(orders) == 1
+    records = turn.query("Records", where={"EntityId": "e1"}, limit=10)
+    assert len(records) == 1
     assert db.open_snapshots == 0
 
     # Verify first data read was strong (read_timestamp=None) and second pinned snap_ts.
-    data_calls = [c for c in db.calls if c[0] == "read" or "FROM `Orders`" in str(c[2])]
+    data_calls = [c for c in db.calls if c[0] == "read" or "FROM `Records`" in str(c[2])]
     assert data_calls[0][1] is None
     assert data_calls[1][1] == snap_ts
 
     # Verify think() executes with zero open snapshots/transactions (I3).
-    def llm_call(name: str) -> str:
+    def llm_call(label: str) -> str:
         assert db.open_snapshots == 0
-        return f"greet {name}"
+        return f"greet {label}"
 
-    assert turn.think(llm_call, cust["Name"]) == "greet Ada"
+    assert turn.think(llm_call, entity["Label"]) == "greet Ada"
 
     # Verify think() raises TransactionStateError if a commit is active (I3).
     turn._in_commit = True
@@ -200,18 +207,18 @@ def test_I10_lineage_records_hold_ids_scopes_and_timestamps_only() -> None:
     db = _FakeDatabase(snap_ts)
     catalog = _sample_catalog()
 
-    secret_content = "SUPER_SECRET_CUSTOMER_PAYLOAD_DO_NOT_COPY"
+    secret_content = "SUPER_SECRET_ENTITY_PAYLOAD_DO_NOT_COPY"
     embedding = [0.1, 0.2, 0.9]
 
     def handle_sql(
         sql: str, params: dict[str, Any], read_ts: datetime.datetime | None
     ) -> tuple[list[list[Any]], list[str]]:
-        if "QuarantinedRows" in sql or "AgentSteps" in sql:
+        if "retcon.QuarantinedRows" in sql or "retcon.AgentSteps" in sql:
             return [], ["Kind", "Id"]
         if "COSINE_DISTANCE" in sql:
-            return [["m1", "c1", secret_content, embedding, "step-mem", snap_ts, 0.01]], [
-                "MemoryId",
-                "CustomerId",
+            return [["emb1", "e1", secret_content, embedding, "step-emb", snap_ts, 0.01]], [
+                "EmbeddingId",
+                "EntityId",
                 "Content",
                 "Embedding",
                 "RetconStepId",
@@ -222,9 +229,7 @@ def test_I10_lineage_records_hold_ids_scopes_and_timestamps_only() -> None:
 
     db._sql_handler = handle_sql
     reader = SnapshotReader(db, catalog)
-    rows = reader.vector_search(
-        "AgentMemory", "Embedding", embedding, k=3, where={"CustomerId": "c1"}
-    )
+    rows = reader.vector_search("Embeddings", "Embedding", embedding, k=3, where={"EntityId": "e1"})
     assert len(rows) == 1
     assert rows[0]["Content"] == secret_content
     assert "__retcon_distance" not in rows[0]
@@ -232,17 +237,17 @@ def test_I10_lineage_records_hold_ids_scopes_and_timestamps_only() -> None:
     # Verify ReadRecord and ScopeRecord contain only IDs/scope/timestamps, never payload or vector.
     assert len(reader.reads) == 1
     read_rec = reader.reads[0]
-    assert read_rec.table == "AgentMemory"
-    assert read_rec.row_key == '["m1"]'
-    assert read_rec.source_step_id == "step-mem"
+    assert read_rec.table == "Embeddings"
+    assert read_rec.row_key == '["emb1"]'
+    assert read_rec.source_step_id == "step-emb"
     assert read_rec.snapshot_ts == snap_ts
     assert secret_content not in repr(read_rec)
 
     assert len(reader.scopes) == 1
     scope_rec = reader.scopes[0]
-    assert scope_rec.table == "AgentMemory"
+    assert scope_rec.table == "Embeddings"
     assert scope_rec.kind == "VECTOR"
-    assert scope_rec.filters == {"CustomerId": "c1"}
+    assert scope_rec.filters == {"EntityId": "e1"}
     assert scope_rec.row_limit == 3
     assert secret_content not in repr(scope_rec)
     assert "0.9" not in repr(scope_rec)
@@ -257,70 +262,66 @@ def test_I11_aggregate_requires_filter_and_computes_locally() -> None:
 
     # Missing or empty where -> UnboundedQueryError (I11).
     with pytest.raises(UnboundedQueryError):
-        reader.aggregate("Orders", "COUNT")
+        reader.aggregate("Records", "COUNT")
     with pytest.raises(UnboundedQueryError):
-        reader.aggregate("Orders", "SUM", column="AmountCents", where={})
+        reader.aggregate("Records", "SUM", column="Amount", where={})
 
-    # Filtered aggregate reads rows locally and records every row in StepInputs + AGGREGATE scope.
+    # Filtered aggregate reads rows locally and records every row in retcon.StepInputs + AGGREGATE scope.
     def handle_sql(
         sql: str, params: dict[str, Any], read_ts: datetime.datetime | None
     ) -> tuple[list[list[Any]], list[str]]:
-        if "QuarantinedRows" in sql or "AgentSteps" in sql:
+        if "retcon.QuarantinedRows" in sql or "retcon.AgentSteps" in sql:
             return [], ["Kind", "Id"]
-        if "`AmountCents`" in sql:
+        if "`Amount`" in sql:
             return [
-                ["o1", "step-1", 100],
-                ["o2", "step-2", 250],
-                ["o3", None, 150],
-            ], ["OrderId", "RetconStepId", "AmountCents"]
+                ["r1", "step-1", 100],
+                ["r2", "step-2", 250],
+                ["r3", None, 150],
+            ], ["RecordId", "RetconStepId", "Amount"]
         return [
-            ["o1", "step-1"],
-            ["o2", "step-2"],
-            ["o3", None],
-        ], ["OrderId", "RetconStepId"]
+            ["r1", "step-1"],
+            ["r2", "step-2"],
+            ["r3", None],
+        ], ["RecordId", "RetconStepId"]
 
     db._sql_handler = handle_sql
-    total = reader.aggregate("Orders", "SUM", column="AmountCents", where={"CustomerId": "c1"})
+    total = reader.aggregate("Records", "SUM", column="Amount", where={"EntityId": "e1"})
     assert total == 500
     assert [(r.row_key, r.source_step_id) for r in reader.reads] == [
-        ('["o1"]', "step-1"),
-        ('["o2"]', "step-2"),
-        ('["o3"]', "untracked"),
+        ('["r1"]', "step-1"),
+        ('["r2"]', "step-2"),
+        ('["r3"]', "untracked"),
     ]
     assert reader.scopes[0].kind == "AGGREGATE"
-    assert reader.scopes[0].filters == {"CustomerId": "c1"}
+    assert reader.scopes[0].filters == {"EntityId": "e1"}
     assert reader.scopes[0].row_limit == 1000
 
-    assert reader.aggregate("Orders", "COUNT", where={"CustomerId": "c1"}) == 3
-    assert (
-        reader.aggregate("Orders", "MIN", column="AmountCents", where={"CustomerId": "c1"}) == 100
-    )
-    assert (
-        reader.aggregate("Orders", "MAX", column="AmountCents", where={"CustomerId": "c1"}) == 250
-    )
+    assert reader.aggregate("Records", "COUNT", where={"EntityId": "e1"}) == 3
+    assert reader.aggregate("Records", "MIN", column="Amount", where={"EntityId": "e1"}) == 100
+    assert reader.aggregate("Records", "MAX", column="Amount", where={"EntityId": "e1"}) == 250
     assert reader.aggregate(
-        "Orders", "AVG", column="AmountCents", where={"CustomerId": "c1"}
+        "Records", "AVG", column="Amount", where={"EntityId": "e1"}
     ) == pytest.approx(500 / 3)
 
     # Exceeding 1000-row cap raises UnboundedQueryError (I11).
     db._sql_handler = lambda sql, params, ts: (
-        [[f"o{i}", "step-1", 10] for i in range(1001)],
-        ["OrderId", "RetconStepId", "AmountCents"],
+        [[f"r{i}", "step-1", 10] for i in range(1001)],
+        ["RecordId", "RetconStepId", "Amount"],
     )
     with pytest.raises(UnboundedQueryError):
-        reader.aggregate("Orders", "SUM", column="AmountCents", where={"CustomerId": "c1"})
+        reader.aggregate("Records", "SUM", column="Amount", where={"EntityId": "e1"})
 
 
 @pytest.mark.parametrize(
     "bad_sql",
     [
-        "SELECT COUNT(*) FROM Orders",
-        "SELECT CustomerId, SUM(AmountCents) FROM Orders GROUP BY CustomerId",
-        "SELECT CustomerId, AVG(AmountCents) FROM Orders GROUP BY CustomerId HAVING AVG(AmountCents) > 10",
-        "SELECT MIN(AmountCents) FROM Orders",
-        "SELECT MAX(AmountCents) FROM Orders",
-        "SELECT ARRAY_AGG(OrderId) FROM Orders",
-        "GRAPH SupportGraph MATCH (c:Customers) RETURN COUNT(c)",
+        "SELECT COUNT(*) FROM Records",
+        "SELECT EntityId, SUM(Amount) FROM Records GROUP BY EntityId",
+        "SELECT EntityId, AVG(Amount) FROM Records GROUP BY EntityId HAVING AVG(Amount) > 10",
+        "SELECT MIN(Amount) FROM Records",
+        "SELECT MAX(Amount) FROM Records",
+        "SELECT ARRAY_AGG(RecordId) FROM Records",
+        "GRAPH EntityGraph MATCH (e:Entity) RETURN COUNT(e)",
     ],
 )
 def test_I11_sql_rejects_aggregates_and_group_by(bad_sql: str) -> None:
@@ -337,34 +338,34 @@ def test_I11_sql_allows_safe_queries_and_requires_row_sources() -> None:
 
     safe_sql = (
         "-- count(*) in comment is fine\n"
-        "SELECT CustomerId, Name, RetconStepId FROM Customers "
-        "WHERE Name != 'sum(x) group by y'"
+        "SELECT EntityId, Label, RetconStepId FROM Entities "
+        "WHERE Label != 'sum(x) group by y'"
     )
     check_sql_allowed(safe_sql)
 
     def handle_sql(
         sql: str, params: dict[str, Any], read_ts: datetime.datetime | None
     ) -> tuple[list[list[Any]], list[str]]:
-        if "QuarantinedRows" in sql or "AgentSteps" in sql:
+        if "retcon.QuarantinedRows" in sql or "retcon.AgentSteps" in sql:
             return [], ["Kind", "Id"]
         if "MissingStep" in sql:
-            return [["c1", "Ada"]], ["CustomerId", "Name"]
-        return [["c1", "Ada", "step-1"]], ["CustomerId", "Name", "RetconStepId"]
+            return [["e1", "Ada"]], ["EntityId", "Label"]
+        return [["e1", "Ada", "step-1"]], ["EntityId", "Label", "RetconStepId"]
 
     db._sql_handler = handle_sql
     reader = SnapshotReader(db, catalog)
 
-    rows = reader.sql(safe_sql, sources=[RowSource("Customers", key=["CustomerId"])])
-    assert rows == [{"CustomerId": "c1", "Name": "Ada", "RetconStepId": "step-1"}]
-    assert reader.reads[0].row_key == '["c1"]'
+    rows = reader.sql(safe_sql, sources=[RowSource("Entities", key=["EntityId"])])
+    assert rows == [{"EntityId": "e1", "Label": "Ada", "RetconStepId": "step-1"}]
+    assert reader.reads[0].row_key == '["e1"]'
     assert reader.reads[0].source_step_id == "step-1"
     assert reader.scopes[0].kind == "SQL"
 
     # Missing step column in result must fail loudly.
     with pytest.raises(ValueError, match="missing step column"):
         reader.sql(
-            "SELECT CustomerId, Name FROM Customers /* MissingStep */",
-            sources=[RowSource("Customers", key=["CustomerId"])],
+            "SELECT EntityId, Label FROM Entities /* MissingStep */",
+            sources=[RowSource("Entities", key=["EntityId"])],
         )
 
 
@@ -374,19 +375,132 @@ def test_D8_early_quarantine_check_raises_on_read() -> None:
     db = _FakeDatabase(snap_ts)
     catalog = _sample_catalog()
 
-    db._read_handler = lambda t, c, k: [["c1", "Ada", "VIP", "poison-step", snap_ts]]
+    db._read_handler = lambda t, c, k: [["e1", "Ada", "ELEVATED", "poison-step", snap_ts]]
 
     def handle_sql(
         sql: str, params: dict[str, Any], read_ts: datetime.datetime | None
     ) -> tuple[list[list[Any]], list[str]]:
         assert read_ts is None  # strong read
+        assert "FROM retcon.AgentSteps " in sql
+        assert "retcon.QuarantinedRows" in sql
         return [["STEP", "poison-step"]], ["Kind", "Id"]
 
     db._sql_handler = handle_sql
     reader = SnapshotReader(db, catalog)
 
     with pytest.raises(QuarantinedError):
-        reader.get("Customers", "c1")
+        reader.get("Entities", "e1")
     # Failed read should not record lineage.
     assert reader.reads == ()
     assert reader.scopes == ()
+
+
+def test_D8_early_quarantine_check_uses_retcon_handoffs() -> None:
+    """D8: Early quarantine check queries retcon.Handoffs when consuming a handoff."""
+    snap_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 0, tzinfo=datetime.UTC))
+    db = _FakeDatabase(snap_ts)
+    catalog = _sample_catalog()
+    db._read_handler = lambda t, c, k: [["e1", "Ada", "NORMAL", "step-1", snap_ts]]
+
+    def handle_sql(
+        sql: str, params: dict[str, Any], read_ts: datetime.datetime | None
+    ) -> tuple[list[list[Any]], list[str]]:
+        assert read_ts is None
+        assert "FROM retcon.Handoffs " in sql
+        return [["HANDOFF", "h-cancelled"]], ["Kind", "Id"]
+
+    db._sql_handler = handle_sql
+    reader = SnapshotReader(
+        db,
+        catalog,
+        consumed_handoff_id="h-cancelled",
+        consumed_handoff_step_id="step-sender",
+    )
+    with pytest.raises(QuarantinedError):
+        reader.get("Entities", "e1")
+
+
+def test_named_schema_table_quoting_and_reads() -> None:
+    """Named-schema tables pass 'app.Assets' to snap.read and quote as `app`.`Assets` in SQL."""
+    assert _quote_table_name("Entities") == "`Entities`"
+    assert _quote_table_name("app.Assets") == "`app`.`Assets`"
+    for bad in ("", "app.", ".Assets", "a.b.c"):
+        with pytest.raises(ValueError, match="Invalid canonical table name"):
+            _quote_table_name(bad)
+
+    snap_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 0, tzinfo=datetime.UTC))
+    db = _FakeDatabase(snap_ts)
+    catalog = Catalog.from_rows(
+        [
+            ("app", "Assets", "AssetId", "STRING(64)", "NO", "NEVER"),
+            ("app", "Assets", "OwnerEntityId", "STRING(64)", "YES", "NEVER"),
+            ("app", "Assets", "Status", "STRING(32)", "YES", "NEVER"),
+            ("app", "Assets", "Value", "INT64", "YES", "NEVER"),
+            ("app", "Assets", "Vec", "ARRAY<FLOAT32>(vector_length=>2)", "YES", "NEVER"),
+            ("app", "Assets", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+            ("app", "Assets", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+        ],
+        [("app", "Assets", "AssetId", 1)],
+    )
+
+    seen_data_sql: list[str] = []
+
+    def handle_read(table: str, columns: list[str], keys: list[Any]) -> list[list[Any]]:
+        assert table == "app.Assets"
+        return [["a1", "e1", "ACTIVE", 10, [1.0, 0.0], "step-a", snap_ts]]
+
+    def handle_sql(
+        sql: str, params: dict[str, Any], read_ts: datetime.datetime | None
+    ) -> tuple[list[list[Any]], list[str]]:
+        if "retcon.QuarantinedRows" in sql or "retcon.AgentSteps" in sql:
+            return [], ["Kind", "Id"]
+        seen_data_sql.append(sql)
+        if "COSINE_DISTANCE" in sql:
+            return [["a1", "e1", "ACTIVE", 10, [1.0, 0.0], "step-a", snap_ts, 0.0]], [
+                "AssetId",
+                "OwnerEntityId",
+                "Status",
+                "Value",
+                "Vec",
+                "RetconStepId",
+                "RetconCommitTs",
+                "__retcon_distance",
+            ]
+        if "`Value`" in sql and "`Status`" not in sql:
+            return [["a1", "step-a", 10]], ["AssetId", "RetconStepId", "Value"]
+        if "/* custom */" in sql:
+            return [["a1", "step-a"]], ["AssetId", "RetconStepId"]
+        return [["a1", "e1", "ACTIVE", 10, [1.0, 0.0], "step-a", snap_ts]], [
+            "AssetId",
+            "OwnerEntityId",
+            "Status",
+            "Value",
+            "Vec",
+            "RetconStepId",
+            "RetconCommitTs",
+        ]
+
+    db._read_handler = handle_read
+    db._sql_handler = handle_sql
+    reader = SnapshotReader(db, catalog)
+
+    got = reader.get("app.Assets", "a1")
+    assert got is not None and got["AssetId"] == "a1"
+    assert len(reader.query("app.Assets", where={"OwnerEntityId": "e1"})) == 1
+    assert (
+        reader.aggregate("app.Assets", "SUM", column="Value", where={"OwnerEntityId": "e1"}) == 10
+    )
+    assert len(reader.vector_search("app.Assets", "Vec", [1.0, 0.0], k=1)) == 1
+    assert (
+        len(
+            reader.sql(
+                "SELECT AssetId, RetconStepId FROM `app`.`Assets` /* custom */",
+                sources=[RowSource("app.Assets", key=["AssetId"])],
+            )
+        )
+        == 1
+    )
+
+    assert all("FROM `app`.`Assets`" in s for s in seen_data_sql)
+    assert all(r.table == "app.Assets" for r in reader.reads)
+    assert all(s.table == "app.Assets" for s in reader.scopes)

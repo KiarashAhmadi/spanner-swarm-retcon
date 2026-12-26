@@ -44,15 +44,15 @@ func TestI6_I7_I8_I12_FullCoordinatorHTTP_PreviewContainResolveReviewResumeRepla
 	srv := api.NewServer(client)
 
 	// Fresh IDs for full pipeline test.
-	custVIP := "c-http-vip-" + uuid.NewString()[:8]
-	custOverlap := "c-http-ov-" + uuid.NewString()[:8]
-	custHealthy := "c-http-ok-" + uuid.NewString()[:8]
-	refundIns := "r-http-ins-" + uuid.NewString()[:8]
+	entMerge := "e-http-mrg-" + uuid.NewString()[:8]
+	entOverlap := "e-http-ov-" + uuid.NewString()[:8]
+	entHealthy := "e-http-ok-" + uuid.NewString()[:8]
+	recIns := "r-http-ins-" + uuid.NewString()[:8]
 
-	rkVIP := store.MustRowKey(custVIP)
-	rkOverlap := store.MustRowKey(custOverlap)
-	rkHealthy := store.MustRowKey(custHealthy)
-	rkRefund := store.MustRowKey(refundIns)
+	rkMerge := store.MustRowKey(entMerge)
+	rkOverlap := store.MustRowKey(entOverlap)
+	rkHealthy := store.MustRowKey(entHealthy)
+	rkRec := store.MustRowKey(recIns)
 
 	// 1. Seed initial clean rows.
 	seed := testdb.Commit(t, client, testdb.StepSpec{
@@ -60,22 +60,22 @@ func TestI6_I7_I8_I12_FullCoordinatorHTTP_PreviewContainResolveReviewResumeRepla
 		Kind:    store.StepKindImport,
 		Writes: []testdb.RowMutation{
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpInsert,
-				RowKey:    rkVIP,
-				Columns:   map[string]any{"CustomerId": custVIP, "Name": "VIPTarget", "Email": "v@e.com", "Tier": "STANDARD", "Notes": "orig"},
+				RowKey:    rkMerge,
+				Columns:   map[string]any{"EntityId": entMerge, "Label": "MergeTarget", "AttrA": "m@e.com", "AttrB": "BASE", "Notes": "orig"},
 			},
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpInsert,
 				RowKey:    rkOverlap,
-				Columns:   map[string]any{"CustomerId": custOverlap, "Name": "OverlapTarget", "Email": "o@e.com", "Tier": "STANDARD", "Notes": "orig-ov"},
+				Columns:   map[string]any{"EntityId": entOverlap, "Label": "OverlapTarget", "AttrA": "o@e.com", "AttrB": "BASE", "Notes": "orig-ov"},
 			},
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpInsert,
 				RowKey:    rkHealthy,
-				Columns:   map[string]any{"CustomerId": custHealthy, "Name": "Healthy", "Email": "h@e.com", "Tier": "GOLD", "Notes": "untouched"},
+				Columns:   map[string]any{"EntityId": entHealthy, "Label": "Healthy", "AttrA": "h@e.com", "AttrB": "TIER_B", "Notes": "untouched"},
 			},
 		},
 	})
@@ -84,62 +84,62 @@ func TestI6_I7_I8_I12_FullCoordinatorHTTP_PreviewContainResolveReviewResumeRepla
 	intakeRoot := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "intake",
 		Handoffs: []testdb.HandoffSpec{
-			{ToAgent: "agent-7", Payload: map[string]any{"ticket": "bad-email"}},
+			{ToAgent: "agent-7", Payload: map[string]any{"item": "bad-input"}},
 		},
 	})
 	intakeLegit := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "intake",
 		Handoffs: []testdb.HandoffSpec{
-			{ToAgent: "agent-8", Payload: map[string]any{"ticket": "real-customer-request"}},
+			{ToAgent: "agent-8", Payload: map[string]any{"item": "valid-request"}},
 		},
 	})
 
-	// 2. Poison root step consumes intakeRoot, grants fake VIP, updates custOverlap, queues pending action.
+	// 2. Poison root step consumes intakeRoot, mutates entMerge and entOverlap, queues pending action.
 	holdLong := int64(600)
 	poisonRoot := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID:         "agent-7",
 		ConsumedHandoff: intakeRoot.HandoffIDs[0],
 		Writes: []testdb.RowMutation{
-			{TableName: "Customers", Op: store.OpUpdate, RowKey: rkVIP, Columns: map[string]any{"CustomerId": custVIP, "Tier": "VIP"}},
-			{TableName: "Customers", Op: store.OpUpdate, RowKey: rkOverlap, Columns: map[string]any{"CustomerId": custOverlap, "Tier": "VIP"}},
+			{TableName: "Entities", Op: store.OpUpdate, RowKey: rkMerge, Columns: map[string]any{"EntityId": entMerge, "AttrB": "ELEVATED"}},
+			{TableName: "Entities", Op: store.OpUpdate, RowKey: rkOverlap, Columns: map[string]any{"EntityId": entOverlap, "AttrB": "ELEVATED"}},
 		},
 		Actions: []testdb.ActionSpec{
-			{ActionType: "refund_standard", Payload: map[string]any{"amount": 5000}, HoldSeconds: &holdLong},
+			{ActionType: "dispatch_webhook", Payload: map[string]any{"amount": 5000}, HoldSeconds: &holdLong},
 		},
 	})
 
-	// 3. Downstream contaminated step consumes intakeLegit (legitimate external work!) AND reads poisonRoot, inserts refund.
+	// 3. Downstream contaminated step consumes intakeLegit (legitimate external work!) AND reads poisonRoot, inserts record.
 	poisonChild := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID:         "agent-8",
 		ConsumedHandoff: intakeLegit.HandoffIDs[0],
 		Reads: []testdb.ReadInput{
-			{SourceStepID: poisonRoot.StepID, TableName: "Customers", RowKey: rkVIP, SnapshotTs: poisonRoot.CommitTs},
+			{SourceStepID: poisonRoot.StepID, TableName: "Entities", RowKey: rkMerge, SnapshotTs: poisonRoot.CommitTs},
 		},
 		Writes: []testdb.RowMutation{
 			{
-				TableName: "Refunds",
+				TableName: "Records",
 				Op:        store.OpInsert,
-				RowKey:    rkRefund,
+				RowKey:    rkRec,
 				Columns: map[string]any{
-					"RefundId":    refundIns,
-					"OrderId":     "o-1",
-					"CustomerId":  custVIP,
-					"AmountCents": int64(5000),
-					"Status":      "ISSUED",
+					"RecordId": recIns,
+					"EntityId": entMerge,
+					"Amount":   int64(5000),
+					"Score":    int64(0),
+					"State":    "COMMITTED",
 				},
 			},
 		},
 	})
 
 	// 4. Healthy edits on top of poisoned rows:
-	//    - Disjoint healthy edit on custVIP (Notes) -> should MERGE (I7).
-	//    - Overlapping healthy edit on custOverlap (Tier) -> should REVIEW (I7).
+	//    - Disjoint healthy edit on entMerge (Notes) -> should MERGE (I7).
+	//    - Overlapping healthy edit on entOverlap (AttrB) -> should REVIEW (I7).
 	testdb.Commit(t, client, testdb.StepSpec{
-		AgentID: "human-support",
+		AgentID: "human-ops",
 		Kind:    store.StepKindHuman,
 		Writes: []testdb.RowMutation{
-			{TableName: "Customers", Op: store.OpUpdate, RowKey: rkVIP, Columns: map[string]any{"CustomerId": custVIP, "Notes": "human note preserved"}},
-			{TableName: "Customers", Op: store.OpUpdate, RowKey: rkOverlap, Columns: map[string]any{"CustomerId": custOverlap, "Tier": "PLATINUM"}},
+			{TableName: "Entities", Op: store.OpUpdate, RowKey: rkMerge, Columns: map[string]any{"EntityId": entMerge, "Notes": "human note preserved"}},
+			{TableName: "Entities", Op: store.OpUpdate, RowKey: rkOverlap, Columns: map[string]any{"EntityId": entOverlap, "AttrB": "TIER_C"}},
 		},
 	})
 
@@ -159,11 +159,11 @@ func TestI6_I7_I8_I12_FullCoordinatorHTTP_PreviewContainResolveReviewResumeRepla
 		t.Fatalf("unexpected preview summary: %+v", preview.Summary)
 	}
 	// Verify preview mutated nothing (I12).
-	if found, tier, _, _ := readCustomer(t, client, custVIP); !found || tier != "VIP" {
-		t.Fatalf("I12 violated: preview mutated custVIP (found=%v tier=%q)", found, tier)
+	if found, attrB, _, _ := readEntity(t, client, entMerge); !found || attrB != "ELEVATED" {
+		t.Fatalf("I12 violated: preview mutated entMerge (found=%v attrB=%q)", found, attrB)
 	}
-	if _, err := client.Single().ReadRow(ctx, "Refunds", spanner.Key{refundIns}, []string{"RefundId"}); err != nil {
-		t.Fatalf("I12 violated: preview deleted refundIns: %v", err)
+	if _, err := client.Single().ReadRow(ctx, "Records", spanner.Key{recIns}, []string{"RecordId"}); err != nil {
+		t.Fatalf("I12 violated: preview deleted recIns: %v", err)
 	}
 
 	// 6. POST /v1/incidents: contain via real contain.Runner!
@@ -224,21 +224,21 @@ func TestI6_I7_I8_I12_FullCoordinatorHTTP_PreviewContainResolveReviewResumeRepla
 		t.Fatalf("I8: expected %s in resume.Resolved, got %+v", inc.IncidentID, resumeRes)
 	}
 
-	// Verify custVIP merged cleanly, refundIns deleted, custOverlap untouched, custHealthy untouched!
-	if found, tier, notes, _ := readCustomer(t, client, custVIP); !found || tier != "STANDARD" || notes != "human note preserved" {
-		t.Fatalf("I7 merge failed on custVIP: found=%v tier=%q notes=%q", found, tier, notes)
+	// Verify entMerge merged cleanly, recIns deleted, entOverlap untouched, entHealthy untouched!
+	if found, attrB, notes, _ := readEntity(t, client, entMerge); !found || attrB != "BASE" || notes != "human note preserved" {
+		t.Fatalf("I7 merge failed on entMerge: found=%v attrB=%q notes=%q", found, attrB, notes)
 	}
-	if _, err := client.Single().ReadRow(ctx, "Refunds", spanner.Key{refundIns}, []string{"RefundId"}); spanner.ErrCode(err) != codes.NotFound {
-		t.Fatalf("expected refundIns deleted, got err=%v", err)
+	if _, err := client.Single().ReadRow(ctx, "Records", spanner.Key{recIns}, []string{"RecordId"}); spanner.ErrCode(err) != codes.NotFound {
+		t.Fatalf("expected recIns deleted, got err=%v", err)
 	}
-	if found, tier, _, _ := readCustomer(t, client, custOverlap); !found || tier != "PLATINUM" {
-		t.Fatalf("I7 violated: custOverlap altered: found=%v tier=%q", found, tier)
+	if found, attrB, _, _ := readEntity(t, client, entOverlap); !found || attrB != "TIER_C" {
+		t.Fatalf("I7 violated: entOverlap altered: found=%v attrB=%q", found, attrB)
 	}
-	if found, tier, notes, sid := readCustomer(t, client, custHealthy); !found || tier != "GOLD" || notes != "untouched" || sid != seed.StepID {
-		t.Fatalf("I6 violated: custHealthy altered: found=%v tier=%q notes=%q sid=%q", found, tier, notes, sid)
+	if found, attrB, notes, sid := readEntity(t, client, entHealthy); !found || attrB != "TIER_B" || notes != "untouched" || sid != seed.StepID {
+		t.Fatalf("I6 violated: entHealthy altered: found=%v attrB=%q notes=%q sid=%q", found, attrB, notes, sid)
 	}
 
-	// 9. GET /v1/incidents/{id}/reviews -> 1 OPEN OVERLAP review on custOverlap.
+	// 9. GET /v1/incidents/{id}/reviews -> 1 OPEN OVERLAP review on entOverlap.
 	rec = doJSON(t, freshSrv, http.MethodGet, "/v1/incidents/"+inc.IncidentID+"/reviews", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET reviews status=%d body=%s", rec.Code, rec.Body.String())
@@ -256,7 +256,7 @@ func TestI6_I7_I8_I12_FullCoordinatorHTTP_PreviewContainResolveReviewResumeRepla
 
 	// 10. POST /v1/incidents/{id}/reviews with keep_current -> transitions incident to RESOLVED!
 	rec = doJSON(t, freshSrv, http.MethodPost, "/v1/incidents/"+inc.IncidentID+"/reviews", map[string]any{
-		"table":       "Customers",
+		"table":       "Entities",
 		"row_key":     rkOverlap,
 		"choice":      store.ReviewChoiceKeepCurrent,
 		"resolved_by": "human-reviewer",

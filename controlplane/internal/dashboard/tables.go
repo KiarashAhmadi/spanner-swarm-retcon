@@ -48,7 +48,7 @@ func buildTableRowsQuery(
 	if len(tbl.PrimaryKey) == 0 {
 		return spanner.Statement{}, fmt.Errorf("%w: table %q has no primary key columns", ErrInvalidInput, tbl.Name)
 	}
-	quotedTable, err := QuoteIdent(tbl.Name)
+	quotedTable, err := QuoteTableName(tbl.Name)
 	if err != nil {
 		return spanner.Statement{}, err
 	}

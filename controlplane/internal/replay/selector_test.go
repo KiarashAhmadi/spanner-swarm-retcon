@@ -18,7 +18,7 @@ func TestSelectReplayCandidates(t *testing.T) {
 			SenderStepID:     "step-external-0",
 			ConsumedByStepID: "step-root",
 			ToAgent:          "agent-7",
-			PayloadJSON:      `{"ticket":"t0"}`,
+			PayloadJSON:      `{"item":"t0"}`,
 		},
 		{
 			HandoffID:        "h-internal",
@@ -32,14 +32,14 @@ func TestSelectReplayCandidates(t *testing.T) {
 			SenderStepID:     "step-external-2",
 			ConsumedByStepID: "step-leaf",
 			ToAgent:          "agent-9",
-			PayloadJSON:      `{"ticket":"t2"}`,
+			PayloadJSON:      `{"item":"t2"}`,
 		},
 		{
 			HandoffID:        "h-legit-a",
 			SenderStepID:     "step-external-1",
 			ConsumedByStepID: "step-child",
 			ToAgent:          "agent-8",
-			PayloadJSON:      `{"ticket":"t1"}`,
+			PayloadJSON:      `{"item":"t1"}`,
 		},
 		// Duplicate entry should be deduplicated.
 		{
@@ -47,7 +47,7 @@ func TestSelectReplayCandidates(t *testing.T) {
 			SenderStepID:     "step-external-1",
 			ConsumedByStepID: "step-child",
 			ToAgent:          "agent-8",
-			PayloadJSON:      `{"ticket":"t1"}`,
+			PayloadJSON:      `{"item":"t1"}`,
 		},
 		// Consumed by a step outside the cone should be ignored.
 		{
@@ -55,7 +55,7 @@ func TestSelectReplayCandidates(t *testing.T) {
 			SenderStepID:     "step-external-3",
 			ConsumedByStepID: "step-healthy",
 			ToAgent:          "agent-10",
-			PayloadJSON:      `{"ticket":"t3"}`,
+			PayloadJSON:      `{"item":"t3"}`,
 		},
 	}
 

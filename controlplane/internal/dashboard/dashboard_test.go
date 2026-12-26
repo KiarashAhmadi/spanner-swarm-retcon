@@ -270,21 +270,21 @@ func TestDiffSnapshots_VectorComparisonAndTrackingExclusion(t *testing.T) {
 	}
 
 	before := &resolve.RowSnapshot{Columns: map[string]resolve.ColumnValue{
-		"MemoryId":              cvStr("m1"),
+		"EmbeddingId":           cvStr("m1"),
 		"Content":               cvStr("same"),
 		"Embedding":             cvVec(v1),
 		store.ColRetconStepID:   cvStr("step-1"),
 		store.ColRetconCommitTs: cvStr("2026-12-26T00:00:00Z"),
 	}}
 	afterSame := &resolve.RowSnapshot{Columns: map[string]resolve.ColumnValue{
-		"MemoryId":              cvStr("m1"),
+		"EmbeddingId":           cvStr("m1"),
 		"Content":               cvStr("same"),
 		"Embedding":             cvVec(v1),
 		store.ColRetconStepID:   cvStr("step-2"),
 		store.ColRetconCommitTs: cvStr("2026-12-26T00:01:00Z"),
 	}}
 	afterDiffVec := &resolve.RowSnapshot{Columns: map[string]resolve.ColumnValue{
-		"MemoryId":              cvStr("m1"),
+		"EmbeddingId":           cvStr("m1"),
 		"Content":               cvStr("updated"),
 		"Embedding":             cvVec(v2),
 		store.ColRetconStepID:   cvStr("step-3"),
@@ -309,10 +309,10 @@ func TestDiffSnapshots_VectorComparisonAndTrackingExclusion(t *testing.T) {
 	}
 
 	// Insert (before == nil) and Delete (after == nil).
-	if got := DiffSnapshots(nil, before); !reflect.DeepEqual(got, []string{"Content", "Embedding", "MemoryId"}) {
+	if got := DiffSnapshots(nil, before); !reflect.DeepEqual(got, []string{"Content", "Embedding", "EmbeddingId"}) {
 		t.Fatalf("insert diff = %v", got)
 	}
-	if got := DiffSnapshots(before, nil); !reflect.DeepEqual(got, []string{"Content", "Embedding", "MemoryId"}) {
+	if got := DiffSnapshots(before, nil); !reflect.DeepEqual(got, []string{"Content", "Embedding", "EmbeddingId"}) {
 		t.Fatalf("delete diff = %v", got)
 	}
 	if got := DiffSnapshots(nil, nil); got == nil || len(got) != 0 {
@@ -331,7 +331,7 @@ func TestComputeTableRowDiff_RetentionExpiredAndTimestamps(t *testing.T) {
 	}}
 
 	// Before read expired, after read present -> retention_expired=true, explicit nil maps, non-nil empty slice.
-	diff, err := computeTableRowDiff(context.Background(), "Customers", `["c1"]`, ct, func(_ context.Context, ts time.Time) (*resolve.RowSnapshot, bool, error) {
+	diff, err := computeTableRowDiff(context.Background(), "Entities", `["e1"]`, ct, func(_ context.Context, ts time.Time) (*resolve.RowSnapshot, bool, error) {
 		switch {
 		case ts.Equal(beforeTs):
 			return nil, true, nil
@@ -350,7 +350,7 @@ func TestComputeTableRowDiff_RetentionExpiredAndTimestamps(t *testing.T) {
 	}
 
 	// After read expired -> retention_expired=true.
-	diff, err = computeTableRowDiff(context.Background(), "Customers", `["c1"]`, ct, func(_ context.Context, ts time.Time) (*resolve.RowSnapshot, bool, error) {
+	diff, err = computeTableRowDiff(context.Background(), "Entities", `["e1"]`, ct, func(_ context.Context, ts time.Time) (*resolve.RowSnapshot, bool, error) {
 		return nil, ts.Equal(ct), nil
 	})
 	if err != nil || !diff.RetentionExpired {
@@ -358,7 +358,7 @@ func TestComputeTableRowDiff_RetentionExpiredAndTimestamps(t *testing.T) {
 	}
 
 	// Both absent (NotFound) -> retention_expired=false, nil maps, non-nil empty slice.
-	diff, err = computeTableRowDiff(context.Background(), "Customers", `["c1"]`, ct, func(_ context.Context, _ time.Time) (*resolve.RowSnapshot, bool, error) {
+	diff, err = computeTableRowDiff(context.Background(), "Entities", `["e1"]`, ct, func(_ context.Context, _ time.Time) (*resolve.RowSnapshot, bool, error) {
 		return nil, false, nil
 	})
 	if err != nil || diff.RetentionExpired || diff.Before != nil || diff.After != nil || diff.ChangedColumns == nil || len(diff.ChangedColumns) != 0 {
@@ -367,7 +367,7 @@ func TestComputeTableRowDiff_RetentionExpiredAndTimestamps(t *testing.T) {
 
 	// Read errors propagate without masking as retention_expired.
 	wantErr := errors.New("rpc unavailable")
-	if _, err := computeTableRowDiff(context.Background(), "Customers", `["c1"]`, ct, func(_ context.Context, ts time.Time) (*resolve.RowSnapshot, bool, error) {
+	if _, err := computeTableRowDiff(context.Background(), "Entities", `["e1"]`, ct, func(_ context.Context, ts time.Time) (*resolve.RowSnapshot, bool, error) {
 		if ts.Equal(beforeTs) {
 			return nil, false, wantErr
 		}
@@ -375,7 +375,7 @@ func TestComputeTableRowDiff_RetentionExpiredAndTimestamps(t *testing.T) {
 	}); !errors.Is(err, wantErr) {
 		t.Fatalf("before error = %v, want %v", err, wantErr)
 	}
-	if _, err := computeTableRowDiff(context.Background(), "Customers", `["c1"]`, ct, func(_ context.Context, ts time.Time) (*resolve.RowSnapshot, bool, error) {
+	if _, err := computeTableRowDiff(context.Background(), "Entities", `["e1"]`, ct, func(_ context.Context, ts time.Time) (*resolve.RowSnapshot, bool, error) {
 		if ts.Equal(ct) {
 			return nil, false, wantErr
 		}
@@ -389,10 +389,10 @@ func TestQuoteIdentAndBuildTableRowsQuery_Safety(t *testing.T) {
 	badIdents := []string{
 		"",
 		"123abc",
-		"Customers; DROP TABLE AgentSteps;--",
-		"Customers` UNION SELECT 1--",
+		"Entities; DROP TABLE retcon.AgentSteps;--",
+		"Entities` UNION SELECT 1--",
 		"a.b",
-		"Customers ",
+		"Entities ",
 		"foo-bar",
 	}
 	for _, bad := range badIdents {
@@ -400,18 +400,76 @@ func TestQuoteIdentAndBuildTableRowsQuery_Safety(t *testing.T) {
 			t.Errorf("QuoteIdent(%q) = %v, want ErrInvalidInput", bad, err)
 		}
 	}
-	if got, err := QuoteIdent("Agent_Memory2"); err != nil || got != "`Agent_Memory2`" {
-		t.Fatalf("QuoteIdent(Agent_Memory2) = (%q, %v)", got, err)
+	if got, err := QuoteIdent("Entity_Links2"); err != nil || got != "`Entity_Links2`" {
+		t.Fatalf("QuoteIdent(Entity_Links2) = (%q, %v)", got, err)
+	}
+
+	// Table-name validation and segment quoting for default & named schemas.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"Entities", "`Entities`"},
+		{"app.Assets", "`app`.`Assets`"},
+		{"_s1.Table_2", "`_s1`.`Table_2`"},
+	} {
+		if !IsValidTableName(tc.in) {
+			t.Errorf("IsValidTableName(%q) = false, want true", tc.in)
+		}
+		if got, err := QuoteTableName(tc.in); err != nil || got != tc.want {
+			t.Errorf("QuoteTableName(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		".",
+		"app.",
+		".Assets",
+		"a.b.c",
+		"123abc",
+		"app.123",
+		"Entities; DROP TABLE retcon.Incidents;--",
+		"app.Assets` UNION SELECT 1--",
+		"app.bad-name",
+		"Entities ",
+	} {
+		if IsValidTableName(bad) {
+			t.Errorf("IsValidTableName(%q) = true, want false", bad)
+		}
+		if _, err := QuoteTableName(bad); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("QuoteTableName(%q) = %v, want ErrInvalidInput", bad, err)
+		}
 	}
 
 	// Unsafe table/column name rejected by buildTableRowsQuery even if caller bypassed LoadCatalog.
 	badTbl := store.Table{
-		Name:       "Customers; DROP TABLE Incidents",
-		PrimaryKey: []store.Column{{Name: "CustomerId", BaseType: "STRING", IsPrimaryKey: true}},
-		Columns:    []store.Column{{Name: "CustomerId", BaseType: "STRING", IsPrimaryKey: true}},
+		Name:       "Entities; DROP TABLE retcon.Incidents",
+		PrimaryKey: []store.Column{{Name: "EntityId", BaseType: "STRING", IsPrimaryKey: true}},
+		Columns:    []store.Column{{Name: "EntityId", BaseType: "STRING", IsPrimaryKey: true}},
 	}
 	if _, err := buildTableRowsQuery(badTbl, TableRowFilter{Page: Page{Limit: 10}}, nil); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for unsafe table name, got %v", err)
+	}
+
+	// Named-schema table app.Assets quotes each segment separately.
+	assetTbl := store.Table{
+		Name:       "app.Assets",
+		Schema:     "app",
+		RawName:    "Assets",
+		PrimaryKey: []store.Column{{Name: "AssetId", BaseType: "STRING", IsPrimaryKey: true, KeyOrdinal: 1}},
+		Columns: []store.Column{
+			{Name: "AssetId", BaseType: "STRING", IsPrimaryKey: true, KeyOrdinal: 1},
+			{Name: "Status", BaseType: "STRING"},
+			{Name: store.ColRetconStepID, BaseType: "STRING"},
+			{Name: store.ColRetconCommitTs, BaseType: "TIMESTAMP"},
+		},
+	}
+	assetStmt, err := buildTableRowsQuery(assetTbl, TableRowFilter{Page: Page{Limit: 10}}, nil)
+	if err != nil {
+		t.Fatalf("buildTableRowsQuery(app.Assets): %v", err)
+	}
+	if !strings.Contains(assetStmt.SQL, "FROM `app`.`Assets` AS t") {
+		t.Fatalf("expected segment-quoted table in SQL: %s", assetStmt.SQL)
 	}
 
 	// Composite PK (STRING, INT64) with exact RowKey + pk injection string + quarantined=true.
@@ -431,7 +489,7 @@ func TestQuoteIdentAndBuildTableRowsQuery_Safety(t *testing.T) {
 	}
 
 	qTrue := true
-	evilPK := `["t1'; DROP TABLE Incidents;--","42"]`
+	evilPK := `["t1'; DROP TABLE retcon.Incidents;--","42"]`
 	stmt, err := buildTableRowsQuery(tbl, TableRowFilter{
 		PK:          evilPK,
 		StepID:      "step-1",
@@ -447,7 +505,7 @@ func TestQuoteIdentAndBuildTableRowsQuery_Safety(t *testing.T) {
 	if !strings.Contains(stmt.SQL, "FROM q JOIN@{JOIN_METHOD=APPLY_JOIN} `Items` AS t") {
 		t.Fatalf("expected APPLY_JOIN against quoted table: %s", stmt.SQL)
 	}
-	if stmt.Params["pkExact0"] != "t1'; DROP TABLE Incidents;--" || stmt.Params["pkExact1"] != int64(42) {
+	if stmt.Params["pkExact0"] != "t1'; DROP TABLE retcon.Incidents;--" || stmt.Params["pkExact1"] != int64(42) {
 		t.Fatalf("unexpected pkExact params: %#v", stmt.Params)
 	}
 	if !reflect.DeepEqual(stmt.Params["qPK0"], []string{"t1"}) || !reflect.DeepEqual(stmt.Params["qPK1"], []int64{7}) {
@@ -638,14 +696,14 @@ func TestTraverseLineage_ForwardUpstreamRowCarryAndRestoredCutoff(t *testing.T) 
 	}
 
 	// Graph:
-	//   untracked -> s0 (READ Customers ["c1"] at t0+1s)
-	//   s0 writes Customers ["c1"] at t0+2s
-	//   s0 -> s1 (TURN at t0+3s), s1 quarantined in inc-1, writes Orders ["o1"] at t0+4s
-	//   s_clean writes Orders ["o1"] at t0+5s (blind partial overwrite of RetconStepId)
-	//   s2 reads Orders ["o1"] at t0+6s (SourceStepId=s_clean) -> ROW_CARRY from s1!
+	//   untracked -> s0 (READ Entities ["e1"] at t0+1s)
+	//   s0 writes Entities ["e1"] at t0+2s
+	//   s0 -> s1 (TURN at t0+3s), s1 quarantined in inc-1, writes Records ["r1"] at t0+4s
+	//   s_clean writes Records ["r1"] at t0+5s (blind partial overwrite of RetconStepId)
+	//   s2 reads Records ["r1"] at t0+6s (SourceStepId=s_clean) -> ROW_CARRY from s1!
 	//   s2 -> s3 (HANDOFF h1 at t0+7s)
-	//   Orders ["o1"] restored at t0+8s for inc-1
-	//   s_after reads Orders ["o1"] at t0+9s (SourceStepId=s_clean) -> NOT reached from s1 (past RestoredTs)
+	//   Records ["r1"] restored at t0+8s for inc-1
+	//   s_after reads Records ["r1"] at t0+9s (SourceStepId=s_clean) -> NOT reached from s1 (past RestoredTs)
 	r := &fakeLineageReader{
 		steps: map[string]StepSummary{
 			"s0":      mkStep("s0", 1, 2*time.Second, store.StepStatusClean, ""),
@@ -656,28 +714,28 @@ func TestTraverseLineage_ForwardUpstreamRowCarryAndRestoredCutoff(t *testing.T) 
 			"s_after": mkStep("s_after", 1, 9*time.Second, store.StepStatusClean, ""),
 		},
 		restored: map[string]map[rowRef]time.Time{
-			"inc-1": {{Table: "Orders", RowKey: `["o1"]`}: t0.Add(8 * time.Second)},
+			"inc-1": {{Table: "Records", RowKey: `["r1"]`}: t0.Add(8 * time.Second)},
 		},
 		inputs: []stepInputRecord{
-			{SourceStepID: store.UntrackedSourceStepID, StepID: "s0", Kind: store.InputKindRead, Table: "Customers", RowKey: `["c1"]`, SnapshotTs: t0.Add(1 * time.Second)},
+			{SourceStepID: store.UntrackedSourceStepID, StepID: "s0", Kind: store.InputKindRead, Table: "Entities", RowKey: `["e1"]`, SnapshotTs: t0.Add(1 * time.Second)},
 			{SourceStepID: "s0", StepID: "s1", Kind: store.InputKindTurn, RowKey: "s1", SnapshotTs: t0.Add(3 * time.Second)},
-			{SourceStepID: "s_clean", StepID: "s2", Kind: store.InputKindRead, Table: "Orders", RowKey: `["o1"]`, SnapshotTs: t0.Add(6 * time.Second)},
+			{SourceStepID: "s_clean", StepID: "s2", Kind: store.InputKindRead, Table: "Records", RowKey: `["r1"]`, SnapshotTs: t0.Add(6 * time.Second)},
 			{SourceStepID: "s2", StepID: "s3", Kind: store.InputKindHandoff, RowKey: "h1", SnapshotTs: t0.Add(7 * time.Second)},
-			{SourceStepID: "s_clean", StepID: "s_after", Kind: store.InputKindRead, Table: "Orders", RowKey: `["o1"]`, SnapshotTs: t0.Add(9 * time.Second)},
+			{SourceStepID: "s_clean", StepID: "s_after", Kind: store.InputKindRead, Table: "Records", RowKey: `["r1"]`, SnapshotTs: t0.Add(9 * time.Second)},
 		},
 		writes: []rowWriteRecord{
-			{StepID: "s0", Table: "Customers", RowKey: `["c1"]`, Op: store.OpInsert, CommitTs: t0.Add(2 * time.Second)},
-			{StepID: "s1", Table: "Orders", RowKey: `["o1"]`, Op: store.OpUpdate, CommitTs: t0.Add(4 * time.Second)},
-			{StepID: "s_clean", Table: "Orders", RowKey: `["o1"]`, Op: store.OpUpdate, CommitTs: t0.Add(5 * time.Second)},
+			{StepID: "s0", Table: "Entities", RowKey: `["e1"]`, Op: store.OpInsert, CommitTs: t0.Add(2 * time.Second)},
+			{StepID: "s1", Table: "Records", RowKey: `["r1"]`, Op: store.OpUpdate, CommitTs: t0.Add(4 * time.Second)},
+			{StepID: "s_clean", Table: "Records", RowKey: `["r1"]`, Op: store.OpUpdate, CommitTs: t0.Add(5 * time.Second)},
 		},
 		quarantined: map[rowRef]string{
-			{Table: "Orders", RowKey: `["o1"]`}: "inc-1",
+			{Table: "Records", RowKey: `["r1"]`}: "inc-1",
 		},
 		handoffs: []HandoffSummary{
 			{HandoffID: "h1", StepID: "s2", ToAgent: "agent-s3", Status: store.HandoffStatusConsumed, ConsumedByStepID: "s3", CreatedAt: t0.Add(6 * time.Second)},
 		},
 		actions: []ActionSummary{
-			{ActionID: "a1", StepID: "s3", ActionType: "refund", Status: store.ActionStatusCancelled, CreatedAt: t0.Add(7 * time.Second)},
+			{ActionID: "a1", StepID: "s3", ActionType: "dispatch_webhook", Status: store.ActionStatusCancelled, CreatedAt: t0.Add(7 * time.Second)},
 		},
 	}
 
@@ -708,7 +766,7 @@ func TestTraverseLineage_ForwardUpstreamRowCarryAndRestoredCutoff(t *testing.T) 
 		switch {
 		case e.Source == "s0" && e.Target == "s1" && e.Kind == store.InputKindTurn:
 			sawTurn = true
-		case e.Source == "s1" && e.Target == "s2" && e.Kind == EdgeKindRowCarry && e.Table == "Orders" && e.RowKey == `["o1"]`:
+		case e.Source == "s1" && e.Target == "s2" && e.Kind == EdgeKindRowCarry && e.Table == "Records" && e.RowKey == `["r1"]`:
 			sawCarry = true
 		case e.Source == "s2" && e.Target == "s3" && e.Kind == store.InputKindHandoff && e.HandoffID == "h1":
 			sawHandoff = true
@@ -727,7 +785,7 @@ func TestTraverseLineage_ForwardUpstreamRowCarryAndRestoredCutoff(t *testing.T) 
 		t.Fatalf("expected 2 row writes (s0 and s1), got %+v", g.Rows)
 	}
 	if !g.Rows[1].Quarantined || g.Rows[1].IncidentID != "inc-1" {
-		t.Fatalf("expected Orders write quarantined under inc-1, got %+v", g.Rows[1])
+		t.Fatalf("expected Records write quarantined under inc-1, got %+v", g.Rows[1])
 	}
 
 	// 2. Upstream from s2 picks up both s_clean (direct READ) and s1 (reverse ROW_CARRY), then s0.

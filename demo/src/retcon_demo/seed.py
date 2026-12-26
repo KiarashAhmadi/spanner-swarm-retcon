@@ -1,7 +1,7 @@
 """Initial data seeding for the e-commerce support swarm demo.
 
 All initial business rows are inserted through a Retcon `IMPORT` step so every
-seeded row carries transactional lineage (`RetconStepId`, `RowWrites`).
+seeded row carries transactional lineage (`RetconStepId`, `retcon.RowWrites`).
 """
 
 from __future__ import annotations
@@ -126,10 +126,10 @@ def seed_escrow_policies_spanner(
     spanner_database: Any,
     policies: tuple[tuple[str, str, int], ...] = DEFAULT_ESCROW_POLICIES,
 ) -> None:
-    """Upsert EscrowPolicies directly (EscrowPolicies is a core Retcon table, not a business table)."""
+    """Upsert retcon.EscrowPolicies directly (core Retcon table, not a business table)."""
     with spanner_database.batch() as batch:
         batch.insert_or_update(
-            table="EscrowPolicies",
+            table="retcon.EscrowPolicies",
             columns=("ActionType", "RiskTier", "HoldSeconds"),
             values=list(policies),
         )

@@ -2,7 +2,7 @@
 
 Make Retcon plug cleanly into any existing (brownfield retail) or new (greenfield core banking) Cloud Spanner database without naming collisions, primary-key type limits, referential-integrity undo failures, or demo-specific schema assumptions.
 
-- [ ] **M6.1 Namespace isolation (`retcon` schema) and multi-schema catalog discovery**
+- [x] **M6.1 Namespace isolation (`retcon` schema) and multi-schema catalog discovery**
   - **Needs:** M0.1, M1.1, M2.1, M3.2, M4.1
   - **Files:** `schema/`, `controlplane/internal/store/`, `controlplane/internal/lineage/`, `controlplane/internal/contain/`, `controlplane/internal/resolve/`, `controlplane/internal/replay/`, `controlplane/internal/escrow/`, `controlplane/internal/drift/`, `controlplane/internal/dashboard/`, `sdk/src/retcon/`, `docs/contracts.md`, `docs/spanner-notes.md`
   - **Scope:** Isolate Retcon's core tables, queues, and `RetconGraph` inside a dedicated Spanner named schema (`retcon.*` — verifying `CREATE QUEUE` and `CREATE PROPERTY GRAPH` inside a named schema on the real instance first and recording results in [spanner-notes.md](../docs/spanner-notes.md); fall back to a reserved prefix for any object Spanner restricts). Update Go and Python catalog discovery (`LoadCatalog` / `Catalog.load`) to discover opted-in business tables across both the default schema (`''`) and customer named schemas (e.g., `retail.*`, `ledger.*`), storing canonical schema-qualified table names across lineage, quarantine, drift, resolver, and dashboard APIs. Add live catalog refresh in long-running control-plane services (such as the drift detector) so newly attached tables are picked up without restarts.

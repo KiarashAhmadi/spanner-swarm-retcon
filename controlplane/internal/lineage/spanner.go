@@ -27,7 +27,7 @@ type spannerGraphReader struct {
 }
 
 func (r *spannerGraphReader) GetStep(ctx context.Context, stepID string) (Step, bool, error) {
-	row, err := r.txn.ReadRow(ctx, "AgentSteps", spanner.Key{stepID}, []string{
+	row, err := r.txn.ReadRow(ctx, store.TableAgentSteps, spanner.Key{stepID}, []string{
 		"StepId", "AgentId", "RunId", "Kind", "Status", "IncidentId", "CommitTs",
 	})
 	if err != nil {
@@ -45,13 +45,13 @@ func (r *spannerGraphReader) GetStep(ctx context.Context, stepID string) (Step, 
 
 const (
 	sqlRestoredRows = `SELECT TableName, RowKey, RestoredTs
-		      FROM QuarantinedRows@{FORCE_INDEX=QuarantinedRowsByIncident}
+		      FROM retcon.QuarantinedRows@{FORCE_INDEX=` + "`retcon.QuarantinedRowsByIncident`" + `}
 		      WHERE IncidentId = @incidentID AND RestoredTs IS NOT NULL`
 	sqlLineageHandoffsByStep = `SELECT HandoffId, StepId, ToAgent, Status, ConsumedByStepId, ReplayOf, IncidentId, CreatedAt
-		      FROM Handoffs@{FORCE_INDEX=HandoffsByStep}
+		      FROM retcon.Handoffs@{FORCE_INDEX=` + "`retcon.HandoffsByStep`" + `}
 		      WHERE StepId IN UNNEST(@stepIDs)`
 	sqlLineageActionsByStep = `SELECT ActionId, StepId, ActionType, Status, HoldUntil, SendingAt, SentAt, IncidentId, CreatedAt
-		      FROM Actions@{FORCE_INDEX=ActionsByStep}
+		      FROM retcon.Actions@{FORCE_INDEX=` + "`retcon.ActionsByStep`" + `}
 		      WHERE StepId IN UNNEST(@stepIDs)`
 	sqlRowCarryBatched = `WITH targets AS (
 		        SELECT t AS TableName, k AS RowKey, m AS MinTs, hu AS HasUpper, u AS UpperBound
@@ -63,12 +63,12 @@ const (
 		      )
 		      SELECT DISTINCT s.StepId, s.AgentId, s.RunId, s.Kind, s.Status, s.IncidentId, s.CommitTs
 		      FROM targets AS r
-		      JOIN@{JOIN_METHOD=APPLY_JOIN} StepInputs@{FORCE_INDEX=StepInputsByRow} AS si
+		      JOIN@{JOIN_METHOD=APPLY_JOIN} retcon.StepInputs@{FORCE_INDEX=` + "`retcon.StepInputsByRow`" + `} AS si
 		        ON si.TableName = r.TableName
 		       AND si.RowKey = r.RowKey
 		       AND si.SnapshotTs >= r.MinTs
 		       AND (NOT r.HasUpper OR si.SnapshotTs < r.UpperBound)
-		      JOIN@{JOIN_METHOD=APPLY_JOIN} AgentSteps AS s
+		      JOIN@{JOIN_METHOD=APPLY_JOIN} retcon.AgentSteps AS s
 		        ON s.StepId = si.StepId
 		      WHERE si.Kind = @kind`
 )
@@ -94,7 +94,7 @@ func QueryStatementsForPlanCheck() map[string]spanner.Statement {
 		"LineageRowCarryBatched": {
 			SQL: sqlRowCarryBatched,
 			Params: map[string]any{
-				"tables":      []string{"Customers", "Orders"},
+				"tables":      []string{"TableA", "TableB"},
 				"keys":        []string{`["c42"]`, `["o1"]`},
 				"minTs":       []time.Time{t0, t0},
 				"hasUpper":    []bool{false, true},
@@ -135,7 +135,7 @@ func (r *spannerGraphReader) GetRestoredRows(ctx context.Context, incidentID str
 
 func (r *spannerGraphReader) QueryFedSteps(ctx context.Context, sourceStepIDs []string) ([]Step, error) {
 	stmt := spanner.Statement{
-		SQL: `GRAPH RetconGraph
+		SQL: `GRAPH retcon.RetconGraph
 		      MATCH (src:Step)-[:Fed]->(dst:Step)
 		      WHERE src.StepId IN UNNEST(@stepIDs)
 		      RETURN DISTINCT dst.StepId, dst.AgentId, dst.RunId, dst.Kind, dst.Status, dst.IncidentId, dst.CommitTs`,
@@ -148,7 +148,7 @@ func (r *spannerGraphReader) QueryFedSteps(ctx context.Context, sourceStepIDs []
 
 func (r *spannerGraphReader) QueryWroteRows(ctx context.Context, stepIDs []string) ([]RowWrite, error) {
 	stmt := spanner.Statement{
-		SQL: `GRAPH RetconGraph
+		SQL: `GRAPH retcon.RetconGraph
 		      MATCH (s:Step)-[:Wrote]->(w:WrittenRow)
 		      WHERE s.StepId IN UNNEST(@stepIDs)
 		      RETURN s.StepId, w.TableName, w.RowKey, w.Op, w.CommitTs`,

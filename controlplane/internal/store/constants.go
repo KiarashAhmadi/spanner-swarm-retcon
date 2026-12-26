@@ -13,10 +13,6 @@ const (
 
 	// Default escrow hold window for action types without an EscrowPolicies row.
 	DefaultHoldSeconds int64 = 900
-
-	// Spanner queue names.
-	QueueHandoff = "HandoffQueue"
-	QueueAction  = "ActionQueue"
 )
 
 // AgentSteps.Kind values.

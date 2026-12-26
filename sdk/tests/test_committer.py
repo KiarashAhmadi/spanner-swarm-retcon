@@ -156,21 +156,24 @@ class _FakeSpannerDB:
     ) -> list[list[Any]]:
         if "CURRENT_TIMESTAMP()" in sql:
             return [[self.now_ts]]
-        if "FROM EscrowPolicies" in sql:
+        if "FROM retcon.EscrowPolicies " in sql:
             return [
                 [at, self.escrow_policies[at]]
                 for at in params["action_types"]
                 if at in self.escrow_policies
             ]
-        if "AgentStepsByConversation" in sql:
+        if "FROM retcon.AgentSteps@{FORCE_INDEX=`retcon.AgentStepsByConversation`}" in sql:
             key = (params["agent_id"], params["run_id"])
             if key in self.conversation_last:
                 sid, seq = self.conversation_last[key]
                 return [[sid, seq]]
             return []
-        if "RECEIVE_HandoffQueue" in sql:
+        if "FROM RECEIVE_retcon_HandoffQueue(" in sql:
             return [[hid, payload] for hid, payload in self.receive_queue_rows]
-        if "SELECT HandoffId, StepId, ToAgent, Payload, Status" in sql:
+        if (
+            "SELECT HandoffId, StepId, ToAgent, Payload, Status" in sql
+            and "FROM retcon.Handoffs " in sql
+        ):
             hid = params["handoff_id"]
             return [self.handoff_details[hid]] if hid in self.handoff_details else []
 
@@ -178,6 +181,12 @@ class _FakeSpannerDB:
         if "UNION ALL" in sql or ("SELECT 'STEP'" in sql or "SELECT 'ROW'" in sql):
             if self.skip_early_check_quarantine:
                 return []
+            if "SELECT 'STEP'" in sql:
+                assert "FROM retcon.AgentSteps " in sql
+            if "SELECT 'ROW'" in sql:
+                assert "retcon.QuarantinedRows" in sql
+            if "SELECT 'HANDOFF'" in sql:
+                assert "FROM retcon.Handoffs " in sql
             for sid in params.get("q_step_ids", []):
                 if sid in self.quarantined_steps:
                     return [["STEP", sid]]
@@ -193,21 +202,21 @@ class _FakeSpannerDB:
             return []
 
         # Commit gate queries
-        if "FROM AgentSteps" in sql and "Status = @status" in sql:
+        if "FROM retcon.AgentSteps " in sql and "Status = @status" in sql:
             sids = params.get("step_ids") or ([params["step_id"]] if "step_id" in params else [])
             for sid in sids:
                 if sid in self.quarantined_steps:
                     return [[sid]]
             return []
 
-        if "SELECT Status, StepId FROM Handoffs" in sql:
+        if "SELECT Status, StepId FROM retcon.Handoffs " in sql:
             hid = params["handoff_id"]
             if hid in self.handoffs:
                 status, sender = self.handoffs[hid]
                 return [[status, sender]]
             return []
 
-        if "QuarantinedRows" in sql:
+        if "retcon.QuarantinedRows" in sql:
             snap = params["snapshot_ts"]
             for t, k in zip(params["tables"], params["keys"], strict=True):
                 for qt, qk, pts, rts in self.quarantined_rows:
@@ -237,13 +246,22 @@ class _FakeSpannerDB:
 
 def _sample_catalog() -> Catalog:
     col_rows = [
-        ("Customers", "CustomerId", "STRING(64)", "NO", "NEVER"),
-        ("Customers", "Name", "STRING(256)", "YES", "NEVER"),
-        ("Customers", "Tier", "STRING(32)", "YES", "NEVER"),
-        ("Customers", "RetconStepId", "STRING(36)", "YES", "NEVER"),
-        ("Customers", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+        ("", "Entities", "EntityId", "STRING(64)", "NO", "NEVER"),
+        ("", "Entities", "Label", "STRING(256)", "YES", "NEVER"),
+        ("", "Entities", "AttrB", "STRING(64)", "YES", "NEVER"),
+        ("", "Entities", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ("", "Entities", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+        ("app", "Assets", "AssetId", "STRING(64)", "NO", "NEVER"),
+        ("app", "Assets", "OwnerEntityId", "STRING(64)", "YES", "NEVER"),
+        ("app", "Assets", "Status", "STRING(32)", "YES", "NEVER"),
+        ("app", "Assets", "Value", "INT64", "YES", "NEVER"),
+        ("app", "Assets", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ("app", "Assets", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
     ]
-    pk_rows = [("Customers", "CustomerId", 1)]
+    pk_rows = [
+        ("", "Entities", "EntityId", 1),
+        ("app", "Assets", "AssetId", 1),
+    ]
     return Catalog.from_rows(col_rows, pk_rows)
 
 
@@ -254,9 +272,9 @@ def test_I1_I10_atomic_commit_mutations_ordering_and_escrow() -> None:
     now_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 5, tzinfo=datetime.UTC))
     commit_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 6, tzinfo=datetime.UTC))
     db = _FakeSpannerDB(snap_ts, now_ts, commit_ts)
-    db.read_rows[("Customers", ("c1",))] = [["c1", "Ada", "STANDARD", "step-src", snap_ts]]
+    db.read_rows[("Entities", ("e1",))] = [["e1", "Ada", "NORMAL", "step-src", snap_ts]]
     db.handoffs["h-in"] = (HANDOFF_QUEUED, "step-sender")
-    db.escrow_policies["send_email"] = 60
+    db.escrow_policies["notify_webhook"] = 60
     db.conversation_last[("agent-1", "run-1")] = ("step-prev", 2)
 
     client = Client("p", "i", "d", spanner_database=db, catalog=_sample_catalog())
@@ -268,14 +286,14 @@ def test_I1_I10_atomic_commit_mutations_ordering_and_escrow() -> None:
         handoff_id="h-in", step_id="step-sender", to_agent="agent-1", payload={"x": 1}
     )
     turn = agent.turn(handoff=incoming)
-    row = turn.get("Customers", "c1")
+    row = turn.get("Entities", "e1")
     assert row is not None
-    turn.update("Customers", {"CustomerId": "c1", "Tier": "VIP"})
-    turn.insert("Customers", {"CustomerId": "c2", "Name": "Grace", "Tier": "STANDARD"})
-    turn.delete("Customers", "c3")
-    out_handoff_id = turn.handoff("billing-agent", {"customer_id": "c1"})
-    email_action_id = turn.action("send_email", {"to": "ada@example.com"})
-    unknown_action_id = turn.action("wire_transfer", {"amount": 999})
+    turn.update("Entities", {"EntityId": "e1", "AttrB": "ELEVATED"})
+    turn.insert("Entities", {"EntityId": "e2", "Label": "Grace", "AttrB": "NORMAL"})
+    turn.delete("Entities", "e3")
+    out_handoff_id = turn.handoff("worker-agent", {"entity_id": "e1"})
+    webhook_action_id = turn.action("notify_webhook", {"target": "ada@example.com"})
+    unknown_action_id = turn.action("dispatch_custom", {"amount": 999})
 
     res = turn.commit()
     assert res.commit_ts == commit_ts
@@ -285,20 +303,26 @@ def test_I1_I10_atomic_commit_mutations_ordering_and_escrow() -> None:
     assert len(db.txn_attempts) == 1
     ops = db.txn_attempts[0].ops
 
-    # Verify parent-before-child ordering:
-    # 1. AgentSteps before RowWrites and StepScopes
-    # 2. Handoffs before HandoffQueue send
-    # 3. Actions before ActionQueue send
+    # Verify ordering:
+    # 1. retcon.AgentSteps before interleaved retcon.RowWrites and retcon.StepScopes
+    # 2. retcon.Handoffs before retcon_HandoffQueue send
+    # 3. retcon.Actions before retcon_ActionQueue send
     op_names = [(op[0], op[1]) for op in ops]
-    assert op_names.index(("insert", "AgentSteps")) < op_names.index(("insert", "RowWrites"))
-    assert op_names.index(("insert", "AgentSteps")) < op_names.index(("insert", "StepScopes"))
-    assert op_names.index(("insert", "Handoffs")) < op_names.index(("send", "HandoffQueue"))
-    first_action_idx = op_names.index(("insert", "Actions"))
-    first_action_send_idx = op_names.index(("send", "ActionQueue"))
+    assert op_names.index(("insert", "retcon.AgentSteps")) < op_names.index(
+        ("insert", "retcon.RowWrites")
+    )
+    assert op_names.index(("insert", "retcon.AgentSteps")) < op_names.index(
+        ("insert", "retcon.StepScopes")
+    )
+    assert op_names.index(("insert", "retcon.Handoffs")) < op_names.index(
+        ("send", "retcon_HandoffQueue")
+    )
+    first_action_idx = op_names.index(("insert", "retcon.Actions"))
+    first_action_send_idx = op_names.index(("send", "retcon_ActionQueue"))
     assert first_action_idx < first_action_send_idx
 
-    # Verify AgentSteps values
-    agent_step_op = next(op for op in ops if op[0] == "insert" and op[1] == "AgentSteps")
+    # Verify retcon.AgentSteps values
+    agent_step_op = next(op for op in ops if op[0] == "insert" and op[1] == "retcon.AgentSteps")
     step_row = dict(zip(agent_step_op[2], agent_step_op[3][0], strict=True))
     assert step_row["StepId"] == res.step_id
     assert step_row["TurnSeq"] == 3
@@ -307,48 +331,77 @@ def test_I1_I10_atomic_commit_mutations_ordering_and_escrow() -> None:
     assert step_row["CommitTs"] == spanner.COMMIT_TIMESTAMP
     assert step_row["Status"] == "CLEAN"
 
-    # Verify StepInputs includes READ, TURN (M1.3), and HANDOFF — and no payloads (I10)
-    inputs_op = next(op for op in ops if op[0] == "insert" and op[1] == "StepInputs")
+    # Verify retcon.StepInputs includes READ, TURN (M1.3), and HANDOFF — and no payloads (I10)
+    inputs_op = next(op for op in ops if op[0] == "insert" and op[1] == "retcon.StepInputs")
     input_tuples = [(r[0], r[2], r[3], r[4]) for r in inputs_op[3]]
-    assert ("step-src", "READ", "Customers", '["c1"]') in input_tuples
+    assert ("step-src", "READ", "Entities", '["e1"]') in input_tuples
     assert ("step-prev", "TURN", "", res.step_id) in input_tuples
     assert ("step-sender", "HANDOFF", "", "h-in") in input_tuples
 
-    # Verify RowWrites matches all 3 business writes
-    rw_op = next(op for op in ops if op[0] == "insert" and op[1] == "RowWrites")
+    # Verify retcon.RowWrites matches all 3 business writes
+    rw_op = next(op for op in ops if op[0] == "insert" and op[1] == "retcon.RowWrites")
     assert [(r[1], r[2], r[3]) for r in rw_op[3]] == [
-        ("Customers", '["c1"]', "UPDATE"),
-        ("Customers", '["c2"]', "INSERT"),
-        ("Customers", '["c3"]', "DELETE"),
+        ("Entities", '["e1"]', "UPDATE"),
+        ("Entities", '["e2"]', "INSERT"),
+        ("Entities", '["e3"]', "DELETE"),
     ]
 
     # Verify business mutations set RetconStepId and COMMIT_TIMESTAMP
-    cust_update = next(op for op in ops if op[0] == "update" and op[1] == "Customers")
-    upd_dict = dict(zip(cust_update[2], cust_update[3][0], strict=True))
+    entity_update = next(op for op in ops if op[0] == "update" and op[1] == "Entities")
+    upd_dict = dict(zip(entity_update[2], entity_update[3][0], strict=True))
     assert upd_dict["RetconStepId"] == res.step_id
     assert upd_dict["RetconCommitTs"] == spanner.COMMIT_TIMESTAMP
 
-    # Verify HandoffQueue send payload contains only {"to_agent": ...}
-    hq_send = next(op for op in ops if op[0] == "send" and op[1] == "HandoffQueue")
+    # Verify retcon_HandoffQueue send payload contains only {"to_agent": ...}
+    hq_send = next(op for op in ops if op[0] == "send" and op[1] == "retcon_HandoffQueue")
     assert hq_send[2] == [out_handoff_id]
-    assert json.loads(hq_send[3].serialize()) == {"to_agent": "billing-agent"}
+    assert json.loads(hq_send[3].serialize()) == {"to_agent": "worker-agent"}
 
-    # Verify ActionQueue send deliver_time matches EscrowPolicies (60s) and default (900s)
-    aq_sends = [op for op in ops if op[0] == "send" and op[1] == "ActionQueue"]
+    # Verify retcon_ActionQueue send deliver_time matches EscrowPolicies (60s) and default (900s)
+    aq_sends = [op for op in ops if op[0] == "send" and op[1] == "retcon_ActionQueue"]
     assert len(aq_sends) == 2
-    assert aq_sends[0][2] == [email_action_id]
+    assert aq_sends[0][2] == [webhook_action_id]
     assert aq_sends[0][4] == now_ts + datetime.timedelta(seconds=60)
-    assert json.loads(aq_sends[0][3].serialize()) == {"action_type": "send_email"}
+    assert json.loads(aq_sends[0][3].serialize()) == {"action_type": "notify_webhook"}
 
     assert aq_sends[1][2] == [unknown_action_id]
     assert aq_sends[1][4] == now_ts + datetime.timedelta(seconds=DEFAULT_HOLD_SECONDS)
-    assert json.loads(aq_sends[1][3].serialize()) == {"action_type": "wire_transfer"}
+    assert json.loads(aq_sends[1][3].serialize()) == {"action_type": "dispatch_custom"}
 
-    # Verify consumed handoff updated to CONSUMED and acked on HandoffQueue
-    h_upd = next(op for op in ops if op[0] == "update" and op[1] == "Handoffs")
+    # Verify consumed handoff updated to CONSUMED and acked on retcon_HandoffQueue
+    h_upd = next(op for op in ops if op[0] == "update" and op[1] == "retcon.Handoffs")
     assert h_upd[3] == [["h-in", HANDOFF_CONSUMED, res.step_id]]
-    h_ack = next(op for op in ops if op[0] == "ack" and op[1] == "HandoffQueue")
+    h_ack = next(op for op in ops if op[0] == "ack" and op[1] == "retcon_HandoffQueue")
     assert h_ack[2] == ["h-in"]
+
+
+def test_I1_named_schema_table_commit() -> None:
+    """I1: Named-schema table mutations and lineage use canonical 'app.Assets'."""
+    snap_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 0, tzinfo=datetime.UTC))
+    commit_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 1, tzinfo=datetime.UTC))
+    db = _FakeSpannerDB(snap_ts, commit_ts, commit_ts)
+    db.read_rows[("app.Assets", ("a1",))] = [["a1", "e1", "ACTIVE", 10, "step-src", snap_ts]]
+
+    client = Client("p", "i", "d", spanner_database=db, catalog=_sample_catalog())
+    turn = client.agent("a1").turn()
+    assert turn.get("app.Assets", "a1") is not None
+    turn.update("app.Assets", {"AssetId": "a1", "Value": 20})
+    turn.insert("app.Assets", {"AssetId": "a2", "OwnerEntityId": "e1", "Status": "NEW", "Value": 5})
+    turn.delete("app.Assets", "a3")
+    res = turn.commit()
+
+    ops = db.txn_attempts[0].ops
+    rw_op = next(op for op in ops if op[0] == "insert" and op[1] == "retcon.RowWrites")
+    assert [(r[1], r[2], r[3]) for r in rw_op[3]] == [
+        ("app.Assets", '["a1"]', "UPDATE"),
+        ("app.Assets", '["a2"]', "INSERT"),
+        ("app.Assets", '["a3"]', "DELETE"),
+    ]
+    inputs_op = next(op for op in ops if op[0] == "insert" and op[1] == "retcon.StepInputs")
+    assert inputs_op[3] == [["step-src", res.step_id, "READ", "app.Assets", '["a1"]', snap_ts]]
+    assert any(op[0] == "update" and op[1] == "app.Assets" for op in ops)
+    assert any(op[0] == "insert" and op[1] == "app.Assets" for op in ops)
+    assert any(op[0] == "delete" and op[1] == "app.Assets" for op in ops)
 
 
 def test_I2_commit_gate_reruns_on_aborted_retry_and_rejects_quarantine() -> None:
@@ -357,15 +410,15 @@ def test_I2_commit_gate_reruns_on_aborted_retry_and_rejects_quarantine() -> None
     now_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 5, tzinfo=datetime.UTC))
     commit_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 6, tzinfo=datetime.UTC))
     db = _FakeSpannerDB(snap_ts, now_ts, commit_ts)
-    db.read_rows[("Customers", ("c1",))] = [["c1", "Ada", "STANDARD", "step-src", snap_ts]]
+    db.read_rows[("Entities", ("e1",))] = [["e1", "Ada", "NORMAL", "step-src", snap_ts]]
     db.abort_first_n_commits = 1
     # Simulate containment quarantining step-src between attempt 1 abort and attempt 2 retry!
     db.on_before_retry = lambda _attempt: db.quarantined_steps.add("step-src")
 
     client = Client("p", "i", "d", spanner_database=db, catalog=_sample_catalog())
     turn = client.agent("a1").turn()
-    turn.get("Customers", "c1")
-    turn.update("Customers", {"CustomerId": "c1", "Tier": "VIP"})
+    turn.get("Entities", "e1")
+    turn.update("Entities", {"EntityId": "e1", "AttrB": "ELEVATED"})
 
     with pytest.raises(QuarantinedError):
         turn.commit()
@@ -389,7 +442,7 @@ def test_I2_quarantined_rows_half_open_interval_boundaries(
     restored_offset_sec: int | None,
     should_reject: bool,
 ) -> None:
-    """I2: Verify [PoisonTs, RestoredTs) half-open interval on QuarantinedRows."""
+    """I2: Verify [PoisonTs, RestoredTs) half-open interval on retcon.QuarantinedRows."""
     poison_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 10, tzinfo=datetime.UTC))
     snap_ts = normalize_timestamp(poison_ts + datetime.timedelta(seconds=offset_sec))
     restored_ts = (
@@ -401,13 +454,13 @@ def test_I2_quarantined_rows_half_open_interval_boundaries(
 
     db = _FakeSpannerDB(snap_ts, commit_ts, commit_ts)
     db.skip_early_check_quarantine = True  # Test the commit gate specifically
-    db.read_rows[("Customers", ("c1",))] = [["c1", "Ada", "VIP", "clean-partial-step", snap_ts]]
-    db.quarantined_rows.append(("Customers", '["c1"]', poison_ts, restored_ts))
+    db.read_rows[("Entities", ("e1",))] = [["e1", "Ada", "ELEVATED", "clean-partial-step", snap_ts]]
+    db.quarantined_rows.append(("Entities", '["e1"]', poison_ts, restored_ts))
 
     client = Client("p", "i", "d", spanner_database=db, catalog=_sample_catalog())
     turn = client.agent("a1").turn()
-    turn.get("Customers", "c1")
-    turn.update("Customers", {"CustomerId": "c1", "Name": "Ada Lovelace"})
+    turn.get("Entities", "e1")
+    turn.update("Entities", {"EntityId": "e1", "Label": "Ada Lovelace"})
 
     if should_reject:
         with pytest.raises(QuarantinedError):
@@ -442,11 +495,11 @@ def test_duplicate_write_in_same_turn_rejected() -> None:
     client = Client("p", "i", "d", spanner_database=db, catalog=_sample_catalog())
     turn = client.agent("a1").turn()
 
-    turn.insert("Customers", {"CustomerId": "c1", "Name": "Ada"})
+    turn.insert("Entities", {"EntityId": "e1", "Label": "Ada"})
     with pytest.raises(DuplicateWriteError):
-        turn.update("Customers", {"CustomerId": "c1", "Name": "Ada 2"})
+        turn.update("Entities", {"EntityId": "e1", "Label": "Ada 2"})
     with pytest.raises(DuplicateWriteError):
-        turn.delete("Customers", "c1")
+        turn.delete("Entities", "e1")
 
 
 def test_receive_handoffs_and_duration_formatting() -> None:
@@ -455,41 +508,41 @@ def test_receive_handoffs_and_duration_formatting() -> None:
     assert format_receive_duration(datetime.timedelta(seconds=12)) == "12s"
     assert format_receive_duration("2m") == "2m"
     with pytest.raises(ValueError):
-        format_receive_duration("5s; DROP TABLE Handoffs")
+        format_receive_duration("5s; DROP TABLE retcon.Handoffs")
 
     ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 0, tzinfo=datetime.UTC))
     db = _FakeSpannerDB(ts, ts, ts)
     db.receive_queue_rows = [
-        ("h-1", '{"to_agent":"billing"}'),
-        ("h-2", '{"to_agent":"support"}'),
-        ("h-3", '{"to_agent":"billing"}'),
+        ("h-1", '{"to_agent":"worker-b"}'),
+        ("h-2", '{"to_agent":"worker-a"}'),
+        ("h-3", '{"to_agent":"worker-b"}'),
     ]
     db.handoff_details = {
-        "h-1": ["h-1", "step-1", "billing", '{"ticket":"t1"}', HANDOFF_QUEUED, ts, None],
-        "h-2": ["h-2", "step-2", "support", '{"ticket":"t2"}', HANDOFF_QUEUED, ts, None],
-        "h-3": ["h-3", "step-3", "billing", '{"ticket":"t3"}', HANDOFF_CANCELLED, ts, None],
+        "h-1": ["h-1", "step-1", "worker-b", '{"record":"r1"}', HANDOFF_QUEUED, ts, None],
+        "h-2": ["h-2", "step-2", "worker-a", '{"record":"r2"}', HANDOFF_QUEUED, ts, None],
+        "h-3": ["h-3", "step-3", "worker-b", '{"record":"r3"}', HANDOFF_CANCELLED, ts, None],
     }
 
     client = Client("p", "i", "d", spanner_database=db, catalog=_sample_catalog())
-    got = list(client.receive_handoffs(5, to_agent="billing"))
+    got = list(client.receive_handoffs(5, to_agent="worker-b"))
     assert len(got) == 1
     assert got[0].handoff_id == "h-1"
     assert got[0].step_id == "step-1"
-    assert got[0].payload == {"ticket": "t1"}
+    assert got[0].payload == {"record": "r1"}
 
 
 def test_I1_untracked_row_read_records_untracked_source_step() -> None:
-    """I1: Reading a row without RetconStepId records SourceStepId='untracked' in StepInputs."""
+    """I1: Reading a row without RetconStepId records SourceStepId='untracked' in retcon.StepInputs."""
     ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 0, tzinfo=datetime.UTC))
     db = _FakeSpannerDB(ts, ts, ts)
-    db.read_rows[("Customers", ("c-rogue",))] = [["c-rogue", "Rogue", "STANDARD", None, None]]
+    db.read_rows[("Entities", ("e-rogue",))] = [["e-rogue", "Rogue", "NORMAL", None, None]]
 
     client = Client("p", "i", "d", spanner_database=db, catalog=_sample_catalog())
     turn = client.agent("a1").turn()
-    row = turn.get("Customers", "c-rogue")
+    row = turn.get("Entities", "e-rogue")
     assert row is not None and row["RetconStepId"] is None
     res = turn.commit()
 
     ops = db.txn_attempts[0].ops
-    inputs_op = next(op for op in ops if op[0] == "insert" and op[1] == "StepInputs")
-    assert inputs_op[3] == [["untracked", res.step_id, "READ", "Customers", '["c-rogue"]', ts]]
+    inputs_op = next(op for op in ops if op[0] == "insert" and op[1] == "retcon.StepInputs")
+    assert inputs_op[3] == [["untracked", res.step_id, "READ", "Entities", '["e-rogue"]', ts]]

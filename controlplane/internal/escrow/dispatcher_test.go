@@ -141,7 +141,7 @@ func TestI9_DispatcherHoldWindowAndCleanDispatch(t *testing.T) {
 	st.actions["act-1"] = &fakeActionRow{
 		actionID:   "act-1",
 		stepID:     "step-1",
-		actionType: "issue_refund",
+		actionType: "dispatch_webhook",
 		payload:    json.RawMessage(`{"amount":500}`),
 		status:     "PENDING",
 		holdUntil:  now.Add(30 * time.Second),
@@ -190,7 +190,7 @@ func TestI9_DispatcherQuarantinedNeverSent(t *testing.T) {
 	st.actions["act-bad"] = &fakeActionRow{
 		actionID:   "act-bad",
 		stepID:     "step-bad",
-		actionType: "issue_refund",
+		actionType: "dispatch_webhook",
 		payload:    json.RawMessage(`{}`),
 		status:     "PENDING",
 		holdUntil:  now.Add(-time.Minute),
@@ -221,8 +221,8 @@ func TestI9_DispatcherQuarantineDuringSendingPreservesCompensationRequired(t *te
 	st.actions["act-race"] = &fakeActionRow{
 		actionID:   "act-race",
 		stepID:     "step-race",
-		actionType: "issue_refund",
-		payload:    json.RawMessage(`{"refund":"r1"}`),
+		actionType: "dispatch_webhook",
+		payload:    json.RawMessage(`{"webhook":"w1"}`),
 		status:     "PENDING",
 		holdUntil:  now.Add(-time.Second),
 	}
@@ -262,8 +262,8 @@ func TestI9_DispatcherCrashRecoverySweeperResendsWithSameIdempotencyKey(t *testi
 	st.actions["act-crash"] = &fakeActionRow{
 		actionID:   "act-crash",
 		stepID:     "step-crash",
-		actionType: "issue_refund",
-		payload:    json.RawMessage(`{"refund":"r2"}`),
+		actionType: "dispatch_webhook",
+		payload:    json.RawMessage(`{"webhook":"w2"}`),
 		status:     "PENDING",
 		holdUntil:  now.Add(-time.Second),
 	}

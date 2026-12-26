@@ -20,11 +20,15 @@ from retcon.reader import SnapshotReader
 from retcon.rowkey import extract_table_key
 from retcon.types import (
     HANDOFF_QUEUED,
+    INDEX_AGENT_STEPS_BY_CONVERSATION,
     KIND_AGENT,
     OP_DELETE,
     OP_INSERT,
     OP_UPDATE,
+    TABLE_AGENT_STEPS,
+    TABLE_HANDOFFS,
     TRACKING_COLUMNS,
+    TVF_RECEIVE_HANDOFF_QUEUE,
     VALID_STEP_KINDS,
     CommitResult,
     Handoff,
@@ -410,7 +414,7 @@ class Client:
         return self._catalog
 
     def refresh_catalog(self) -> Catalog:
-        """Reload business-table metadata from INFORMATION_SCHEMA."""
+        """Reload business-table metadata from INFORMATION_SCHEMA and retcon.TrackedTables."""
         self._catalog = Catalog.load(self._database)
         return self._catalog
 
@@ -450,7 +454,8 @@ class Client:
                 rows = list(
                     snap.execute_sql(
                         "SELECT StepId, TurnSeq "
-                        "FROM AgentSteps@{FORCE_INDEX=AgentStepsByConversation} "
+                        f"FROM {TABLE_AGENT_STEPS}"
+                        f"@{{FORCE_INDEX=`{INDEX_AGENT_STEPS_BY_CONVERSATION}`}} "
                         "WHERE AgentId = @agent_id AND RunId = @run_id "
                         "ORDER BY TurnSeq DESC LIMIT 1",
                         params={"agent_id": agent_id, "run_id": resolved_run_id},
@@ -479,11 +484,11 @@ class Client:
         *,
         to_agent: str | None = None,
     ) -> Iterator[Handoff]:
-        """Stream queued handoffs from HandoffQueue via RECEIVE_HandoffQueue (strong read)."""
+        """Stream queued handoffs from retcon_HandoffQueue via RECEIVE_retcon_HandoffQueue."""
         duration_literal = format_receive_duration(max_duration)
         sql = (
             f"SELECT HandoffId, Payload "
-            f"FROM RECEIVE_HandoffQueue(max_duration => '{duration_literal}')"
+            f"FROM {TVF_RECEIVE_HANDOFF_QUEUE}(max_duration => '{duration_literal}')"
         )
         with self._database.snapshot() as snap:
             for row in snap.execute_sql(sql):
@@ -501,7 +506,7 @@ class Client:
                         detail_snap.execute_sql(
                             "SELECT HandoffId, StepId, ToAgent, Payload, Status, "
                             "CreatedAt, ReplayOf "
-                            "FROM Handoffs WHERE HandoffId = @handoff_id",
+                            f"FROM {TABLE_HANDOFFS} WHERE HandoffId = @handoff_id",
                             params={"handoff_id": handoff_id},
                             param_types={"handoff_id": param_types.STRING},
                         )

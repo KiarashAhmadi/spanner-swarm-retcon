@@ -22,81 +22,80 @@ func TestM1_4_I6_BlastRadius_BranchesSharedDescendantsAndHealthyIsolation(t *tes
 	client := testdb.Client(t)
 
 	uid := uuid.NewString()[:8]
-	custPoison := "cust-p-" + uid
-	custHealthy := "cust-h-" + uid
-	orderPoison := "ord-p-" + uid
-	ticketPoison := "tkt-p-" + uid
+	entPoison := "ent-p-" + uid
+	entHealthy := "ent-h-" + uid
+	recPoison := "rec-p-" + uid
+	assetPoison := "ast-p-" + uid
 
-	rkCustPoison, _ := store.RowKey(custPoison)
-	rkCustHealthy, _ := store.RowKey(custHealthy)
-	rkOrderPoison, _ := store.RowKey(orderPoison)
-	rkTicketPoison, _ := store.RowKey(ticketPoison)
+	rkEntPoison, _ := store.RowKey(entPoison)
+	rkEntHealthy, _ := store.RowKey(entHealthy)
+	rkRecPoison, _ := store.RowKey(recPoison)
+	rkAssetPoison, _ := store.RowKey(assetPoison)
 
-	// Root s0 writes Customers[custPoison] and queues handoff h0.
+	// Root s0 writes Entities[entPoison] and queues handoff h0.
 	s0 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "agent-0",
 		Writes: []testdb.RowMutation{{
-			TableName: "Customers",
+			TableName: "Entities",
 			Op:        store.OpInsert,
-			RowKey:    rkCustPoison,
+			RowKey:    rkEntPoison,
 			Columns: map[string]any{
-				"CustomerId": custPoison,
-				"Name":       "Alice",
-				"Email":      "alice@example.com",
-				"Tier":       "VIP",
+				"EntityId": entPoison,
+				"Label":    "Alpha",
+				"AttrA":    "alpha@example.com",
+				"AttrB":    "ELEVATED",
 			},
 		}},
 		Handoffs: []testdb.HandoffSpec{{
 			ToAgent: "agent-2",
-			Payload: map[string]any{"customer_id": custPoison},
+			Payload: map[string]any{"entity_id": entPoison},
 		}},
 	})
 	h0 := s0.HandoffIDs[0]
 
-	// Branch 1: s1 reads Customers[custPoison] from s0, inserts Orders[orderPoison].
+	// Branch 1: s1 reads Entities[entPoison] from s0, inserts Records[recPoison].
 	s1 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID:    "agent-1",
 		SnapshotTs: s0.CommitTs,
 		Reads: []testdb.ReadInput{{
 			SourceStepID: s0.StepID,
-			TableName:    "Customers",
-			RowKey:       rkCustPoison,
+			TableName:    "Entities",
+			RowKey:       rkEntPoison,
 			SnapshotTs:   s0.CommitTs,
 		}},
 		Writes: []testdb.RowMutation{{
-			TableName: "Orders",
+			TableName: "Records",
 			Op:        store.OpInsert,
-			RowKey:    rkOrderPoison,
+			RowKey:    rkRecPoison,
 			Columns: map[string]any{
-				"OrderId":     orderPoison,
-				"CustomerId":  custPoison,
-				"AmountCents": int64(10000),
-				"DiscountPct": int64(50),
-				"Status":      "PLACED",
+				"RecordId": recPoison,
+				"EntityId": entPoison,
+				"Amount":   int64(10000),
+				"Score":    int64(50),
+				"State":    "ACTIVE",
 			},
 		}},
 	})
 
-	// Branch 2: s2 consumes handoff h0 from s0, inserts Tickets[ticketPoison].
+	// Branch 2: s2 consumes handoff h0 from s0, inserts app.Assets[assetPoison].
 	s2 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID:         "agent-2",
 		ConsumedHandoff: h0,
 		SnapshotTs:      s0.CommitTs,
 		Writes: []testdb.RowMutation{{
-			TableName: "Tickets",
+			TableName: "app.Assets",
 			Op:        store.OpInsert,
-			RowKey:    rkTicketPoison,
+			RowKey:    rkAssetPoison,
 			Columns: map[string]any{
-				"TicketId":   ticketPoison,
-				"CustomerId": custPoison,
-				"Subject":    "VIP discount",
-				"Body":       "Applied",
-				"Status":     "OPEN",
+				"AssetId":       assetPoison,
+				"OwnerEntityId": entPoison,
+				"Status":        "OPEN",
+				"Value":         int64(100),
 			},
 		}},
 	})
 
-	// Shared descendant s3 reads BOTH s1 (Orders) and s2 (Tickets), updates Customers[custPoison], queues pending action.
+	// Shared descendant s3 reads BOTH s1 (Records) and s2 (app.Assets), updates Entities[entPoison], queues pending action.
 	maxSnap := s2.CommitTs
 	if s1.CommitTs.After(maxSnap) {
 		maxSnap = s1.CommitTs
@@ -107,21 +106,21 @@ func TestM1_4_I6_BlastRadius_BranchesSharedDescendantsAndHealthyIsolation(t *tes
 		TurnSeq:    1,
 		SnapshotTs: maxSnap,
 		Reads: []testdb.ReadInput{
-			{SourceStepID: s1.StepID, TableName: "Orders", RowKey: rkOrderPoison, SnapshotTs: maxSnap},
-			{SourceStepID: s2.StepID, TableName: "Tickets", RowKey: rkTicketPoison, SnapshotTs: maxSnap},
+			{SourceStepID: s1.StepID, TableName: "Records", RowKey: rkRecPoison, SnapshotTs: maxSnap},
+			{SourceStepID: s2.StepID, TableName: "app.Assets", RowKey: rkAssetPoison, SnapshotTs: maxSnap},
 		},
 		Writes: []testdb.RowMutation{{
-			TableName: "Customers",
+			TableName: "Entities",
 			Op:        store.OpUpdate,
-			RowKey:    rkCustPoison,
+			RowKey:    rkEntPoison,
 			Columns: map[string]any{
-				"CustomerId": custPoison,
-				"Notes":      "Confirmed VIP",
+				"EntityId": entPoison,
+				"Notes":    "Confirmed elevated",
 			},
 		}},
 		Actions: []testdb.ActionSpec{{
-			ActionType: "issue_refund",
-			Payload:    map[string]any{"amount_cents": 5000},
+			ActionType: "dispatch_webhook",
+			Payload:    map[string]any{"amount": 5000},
 			Status:     store.ActionStatusPending,
 		}},
 	})
@@ -138,8 +137,8 @@ func TestM1_4_I6_BlastRadius_BranchesSharedDescendantsAndHealthyIsolation(t *tes
 			Payload: map[string]any{"followup": true},
 		}},
 		Actions: []testdb.ActionSpec{{
-			ActionType: "send_email",
-			Payload:    map[string]any{"to": "alice@example.com"},
+			ActionType: "send_notice",
+			Payload:    map[string]any{"to": "alpha@example.com"},
 			Status:     store.ActionStatusSent,
 		}},
 	})
@@ -148,14 +147,14 @@ func TestM1_4_I6_BlastRadius_BranchesSharedDescendantsAndHealthyIsolation(t *tes
 	healthy0 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "healthy-agent",
 		Writes: []testdb.RowMutation{{
-			TableName: "Customers",
+			TableName: "Entities",
 			Op:        store.OpInsert,
-			RowKey:    rkCustHealthy,
+			RowKey:    rkEntHealthy,
 			Columns: map[string]any{
-				"CustomerId": custHealthy,
-				"Name":       "Bob",
-				"Email":      "bob@example.com",
-				"Tier":       "STANDARD",
+				"EntityId": entHealthy,
+				"Label":    "Beta",
+				"AttrA":    "beta@example.com",
+				"AttrB":    "BASE",
 			},
 		}},
 		Handoffs: []testdb.HandoffSpec{{
@@ -163,8 +162,8 @@ func TestM1_4_I6_BlastRadius_BranchesSharedDescendantsAndHealthyIsolation(t *tes
 			Payload: map[string]any{"ok": true},
 		}},
 		Actions: []testdb.ActionSpec{{
-			ActionType: "send_email",
-			Payload:    map[string]any{"to": "bob@example.com"},
+			ActionType: "send_notice",
+			Payload:    map[string]any{"to": "beta@example.com"},
 		}},
 	})
 	healthy1 := testdb.Commit(t, client, testdb.StepSpec{
@@ -172,8 +171,8 @@ func TestM1_4_I6_BlastRadius_BranchesSharedDescendantsAndHealthyIsolation(t *tes
 		SnapshotTs: healthy0.CommitTs,
 		Reads: []testdb.ReadInput{{
 			SourceStepID: healthy0.StepID,
-			TableName:    "Customers",
-			RowKey:       rkCustHealthy,
+			TableName:    "Entities",
+			RowKey:       rkEntHealthy,
 			SnapshotTs:   healthy0.CommitTs,
 		}},
 	})
@@ -194,19 +193,19 @@ func TestM1_4_I6_BlastRadius_BranchesSharedDescendantsAndHealthyIsolation(t *tes
 		t.Fatalf("healthy steps leaked into cone: %v", cone.StepIDs())
 	}
 
-	// Expect 3 affected rows: Customers[custPoison] (2 commits in order), Orders[orderPoison], Tickets[ticketPoison].
+	// Expect 3 affected rows: Entities[entPoison] (2 commits in order), Records[recPoison], app.Assets[assetPoison].
 	if len(cone.Rows) != 3 {
 		t.Fatalf("len(cone.Rows) = %d, want 3: %+v", len(cone.Rows), cone.Rows)
 	}
-	custRow, ok := cone.Row("Customers", rkCustPoison)
+	entRow, ok := cone.Row("Entities", rkEntPoison)
 	if !ok {
-		t.Fatalf("missing Customers row %s", rkCustPoison)
+		t.Fatalf("missing Entities row %s", rkEntPoison)
 	}
 	wantCommitTimes := []time.Time{s0.CommitTs, s3.CommitTs}
-	if len(custRow.CommitTimes) != len(wantCommitTimes) ||
-		!custRow.CommitTimes[0].Equal(wantCommitTimes[0]) ||
-		!custRow.CommitTimes[1].Equal(wantCommitTimes[1]) {
-		t.Fatalf("Customers CommitTimes = %v, want %v", custRow.CommitTimes, wantCommitTimes)
+	if len(entRow.CommitTimes) != len(wantCommitTimes) ||
+		!entRow.CommitTimes[0].Equal(wantCommitTimes[0]) ||
+		!entRow.CommitTimes[1].Equal(wantCommitTimes[1]) {
+		t.Fatalf("Entities CommitTimes = %v, want %v", entRow.CommitTimes, wantCommitTimes)
 	}
 
 	// Expect exact 2 handoffs (h0 consumed, s4's queued) and 2 actions (s3's pending, s4's sent).
@@ -236,21 +235,21 @@ func TestM1_4_BlastRadius_CarriedTaintAndRestoredBound(t *testing.T) {
 	client := testdb.Client(t)
 
 	uid := uuid.NewString()[:8]
-	custID := "cust-carry-" + uid
-	rkCust, _ := store.RowKey(custID)
+	entID := "ent-carry-" + uid
+	rkEnt, _ := store.RowKey(entID)
 
-	// 1. Poisoned step inserts Customers[custID].
+	// 1. Poisoned step inserts Entities[entID].
 	sPoison := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "poison-agent",
 		Writes: []testdb.RowMutation{{
-			TableName: "Customers",
+			TableName: "Entities",
 			Op:        store.OpInsert,
-			RowKey:    rkCust,
+			RowKey:    rkEnt,
 			Columns: map[string]any{
-				"CustomerId": custID,
-				"Name":       "Carol",
-				"Email":      "carol@example.com",
-				"Tier":       "VIP",
+				"EntityId": entID,
+				"Label":    "Gamma",
+				"AttrA":    "gamma@example.com",
+				"AttrB":    "ELEVATED",
 			},
 		}},
 	})
@@ -260,12 +259,12 @@ func TestM1_4_BlastRadius_CarriedTaintAndRestoredBound(t *testing.T) {
 		AgentID: "human-editor",
 		Kind:    store.StepKindHuman,
 		Writes: []testdb.RowMutation{{
-			TableName: "Customers",
+			TableName: "Entities",
 			Op:        store.OpUpdate,
-			RowKey:    rkCust,
+			RowKey:    rkEnt,
 			Columns: map[string]any{
-				"CustomerId": custID,
-				"Notes":      "Updated phone number",
+				"EntityId": entID,
+				"Notes":    "Updated metadata",
 			},
 		}},
 	})
@@ -277,8 +276,8 @@ func TestM1_4_BlastRadius_CarriedTaintAndRestoredBound(t *testing.T) {
 		SnapshotTs: sCleanBlind.CommitTs,
 		Reads: []testdb.ReadInput{{
 			SourceStepID: sCleanBlind.StepID,
-			TableName:    "Customers",
-			RowKey:       rkCust,
+			TableName:    "Entities",
+			RowKey:       rkEnt,
 			SnapshotTs:   sCleanBlind.CommitTs,
 		}},
 	})
@@ -292,18 +291,18 @@ func TestM1_4_BlastRadius_CarriedTaintAndRestoredBound(t *testing.T) {
 		SnapshotTs: sCarried.CommitTs,
 	})
 
-	// 5. Record a RestoredTs in QuarantinedRows for a synthetic incident, then
+	// 5. Record a RestoredTs in retcon.QuarantinedRows for a synthetic incident, then
 	//    commit a post-restore reader with SnapshotTs >= RestoredTs.
 	incidentID := uuid.NewString()
 	restoredTs, err := client.Apply(ctx, []*spanner.Mutation{
 		spanner.Insert(
-			"QuarantinedRows",
+			store.TableQuarantinedRows,
 			[]string{"TableName", "RowKey", "IncidentId", "PoisonTs", "RestoredTs"},
-			[]any{"Customers", rkCust, incidentID, sPoison.CommitTs, spanner.CommitTimestamp},
+			[]any{"Entities", rkEnt, incidentID, sPoison.CommitTs, spanner.CommitTimestamp},
 		),
 	})
 	if err != nil {
-		t.Fatalf("insert QuarantinedRows: %v", err)
+		t.Fatalf("insert retcon.QuarantinedRows: %v", err)
 	}
 
 	sPostRestore := testdb.Commit(t, client, testdb.StepSpec{
@@ -311,8 +310,8 @@ func TestM1_4_BlastRadius_CarriedTaintAndRestoredBound(t *testing.T) {
 		SnapshotTs: restoredTs,
 		Reads: []testdb.ReadInput{{
 			SourceStepID: store.UntrackedSourceStepID,
-			TableName:    "Customers",
-			RowKey:       rkCust,
+			TableName:    "Entities",
+			RowKey:       rkEnt,
 			SnapshotTs:   restoredTs,
 		}},
 	})
@@ -342,10 +341,10 @@ func TestLineageQueryPlans_NoFullTableScan(t *testing.T) {
 	client := testdb.Client(t)
 
 	expectedIndex := map[string]string{
-		"LineageActionsByStep":             "ActionsByStep",
-		"LineageHandoffsByStep":            "HandoffsByStep",
-		"LineageQuarantinedRowsByIncident": "QuarantinedRowsByIncident",
-		"LineageRowCarryBatched":           "StepInputsByRow",
+		"LineageActionsByStep":             store.IndexActionsByStep,
+		"LineageHandoffsByStep":            store.IndexHandoffsByStep,
+		"LineageQuarantinedRowsByIncident": store.IndexQuarantinedRowsByIncident,
+		"LineageRowCarryBatched":           store.IndexStepInputsByRow,
 	}
 
 	for name, stmt := range lineage.QueryStatementsForPlanCheck() {

@@ -28,6 +28,21 @@ from retcon import (
 )
 from retcon.committer import QUARANTINED_ROWS_GATE_SQL
 from retcon.reader import EARLY_QUARANTINED_ROWS_BRANCH_SQL
+from retcon.types import (
+    GRAPH_RETCON,
+    QUEUE_HANDOFF,
+    TABLE_ACTIONS,
+    TABLE_AGENT_STEPS,
+    TABLE_ESCROW_POLICIES,
+    TABLE_HANDOFFS,
+    TABLE_QUARANTINED_ROWS,
+    TABLE_REVIEW_ITEMS,
+    TABLE_ROW_WRITES,
+    TABLE_STEP_INPUTS,
+    TABLE_STEP_SCOPES,
+    TABLE_TRACKED_TABLES,
+    TRACKING_MODE_INLINE,
+)
 
 
 def _uid(prefix: str) -> str:
@@ -61,13 +76,13 @@ def _quarantine_step_and_rows(
     def _txn(txn: spanner.transaction.Transaction) -> None:
         last_txn[0] = txn
         txn.update(
-            "AgentSteps",
+            TABLE_AGENT_STEPS,
             columns=["StepId", "Status", "IncidentId", "QuarantinedAt"],
             values=[[step_id, "QUARANTINED", incident_id, spanner.COMMIT_TIMESTAMP]],
         )
         if rows:
             txn.insert_or_update(
-                "QuarantinedRows",
+                TABLE_QUARANTINED_ROWS,
                 columns=["TableName", "RowKey", "IncidentId", "PoisonTs", "RestoredTs"],
                 values=[
                     [table, rk, incident_id, poison_ts, restored_ts]
@@ -84,77 +99,78 @@ def test_I1_I10_atomic_lineage_and_business_writes(retcon_client: Client) -> Non
     """I1 & I10: Business writes, lineage rows, handoffs, and escrowed actions commit atomically
     with IDs/scopes/timestamps only in lineage."""
     db = retcon_client.database
-    cid = _uid("cust")
-    oid = _uid("ord")
-    action_type_custom = _uid("refund")
-    action_type_unknown = _uid("wire")
+    eid = _uid("ent")
+    rid = _uid("rec")
+    action_type_custom = _uid("notify")
+    action_type_unknown = _uid("dispatch")
     secret_notes = "PRIVATE_NOTES_DO_NOT_COPY_TO_LINEAGE"
 
     # Seed an escrow policy for custom action type.
     def _seed_policy(txn: spanner.transaction.Transaction) -> None:
         txn.insert_or_update(
-            "EscrowPolicies",
+            TABLE_ESCROW_POLICIES,
             columns=["ActionType", "RiskTier", "HoldSeconds"],
             values=[[action_type_custom, "MEDIUM", 120]],
         )
 
     db.run_in_transaction(_seed_policy)
 
-    # Turn 1: insert Customer + Order, send handoff + two actions (custom & unknown policy).
+    # Turn 1: insert Entity + Record, send handoff + two actions (custom & unknown policy).
     agent = retcon_client.agent(_uid("agent"))
     t1 = agent.turn()
     t1.insert(
-        "Customers",
+        "Entities",
         {
-            "CustomerId": cid,
-            "Name": "Ada Lovelace",
-            "Email": "ada@example.com",
-            "Tier": "STANDARD",
+            "EntityId": eid,
+            "Label": "Ada Lovelace",
+            "AttrA": "ada@example.com",
+            "AttrB": "NORMAL",
             "Notes": secret_notes,
         },
     )
     t1.insert(
-        "Orders",
+        "Records",
         {
-            "OrderId": oid,
-            "CustomerId": cid,
-            "AmountCents": 4200,
-            "DiscountPct": 0,
-            "Status": "PLACED",
+            "RecordId": rid,
+            "EntityId": eid,
+            "Amount": 4200,
+            "Score": 0,
+            "State": "CREATED",
         },
     )
-    hid = t1.handoff("billing-agent", {"order_id": oid, "secret": secret_notes})
-    aid_custom = t1.action(action_type_custom, {"order_id": oid, "cents": 4200})
-    aid_unknown = t1.action(action_type_unknown, {"order_id": oid, "cents": 9999})
+    hid = t1.handoff("worker-agent", {"record_id": rid, "secret": secret_notes})
+    aid_custom = t1.action(action_type_custom, {"record_id": rid, "amount": 4200})
+    aid_unknown = t1.action(action_type_unknown, {"record_id": rid, "amount": 9999})
     res1 = t1.commit()
 
     # Seed an untracked row directly (bypassing SDK) so we also verify SourceStepId='untracked'.
-    rogue_cid = _uid("rogue")
+    rogue_eid = _uid("rogue")
 
     def _seed_untracked(txn: spanner.transaction.Transaction) -> None:
         txn.insert(
-            "Customers",
-            columns=["CustomerId", "Name", "Tier"],
-            values=[[rogue_cid, "DirectWrite", "STANDARD"]],
+            "Entities",
+            columns=["EntityId", "Label", "AttrB"],
+            values=[[rogue_eid, "DirectWrite", "NORMAL"]],
         )
 
     db.run_in_transaction(_seed_untracked)
 
-    # Turn 2: read Customer + untracked Customer, update one and delete the Order.
+    # Turn 2: read Entity + untracked Entity, update one and delete the Record.
     t2 = agent.turn()
-    cust = t2.get("Customers", cid)
-    assert cust is not None
-    assert cust["RetconStepId"] == res1.step_id
-    rogue = t2.get("Customers", rogue_cid)
+    entity = t2.get("Entities", eid)
+    assert entity is not None
+    assert entity["RetconStepId"] == res1.step_id
+    rogue = t2.get("Entities", rogue_eid)
     assert rogue is not None and rogue["RetconStepId"] is None
-    t2.update("Customers", {"CustomerId": cid, "Tier": "GOLD"})
-    t2.delete("Orders", oid)
+    t2.update("Entities", {"EntityId": eid, "AttrB": "HIGH"})
+    t2.delete("Records", rid)
     res2 = t2.commit()
 
     with db.snapshot(multi_use=True) as snap:
         step2 = list(
             snap.execute_sql(
-                "SELECT Status, PrevStepId, SnapshotTs, CommitTs FROM AgentSteps WHERE StepId = @s",
+                f"SELECT Status, PrevStepId, SnapshotTs, CommitTs FROM {TABLE_AGENT_STEPS} "
+                "WHERE StepId = @s",
                 params={"s": res2.step_id},
                 param_types={"s": param_types.STRING},
             )
@@ -166,40 +182,42 @@ def test_I1_I10_atomic_lineage_and_business_writes(retcon_client: Client) -> Non
 
         writes1 = list(
             snap.execute_sql(
-                "SELECT TableName, RowKey, Op FROM RowWrites WHERE StepId = @s ORDER BY TableName",
+                f"SELECT TableName, RowKey, Op FROM {TABLE_ROW_WRITES} "
+                "WHERE StepId = @s ORDER BY TableName",
                 params={"s": res1.step_id},
                 param_types={"s": param_types.STRING},
             )
         )
         assert writes1 == [
-            ["Customers", encode_row_key([cid]), "INSERT"],
-            ["Orders", encode_row_key([oid]), "INSERT"],
+            ["Entities", encode_row_key([eid]), "INSERT"],
+            ["Records", encode_row_key([rid]), "INSERT"],
         ]
 
         writes2 = list(
             snap.execute_sql(
-                "SELECT TableName, RowKey, Op FROM RowWrites WHERE StepId = @s ORDER BY TableName",
+                f"SELECT TableName, RowKey, Op FROM {TABLE_ROW_WRITES} "
+                "WHERE StepId = @s ORDER BY TableName",
                 params={"s": res2.step_id},
                 param_types={"s": param_types.STRING},
             )
         )
         assert writes2 == [
-            ["Customers", encode_row_key([cid]), "UPDATE"],
-            ["Orders", encode_row_key([oid]), "DELETE"],
+            ["Entities", encode_row_key([eid]), "UPDATE"],
+            ["Records", encode_row_key([rid]), "DELETE"],
         ]
 
-        deleted_order = list(
+        deleted_record = list(
             snap.execute_sql(
-                "SELECT OrderId FROM Orders WHERE OrderId = @o",
-                params={"o": oid},
-                param_types={"o": param_types.STRING},
+                "SELECT RecordId FROM Records WHERE RecordId = @r",
+                params={"r": rid},
+                param_types={"r": param_types.STRING},
             )
         )
-        assert deleted_order == []
+        assert deleted_record == []
 
         inputs2 = list(
             snap.execute_sql(
-                "SELECT SourceStepId, Kind, TableName, RowKey FROM StepInputs "
+                f"SELECT SourceStepId, Kind, TableName, RowKey FROM {TABLE_STEP_INPUTS} "
                 "WHERE StepId = @s ORDER BY Kind, SourceStepId",
                 params={"s": res2.step_id},
                 param_types={"s": param_types.STRING},
@@ -207,8 +225,8 @@ def test_I1_I10_atomic_lineage_and_business_writes(retcon_client: Client) -> Non
         )
         assert inputs2 == sorted(
             [
-                [res1.step_id, "READ", "Customers", encode_row_key([cid])],
-                ["untracked", "READ", "Customers", encode_row_key([rogue_cid])],
+                [res1.step_id, "READ", "Entities", encode_row_key([eid])],
+                ["untracked", "READ", "Entities", encode_row_key([rogue_eid])],
                 [res1.step_id, "TURN", "", res2.step_id],
             ],
             key=lambda x: (x[1], x[0]),
@@ -216,21 +234,21 @@ def test_I1_I10_atomic_lineage_and_business_writes(retcon_client: Client) -> Non
 
         scopes2 = list(
             snap.execute_sql(
-                "SELECT TableName, Kind, TO_JSON_STRING(Filters), RowLimit FROM StepScopes "
+                f"SELECT TableName, Kind, TO_JSON_STRING(Filters), RowLimit FROM {TABLE_STEP_SCOPES} "
                 "WHERE StepId = @s ORDER BY ScopeSeq",
                 params={"s": res2.step_id},
                 param_types={"s": param_types.STRING},
             )
         )
         assert len(scopes2) == 2
-        assert scopes2[0][0] == "Customers"
+        assert scopes2[0][0] == "Entities"
         assert scopes2[0][1] == "GET"
         assert all(secret_notes not in s[2] for s in scopes2)  # I10: no payload copies in lineage
 
         actions = {
             r[0]: (r[1], r[2], r[3])
             for r in snap.execute_sql(
-                "SELECT ActionId, Status, HoldUntil, CreatedAt FROM Actions "
+                f"SELECT ActionId, Status, HoldUntil, CreatedAt FROM {TABLE_ACTIONS} "
                 "WHERE ActionId IN UNNEST(@ids)",
                 params={"ids": [aid_custom, aid_unknown]},
                 param_types={"ids": param_types.Array(param_types.STRING)},
@@ -238,7 +256,7 @@ def test_I1_I10_atomic_lineage_and_business_writes(retcon_client: Client) -> Non
         }
         assert actions[aid_custom][0] == "PENDING"
         assert actions[aid_unknown][0] == "PENDING"
-        # HoldUntil respects EscrowPolicies (120s) and default (900s)
+        # HoldUntil respects retcon.EscrowPolicies (120s) and default (900s)
         delta_custom = (actions[aid_custom][1] - actions[aid_custom][2]).total_seconds()
         delta_unknown = (actions[aid_unknown][1] - actions[aid_unknown][2]).total_seconds()
         assert 100 <= delta_custom <= 140
@@ -246,58 +264,58 @@ def test_I1_I10_atomic_lineage_and_business_writes(retcon_client: Client) -> Non
 
         handoff_rows = list(
             snap.execute_sql(
-                "SELECT Status, ToAgent FROM Handoffs WHERE HandoffId = @h",
+                f"SELECT Status, ToAgent FROM {TABLE_HANDOFFS} WHERE HandoffId = @h",
                 params={"h": hid},
                 param_types={"h": param_types.STRING},
             )
         )
-        assert handoff_rows == [["QUEUED", "billing-agent"]]
+        assert handoff_rows == [["QUEUED", "worker-agent"]]
 
 
 @pytest.mark.integration
 def test_I3_single_snapshot_consistency_and_think_outside_txn(retcon_client: Client) -> None:
     """I3: All reads in a turn pin the first read's SnapshotTs; concurrent writes after SnapshotTs
     are invisible to later reads in the same turn; think() runs outside any transaction."""
-    cid = _uid("cust")
-    oid = _uid("ord")
+    eid = _uid("ent")
+    rid = _uid("rec")
 
     seed_turn = retcon_client.agent(_uid("seed")).turn()
     seed_turn.insert(
-        "Customers",
-        {"CustomerId": cid, "Name": "Initial", "Email": "i@example.com", "Tier": "STANDARD"},
+        "Entities",
+        {"EntityId": eid, "Label": "Initial", "AttrA": "i@example.com", "AttrB": "NORMAL"},
     )
     seed_turn.commit()
 
     reader_turn = retcon_client.agent(_uid("reader")).turn()
-    first_read = reader_turn.get("Customers", cid)
-    assert first_read is not None and first_read["Name"] == "Initial"
+    first_read = reader_turn.get("Entities", eid)
+    assert first_read is not None and first_read["Label"] == "Initial"
     snap_ts = reader_turn.snapshot_ts
     assert snap_ts is not None
 
     # Concurrent writer commits AFTER reader_turn captured snap_ts.
     writer_turn = retcon_client.agent(_uid("writer")).turn()
-    writer_turn.update("Customers", {"CustomerId": cid, "Name": "MutatedAfterSnap"})
+    writer_turn.update("Entities", {"EntityId": eid, "Label": "MutatedAfterSnap"})
     writer_turn.insert(
-        "Orders",
+        "Records",
         {
-            "OrderId": oid,
-            "CustomerId": cid,
-            "AmountCents": 1000,
-            "DiscountPct": 0,
-            "Status": "NEW",
+            "RecordId": rid,
+            "EntityId": eid,
+            "Amount": 1000,
+            "Score": 0,
+            "State": "NEW",
         },
     )
     writer_turn.commit()
 
     # Subsequent reads in reader_turn must still see the consistent snapshot at snap_ts.
-    second_read = reader_turn.get("Customers", cid)
-    assert second_read is not None and second_read["Name"] == "Initial"
-    orders = reader_turn.query("Orders", where={"CustomerId": cid})
-    assert orders == []
+    second_read = reader_turn.get("Entities", eid)
+    assert second_read is not None and second_read["Label"] == "Initial"
+    records = reader_turn.query("Records", where={"EntityId": eid})
+    assert records == []
     assert reader_turn.snapshot_ts == snap_ts
 
     # think() runs outside any Spanner transaction (I3).
-    assert reader_turn.think(lambda x: x.upper(), second_read["Name"]) == "INITIAL"
+    assert reader_turn.think(lambda x: x.upper(), second_read["Label"]) == "INITIAL"
 
     reader_turn._in_commit = True
     try:
@@ -309,49 +327,49 @@ def test_I3_single_snapshot_consistency_and_think_outside_txn(retcon_client: Cli
 
 @pytest.mark.integration
 def test_I11_aggregate_sql_gql_and_vector_search(retcon_client: Client) -> None:
-    """I11 & I10: Unbounded aggregates/SQL rejected; filtered aggregate, GQL SupportGraph query,
+    """I11 & I10: Unbounded aggregates/SQL rejected; filtered aggregate, GQL EntityGraph query,
     and COSINE_DISTANCE vector_search all capture exact row lineage and scopes."""
-    c1 = _uid("cust")
-    c2 = _uid("cust")
-    o1 = _uid("ord")
-    o2 = _uid("ord")
-    m1 = _uid("mem")
-    m2 = _uid("mem")
+    e1 = _uid("ent")
+    e2 = _uid("ent")
+    r1 = _uid("rec")
+    r2 = _uid("rec")
+    m1 = _uid("emb")
+    m2 = _uid("emb")
 
     vec_target = [1.0] + [0.0] * 767
     vec_far = [0.0, 1.0] + [0.0] * 766
 
     setup = retcon_client.agent(_uid("setup")).turn()
-    setup.insert("Customers", {"CustomerId": c1, "Name": "Alice", "Tier": "STANDARD"})
-    setup.insert("Customers", {"CustomerId": c2, "Name": "Bob", "Tier": "VIP"})
+    setup.insert("Entities", {"EntityId": e1, "Label": "Alice", "AttrB": "NORMAL"})
+    setup.insert("Entities", {"EntityId": e2, "Label": "Bob", "AttrB": "HIGH"})
     setup.insert(
-        "CustomerLinks",
-        {"CustomerId": c1, "LinkedCustomerId": c2, "Relation": "HOUSEHOLD"},
+        "EntityLinks",
+        {"EntityId": e1, "LinkedEntityId": e2, "Relation": "GROUP"},
     )
     setup.insert(
-        "Orders",
-        {"OrderId": o1, "CustomerId": c1, "AmountCents": 1500, "DiscountPct": 0, "Status": "PAID"},
+        "Records",
+        {"RecordId": r1, "EntityId": e1, "Amount": 1500, "Score": 0, "State": "DONE"},
     )
     setup.insert(
-        "Orders",
-        {"OrderId": o2, "CustomerId": c1, "AmountCents": 2500, "DiscountPct": 0, "Status": "PAID"},
+        "Records",
+        {"RecordId": r2, "EntityId": e1, "Amount": 2500, "Score": 0, "State": "DONE"},
     )
     setup.insert(
-        "AgentMemory",
+        "Embeddings",
         {
-            "MemoryId": m1,
-            "CustomerId": c1,
-            "AgentId": "mem-agent",
+            "EmbeddingId": m1,
+            "EntityId": e1,
+            "OwnerId": "emb-agent",
             "Content": "close match",
             "Embedding": vec_target,
         },
     )
     setup.insert(
-        "AgentMemory",
+        "Embeddings",
         {
-            "MemoryId": m2,
-            "CustomerId": c1,
-            "AgentId": "mem-agent",
+            "EmbeddingId": m2,
+            "EntityId": e1,
+            "OwnerId": "emb-agent",
             "Content": "far match",
             "Embedding": vec_far,
         },
@@ -362,35 +380,35 @@ def test_I11_aggregate_sql_gql_and_vector_search(retcon_client: Client) -> None:
 
     # I11: Reject unbounded aggregate and aggregate SQL.
     with pytest.raises(UnboundedQueryError):
-        turn.aggregate("Orders", "COUNT")
+        turn.aggregate("Records", "COUNT")
     with pytest.raises(UnboundedQueryError):
         turn.sql(
-            "SELECT COUNT(*) AS cnt FROM Orders",
-            sources=[RowSource("Orders", key=["OrderId"])],
+            "SELECT COUNT(*) AS cnt FROM Records",
+            sources=[RowSource("Records", key=["RecordId"])],
         )
 
     # Filtered aggregate computes locally and records every row.
-    total = turn.aggregate("Orders", "SUM", column="AmountCents", where={"CustomerId": c1})
+    total = turn.aggregate("Records", "SUM", column="Amount", where={"EntityId": e1})
     assert total == 4000
 
-    # GQL query over SupportGraph via turn.sql().
+    # GQL query over EntityGraph via turn.sql().
     gql_rows = turn.sql(
-        "GRAPH SupportGraph "
-        "MATCH (c:Customer {CustomerId: @cid})-[e:LinkedTo]->(linked:Customer) "
-        "RETURN linked.CustomerId AS CustomerId, linked.RetconStepId AS RetconStepId",
-        params={"cid": c1},
-        param_types={"cid": param_types.STRING},
-        sources=[RowSource("Customers", key=["CustomerId"], step="RetconStepId")],
+        "GRAPH EntityGraph "
+        "MATCH (e:Entity {EntityId: @eid})-[l:LinkedTo]->(linked:Entity) "
+        "RETURN linked.EntityId AS EntityId, linked.RetconStepId AS RetconStepId",
+        params={"eid": e1},
+        param_types={"eid": param_types.STRING},
+        sources=[RowSource("Entities", key=["EntityId"], step="RetconStepId")],
     )
     assert len(gql_rows) == 1
-    assert gql_rows[0]["CustomerId"] == c2
+    assert gql_rows[0]["EntityId"] == e2
 
     # Exact KNN vector_search using COSINE_DISTANCE.
     vec_rows = turn.vector_search(
-        "AgentMemory", "Embedding", vec_target, k=1, where={"CustomerId": c1}
+        "Embeddings", "Embedding", vec_target, k=1, where={"EntityId": e1}
     )
     assert len(vec_rows) == 1
-    assert vec_rows[0]["MemoryId"] == m1
+    assert vec_rows[0]["EmbeddingId"] == m1
 
     res = turn.commit()
 
@@ -398,21 +416,21 @@ def test_I11_aggregate_sql_gql_and_vector_search(retcon_client: Client) -> None:
         inputs = {
             (r[0], r[1], r[2])
             for r in snap.execute_sql(
-                "SELECT SourceStepId, TableName, RowKey FROM StepInputs "
+                f"SELECT SourceStepId, TableName, RowKey FROM {TABLE_STEP_INPUTS} "
                 "WHERE StepId = @s AND Kind = 'READ'",
                 params={"s": res.step_id},
                 param_types={"s": param_types.STRING},
             )
         }
-        assert (setup_res.step_id, "Orders", encode_row_key([o1])) in inputs
-        assert (setup_res.step_id, "Orders", encode_row_key([o2])) in inputs
-        assert (setup_res.step_id, "Customers", encode_row_key([c2])) in inputs
-        assert (setup_res.step_id, "AgentMemory", encode_row_key([m1])) in inputs
+        assert (setup_res.step_id, "Records", encode_row_key([r1])) in inputs
+        assert (setup_res.step_id, "Records", encode_row_key([r2])) in inputs
+        assert (setup_res.step_id, "Entities", encode_row_key([e2])) in inputs
+        assert (setup_res.step_id, "Embeddings", encode_row_key([m1])) in inputs
 
         scope_kinds = [
             r[0]
             for r in snap.execute_sql(
-                "SELECT Kind FROM StepScopes WHERE StepId = @s ORDER BY ScopeSeq",
+                f"SELECT Kind FROM {TABLE_STEP_SCOPES} WHERE StepId = @s ORDER BY ScopeSeq",
                 params={"s": res.step_id},
                 param_types={"s": param_types.STRING},
             )
@@ -424,70 +442,70 @@ def test_I11_aggregate_sql_gql_and_vector_search(retcon_client: Client) -> None:
 def test_I2_D8_commit_gate_and_early_read_rejection(retcon_client: Client) -> None:
     """I2 & D8: Commit fails if a read source step is quarantined before commit; subsequent reads
     fail early with QuarantinedError."""
-    cid = _uid("cust")
+    eid = _uid("ent")
     poison_turn = retcon_client.agent(_uid("poison")).turn()
-    poison_turn.insert("Customers", {"CustomerId": cid, "Name": "Evil", "Tier": "VIP"})
+    poison_turn.insert("Entities", {"EntityId": eid, "Label": "Evil", "AttrB": "ELEVATED"})
     poison_res = poison_turn.commit()
 
     # Downstream agent reads before quarantine, then pauses in think().
     downstream = retcon_client.agent(_uid("downstream")).turn()
-    row = downstream.get("Customers", cid)
-    assert row is not None and row["Tier"] == "VIP"
+    row = downstream.get("Entities", eid)
+    assert row is not None and row["AttrB"] == "ELEVATED"
 
     # Quarantine the poison step while downstream is thinking.
     _quarantine_step_and_rows(
         retcon_client.database,
         step_id=poison_res.step_id,
         incident_id=_uid("inc"),
-        rows=[("Customers", encode_row_key([cid]), poison_res.commit_ts)],
+        rows=[("Entities", encode_row_key([eid]), poison_res.commit_ts)],
     )
 
     # I2: Commit gate rejects downstream inside transaction; business write does not land.
-    downstream.update("Customers", {"CustomerId": cid, "Notes": "acted on fake VIP"})
+    downstream.update("Entities", {"EntityId": eid, "Notes": "acted on poisoned flag"})
     with pytest.raises(QuarantinedError):
         downstream.commit()
 
     # D8: Fresh reader fails early on read.
     fresh_turn = retcon_client.agent(_uid("fresh")).turn()
     with pytest.raises(QuarantinedError):
-        fresh_turn.get("Customers", cid)
+        fresh_turn.get("Entities", eid)
 
 
 @pytest.mark.integration
 def test_I2_carried_taint_clean_partial_update_over_poison(retcon_client: Client) -> None:
     """I2: Clean partial update overwriting RetconStepId does not clear carried taint in
-    QuarantinedRows for [PoisonTs, RestoredTs)."""
-    cid = _uid("cust")
+    retcon.QuarantinedRows for [PoisonTs, RestoredTs)."""
+    eid = _uid("ent")
 
-    # Poison step inserts fake VIP row.
+    # Poison step inserts fake ELEVATED row.
     poison_turn = retcon_client.agent(_uid("poison")).turn()
     poison_turn.insert(
-        "Customers",
-        {"CustomerId": cid, "Name": "Mallory", "Tier": "VIP", "Notes": "original"},
+        "Entities",
+        {"EntityId": eid, "Label": "Mallory", "AttrB": "ELEVATED", "Notes": "original"},
     )
     poison_res = poison_turn.commit()
 
     # Clean blind partial update overwrites RetconStepId with a CLEAN step ID!
     clean_turn = retcon_client.agent(_uid("clean-human"), kind="HUMAN").turn()
-    clean_turn.update("Customers", {"CustomerId": cid, "Notes": "verified email"})
+    clean_turn.update("Entities", {"EntityId": eid, "Notes": "verified field"})
     clean_res = clean_turn.commit()
 
     # Reader reads after clean partial update: row now shows RetconStepId == clean_res.step_id.
     reader_turn = retcon_client.agent(_uid("reader")).turn()
-    row = reader_turn.get("Customers", cid)
+    row = reader_turn.get("Entities", eid)
     assert row is not None
     assert row["RetconStepId"] == clean_res.step_id
 
-    # Quarantine poison step (NOT clean_res) and record QuarantinedRows with PoisonTs=poison_res.commit_ts.
+    # Quarantine poison step (NOT clean_res) and record retcon.QuarantinedRows with PoisonTs=poison_res.commit_ts.
     _quarantine_step_and_rows(
         retcon_client.database,
         step_id=poison_res.step_id,
         incident_id=_uid("inc"),
-        rows=[("Customers", encode_row_key([cid]), poison_res.commit_ts)],
+        rows=[("Entities", encode_row_key([eid]), poison_res.commit_ts)],
     )
 
     # I2: Reader must STILL be rejected at commit because SnapshotTs >= PoisonTs and RestoredTs IS NULL.
-    reader_turn.update("Customers", {"CustomerId": cid, "Name": "Mallory VIP"})
+    reader_turn.update("Entities", {"EntityId": eid, "Label": "Mallory Elevated"})
     with pytest.raises(QuarantinedError):
         reader_turn.commit()
 
@@ -496,29 +514,29 @@ def test_I2_carried_taint_clean_partial_update_over_poison(retcon_client: Client
 def test_I2_late_commit_after_undo_vs_clean_version_readers(retcon_client: Client) -> None:
     """I2: Late commit with SnapshotTs in [PoisonTs, RestoredTs) is rejected even after undo;
     pre-poison (SnapshotTs < PoisonTs) and post-restore (SnapshotTs >= RestoredTs) readers succeed."""
-    cid = _uid("cust")
-    oid_pre = _uid("ord-pre")
-    oid_post = _uid("ord-post")
+    eid = _uid("ent")
+    rid_pre = _uid("rec-pre")
+    rid_post = _uid("rec-post")
 
     # 1. Clean base version V0.
     base_turn = retcon_client.agent(_uid("base")).turn()
-    base_turn.insert("Customers", {"CustomerId": cid, "Name": "CleanBase", "Tier": "STANDARD"})
+    base_turn.insert("Entities", {"EntityId": eid, "Label": "CleanBase", "AttrB": "NORMAL"})
     base_turn.commit()
 
     # 2. Pre-poison clean reader captures SnapshotTs_pre < PoisonTs.
     pre_reader = retcon_client.agent(_uid("pre-reader")).turn()
-    pre_row = pre_reader.get("Customers", cid)
-    assert pre_row is not None and pre_row["Tier"] == "STANDARD"
+    pre_row = pre_reader.get("Entities", eid)
+    assert pre_row is not None and pre_row["AttrB"] == "NORMAL"
 
-    # 3. Poison step updates Tier to VIP at PoisonTs.
+    # 3. Poison step updates AttrB to ELEVATED at PoisonTs.
     poison_turn = retcon_client.agent(_uid("poison")).turn()
-    poison_turn.update("Customers", {"CustomerId": cid, "Tier": "VIP"})
+    poison_turn.update("Entities", {"EntityId": eid, "AttrB": "ELEVATED"})
     poison_res = poison_turn.commit()
 
     # 4. Poisoned reader reads at SnapshotTs_poison >= PoisonTs, then pauses in think().
     poison_reader = retcon_client.agent(_uid("poison-reader")).turn()
-    p_row = poison_reader.get("Customers", cid)
-    assert p_row is not None and p_row["Tier"] == "VIP"
+    p_row = poison_reader.get("Entities", eid)
+    assert p_row is not None and p_row["AttrB"] == "ELEVATED"
 
     # 5. Quarantine + surgical undo sets RestoredTs = PENDING_COMMIT_TIMESTAMP() and restores row.
     inc_id = _uid("inc")
@@ -526,22 +544,22 @@ def test_I2_late_commit_after_undo_vs_clean_version_readers(retcon_client: Clien
         retcon_client.database,
         step_id=poison_res.step_id,
         incident_id=inc_id,
-        rows=[("Customers", encode_row_key([cid]), poison_res.commit_ts)],
+        rows=[("Entities", encode_row_key([eid]), poison_res.commit_ts)],
         restored_ts=spanner.COMMIT_TIMESTAMP,
     )
     restore_turn = retcon_client.agent("retcon", kind="RETCON").turn()
-    restore_turn.update("Customers", {"CustomerId": cid, "Tier": "STANDARD"})
+    restore_turn.update("Entities", {"EntityId": eid, "AttrB": "NORMAL"})
     restore_turn.commit()
 
     # 6. Late commit after undo (SnapshotTs_poison < RestoredTs) -> REJECTED!
     poison_reader.insert(
-        "Orders",
+        "Records",
         {
-            "OrderId": _uid("ord-bad"),
-            "CustomerId": cid,
-            "AmountCents": 0,
-            "DiscountPct": 100,
-            "Status": "FREE",
+            "RecordId": _uid("rec-bad"),
+            "EntityId": eid,
+            "Amount": 0,
+            "Score": 100,
+            "State": "REJECTED",
         },
     )
     with pytest.raises(QuarantinedError):
@@ -549,13 +567,13 @@ def test_I2_late_commit_after_undo_vs_clean_version_readers(retcon_client: Clien
 
     # 7. Pre-poison clean reader (SnapshotTs_pre < PoisonTs) -> ALLOWED!
     pre_reader.insert(
-        "Orders",
+        "Records",
         {
-            "OrderId": oid_pre,
-            "CustomerId": cid,
-            "AmountCents": 2000,
-            "DiscountPct": 0,
-            "Status": "PLACED",
+            "RecordId": rid_pre,
+            "EntityId": eid,
+            "Amount": 2000,
+            "Score": 0,
+            "State": "CREATED",
         },
     )
     pre_res = pre_reader.commit()
@@ -563,16 +581,16 @@ def test_I2_late_commit_after_undo_vs_clean_version_readers(retcon_client: Clien
 
     # 8. Post-restore clean reader (SnapshotTs_post >= RestoredTs) -> ALLOWED!
     post_reader = retcon_client.agent(_uid("post-reader")).turn()
-    post_row = post_reader.get("Customers", cid)
-    assert post_row is not None and post_row["Tier"] == "STANDARD"
+    post_row = post_reader.get("Entities", eid)
+    assert post_row is not None and post_row["AttrB"] == "NORMAL"
     post_reader.insert(
-        "Orders",
+        "Records",
         {
-            "OrderId": oid_post,
-            "CustomerId": cid,
-            "AmountCents": 3000,
-            "DiscountPct": 0,
-            "Status": "PLACED",
+            "RecordId": rid_post,
+            "EntityId": eid,
+            "Amount": 3000,
+            "Score": 0,
+            "State": "CREATED",
         },
     )
     post_res = post_reader.commit()
@@ -596,12 +614,12 @@ def test_M1_3_agent_turn_chaining_blocks_later_turns(retcon_client: Client) -> N
     assert a2.next_turn_seq == 2
     r2 = a2.turn().commit()
 
-    # Verify causal chain in RetconGraph / StepInputs: r0 -> r1 -> r2.
+    # Verify causal chain in retcon.RetconGraph / retcon.StepInputs: r0 -> r1 -> r2.
     with retcon_client.database.snapshot() as snap:
         reached = [
             row[0]
             for row in snap.execute_sql(
-                "GRAPH RetconGraph "
+                f"GRAPH {GRAPH_RETCON} "
                 "MATCH (a:Step {StepId: @root})-[e:Fed]->{1,5}(b:Step) "
                 "RETURN DISTINCT b.StepId",
                 params={"root": r0.step_id},
@@ -624,7 +642,7 @@ def test_M1_3_agent_turn_chaining_blocks_later_turns(retcon_client: Client) -> N
 
 @pytest.mark.integration
 def test_I2_handoff_receive_and_exactly_once_consume(retcon_client: Client) -> None:
-    """I2: Handoffs sent on commit are received via RECEIVE_HandoffQueue, consumed atomically
+    """I2: Handoffs sent on commit are received via RECEIVE_retcon_HandoffQueue, consumed atomically
     exactly once (HandoffConsumedError on double consume), and cancelled handoffs raise QuarantinedError."""
     target_agent = _uid("worker")
     sender = retcon_client.agent(_uid("sender")).turn()
@@ -642,7 +660,7 @@ def test_I2_handoff_receive_and_exactly_once_consume(retcon_client: Client) -> N
     assert received[h1_id].step_id == sender_res.step_id
     assert received[h1_id].payload == {"task": "process-1"}
 
-    # First consumer succeeds and acks HandoffQueue + marks Handoffs CONSUMED.
+    # First consumer succeeds and acks retcon_HandoffQueue + marks retcon.Handoffs CONSUMED.
     consumer1 = retcon_client.agent(target_agent).turn(handoff=received[h1_id])
     c1_res = consumer1.commit()
 
@@ -651,11 +669,11 @@ def test_I2_handoff_receive_and_exactly_once_consume(retcon_client: Client) -> N
     with pytest.raises(HandoffConsumedError):
         consumer2.commit()
 
-    # Verify HANDOFF edge in StepInputs and CONSUMED status.
+    # Verify HANDOFF edge in retcon.StepInputs and CONSUMED status.
     with retcon_client.database.snapshot() as snap:
         h_row = list(
             snap.execute_sql(
-                "SELECT Status, ConsumedByStepId FROM Handoffs WHERE HandoffId = @h",
+                f"SELECT Status, ConsumedByStepId FROM {TABLE_HANDOFFS} WHERE HandoffId = @h",
                 params={"h": h1_id},
                 param_types={"h": param_types.STRING},
             )
@@ -665,11 +683,11 @@ def test_I2_handoff_receive_and_exactly_once_consume(retcon_client: Client) -> N
     # Cancel h2 and verify consumer is rejected with QuarantinedError.
     def _cancel(txn: spanner.transaction.Transaction) -> None:
         txn.update(
-            "Handoffs",
+            TABLE_HANDOFFS,
             columns=["HandoffId", "Status"],
             values=[[h2_id, "CANCELLED"]],
         )
-        txn.ack("HandoffQueue", key=[h2_id], ignore_not_found=True)
+        txn.ack(QUEUE_HANDOFF, key=[h2_id], ignore_not_found=True)
 
     retcon_client.database.run_in_transaction(_cancel)
     h2 = received.get(h2_id) or retcon.Handoff(
@@ -680,18 +698,138 @@ def test_I2_handoff_receive_and_exactly_once_consume(retcon_client: Client) -> N
         consumer_cancelled.commit()
 
 
+@pytest.mark.integration
+def test_I1_I2_named_schema_table_and_catalog_exclusions(retcon_client: Client) -> None:
+    """I1 & I2: Named-schema app.Assets supports read/query/aggregate/sql/commit with canonical
+    names in lineage; untracked default-schema Actions/UntrackedNotes and retcon.* are excluded."""
+    db = retcon_client.database
+    catalog = retcon_client.refresh_catalog()
+
+    for expected in ("Entities", "EntityLinks", "Records", "Embeddings", "app.Assets"):
+        assert expected in catalog
+    for excluded in (
+        "Actions",
+        "UntrackedNotes",
+        TABLE_AGENT_STEPS,
+        TABLE_ACTIONS,
+        TABLE_REVIEW_ITEMS,
+        TABLE_TRACKED_TABLES,
+        QUEUE_HANDOFF,
+        "retcon_ActionQueue",
+    ):
+        assert excluded not in catalog
+
+    assets_meta = catalog.get_table("app.Assets")
+    assert assets_meta.name == "app.Assets"
+    assert assets_meta.schema == "app"
+    assert assets_meta.raw_name == "Assets"
+    assert assets_meta.tracking_mode == TRACKING_MODE_INLINE
+
+    entities_meta = catalog.get_table("Entities")
+    assert entities_meta.schema == ""
+    assert entities_meta.raw_name == "Entities"
+    assert entities_meta.tracking_mode == TRACKING_MODE_INLINE
+
+    # Default-schema Actions table coexists cleanly with retcon.Actions without colliding.
+    cust_action_id = _uid("cust-act")
+
+    def _insert_untracked_action(txn: spanner.transaction.Transaction) -> None:
+        txn.insert("Actions", columns=["ActionId", "Note"], values=[[cust_action_id, "customer"]])
+
+    db.run_in_transaction(_insert_untracked_action)
+
+    owner_id = _uid("owner")
+    a1 = _uid("asset")
+    a2 = _uid("asset")
+    t1 = retcon_client.agent(_uid("asset-writer")).turn()
+    t1.insert(
+        "app.Assets",
+        {"AssetId": a1, "OwnerEntityId": owner_id, "Status": "ACTIVE", "Value": 10},
+    )
+    t1.insert(
+        "app.Assets",
+        {"AssetId": a2, "OwnerEntityId": owner_id, "Status": "ACTIVE", "Value": 25},
+    )
+    res1 = t1.commit()
+
+    t2 = retcon_client.agent(_uid("asset-reader")).turn()
+    got = t2.get("app.Assets", a1)
+    assert got is not None and got["Value"] == 10 and got["RetconStepId"] == res1.step_id
+    queried = t2.query("app.Assets", where={"OwnerEntityId": owner_id}, order_by="AssetId ASC")
+    assert [r["AssetId"] for r in queried] == sorted([a1, a2])
+    assert (
+        t2.aggregate("app.Assets", "SUM", column="Value", where={"OwnerEntityId": owner_id}) == 35
+    )
+    sql_rows = t2.sql(
+        "SELECT AssetId, RetconStepId FROM `app`.`Assets` WHERE AssetId = @aid",
+        params={"aid": a1},
+        param_types={"aid": param_types.STRING},
+        sources=[RowSource("app.Assets", key=["AssetId"])],
+    )
+    assert len(sql_rows) == 1
+    t2.update("app.Assets", {"AssetId": a1, "Value": 15})
+    t2.delete("app.Assets", a2)
+    res2 = t2.commit()
+
+    with db.snapshot(multi_use=True) as snap:
+        writes2 = list(
+            snap.execute_sql(
+                f"SELECT TableName, RowKey, Op FROM {TABLE_ROW_WRITES} "
+                "WHERE StepId = @s ORDER BY RowKey",
+                params={"s": res2.step_id},
+                param_types={"s": param_types.STRING},
+            )
+        )
+        assert writes2 == sorted(
+            [
+                ["app.Assets", encode_row_key([a1]), "UPDATE"],
+                ["app.Assets", encode_row_key([a2]), "DELETE"],
+            ],
+            key=lambda r: r[1],
+        )
+        inputs2 = {
+            (r[0], r[1], r[2])
+            for r in snap.execute_sql(
+                f"SELECT SourceStepId, TableName, RowKey FROM {TABLE_STEP_INPUTS} "
+                "WHERE StepId = @s AND Kind = 'READ'",
+                params={"s": res2.step_id},
+                param_types={"s": param_types.STRING},
+            )
+        }
+        assert (res1.step_id, "app.Assets", encode_row_key([a1])) in inputs2
+        assert (res1.step_id, "app.Assets", encode_row_key([a2])) in inputs2
+        retcon_action_rows = list(
+            snap.execute_sql(
+                f"SELECT ActionId FROM {TABLE_ACTIONS} WHERE ActionId = @aid",
+                params={"aid": cust_action_id},
+                param_types={"aid": param_types.STRING},
+            )
+        )
+        assert retcon_action_rows == []
+
+    # Quarantining res2 blocks reads of app.Assets[a1] (D8/I2).
+    _quarantine_step_and_rows(
+        db,
+        step_id=res2.step_id,
+        incident_id=_uid("inc-asset"),
+        rows=[("app.Assets", encode_row_key([a1]), res2.commit_ts)],
+    )
+    with pytest.raises(QuarantinedError):
+        retcon_client.agent(_uid("asset-blocked")).turn().get("app.Assets", a1)
+
+
 def _quarantined_rows_scan_nodes(plan_nodes: list[Any]) -> list[Any]:
     return [
         node
         for node in plan_nodes
-        if node.metadata and dict(node.metadata).get("scan_target") == "QuarantinedRows"
+        if node.metadata and dict(node.metadata).get("scan_target") == TABLE_QUARANTINED_ROWS
     ]
 
 
 @pytest.mark.integration
 def test_I2_quarantined_rows_gate_query_plan_no_full_scan(retcon_client: Client) -> None:
     """I2: Verify via Spanner PLAN and PROFILE that both commit-gate and early-read
-    QuarantinedRows queries seek by primary key (APPLY_JOIN) with no full table scan."""
+    retcon.QuarantinedRows queries seek by primary key (APPLY_JOIN) with no full table scan."""
     db = retcon_client.database
     now = datetime.datetime.now(datetime.UTC)
     inc_id = _uid("inc-plan")
@@ -700,10 +838,10 @@ def test_I2_quarantined_rows_gate_query_plan_no_full_scan(retcon_client: Client)
     # Seed unrelated quarantined rows so PROFILE proves zero unrelated rows are scanned.
     def _seed(txn: spanner.transaction.Transaction) -> None:
         txn.insert(
-            "QuarantinedRows",
+            TABLE_QUARANTINED_ROWS,
             columns=["TableName", "RowKey", "IncidentId", "PoisonTs", "RestoredTs"],
             values=[
-                ["Customers", encode_row_key([_uid(f"other-{i}")]), inc_id, now, None]
+                ["Entities", encode_row_key([_uid(f"other-{i}")]), inc_id, now, None]
                 for i in range(25)
             ],
         )
@@ -713,7 +851,8 @@ def test_I2_quarantined_rows_gate_query_plan_no_full_scan(retcon_client: Client)
     # Sanity check: a genuine full scan IS flagged with Full scan='true' in Spanner PLAN.
     with db.snapshot() as snap:
         baseline = snap.execute_sql(
-            "SELECT TableName, RowKey FROM QuarantinedRows WHERE PoisonTs <= @snapshot_ts",
+            f"SELECT TableName, RowKey FROM {TABLE_QUARANTINED_ROWS} "
+            "WHERE PoisonTs <= @snapshot_ts",
             params={"snapshot_ts": now},
             param_types={"snapshot_ts": param_types.TIMESTAMP},
             query_mode=ExecuteSqlRequest.QueryMode.PLAN,
@@ -725,7 +864,7 @@ def test_I2_quarantined_rows_gate_query_plan_no_full_scan(retcon_client: Client)
 
     # 1. Commit-gate query (committer.QUARANTINED_ROWS_GATE_SQL)
     commit_params = {
-        "tables": ["Customers"],
+        "tables": ["Entities"],
         "keys": [missing_key],
         "snapshot_ts": now,
     }
@@ -756,10 +895,10 @@ def test_I2_quarantined_rows_gate_query_plan_no_full_scan(retcon_client: Client)
                     scanned = dict(scan.execution_stats.get("scanned_rows", {}))
                     assert scanned.get("total") == "0", f"Scanned unrelated rows: {scanned}"
 
-    # 2. Early-read combined query (reader.EARLY_QUARANTINED_ROWS_BRANCH_SQL + AgentSteps branch)
+    # 2. Early-read combined query (reader.EARLY_QUARANTINED_ROWS_BRANCH_SQL + retcon.AgentSteps)
     early_sql = (
         "SELECT 'STEP' AS Kind, StepId AS Id "
-        "FROM AgentSteps "
+        f"FROM {TABLE_AGENT_STEPS} "
         "WHERE StepId IN UNNEST(@q_step_ids) AND Status = @q_status "
         "UNION ALL "
         f"{EARLY_QUARANTINED_ROWS_BRANCH_SQL} "
@@ -768,7 +907,7 @@ def test_I2_quarantined_rows_gate_query_plan_no_full_scan(retcon_client: Client)
     early_params = {
         "q_step_ids": [_uid("clean-step")],
         "q_status": "QUARANTINED",
-        "q_tables": ["Customers"],
+        "q_tables": ["Entities"],
         "q_keys": [missing_key],
         "q_snapshot_ts": now,
     }

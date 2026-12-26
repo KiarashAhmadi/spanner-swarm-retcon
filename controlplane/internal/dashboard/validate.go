@@ -130,6 +130,23 @@ func QuoteIdent(name string) (string, error) {
 	return "`" + name + "`", nil
 }
 
+// IsValidTableName reports whether s is a valid canonical Spanner table name
+// ("table" or "schema.table").
+func IsValidTableName(s string) bool {
+	return store.IsValidTableName(s)
+}
+
+// QuoteTableName validates and backtick-quotes each segment of a canonical
+// Spanner table name (e.g. `Entities` or `app`.`Assets`).
+// Callers must additionally validate table names against store.LoadCatalog.
+func QuoteTableName(name string) (string, error) {
+	quoted, err := store.QuoteTableName(name)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	return quoted, nil
+}
+
 // IsVectorColumn reports whether a Spanner column type is ARRAY<FLOAT32> or ARRAY<FLOAT64>
 // (with or without a vector_length annotation).
 func IsVectorColumn(col store.Column) bool {

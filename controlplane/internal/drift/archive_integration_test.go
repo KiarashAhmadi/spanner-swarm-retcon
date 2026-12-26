@@ -67,7 +67,7 @@ func TestBigQueryArchiveStreamsRecordsAndRecoveryView(t *testing.T) {
 
 	client := testdb.Client(t)
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.Delete("StreamPartitions", spanner.KeyRange{
+		spanner.Delete(store.TableStreamPartitions, spanner.KeyRange{
 			Start: spanner.Key{drift.DefaultStreamName},
 			End:   spanner.Key{drift.DefaultStreamName},
 			Kind:  spanner.ClosedClosed,
@@ -84,19 +84,19 @@ func TestBigQueryArchiveStreamsRecordsAndRecoveryView(t *testing.T) {
 
 	startTs := spannerNow(t, client)
 
-	custID := "cust-bq-" + uuid.NewString()
-	custRowKey := store.MustRowKey(custID)
+	entID := "ent-bq-" + uuid.NewString()
+	entRowKey := store.MustRowKey(entID)
 	stepRes := testdb.Commit(t, client, testdb.StepSpec{
 		Writes: []testdb.RowMutation{
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpInsert,
-				RowKey:    custRowKey,
+				RowKey:    entRowKey,
 				Columns: map[string]any{
-					"CustomerId": custID,
-					"Name":       "Archive Customer",
-					"Email":      "archive@example.com",
-					"Tier":       "STANDARD",
+					"EntityId": entID,
+					"Label":    "Archive Entity",
+					"AttrA":    "archive@example.com",
+					"AttrB":    "BASE",
 				},
 			},
 		},
@@ -106,7 +106,7 @@ func TestBigQueryArchiveStreamsRecordsAndRecoveryView(t *testing.T) {
 	incidentRowKey := store.MustRowKey(incidentID)
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
 		spanner.Insert(
-			"Incidents",
+			store.TableIncidents,
 			[]string{"IncidentId", "FlaggedStepId", "Reason", "FlaggedBy", "Phase", "Sweeps", "CreatedAt"},
 			[]any{incidentID, stepRes.StepID, "archive integration test", "test", store.IncidentPhaseFlagged, int64(0), spanner.CommitTimestamp},
 		),
@@ -135,14 +135,14 @@ func TestBigQueryArchiveStreamsRecordsAndRecoveryView(t *testing.T) {
 		t.Fatalf("Detector Run: %v", err)
 	}
 
-	// Query change_records in BigQuery and confirm both Customers and Incidents were archived with JSON fields.
+	// Query change_records in BigQuery and confirm both Entities and retcon.Incidents were archived with JSON fields.
 	qAll := bqClient.Query(fmt.Sprintf(
-		"SELECT table_name, row_key, mod_type, TO_JSON_STRING(keys), TO_JSON_STRING(new_values), server_transaction_id, record_sequence FROM `%s.%s.%s` WHERE row_key IN (@cust_rk, @inc_rk)",
+		"SELECT table_name, row_key, mod_type, TO_JSON_STRING(keys), TO_JSON_STRING(new_values), server_transaction_id, record_sequence FROM `%s.%s.%s` WHERE row_key IN (@ent_rk, @inc_rk)",
 		cfg.Project, datasetID, drift.DefaultBigQueryTable,
 	))
 	qAll.Location = region
 	qAll.Parameters = []bigquery.QueryParameter{
-		{Name: "cust_rk", Value: custRowKey},
+		{Name: "ent_rk", Value: entRowKey},
 		{Name: "inc_rk", Value: incidentRowKey},
 	}
 	it, err := qAll.Read(ctx)
@@ -168,8 +168,8 @@ func TestBigQueryArchiveStreamsRecordsAndRecoveryView(t *testing.T) {
 			t.Fatalf("expected non-empty server_transaction_id and record_sequence for %s", tbl)
 		}
 	}
-	if !foundTables["Customers"] || !foundTables["Incidents"] {
-		t.Fatalf("expected Customers and Incidents in change_records, got %v", foundTables)
+	if !foundTables["Entities"] || !foundTables[store.TableIncidents] {
+		t.Fatalf("expected Entities and %s in change_records, got %v", store.TableIncidents, foundTables)
 	}
 
 	// Verify deterministic InsertID retry streaming succeeds cleanly.
@@ -179,7 +179,7 @@ func TestBigQueryArchiveStreamsRecordsAndRecoveryView(t *testing.T) {
 		RecordSequence:      "00000001",
 		ServerTransactionID: "tx-retry-check",
 		ModIndex:            0,
-		TableName:           "Incidents",
+		TableName:           store.TableIncidents,
 		ModType:             "INSERT",
 		RowKey:              incidentRowKey,
 		Keys:                fmt.Sprintf(`{"IncidentId":%q}`, incidentID),
@@ -193,14 +193,14 @@ func TestBigQueryArchiveStreamsRecordsAndRecoveryView(t *testing.T) {
 		t.Fatalf("duplicate InsertID Archive(retryRow): %v", err)
 	}
 
-	// Query recovery_events view and confirm it includes Incidents and excludes Customers.
+	// Query recovery_events view and confirm it includes retcon.Incidents and excludes Entities.
 	qView := bqClient.Query(fmt.Sprintf(
-		"SELECT table_name, row_key FROM `%s.%s.%s` WHERE row_key IN (@cust_rk, @inc_rk)",
+		"SELECT table_name, row_key FROM `%s.%s.%s` WHERE row_key IN (@ent_rk, @inc_rk)",
 		cfg.Project, datasetID, drift.DefaultRecoveryEventsView,
 	))
 	qView.Location = region
 	qView.Parameters = []bigquery.QueryParameter{
-		{Name: "cust_rk", Value: custRowKey},
+		{Name: "ent_rk", Value: entRowKey},
 		{Name: "inc_rk", Value: incidentRowKey},
 	}
 	vit, err := qView.Read(ctx)
@@ -219,10 +219,10 @@ func TestBigQueryArchiveStreamsRecordsAndRecoveryView(t *testing.T) {
 		}
 		viewTables[fmt.Sprint(row[0])] = true
 	}
-	if !viewTables["Incidents"] {
-		t.Fatalf("expected Incidents in recovery_events view, got %v", viewTables)
+	if !viewTables[store.TableIncidents] {
+		t.Fatalf("expected %s in recovery_events view, got %v", store.TableIncidents, viewTables)
 	}
-	if viewTables["Customers"] {
-		t.Fatalf("unexpected business table Customers in recovery_events view: %v", viewTables)
+	if viewTables["Entities"] {
+		t.Fatalf("unexpected business table Entities in recovery_events view: %v", viewTables)
 	}
 }

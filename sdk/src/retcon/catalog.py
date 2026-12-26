@@ -9,21 +9,52 @@ from typing import Any
 
 from google.cloud.spanner_v1 import param_types
 
-from retcon.types import RETCON_STEP_ID_COL
+from retcon.types import (
+    RETCON_STEP_ID_COL,
+    SCHEMA_RETCON,
+    SYSTEM_SCHEMAS,
+    TABLE_TRACKED_TABLES,
+    TRACKING_MODE_INLINE,
+    VALID_TRACKING_MODES,
+)
 
-_COLUMNS_SQL = """
-SELECT TABLE_NAME, COLUMN_NAME, SPANNER_TYPE, IS_NULLABLE, IS_GENERATED
-FROM INFORMATION_SCHEMA.COLUMNS
-WHERE TABLE_SCHEMA = ''
-ORDER BY TABLE_NAME, ORDINAL_POSITION
+_COLUMNS_SQL = f"""
+SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.SPANNER_TYPE, c.IS_NULLABLE, c.IS_GENERATED
+FROM INFORMATION_SCHEMA.COLUMNS c
+JOIN INFORMATION_SCHEMA.TABLES t
+  ON c.TABLE_CATALOG = t.TABLE_CATALOG
+ AND c.TABLE_SCHEMA = t.TABLE_SCHEMA
+ AND c.TABLE_NAME = t.TABLE_NAME
+WHERE t.TABLE_TYPE = 'BASE TABLE'
+  AND c.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', '{SCHEMA_RETCON}')
+ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION
 """
 
-_PK_SQL = """
-SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION
-FROM INFORMATION_SCHEMA.INDEX_COLUMNS
-WHERE TABLE_SCHEMA = '' AND INDEX_TYPE = 'PRIMARY_KEY'
-ORDER BY TABLE_NAME, ORDINAL_POSITION
+_PK_SQL = f"""
+SELECT ic.TABLE_SCHEMA, ic.TABLE_NAME, ic.COLUMN_NAME, ic.ORDINAL_POSITION
+FROM INFORMATION_SCHEMA.INDEX_COLUMNS ic
+JOIN INFORMATION_SCHEMA.TABLES t
+  ON ic.TABLE_CATALOG = t.TABLE_CATALOG
+ AND ic.TABLE_SCHEMA = t.TABLE_SCHEMA
+ AND ic.TABLE_NAME = t.TABLE_NAME
+WHERE t.TABLE_TYPE = 'BASE TABLE'
+  AND ic.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', '{SCHEMA_RETCON}')
+  AND ic.INDEX_TYPE = 'PRIMARY_KEY'
+  AND ic.ORDINAL_POSITION IS NOT NULL
+ORDER BY ic.TABLE_SCHEMA, ic.TABLE_NAME, ic.ORDINAL_POSITION
 """
+
+_TRACKED_TABLES_SQL = f"""
+SELECT TableName, TrackingMode
+FROM {TABLE_TRACKED_TABLES}
+ORDER BY TableName
+"""
+
+
+def canonical_table_name(schema: str, table_name: str) -> str:
+    """Return canonical table name ('table' for default schema, else 'schema.table')."""
+    return f"{schema}.{table_name}" if schema else table_name
+
 
 _ARRAY_RE = re.compile(r"^ARRAY<(.+?)>(?:\(.*\))?$", re.IGNORECASE)
 _SCALAR_BASE_RE = re.compile(r"^([A-Z0-9_]+)", re.IGNORECASE)
@@ -87,11 +118,24 @@ class ColumnSchema:
 
 @dataclass(frozen=True)
 class TableSchema:
-    """Metadata for a business table discovered from INFORMATION_SCHEMA."""
+    """Metadata for a business table discovered from INFORMATION_SCHEMA / retcon.TrackedTables."""
 
     name: str
     columns: tuple[ColumnSchema, ...]
     pk_columns: tuple[ColumnSchema, ...]
+    schema: str = ""
+    raw_name: str = ""
+    tracking_mode: str = TRACKING_MODE_INLINE
+
+    def __post_init__(self) -> None:
+        if "." in self.name:
+            inferred_schema, inferred_raw = self.name.split(".", 1)
+            if not self.schema:
+                object.__setattr__(self, "schema", inferred_schema)
+            if not self.raw_name:
+                object.__setattr__(self, "raw_name", inferred_raw)
+        elif not self.raw_name:
+            object.__setattr__(self, "raw_name", self.name)
 
     @property
     def non_generated_columns(self) -> tuple[ColumnSchema, ...]:
@@ -111,7 +155,7 @@ class TableSchema:
 
 
 class Catalog:
-    """Dynamic catalog of business tables (tables carrying RetconStepId)."""
+    """Dynamic catalog of business tables (retcon.TrackedTables + inline RetconStepId tables)."""
 
     def __init__(self, tables: dict[str, TableSchema]) -> None:
         self._tables = dict(tables)
@@ -136,13 +180,22 @@ class Catalog:
         cls,
         column_rows: Iterable[Sequence[Any]],
         pk_rows: Iterable[Sequence[Any]],
+        tracked_rows: Iterable[Sequence[Any]] = (),
     ) -> Catalog:
-        """Build a Catalog from INFORMATION_SCHEMA.COLUMNS and INDEX_COLUMNS rows."""
+        """Build a Catalog from INFORMATION_SCHEMA and retcon.TrackedTables rows."""
         cols_by_table: dict[str, list[ColumnSchema]] = {}
-        for table_name, col_name, spanner_type, is_nullable, is_generated in column_rows:
+        meta_by_table: dict[str, tuple[str, str]] = {}
+        for row in column_rows:
+            table_schema, table_name, col_name, spanner_type, is_nullable, is_generated = row
+            schema_str = "" if table_schema is None else str(table_schema)
+            if schema_str in SYSTEM_SCHEMAS:
+                continue
+            raw_name = str(table_name)
+            canonical = canonical_table_name(schema_str, raw_name)
             nullable = str(is_nullable).upper() == "YES"
             generated = str(is_generated).upper() not in ("NEVER", "", "NONE", "FALSE")
-            cols_by_table.setdefault(table_name, []).append(
+            meta_by_table.setdefault(canonical, (schema_str, raw_name))
+            cols_by_table.setdefault(canonical, []).append(
                 ColumnSchema(
                     name=col_name,
                     spanner_type=spanner_type,
@@ -151,29 +204,51 @@ class Catalog:
                 )
             )
 
-        pk_names_by_table: dict[str, list[str]] = {}
-        for table_name, col_name, _ordinal in pk_rows:
-            pk_names_by_table.setdefault(table_name, []).append(col_name)
+        pk_entries_by_table: dict[str, list[tuple[int, str]]] = {}
+        for table_schema, table_name, col_name, ordinal in pk_rows:
+            schema_str = "" if table_schema is None else str(table_schema)
+            if schema_str in SYSTEM_SCHEMAS:
+                continue
+            canonical = canonical_table_name(schema_str, str(table_name))
+            pk_entries_by_table.setdefault(canonical, []).append((int(ordinal), str(col_name)))
+
+        tracked_modes: dict[str, str] = {}
+        for table_name, tracking_mode in tracked_rows:
+            mode = str(tracking_mode).upper()
+            if mode not in VALID_TRACKING_MODES:
+                raise ValueError(
+                    f"Invalid tracking mode {tracking_mode!r} for table {table_name!r}; "
+                    f"expected one of {sorted(VALID_TRACKING_MODES)}"
+                )
+            tracked_modes[str(table_name)] = mode
 
         business_tables: dict[str, TableSchema] = {}
-        for table_name, cols in cols_by_table.items():
+        for canonical, cols in cols_by_table.items():
             col_map = {c.name: c for c in cols}
-            if RETCON_STEP_ID_COL not in col_map:
+            if canonical in tracked_modes:
+                tracking_mode = tracked_modes[canonical]
+            elif RETCON_STEP_ID_COL in col_map:
+                tracking_mode = TRACKING_MODE_INLINE
+            else:
                 continue
-            pk_names = pk_names_by_table.get(table_name, [])
-            pk_cols = tuple(col_map[name] for name in pk_names if name in col_map)
-            business_tables[table_name] = TableSchema(
-                name=table_name,
+            schema_str, raw_name = meta_by_table[canonical]
+            pk_entries = sorted(pk_entries_by_table.get(canonical, []), key=lambda item: item[0])
+            pk_cols = tuple(col_map[name] for _ord, name in pk_entries if name in col_map)
+            business_tables[canonical] = TableSchema(
+                name=canonical,
                 columns=tuple(cols),
                 pk_columns=pk_cols,
+                schema=schema_str,
+                raw_name=raw_name,
+                tracking_mode=tracking_mode,
             )
         return cls(business_tables)
 
     @classmethod
     def load(cls, database: Any) -> Catalog:
-        """Query Cloud Spanner INFORMATION_SCHEMA to discover all business tables."""
-        with database.snapshot() as snap:
+        """Query Cloud Spanner INFORMATION_SCHEMA and retcon.TrackedTables for business tables."""
+        with database.snapshot(multi_use=True) as snap:
             column_rows = list(snap.execute_sql(_COLUMNS_SQL))
-        with database.snapshot() as snap:
             pk_rows = list(snap.execute_sql(_PK_SQL))
-        return cls.from_rows(column_rows, pk_rows)
+            tracked_rows = list(snap.execute_sql(_TRACKED_TABLES_SQL))
+        return cls.from_rows(column_rows, pk_rows, tracked_rows)

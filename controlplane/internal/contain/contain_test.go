@@ -344,11 +344,11 @@ func TestI4_I5_I6_ContainmentActionsHandoffsAndMidSweepCommit(t *testing.T) {
 	b.steps["s1"] = lineage.Step{StepID: "s1", Status: stepStatusClean, CommitTs: t0.Add(2 * time.Second)}
 	b.steps["healthy"] = lineage.Step{StepID: "healthy", Status: stepStatusClean, CommitTs: t0.Add(2 * time.Second)}
 
-	b.edges = append(b.edges, fakeEdge{source: "s0", dst: "s1", kind: "READ", table: "Customers", rowKey: `["c42"]`, snapTs: t0.Add(2 * time.Second)})
+	b.edges = append(b.edges, fakeEdge{source: "s0", dst: "s1", kind: "READ", table: "Entities", rowKey: `["e42"]`, snapTs: t0.Add(2 * time.Second)})
 	b.writes = append(b.writes,
-		lineage.RowWrite{StepID: "s0", TableName: "Customers", RowKey: `["c42"]`, Op: "UPDATE", CommitTs: t0.Add(1 * time.Second)},
-		lineage.RowWrite{StepID: "s1", TableName: "Customers", RowKey: `["c42"]`, Op: "UPDATE", CommitTs: t0.Add(2 * time.Second)},
-		lineage.RowWrite{StepID: "healthy", TableName: "Customers", RowKey: `["c99"]`, Op: "UPDATE", CommitTs: t0.Add(2 * time.Second)},
+		lineage.RowWrite{StepID: "s0", TableName: "Entities", RowKey: `["e42"]`, Op: "UPDATE", CommitTs: t0.Add(1 * time.Second)},
+		lineage.RowWrite{StepID: "s1", TableName: "Entities", RowKey: `["e42"]`, Op: "UPDATE", CommitTs: t0.Add(2 * time.Second)},
+		lineage.RowWrite{StepID: "healthy", TableName: "Entities", RowKey: `["e99"]`, Op: "UPDATE", CommitTs: t0.Add(2 * time.Second)},
 	)
 
 	// Actions: PENDING -> CANCELLED + queue deleted; SENDING & SENT -> COMPENSATION_REQUIRED; healthy untouched.
@@ -372,7 +372,7 @@ func TestI4_I5_I6_ContainmentActionsHandoffsAndMidSweepCommit(t *testing.T) {
 			fb.mu.Lock()
 			defer fb.mu.Unlock()
 			fb.steps["s_late"] = lineage.Step{StepID: "s_late", Status: stepStatusClean, CommitTs: t0.Add(10 * time.Second)}
-			fb.edges = append(fb.edges, fakeEdge{source: "s1", dst: "s_late", kind: "READ", table: "Customers", rowKey: `["c42"]`, snapTs: t0.Add(9 * time.Second)})
+			fb.edges = append(fb.edges, fakeEdge{source: "s1", dst: "s_late", kind: "READ", table: "Entities", rowKey: `["e42"]`, snapTs: t0.Add(9 * time.Second)})
 			fb.actions["a_late"] = lineage.Action{ActionID: "a_late", StepID: "s_late", Status: actionStatusPending}
 			fb.actionQueue["a_late"] = true
 		}
@@ -381,7 +381,7 @@ func TestI4_I5_I6_ContainmentActionsHandoffsAndMidSweepCommit(t *testing.T) {
 	runner := newRunnerWithBackend(b)
 	inc, err := runner.FlagAndContain(context.Background(), FlagRequest{
 		StepID:    "s0",
-		Reason:    "fake VIP",
+		Reason:    "invalid state write",
 		FlaggedBy: "operator",
 	})
 	if err != nil {
@@ -421,8 +421,8 @@ func TestI4_I5_I6_ContainmentActionsHandoffsAndMidSweepCommit(t *testing.T) {
 		t.Fatalf("h_consumed status = %q, want CONSUMED", b.handoffs["h_consumed"].Status)
 	}
 
-	// Verify QuarantinedRows recorded minimum PoisonTs (s0's t0+1s, not s1's t0+2s).
-	ref := lineage.RowRef{TableName: "Customers", RowKey: `["c42"]`}
+	// Verify retcon.QuarantinedRows recorded minimum PoisonTs (s0's t0+1s, not s1's t0+2s).
+	ref := lineage.RowRef{TableName: "Entities", RowKey: `["e42"]`}
 	if got := b.quarantinedRows[inc.IncidentID][ref]; !got.Equal(t0.Add(1 * time.Second)) {
 		t.Fatalf("QuarantinedRows PoisonTs = %v, want %v", got, t0.Add(1*time.Second))
 	}
@@ -531,7 +531,7 @@ func TestOverlappingIncidentsPreserveIncidentID(t *testing.T) {
 		fakeEdge{source: "r2", dst: "shared", kind: "TURN"},
 	)
 	b.writes = append(b.writes, lineage.RowWrite{
-		StepID: "shared", TableName: "Orders", RowKey: `["o1"]`, Op: "UPDATE", CommitTs: t0.Add(3 * time.Second),
+		StepID: "shared", TableName: "Records", RowKey: `["r1"]`, Op: "UPDATE", CommitTs: t0.Add(3 * time.Second),
 	})
 
 	runner := newRunnerWithBackend(b)
@@ -548,8 +548,8 @@ func TestOverlappingIncidentsPreserveIncidentID(t *testing.T) {
 		t.Fatalf("shared.IncidentID = %q, want %q (must not be overwritten by %q)",
 			b.steps["shared"].IncidentID, inc1.IncidentID, inc2.IncidentID)
 	}
-	// Both incidents must have their own QuarantinedRows entry for shared's row.
-	ref := lineage.RowRef{TableName: "Orders", RowKey: `["o1"]`}
+	// Both incidents must have their own retcon.QuarantinedRows entry for shared's row.
+	ref := lineage.RowRef{TableName: "Records", RowKey: `["r1"]`}
 	if _, ok := b.quarantinedRows[inc1.IncidentID][ref]; !ok {
 		t.Fatal("missing QuarantinedRows for inc1")
 	}

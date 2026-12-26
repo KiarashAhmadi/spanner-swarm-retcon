@@ -30,7 +30,7 @@ func NewSpannerStore(client *spanner.Client) (*SpannerStore, error) {
 	return &SpannerStore{client: client}, nil
 }
 
-// Receive streams ready messages from ActionQueue using RECEIVE_ActionQueue on
+// Receive streams ready messages from retcon_ActionQueue using RECEIVE_retcon_ActionQueue on
 // a strong single-use read.
 func (s *SpannerStore) Receive(ctx context.Context, maxDuration string, onAction func(ctx context.Context, actionID string) error) error {
 	if maxDuration == "" {
@@ -79,8 +79,8 @@ func (s *SpannerStore) ClaimAction(ctx context.Context, actionID string) (*Claim
 		stmt := spanner.Statement{
 			SQL: `SELECT a.ActionId, a.StepId, a.ActionType, a.Payload, a.Status, a.HoldUntil,
 			             s.Status AS StepStatus, CURRENT_TIMESTAMP() AS NowTs
-			      FROM Actions a
-			      JOIN AgentSteps s ON a.StepId = s.StepId
+			      FROM retcon.Actions a
+			      JOIN retcon.AgentSteps s ON a.StepId = s.StepId
 			      WHERE a.ActionId = @action_id`,
 			Params: map[string]any{"action_id": actionID},
 		}
@@ -117,7 +117,7 @@ func (s *SpannerStore) ClaimAction(ctx context.Context, actionID string) (*Claim
 
 		muts := []*spanner.Mutation{
 			spanner.Update(
-				"Actions",
+				store.TableActions,
 				[]string{"ActionId", "Status", "SendingAt"},
 				[]any{actionID, store.ActionStatusSending, spanner.CommitTimestamp},
 			),
@@ -152,7 +152,7 @@ func (s *SpannerStore) ClaimAction(ctx context.Context, actionID string) (*Claim
 // COMPENSATION_REQUIRED if containment landed during external delivery (D10, I9).
 func (s *SpannerStore) MarkSent(ctx context.Context, actionID string) error {
 	_, err := s.client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-		row, err := txn.ReadRow(ctx, "Actions", spanner.Key{actionID}, []string{"Status"})
+		row, err := txn.ReadRow(ctx, store.TableActions, spanner.Key{actionID}, []string{"Status"})
 		if err != nil {
 			if spanner.ErrCode(err) == codes.NotFound {
 				return nil
@@ -172,13 +172,13 @@ func (s *SpannerStore) MarkSent(ctx context.Context, actionID string) error {
 		var mut *spanner.Mutation
 		if setStatus {
 			mut = spanner.Update(
-				"Actions",
+				store.TableActions,
 				[]string{"ActionId", "Status", "SentAt"},
 				[]any{actionID, nextStatus, spanner.CommitTimestamp},
 			)
 		} else {
 			mut = spanner.Update(
-				"Actions",
+				store.TableActions,
 				[]string{"ActionId", "SentAt"},
 				[]any{actionID, spanner.CommitTimestamp},
 			)
@@ -197,7 +197,7 @@ func (s *SpannerStore) ListStuckSending(ctx context.Context, olderThan time.Dura
 	}
 	stmt := spanner.Statement{
 		SQL: `SELECT ActionId, StepId, ActionType, Payload, SendingAt
-		      FROM Actions
+		      FROM retcon.Actions
 		      WHERE Status = @status
 		        AND SendingAt IS NOT NULL
 		        AND SendingAt <= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @threshold_us MICROSECOND)

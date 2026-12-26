@@ -61,7 +61,7 @@ func ListReviews(ctx context.Context, client *spanner.Client, incidentID string)
 	defer ro.Close()
 
 	// Verify the incident exists.
-	if _, err := ro.ReadRow(ctx, "Incidents", spanner.Key{incidentID}, []string{"IncidentId"}); err != nil {
+	if _, err := ro.ReadRow(ctx, store.TableIncidents, spanner.Key{incidentID}, []string{"IncidentId"}); err != nil {
 		if spanner.ErrCode(err) == codes.NotFound {
 			return nil, fmt.Errorf("%w: incident %s", ErrNotFound, incidentID)
 		}
@@ -72,7 +72,7 @@ func ListReviews(ctx context.Context, client *spanner.Client, incidentID string)
 		SQL: `SELECT IncidentId, TableName, RowKey, Reason, ConflictColumns,
 		             BaseImage, PoisonImage, CurrentImage, Status, Choice,
 		             ResolvedBy, CreatedAt, ResolvedAt
-		      FROM ReviewItems
+		      FROM retcon.ReviewItems
 		      WHERE IncidentId = @incidentID
 		      ORDER BY TableName, RowKey`,
 		Params: map[string]any{"incidentID": incidentID},
@@ -180,7 +180,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 	if req.Choice == store.ReviewChoiceRestoreBase {
 		// Read ReviewItem reason and QuarantinedRows.PoisonTs to locate C1 - 1µs.
 		ro := client.ReadOnlyTransaction()
-		reviewRow, err := ro.ReadRow(ctx, "ReviewItems", spanner.Key{incidentID, req.TableName, req.RowKey}, []string{"Reason", "Status", "Choice"})
+		reviewRow, err := ro.ReadRow(ctx, store.TableReviewItems, spanner.Key{incidentID, req.TableName, req.RowKey}, []string{"Reason", "Status", "Choice"})
 		if err != nil {
 			ro.Close()
 			if spanner.ErrCode(err) == codes.NotFound {
@@ -201,7 +201,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 
 		var poisonTs time.Time
 		if status == store.ReviewStatusOpen {
-			qRow, err := ro.ReadRow(ctx, "QuarantinedRows", spanner.Key{req.TableName, req.RowKey, incidentID}, []string{"PoisonTs"})
+			qRow, err := ro.ReadRow(ctx, store.TableQuarantinedRows, spanner.Key{req.TableName, req.RowKey, incidentID}, []string{"PoisonTs"})
 			if err != nil {
 				ro.Close()
 				if spanner.ErrCode(err) == codes.NotFound {
@@ -240,7 +240,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 		}
 
 		// 1. All reads BEFORE buffering any PENDING_COMMIT_TIMESTAMP() mutations.
-		incRow, err := txn.ReadRow(ctx, "Incidents", spanner.Key{incidentID}, []string{"Phase"})
+		incRow, err := txn.ReadRow(ctx, store.TableIncidents, spanner.Key{incidentID}, []string{"Phase"})
 		if err != nil {
 			if spanner.ErrCode(err) == codes.NotFound {
 				return fmt.Errorf("%w: incident %s", ErrNotFound, incidentID)
@@ -252,7 +252,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 			return fmt.Errorf("scan incident %s: %w", incidentID, err)
 		}
 
-		revRow, err := txn.ReadRow(ctx, "ReviewItems", spanner.Key{incidentID, req.TableName, req.RowKey}, []string{"Reason", "Status", "Choice", "ResolvedBy"})
+		revRow, err := txn.ReadRow(ctx, store.TableReviewItems, spanner.Key{incidentID, req.TableName, req.RowKey}, []string{"Reason", "Status", "Choice", "ResolvedBy"})
 		if err != nil {
 			if spanner.ErrCode(err) == codes.NotFound {
 				return fmt.Errorf("%w: review item (%s, %s, %s)", ErrNotFound, incidentID, req.TableName, req.RowKey)
@@ -303,7 +303,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 					return fmt.Errorf("scan current RetconStepId (%s, %s): %w", req.TableName, req.RowKey, err)
 				}
 				if curStepID.Valid && curStepID.StringVal != "" {
-					stepRow, err := txn.ReadRow(ctx, "AgentSteps", spanner.Key{curStepID.StringVal}, []string{"Status"})
+					stepRow, err := txn.ReadRow(ctx, store.TableAgentSteps, spanner.Key{curStepID.StringVal}, []string{"Status"})
 					if err != nil && spanner.ErrCode(err) != codes.NotFound {
 						return fmt.Errorf("read AgentSteps(%s): %w", curStepID.StringVal, err)
 					}
@@ -398,7 +398,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 			result.RetconStepID = stepID
 		}
 
-		muts = append(muts, spanner.UpdateMap("ReviewItems", map[string]any{
+		muts = append(muts, spanner.UpdateMap(store.TableReviewItems, map[string]any{
 			"IncidentId": incidentID,
 			"TableName":  req.TableName,
 			"RowKey":     req.RowKey,
@@ -408,7 +408,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 			"ResolvedAt": spanner.CommitTimestamp,
 		}))
 
-		muts = append(muts, spanner.UpdateMap("QuarantinedRows", map[string]any{
+		muts = append(muts, spanner.UpdateMap(store.TableQuarantinedRows, map[string]any{
 			"TableName":  req.TableName,
 			"RowKey":     req.RowKey,
 			"IncidentId": incidentID,
@@ -416,7 +416,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 		}))
 
 		if otherOpenReviews == 0 && otherUnrestored == 0 {
-			muts = append(muts, spanner.UpdateMap("Incidents", map[string]any{
+			muts = append(muts, spanner.UpdateMap(store.TableIncidents, map[string]any{
 				"IncidentId": incidentID,
 				"Phase":      store.IncidentPhaseResolved,
 				"ResolvedAt": spanner.CommitTimestamp,
@@ -436,7 +436,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 
 func countOtherOpenReviews(ctx context.Context, txn *spanner.ReadWriteTransaction, incidentID, tableName, rowKey string) (int64, error) {
 	stmt := spanner.Statement{
-		SQL: `SELECT COUNT(*) FROM ReviewItems
+		SQL: `SELECT COUNT(*) FROM retcon.ReviewItems
 		      WHERE IncidentId = @incidentID
 		        AND Status = @openStatus
 		        AND NOT (TableName = @tableName AND RowKey = @rowKey)`,
@@ -462,7 +462,7 @@ func countOtherOpenReviews(ctx context.Context, txn *spanner.ReadWriteTransactio
 
 func countOtherUnrestoredRows(ctx context.Context, txn *spanner.ReadWriteTransaction, incidentID, tableName, rowKey string) (int64, error) {
 	stmt := spanner.Statement{
-		SQL: `SELECT COUNT(*) FROM QuarantinedRows
+		SQL: `SELECT COUNT(*) FROM retcon.QuarantinedRows
 		      WHERE IncidentId = @incidentID
 		        AND RestoredTs IS NULL
 		        AND NOT (TableName = @tableName AND RowKey = @rowKey)`,

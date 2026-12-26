@@ -78,7 +78,7 @@ def _wait_for_action_sent(database: Any, action_id: str, timeout: float = 45.0) 
         with database.snapshot() as snap:
             rows = list(
                 snap.execute_sql(
-                    "SELECT Status FROM Actions WHERE ActionId = @aid",
+                    "SELECT Status FROM retcon.Actions WHERE ActionId = @aid",
                     params={"aid": action_id},
                     param_types={"aid": spanner.param_types.STRING},
                 )
@@ -106,14 +106,16 @@ def _wait_for_scoped_drift_event(
         with database.snapshot(multi_use=True) as snap:
             events = list(
                 snap.execute_sql(
-                    "SELECT TableName, RowKey, CommitTs FROM DriftEvents "
+                    "SELECT TableName, RowKey, CommitTs FROM retcon.DriftEvents "
                     "WHERE STRPOS(RowKey, @prefix) > 0",
                     params={"prefix": run_prefix},
                     param_types={"prefix": spanner.param_types.STRING},
                 )
             )
             parts = list(
-                snap.execute_sql("SELECT Watermark FROM StreamPartitions WHERE State = 'RUNNING'")
+                snap.execute_sql(
+                    "SELECT Watermark FROM retcon.StreamPartitions WHERE State = 'RUNNING'"
+                )
             )
         found = any(e[0] == table and e[1] == rogue_row_key for e in events)
         watermarks_caught_up = bool(parts) and all(p[0] >= min_watermark for p in parts)
@@ -171,7 +173,7 @@ def _wait_for_bigquery_archive(
         rec_rows = list(bq.query(recovery_sql, job_config=recovery_cfg).result())
         last_recovery_counts = {str(r["table_name"]): int(r["cnt"]) for r in rec_rows}
 
-        if last_change_cnt >= 2 and "Incidents" in last_recovery_counts:
+        if last_change_cnt >= 2 and "retcon.Incidents" in last_recovery_counts:
             return last_change_cnt, last_recovery_counts
         time.sleep(3.0)
 
@@ -240,18 +242,18 @@ def test_deployed_cloud_run_spanner_bigquery_smoke() -> None:
         # 5. Apply clean blind HUMAN overlapping edit on Customers[target_customer].
         human_step_id, _, human_notes = run_human_overlapping_edit(client, ids)
 
-        # Verify escrowed ActionQueue rows and pending HandoffQueue row exist before flag.
+        # Verify escrowed retcon_ActionQueue rows and pending retcon_HandoffQueue row exist before flag.
         with database.snapshot(multi_use=True) as snap:
             pre_aq = list(
                 snap.execute_sql(
-                    "SELECT ActionId FROM ActionQueue WHERE ActionId IN UNNEST(@ids)",
+                    "SELECT ActionId FROM retcon_ActionQueue WHERE ActionId IN UNNEST(@ids)",
                     params={"ids": poison_res.escrowed_action_ids},
                     param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
                 )
             )
             pre_hq = list(
                 snap.execute_sql(
-                    "SELECT HandoffId FROM HandoffQueue WHERE HandoffId = @hid",
+                    "SELECT HandoffId FROM retcon_HandoffQueue WHERE HandoffId = @hid",
                     params={"hid": poison_res.pending_handoff_id},
                     param_types={"hid": spanner.param_types.STRING},
                 )
@@ -284,7 +286,7 @@ def test_deployed_cloud_run_spanner_bigquery_smoke() -> None:
     with database.snapshot(multi_use=True) as snap:
         inc_rows = list(
             snap.execute_sql(
-                "SELECT Phase, Sweeps, CreatedAt, ContainedAt FROM Incidents WHERE IncidentId = @id",
+                "SELECT Phase, Sweeps, CreatedAt, ContainedAt FROM retcon.Incidents WHERE IncidentId = @id",
                 params={"id": incident_id},
                 param_types={"id": spanner.param_types.STRING},
             )
@@ -292,21 +294,21 @@ def test_deployed_cloud_run_spanner_bigquery_smoke() -> None:
         action_rows = {
             row[0]: (row[1], row[2])
             for row in snap.execute_sql(
-                "SELECT ActionId, Status, SentAt FROM Actions WHERE ActionId IN UNNEST(@ids)",
+                "SELECT ActionId, Status, SentAt FROM retcon.Actions WHERE ActionId IN UNNEST(@ids)",
                 params={"ids": [poison_res.instant_action_id, *poison_res.escrowed_action_ids]},
                 param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
             )
         }
         post_aq = list(
             snap.execute_sql(
-                "SELECT ActionId FROM ActionQueue WHERE ActionId IN UNNEST(@ids)",
+                "SELECT ActionId FROM retcon_ActionQueue WHERE ActionId IN UNNEST(@ids)",
                 params={"ids": poison_res.escrowed_action_ids},
                 param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
             )
         )
         post_hq = list(
             snap.execute_sql(
-                "SELECT HandoffId FROM HandoffQueue WHERE HandoffId = @hid",
+                "SELECT HandoffId FROM retcon_HandoffQueue WHERE HandoffId = @hid",
                 params={"hid": poison_res.pending_handoff_id},
                 param_types={"hid": spanner.param_types.STRING},
             )
@@ -322,8 +324,8 @@ def test_deployed_cloud_run_spanner_bigquery_smoke() -> None:
     )
 
     assert healthy.quarantined_errors == []
-    assert post_aq == [], f"Escrowed ActionQueue rows remained after containment: {post_aq}"
-    assert post_hq == [], f"Pending HandoffQueue row remained after containment: {post_hq}"
+    assert post_aq == [], f"Escrowed retcon_ActionQueue rows remained after containment: {post_aq}"
+    assert post_hq == [], f"Pending retcon_HandoffQueue row remained after containment: {post_hq}"
 
     instant_status, instant_sent_at = action_rows[poison_res.instant_action_id]
     assert instant_status == "COMPENSATION_REQUIRED"
@@ -348,7 +350,7 @@ def test_deployed_cloud_run_spanner_bigquery_smoke() -> None:
         review_rows = list(
             snap.execute_sql(
                 "SELECT TableName, RowKey, Reason, ConflictColumns, Status "
-                "FROM ReviewItems WHERE IncidentId = @id",
+                "FROM retcon.ReviewItems WHERE IncidentId = @id",
                 params={"id": incident_id},
                 param_types={"id": spanner.param_types.STRING},
             )
@@ -356,8 +358,8 @@ def test_deployed_cloud_run_spanner_bigquery_smoke() -> None:
         retcon_writes = list(
             snap.execute_sql(
                 "SELECT rw.TableName, rw.RowKey "
-                "FROM RowWrites rw "
-                "JOIN AgentSteps s ON rw.StepId = s.StepId "
+                "FROM retcon.RowWrites rw "
+                "JOIN retcon.AgentSteps s ON rw.StepId = s.StepId "
                 "WHERE s.Kind = 'RETCON' AND s.RunId = @id",
                 params={"id": incident_id},
                 param_types={"id": spanner.param_types.STRING},
@@ -365,7 +367,7 @@ def test_deployed_cloud_run_spanner_bigquery_smoke() -> None:
         )
         human_status = list(
             snap.execute_sql(
-                "SELECT Status FROM AgentSteps WHERE StepId = @sid",
+                "SELECT Status FROM retcon.AgentSteps WHERE StepId = @sid",
                 params={"sid": human_step_id},
                 param_types={"sid": spanner.param_types.STRING},
             )

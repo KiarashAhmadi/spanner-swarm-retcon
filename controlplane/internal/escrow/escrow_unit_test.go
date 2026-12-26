@@ -138,9 +138,9 @@ func TestI9_HTTPSinkIdempotencyKeyAndBody(t *testing.T) {
 	}
 	req := DispatchRequest{
 		ActionID:   "act-123",
-		ActionType: "issue_refund",
+		ActionType: "dispatch_webhook",
 		StepID:     "step-456",
-		Payload:    json.RawMessage(`{"order_id":"o1","amount_cents":5000}`),
+		Payload:    json.RawMessage(`{"record_id":"r1","amount":5000}`),
 	}
 	if err := sink.Send(context.Background(), req); err != nil {
 		t.Fatalf("Send: %v", err)
@@ -152,10 +152,10 @@ func TestI9_HTTPSinkIdempotencyKeyAndBody(t *testing.T) {
 	if gotContentType != "application/json" {
 		t.Fatalf("Content-Type = %q, want application/json", gotContentType)
 	}
-	if gotBody.ActionID != "act-123" || gotBody.ActionType != "issue_refund" || gotBody.StepID != "step-456" {
+	if gotBody.ActionID != "act-123" || gotBody.ActionType != "dispatch_webhook" || gotBody.StepID != "step-456" {
 		t.Fatalf("unexpected body: %+v", gotBody)
 	}
-	if string(gotBody.Payload) != `{"order_id":"o1","amount_cents":5000}` {
+	if string(gotBody.Payload) != `{"record_id":"r1","amount":5000}` {
 		t.Fatalf("unexpected payload: %s", string(gotBody.Payload))
 	}
 }
@@ -185,7 +185,7 @@ func TestI9_LogSinkStructuredJSON(t *testing.T) {
 
 	err := sink.Send(context.Background(), DispatchRequest{
 		ActionID:   "act-log-1",
-		ActionType: "send_email",
+		ActionType: "send_notice",
 		StepID:     "step-99",
 		Payload:    json.RawMessage(`{"to":"user@example.com"}`),
 	})
@@ -200,7 +200,7 @@ func TestI9_LogSinkStructuredJSON(t *testing.T) {
 	if parsed["action_id"] != "act-log-1" || parsed["idempotency_key"] != "act-log-1" {
 		t.Fatalf("unexpected action_id / idempotency_key: %+v", parsed)
 	}
-	if parsed["action_type"] != "send_email" || parsed["step_id"] != "step-99" {
+	if parsed["action_type"] != "send_notice" || parsed["step_id"] != "step-99" {
 		t.Fatalf("unexpected fields: %+v", parsed)
 	}
 }

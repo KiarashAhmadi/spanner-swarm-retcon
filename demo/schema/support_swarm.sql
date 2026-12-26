@@ -1,5 +1,6 @@
--- 0002_support_swarm.sql
--- E-commerce support swarm demo business tables, indexes, property graph, and change stream.
+-- support_swarm.sql
+-- E-commerce support swarm demo business tables, indexes, property graph, and
+-- RetconChanges watch-list update (applied alongside schema/migrations/0001_retcon_core.sql).
 
 CREATE TABLE Customers (
   CustomerId STRING(64) NOT NULL,
@@ -84,11 +85,7 @@ CREATE PROPERTY GRAPH SupportGraph
       PROPERTIES (Relation, RetconStepId, RetconCommitTs)
   );
 
--- Watch all business tables and recovery tables; never watch StreamPartitions or DriftEvents.
-CREATE CHANGE STREAM RetconChanges
-  FOR Customers, CustomerLinks, Tickets, Orders, Refunds, AgentMemory,
-      Incidents, Actions, ReviewItems, QuarantinedRows
-  OPTIONS (
-    retention_period = '7d',
-    value_capture_type = 'NEW_ROW_AND_OLD_VALUES'
-  );
+-- Watch all demo business tables and recovery tables; never watch retcon.StreamPartitions or retcon.DriftEvents.
+ALTER CHANGE STREAM RetconChanges
+  SET FOR Customers, CustomerLinks, Tickets, Orders, Refunds, AgentMemory,
+          retcon.Incidents, retcon.Actions, retcon.ReviewItems, retcon.QuarantinedRows;

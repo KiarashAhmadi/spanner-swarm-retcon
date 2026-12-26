@@ -168,7 +168,7 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 
 		var handoffSenderStepID string
 		if spec.ConsumedHandoff != "" {
-			row, err := txn.ReadRow(ctx, "Handoffs", spanner.Key{spec.ConsumedHandoff}, []string{"StepId"})
+			row, err := txn.ReadRow(ctx, store.TableHandoffs, spanner.Key{spec.ConsumedHandoff}, []string{"StepId"})
 			if err != nil {
 				return fmt.Errorf("read consumed handoff %s: %w", spec.ConsumedHandoff, err)
 			}
@@ -185,7 +185,7 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 			if _, ok := holdByType[a.ActionType]; ok {
 				continue
 			}
-			row, err := txn.ReadRow(ctx, "EscrowPolicies", spanner.Key{a.ActionType}, []string{"HoldSeconds"})
+			row, err := txn.ReadRow(ctx, store.TableEscrowPolicies, spanner.Key{a.ActionType}, []string{"HoldSeconds"})
 			if err != nil {
 				if spanner.ErrCode(err) == codes.NotFound {
 					holdByType[a.ActionType] = store.DefaultHoldSeconds
@@ -216,7 +216,7 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 		if spec.PrevStepID != "" {
 			stepCols["PrevStepId"] = spec.PrevStepID
 		}
-		muts = append(muts, spanner.InsertMap("AgentSteps", stepCols))
+		muts = append(muts, spanner.InsertMap(store.TableAgentSteps, stepCols))
 
 		// RowWrites + business table mutations.
 		for _, w := range spec.Writes {
@@ -224,7 +224,7 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 				return fmt.Errorf("invalid RowMutation %+v: TableName, RowKey, and Op are required", w)
 			}
 			muts = append(muts, spanner.Insert(
-				"RowWrites",
+				store.TableRowWrites,
 				[]string{"StepId", "TableName", "RowKey", "Op", "CommitTs"},
 				[]any{stepID, w.TableName, w.RowKey, w.Op, spanner.CommitTimestamp},
 			))
@@ -264,7 +264,7 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 			}
 			seenInputs[pk] = true
 			muts = append(muts, spanner.Insert(
-				"StepInputs",
+				store.TableStepInputs,
 				[]string{"SourceStepId", "StepId", "Kind", "TableName", "RowKey", "SnapshotTs"},
 				[]any{src, stepID, inKind, table, rk, ts},
 			))
@@ -295,7 +295,7 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 				rowLimit = spanner.NullInt64{Int64: *sc.RowLimit, Valid: true}
 			}
 			muts = append(muts, spanner.Insert(
-				"StepScopes",
+				store.TableStepScopes,
 				[]string{"StepId", "ScopeSeq", "TableName", "Kind", "Filters", "RowLimit", "SnapshotTs"},
 				[]any{
 					stepID,
@@ -317,7 +317,7 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 				payload = map[string]any{}
 			}
 			muts = append(muts, spanner.Insert(
-				"Handoffs",
+				store.TableHandoffs,
 				[]string{"HandoffId", "StepId", "ToAgent", "Payload", "Status", "CreatedAt"},
 				[]any{
 					hid,
@@ -338,7 +338,7 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 		// Consumed handoff update + HandoffQueue ack.
 		if spec.ConsumedHandoff != "" {
 			muts = append(muts, spanner.Update(
-				"Handoffs",
+				store.TableHandoffs,
 				[]string{"HandoffId", "Status", "ConsumedByStepId"},
 				[]any{spec.ConsumedHandoff, store.HandoffStatusConsumed, stepID},
 			))
@@ -388,7 +388,7 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 				actionCols["SentAt"] = spanner.CommitTimestamp
 			}
 
-			muts = append(muts, spanner.InsertMap("Actions", actionCols))
+			muts = append(muts, spanner.InsertMap(store.TableActions, actionCols))
 			if actionStatus == store.ActionStatusPending {
 				muts = append(muts, spanner.Send(
 					store.QueueAction,

@@ -17,6 +17,7 @@ import (
 
 type fakeDashboard struct {
 	overviewErr   error
+	lastTable     string
 	lastIncFilter dashboard.IncidentFilter
 	lastStepFilt  dashboard.StepFilter
 	lastLinOpts   dashboard.LineageOptions
@@ -93,13 +94,14 @@ func (f *fakeDashboard) ListTables(_ context.Context) (*dashboard.TableList, err
 }
 
 func (f *fakeDashboard) ListTableRows(_ context.Context, tableName string, filter dashboard.TableRowFilter) (*dashboard.TableRowList, error) {
+	f.lastTable = tableName
 	f.lastRowFilt = filter
-	if tableName == "AgentSteps" {
+	if tableName == "retcon.AgentSteps" || tableName == "AgentSteps" {
 		return nil, dashboard.ErrTableNotFound
 	}
 	return &dashboard.TableRowList{
 		Table:       tableName,
-		PrimaryKeys: []string{"CustomerId"},
+		PrimaryKeys: []string{"EntityId"},
 		Columns:     []dashboard.TableColumn{},
 		Rows:        []dashboard.TableRow{},
 		HasMore:     false,
@@ -168,9 +170,9 @@ func TestI6_I12_DashboardReadOnly_NoMutationRoutesAndAllHandlers(t *testing.T) {
 		{http.MethodPut, "/v1/steps/s1"},
 		{http.MethodPost, "/v1/lineage/s1"},
 		{http.MethodPost, "/v1/tables"},
-		{http.MethodPost, "/v1/tables/Customers/rows"},
-		{http.MethodDelete, "/v1/tables/Customers/history"},
-		{http.MethodPatch, "/v1/tables/Customers/diff"},
+		{http.MethodPost, "/v1/tables/Entities/rows"},
+		{http.MethodDelete, "/v1/tables/Entities/history"},
+		{http.MethodPatch, "/v1/tables/Entities/diff"},
 	} {
 		rec = httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
@@ -265,46 +267,51 @@ func TestI6_I12_DashboardReadOnly_NoMutationRoutesAndAllHandlers(t *testing.T) {
 		t.Fatalf("GET /v1/tables = %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 7. GET /v1/tables/{table}/rows.
+	// 7. GET /v1/tables/{table}/rows (including named-schema table app.Assets).
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/tables/Customers/rows?pk=c42&step_id=s1&quarantined=true&limit=10", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/tables/Entities/rows?pk=e42&step_id=s1&quarantined=true&limit=10", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /v1/tables/Customers/rows = %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("GET /v1/tables/Entities/rows = %d: %s", rec.Code, rec.Body.String())
 	}
-	if fd.lastRowFilt.PK != "c42" || fd.lastRowFilt.StepID != "s1" || fd.lastRowFilt.Quarantined == nil || !*fd.lastRowFilt.Quarantined {
-		t.Fatalf("unexpected row filter: %+v", fd.lastRowFilt)
+	if fd.lastTable != "Entities" || fd.lastRowFilt.PK != "e42" || fd.lastRowFilt.StepID != "s1" || fd.lastRowFilt.Quarantined == nil || !*fd.lastRowFilt.Quarantined {
+		t.Fatalf("unexpected row filter: table=%q filter=%+v", fd.lastTable, fd.lastRowFilt)
 	}
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/tables/Customers/rows?quarantined=maybe", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/tables/app.Assets/rows?pk=a1", nil))
+	if rec.Code != http.StatusOK || fd.lastTable != "app.Assets" {
+		t.Fatalf("GET /v1/tables/app.Assets/rows = %d table=%q: %s", rec.Code, fd.lastTable, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/tables/Entities/rows?quarantined=maybe", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid quarantined = %d, want 400", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/tables/AgentSteps/rows", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/tables/retcon.AgentSteps/rows", nil))
 	if rec.Code != http.StatusNotFound {
-		t.Fatalf("internal table AgentSteps = %d, want 404", rec.Code)
+		t.Fatalf("internal table retcon.AgentSteps = %d, want 404", rec.Code)
 	}
 
 	// 8. GET /v1/tables/{table}/history.
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, `/v1/tables/Customers/history?row_key=%5B%22c42%22%5D`, nil))
-	if rec.Code != http.StatusOK || fd.lastHistoryRK != `["c42"]` {
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, `/v1/tables/Entities/history?row_key=%5B%22e42%22%5D`, nil))
+	if rec.Code != http.StatusOK || fd.lastHistoryRK != `["e42"]` {
 		t.Fatalf("GET history = %d rk=%q body=%s", rec.Code, fd.lastHistoryRK, rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/tables/Customers/history", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/tables/Entities/history", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("missing row_key = %d, want 400", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/tables/Customers/history?row_key=bad", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/tables/Entities/history?row_key=bad", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad row_key = %d, want 400", rec.Code)
 	}
 
 	// 9. GET /v1/tables/{table}/diff.
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, `/v1/tables/Customers/diff?row_key=%5B%22c42%22%5D&commit_ts=2026-12-26T12:00:00.5Z`, nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, `/v1/tables/Entities/diff?row_key=%5B%22e42%22%5D&commit_ts=2026-12-26T12:00:00.5Z`, nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET diff = %d: %s", rec.Code, rec.Body.String())
 	}
@@ -322,9 +329,9 @@ func TestI6_I12_DashboardReadOnly_NoMutationRoutesAndAllHandlers(t *testing.T) {
 		t.Fatalf("expected empty [] changed_columns in diff JSON: %s", rec.Body.String())
 	}
 	for _, bad := range []string{
-		"/v1/tables/Customers/diff?commit_ts=2026-12-26T12:00:00Z",
-		`/v1/tables/Customers/diff?row_key=%5B%22c1%22%5D`,
-		`/v1/tables/Customers/diff?row_key=%5B%22c1%22%5D&commit_ts=nope`,
+		"/v1/tables/Entities/diff?commit_ts=2026-12-26T12:00:00Z",
+		`/v1/tables/Entities/diff?row_key=%5B%22e1%22%5D`,
+		`/v1/tables/Entities/diff?row_key=%5B%22e1%22%5D&commit_ts=nope`,
 	} {
 		rec = httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bad, nil))

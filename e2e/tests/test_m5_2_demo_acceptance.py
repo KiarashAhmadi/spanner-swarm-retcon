@@ -87,7 +87,9 @@ def _wait_for_detector_ready(database: Any, timeout: float = 30.0) -> None:
     while time.monotonic() < deadline:
         with database.snapshot() as snap:
             rows = list(
-                snap.execute_sql("SELECT COUNT(*) FROM StreamPartitions WHERE State = 'RUNNING'")
+                snap.execute_sql(
+                    "SELECT COUNT(*) FROM retcon.StreamPartitions WHERE State = 'RUNNING'"
+                )
             )
         if rows and rows[0][0] > 0:
             return
@@ -103,7 +105,7 @@ def _wait_for_action_sent(database: Any, action_id: str, timeout: float = 25.0) 
         with database.snapshot() as snap:
             rows = list(
                 snap.execute_sql(
-                    "SELECT Status FROM Actions WHERE ActionId = @aid",
+                    "SELECT Status FROM retcon.Actions WHERE ActionId = @aid",
                     params={"aid": action_id},
                     param_types={"aid": spanner.param_types.STRING},
                 )
@@ -124,9 +126,13 @@ def _wait_for_drift_event(
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with database.snapshot(multi_use=True) as snap:
-            events = list(snap.execute_sql("SELECT TableName, RowKey, CommitTs FROM DriftEvents"))
+            events = list(
+                snap.execute_sql("SELECT TableName, RowKey, CommitTs FROM retcon.DriftEvents")
+            )
             parts = list(
-                snap.execute_sql("SELECT Watermark FROM StreamPartitions WHERE State = 'RUNNING'")
+                snap.execute_sql(
+                    "SELECT Watermark FROM retcon.StreamPartitions WHERE State = 'RUNNING'"
+                )
             )
         found = any(e[0] == table and e[1] == row_key for e in events)
         watermarks_caught_up = bool(parts) and all(p[0] >= min_watermark for p in parts)
@@ -244,27 +250,27 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             mid_thread.start()
             assert mid_read_done.wait(timeout=15.0)
 
-            # 7b. Verify escrowed ActionQueue rows & pending HandoffQueue row EXIST right before flag (Check #3).
+            # 7b. Verify escrowed retcon_ActionQueue rows & pending retcon_HandoffQueue row EXIST right before flag (Check #3).
             with database.snapshot(multi_use=True) as snap:
                 pre_aq = list(
                     snap.execute_sql(
-                        "SELECT ActionId FROM ActionQueue WHERE ActionId IN UNNEST(@ids)",
+                        "SELECT ActionId FROM retcon_ActionQueue WHERE ActionId IN UNNEST(@ids)",
                         params={"ids": poison_res.escrowed_action_ids},
                         param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
                     )
                 )
                 pre_hq = list(
                     snap.execute_sql(
-                        "SELECT HandoffId FROM HandoffQueue WHERE HandoffId = @hid",
+                        "SELECT HandoffId FROM retcon_HandoffQueue WHERE HandoffId = @hid",
                         params={"hid": poison_res.pending_handoff_id},
                         param_types={"hid": spanner.param_types.STRING},
                     )
                 )
             assert {r[0] for r in pre_aq} == set(poison_res.escrowed_action_ids), (
-                f"Expected both escrowed ActionQueue rows before flag, got {pre_aq}"
+                f"Expected both escrowed retcon_ActionQueue rows before flag, got {pre_aq}"
             )
             assert [r[0] for r in pre_hq] == [poison_res.pending_handoff_id], (
-                f"Expected pending HandoffQueue row before flag, got {pre_hq}"
+                f"Expected pending retcon_HandoffQueue row before flag, got {pre_hq}"
             )
 
             # 8. Flag Agent #7 via coordinator HTTP API!
@@ -296,7 +302,7 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
         with database.snapshot() as snap:
             inc_rows = list(
                 snap.execute_sql(
-                    "SELECT Phase, Sweeps, CreatedAt, ContainedAt FROM Incidents WHERE IncidentId = @id",
+                    "SELECT Phase, Sweeps, CreatedAt, ContainedAt FROM retcon.Incidents WHERE IncidentId = @id",
                     params={"id": incident_id},
                     param_types={"id": spanner.param_types.STRING},
                 )
@@ -335,14 +341,14 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
         with database.snapshot(multi_use=True) as snap:
             q_healthy_rows = list(
                 snap.execute_sql(
-                    "SELECT COUNT(*) FROM AgentSteps WHERE StepId IN UNNEST(@ids) AND Status = 'QUARANTINED'",
+                    "SELECT COUNT(*) FROM retcon.AgentSteps WHERE StepId IN UNNEST(@ids) AND Status = 'QUARANTINED'",
                     params={"ids": healthy_step_ids},
                     param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
                 )
             )
             q_poison_rows = list(
                 snap.execute_sql(
-                    "SELECT COUNT(*) FROM AgentSteps WHERE IncidentId = @id AND Status = 'QUARANTINED'",
+                    "SELECT COUNT(*) FROM retcon.AgentSteps WHERE IncidentId = @id AND Status = 'QUARANTINED'",
                     params={"id": incident_id},
                     param_types={"id": spanner.param_types.STRING},
                 )
@@ -370,35 +376,39 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             action_rows = {
                 row[0]: (row[1], row[2])
                 for row in snap.execute_sql(
-                    "SELECT ActionId, Status, SentAt FROM Actions WHERE ActionId IN UNNEST(@ids)",
+                    "SELECT ActionId, Status, SentAt FROM retcon.Actions WHERE ActionId IN UNNEST(@ids)",
                     params={"ids": [poison_res.instant_action_id, *poison_res.escrowed_action_ids]},
                     param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
                 )
             }
             handoff_rows = list(
                 snap.execute_sql(
-                    "SELECT Status FROM Handoffs WHERE HandoffId = @hid",
+                    "SELECT Status FROM retcon.Handoffs WHERE HandoffId = @hid",
                     params={"hid": poison_res.pending_handoff_id},
                     param_types={"hid": spanner.param_types.STRING},
                 )
             )
             post_aq = list(
                 snap.execute_sql(
-                    "SELECT ActionId FROM ActionQueue WHERE ActionId IN UNNEST(@ids)",
+                    "SELECT ActionId FROM retcon_ActionQueue WHERE ActionId IN UNNEST(@ids)",
                     params={"ids": poison_res.escrowed_action_ids},
                     param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
                 )
             )
             post_hq = list(
                 snap.execute_sql(
-                    "SELECT HandoffId FROM HandoffQueue WHERE HandoffId = @hid",
+                    "SELECT HandoffId FROM retcon_HandoffQueue WHERE HandoffId = @hid",
                     params={"hid": poison_res.pending_handoff_id},
                     param_types={"hid": spanner.param_types.STRING},
                 )
             )
 
-        assert post_aq == [], f"Escrowed ActionQueue rows not deleted by containment: {post_aq}"
-        assert post_hq == [], f"Pending HandoffQueue row not deleted by containment: {post_hq}"
+        assert post_aq == [], (
+            f"Escrowed retcon_ActionQueue rows not deleted by containment: {post_aq}"
+        )
+        assert post_hq == [], (
+            f"Pending retcon_HandoffQueue row not deleted by containment: {post_hq}"
+        )
 
         instant_status, instant_sent_at = action_rows[poison_res.instant_action_id]
         assert instant_status == "COMPENSATION_REQUIRED"
@@ -433,14 +443,14 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             review_rows = list(
                 snap.execute_sql(
                     "SELECT TableName, RowKey, Reason, ConflictColumns, Status "
-                    "FROM ReviewItems WHERE IncidentId = @id",
+                    "FROM retcon.ReviewItems WHERE IncidentId = @id",
                     params={"id": incident_id},
                     param_types={"id": spanner.param_types.STRING},
                 )
             )
             human_step_status = list(
                 snap.execute_sql(
-                    "SELECT Status FROM AgentSteps WHERE StepId = @sid",
+                    "SELECT Status FROM retcon.AgentSteps WHERE StepId = @sid",
                     params={"sid": human_step_id},
                     param_types={"sid": spanner.param_types.STRING},
                 )
@@ -466,8 +476,8 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             retcon_write_rows = list(
                 snap.execute_sql(
                     "SELECT rw.TableName, rw.RowKey "
-                    "FROM RowWrites rw "
-                    "JOIN AgentSteps s ON rw.StepId = s.StepId "
+                    "FROM retcon.RowWrites rw "
+                    "JOIN retcon.AgentSteps s ON rw.StepId = s.StepId "
                     "WHERE s.Kind = 'RETCON'"
                 )
             )

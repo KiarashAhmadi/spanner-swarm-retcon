@@ -26,6 +26,9 @@ from retcon.types import (
     SCOPE_SQL,
     SCOPE_VECTOR,
     STATUS_QUARANTINED,
+    TABLE_AGENT_STEPS,
+    TABLE_HANDOFFS,
+    TABLE_QUARANTINED_ROWS,
     UNTRACKED_STEP_ID,
     ReadRecord,
     RowSource,
@@ -35,7 +38,8 @@ from retcon.types import (
 
 _AGGREGATE_OPS = frozenset({"COUNT", "SUM", "MIN", "MAX", "AVG"})
 
-# Primary-key-seeking early-quarantine branch against QuarantinedRows (PK: TableName, RowKey, IncidentId).
+# Primary-key-seeking early-quarantine branch against retcon.QuarantinedRows
+# (PK: TableName, RowKey, IncidentId).
 EARLY_QUARANTINED_ROWS_BRANCH_SQL = (
     "SELECT 'ROW' AS Kind, CONCAT(q.TableName, ':', q.RowKey) AS Id "
     "FROM ("
@@ -43,7 +47,7 @@ EARLY_QUARANTINED_ROWS_BRANCH_SQL = (
     "  FROM UNNEST(@q_tables) AS t WITH OFFSET pos "
     "  JOIN UNNEST(@q_keys) AS k WITH OFFSET pos2 ON pos = pos2"
     ") r "
-    "JOIN@{JOIN_METHOD=APPLY_JOIN} QuarantinedRows q "
+    f"JOIN@{{JOIN_METHOD=APPLY_JOIN}} {TABLE_QUARANTINED_ROWS} q "
     "  ON q.TableName = r.TableName AND q.RowKey = r.RowKey "
     "WHERE q.PoisonTs <= @q_snapshot_ts "
     "  AND (q.RestoredTs IS NULL OR @q_snapshot_ts < q.RestoredTs)"
@@ -104,6 +108,14 @@ def check_sql_allowed(statement: str) -> None:
 
 def _quote_ident(name: str) -> str:
     return f"`{name}`"
+
+
+def _quote_table_name(name: str) -> str:
+    """Quote each dot-separated segment of a canonical table name (e.g. `app`.`Assets`)."""
+    parts = name.split(".")
+    if not parts or len(parts) > 2 or any(not part for part in parts):
+        raise ValueError(f"Invalid canonical table name: {name!r}")
+    return ".".join(_quote_ident(part) for part in parts)
 
 
 def _json_safe(value: Any) -> Any:
@@ -288,7 +300,7 @@ class SnapshotReader:
         if unique_steps:
             branches.append(
                 "SELECT 'STEP' AS Kind, StepId AS Id "
-                "FROM AgentSteps "
+                f"FROM {TABLE_AGENT_STEPS} "
                 "WHERE StepId IN UNNEST(@q_step_ids) AND Status = @q_status"
             )
             params["q_step_ids"] = unique_steps
@@ -308,7 +320,7 @@ class SnapshotReader:
         if self._consumed_handoff_id is not None:
             branches.append(
                 "SELECT 'HANDOFF' AS Kind, HandoffId AS Id "
-                "FROM Handoffs "
+                f"FROM {TABLE_HANDOFFS} "
                 "WHERE HandoffId = @q_handoff_id AND Status = @q_cancelled"
             )
             params["q_handoff_id"] = self._consumed_handoff_id
@@ -397,7 +409,7 @@ class SnapshotReader:
         p_types["__retcon_limit"] = param_types.INT64
 
         sql = (
-            f"SELECT {select_cols} FROM {_quote_ident(table_meta.name)}"
+            f"SELECT {select_cols} FROM {_quote_table_name(table_meta.name)}"
             f"{where_sql}{order_sql} LIMIT @__retcon_limit"
         )
 
@@ -479,7 +491,7 @@ class SnapshotReader:
 
         select_sql = ", ".join(_quote_ident(c) for c in select_list)
         sql = (
-            f"SELECT {select_sql} FROM {_quote_ident(table_meta.name)} "
+            f"SELECT {select_sql} FROM {_quote_table_name(table_meta.name)} "
             f"WHERE {' AND '.join(clauses)} LIMIT @__retcon_limit"
         )
 
@@ -585,7 +597,7 @@ class SnapshotReader:
         sql = (
             f"SELECT {select_cols}, "
             f"COSINE_DISTANCE({_quote_ident(column)}, @__retcon_vector) AS __retcon_distance "
-            f"FROM {_quote_ident(table_meta.name)} "
+            f"FROM {_quote_table_name(table_meta.name)} "
             f"WHERE {' AND '.join(clauses)} "
             f"ORDER BY __retcon_distance ASC "
             f"LIMIT @__retcon_k"

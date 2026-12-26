@@ -65,9 +65,9 @@ check-dashboard: ## Verify dashboard Go proxy and React frontend (offline; requi
 			npm test; \
 		fi
 
-check-integration: ## Run Go, Python, demo, and e2e integration tests in one temporary Spanner DB
+check-integration: ## Run Go, Python, demo, and e2e integration tests in temporary Spanner DBs
 	cd controlplane && \
-		go run ./internal/testdb/withdb -- bash -euo pipefail -c ' \
+		go run ./internal/testdb/withdb --extra-ddl ../controlplane/internal/testdb/testdata/generic_fixture.sql -- bash -euo pipefail -c ' \
 			go test -v -p 1 -tags integration ./... && \
 			(cd ../sdk && \
 				if uv run python -c "import google.cloud.spanner" 2>/dev/null; then \
@@ -75,25 +75,29 @@ check-integration: ## Run Go, Python, demo, and e2e integration tests in one tem
 				else \
 					uv run --with "google-cloud-spanner>=3.72.0" python -m pytest -q -m integration; \
 				fi) && \
-			if [ -f ../demo/pyproject.toml ] && [ -n "$$(find ../demo/tests -name "test_*.py" -print -quit 2>/dev/null)" ]; then \
-				(cd ../demo && uv run pytest -q -m integration); \
-			fi && \
 			if [ -d ../e2e ]; then \
 				if [ -f ../e2e/go.mod ] && [ -n "$$(find ../e2e -name "*_test.go" -print -quit)" ]; then \
 					(cd ../e2e && go test -v -p 1 -tags integration ./...); \
 				fi; \
 				if [ -n "$$(find ../e2e -name "test_*.py" -print -quit)" ]; then \
 					if [ -f ../e2e/pyproject.toml ]; then \
-						(cd ../e2e && uv run pytest -q -m "integration and not demo and not deployed"); \
+						(cd ../e2e && uv run pytest -q -m "integration and not demo and not deployed" --ignore=tests/test_multi_run_isolation.py); \
 					else \
-						(cd ../sdk && uv run pytest -q -m "integration and not demo and not deployed" ../e2e); \
+						(cd ../sdk && uv run pytest -q -m "integration and not demo and not deployed" --ignore=../e2e/tests/test_multi_run_isolation.py ../e2e); \
 					fi; \
 				fi; \
+			fi' && \
+		go run ./internal/testdb/withdb --extra-ddl ../demo/schema/support_swarm.sql -- bash -euo pipefail -c ' \
+			if [ -f ../demo/pyproject.toml ] && [ -n "$$(find ../demo/tests -name "test_*.py" -print -quit 2>/dev/null)" ]; then \
+				(cd ../demo && uv run pytest -q -m integration); \
+			fi && \
+			if [ -f ../e2e/tests/test_multi_run_isolation.py ]; then \
+				(cd ../e2e && uv run pytest -q tests/test_multi_run_isolation.py); \
 			fi'
 
 check-demo: ## Run M5.2 five PoC acceptance checks (real Gemini + real Spanner) in a fresh temporary DB
 	cd controlplane && \
-		go run ./internal/testdb/withdb -- bash -euo pipefail -c ' \
+		go run ./internal/testdb/withdb --extra-ddl ../demo/schema/support_swarm.sql -- bash -euo pipefail -c ' \
 			cd ../e2e && uv run pytest -s -v -m demo'
 
 smoke-deployed: ## Run deployed Cloud Run + Spanner + BigQuery smoke test (no local binaries, no DB create/drop)

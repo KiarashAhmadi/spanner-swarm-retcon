@@ -132,50 +132,50 @@ func TestRowKeyErrors(t *testing.T) {
 
 func TestTableHelpers(t *testing.T) {
 	tbl := Table{
-		Name: "Orders",
+		Name: "Records",
 		Columns: []Column{
-			{Name: "OrderId", SpannerType: "STRING(64)", BaseType: "STRING", OrdinalPosition: 1, IsPrimaryKey: true, KeyOrdinal: 1},
-			{Name: "AmountCents", SpannerType: "INT64", BaseType: "INT64", OrdinalPosition: 2},
+			{Name: "RecordId", SpannerType: "STRING(64)", BaseType: "STRING", OrdinalPosition: 1, IsPrimaryKey: true, KeyOrdinal: 1},
+			{Name: "Amount", SpannerType: "INT64", BaseType: "INT64", OrdinalPosition: 2},
 			{Name: ColRetconStepID, SpannerType: "STRING(36)", BaseType: "STRING", OrdinalPosition: 3},
 			{Name: ColRetconCommitTs, SpannerType: "TIMESTAMP", BaseType: "TIMESTAMP", OrdinalPosition: 4},
 		},
 		PrimaryKey: []Column{
-			{Name: "OrderId", SpannerType: "STRING(64)", BaseType: "STRING", OrdinalPosition: 1, IsPrimaryKey: true, KeyOrdinal: 1},
+			{Name: "RecordId", SpannerType: "STRING(64)", BaseType: "STRING", OrdinalPosition: 1, IsPrimaryKey: true, KeyOrdinal: 1},
 		},
 	}
 
 	dataCols := tbl.DataColumns()
-	if len(dataCols) != 2 || dataCols[0].Name != "OrderId" || dataCols[1].Name != "AmountCents" {
+	if len(dataCols) != 2 || dataCols[0].Name != "RecordId" || dataCols[1].Name != "Amount" {
 		t.Fatalf("unexpected DataColumns: %+v", dataCols)
 	}
 
-	rk, err := tbl.RowKeyFromValues(map[string]any{"OrderId": "ord-1", "AmountCents": int64(500)})
+	rk, err := tbl.RowKeyFromValues(map[string]any{"RecordId": "rec-1", "Amount": int64(500)})
 	if err != nil {
 		t.Fatalf("RowKeyFromValues error: %v", err)
 	}
-	if rk != `["ord-1"]` {
-		t.Fatalf("RowKeyFromValues = %q, want %q", rk, `["ord-1"]`)
+	if rk != `["rec-1"]` {
+		t.Fatalf("RowKeyFromValues = %q, want %q", rk, `["rec-1"]`)
 	}
 
 	sk, err := tbl.SpannerKey(rk)
 	if err != nil {
 		t.Fatalf("SpannerKey error: %v", err)
 	}
-	if !reflect.DeepEqual(sk, spanner.Key{"ord-1"}) {
+	if !reflect.DeepEqual(sk, spanner.Key{"rec-1"}) {
 		t.Fatalf("SpannerKey = %#v", sk)
 	}
 }
 
 func TestRetconStepMutations(t *testing.T) {
 	muts := RetconStep("step-1", "inc-1", []Write{
-		{TableName: "Customers", RowKey: `["c1"]`, Op: OpUpdate},
-		{TableName: "Orders", RowKey: `["o1"]`, Op: OpDelete},
+		{TableName: "Entities", RowKey: `["e1"]`, Op: OpUpdate},
+		{TableName: "Records", RowKey: `["r1"]`, Op: OpDelete},
 	})
 	if len(muts) != 3 {
 		t.Fatalf("len(muts) = %d, want 3", len(muts))
 	}
 
-	// Distinct steps produce distinct TurnSeq values so they never collide on AgentStepsByConversation.
+	// Distinct steps produce distinct TurnSeq values so they never collide on retcon.AgentStepsByConversation.
 	if turnSeqForStep("step-1") == turnSeqForStep("step-2") {
 		t.Fatal("expected distinct TurnSeq for distinct step IDs")
 	}

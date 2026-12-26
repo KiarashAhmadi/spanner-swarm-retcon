@@ -15,20 +15,20 @@ func TestReconstructRowKey(t *testing.T) {
 	}{
 		{
 			name:     "single string pk",
-			pkCols:   []string{"CustomerId"},
-			keysJSON: `{"CustomerId":"c42"}`,
-			want:     `["c42"]`,
+			pkCols:   []string{"EntityId"},
+			keysJSON: `{"EntityId":"e42"}`,
+			want:     `["e42"]`,
 		},
 		{
 			name:     "composite string and int64 pk in ordinal order",
-			pkCols:   []string{"OrderId", "LineNo"},
-			keysJSON: `{"LineNo":"2","OrderId":"42"}`,
+			pkCols:   []string{"RecordId", "LineNo"},
+			keysJSON: `{"LineNo":"2","RecordId":"42"}`,
 			want:     `["42","2"]`,
 		},
 		{
 			name:     "numeric json int64 pk",
-			pkCols:   []string{"OrderId", "Tag"},
-			keysJSON: `{"OrderId":9007199254740993,"Tag":"a"}`,
+			pkCols:   []string{"RecordId", "Tag"},
+			keysJSON: `{"RecordId":9007199254740993,"Tag":"a"}`,
 			want:     `["9007199254740993","a"]`,
 		},
 		{
@@ -66,13 +66,13 @@ func TestReconstructRowKeyErrors(t *testing.T) {
 
 func TestPrimaryKeyColumnsFromRecord(t *testing.T) {
 	cols := []ColumnType{
-		{Name: "Name", IsPrimaryKey: false, OrdinalPosition: 3},
-		{Name: "LinkedCustomerId", IsPrimaryKey: true, OrdinalPosition: 2},
-		{Name: "CustomerId", IsPrimaryKey: true, OrdinalPosition: 1},
+		{Name: "Label", IsPrimaryKey: false, OrdinalPosition: 3},
+		{Name: "LinkedEntityId", IsPrimaryKey: true, OrdinalPosition: 2},
+		{Name: "EntityId", IsPrimaryKey: true, OrdinalPosition: 1},
 	}
 	got := PrimaryKeyColumnsFromRecord(cols)
-	if len(got) != 2 || got[0] != "CustomerId" || got[1] != "LinkedCustomerId" {
-		t.Fatalf("PrimaryKeyColumnsFromRecord = %v, want [CustomerId LinkedCustomerId]", got)
+	if len(got) != 2 || got[0] != "EntityId" || got[1] != "LinkedEntityId" {
+		t.Fatalf("PrimaryKeyColumnsFromRecord = %v, want [EntityId LinkedEntityId]", got)
 	}
 }
 
@@ -85,23 +85,23 @@ func TestFormatArchiveRowsAndInsertID(t *testing.T) {
 		RecordSequence:                       "00000001",
 		ServerTransactionID:                  "tx-abc",
 		IsLastRecordInTransactionInPartition: true,
-		TableName:                            "Customers",
+		TableName:                            "Entities",
 		ModType:                              "UPDATE",
 		ValueCaptureType:                     "NEW_ROW_AND_OLD_VALUES",
 		ColumnTypes: []ColumnType{
-			{Name: "CustomerId", Type: json.RawMessage(`{"code":"STRING"}`), IsPrimaryKey: true, OrdinalPosition: 1},
-			{Name: "Tier", Type: json.RawMessage(`{"code":"STRING"}`), IsPrimaryKey: false, OrdinalPosition: 2},
+			{Name: "EntityId", Type: json.RawMessage(`{"code":"STRING"}`), IsPrimaryKey: true, OrdinalPosition: 1},
+			{Name: "AttrB", Type: json.RawMessage(`{"code":"STRING"}`), IsPrimaryKey: false, OrdinalPosition: 2},
 		},
 		Mods: []Mod{
 			{
-				Keys:      json.RawMessage(`{"CustomerId":"c1"}`),
-				NewValues: json.RawMessage(`{"Tier":"VIP"}`),
-				OldValues: json.RawMessage(`{"Tier":"STANDARD"}`),
+				Keys:      json.RawMessage(`{"EntityId":"e1"}`),
+				NewValues: json.RawMessage(`{"AttrB":"ELEVATED"}`),
+				OldValues: json.RawMessage(`{"AttrB":"BASE"}`),
 			},
 			{
-				Keys:      json.RawMessage(`{"CustomerId":"c2"}`),
-				NewValues: json.RawMessage(`{"Tier":"GOLD"}`),
-				OldValues: json.RawMessage(`{"Tier":"STANDARD"}`),
+				Keys:      json.RawMessage(`{"EntityId":"e2"}`),
+				NewValues: json.RawMessage(`{"AttrB":"TIER_B"}`),
+				OldValues: json.RawMessage(`{"AttrB":"BASE"}`),
 			},
 		},
 	}
@@ -120,13 +120,13 @@ func TestFormatArchiveRowsAndInsertID(t *testing.T) {
 	if rows[1].InsertID != "tx-abc:00000001:1" {
 		t.Fatalf("rows[1].InsertID = %q, want tx-abc:00000001:1", rows[1].InsertID)
 	}
-	if rows[0].RowKey != `["c1"]` || rows[1].RowKey != `["c2"]` {
+	if rows[0].RowKey != `["e1"]` || rows[1].RowKey != `["e2"]` {
 		t.Fatalf("unexpected row keys: %q, %q", rows[0].RowKey, rows[1].RowKey)
 	}
-	if rows[0].TableName != "Customers" || rows[0].ModType != "UPDATE" {
+	if rows[0].TableName != "Entities" || rows[0].ModType != "UPDATE" {
 		t.Fatalf("unexpected table/mod: %+v", rows[0])
 	}
-	if rows[0].NewValues != `{"Tier":"VIP"}` || rows[0].OldValues != `{"Tier":"STANDARD"}` {
+	if rows[0].NewValues != `{"AttrB":"ELEVATED"}` || rows[0].OldValues != `{"AttrB":"BASE"}` {
 		t.Fatalf("unexpected values: new=%s old=%s", rows[0].NewValues, rows[0].OldValues)
 	}
 
@@ -141,12 +141,12 @@ func TestFormatArchiveRowsAndInsertID(t *testing.T) {
 }
 
 func TestIsRecoveryEventTable(t *testing.T) {
-	for _, tbl := range []string{"Incidents", "Actions", "ReviewItems", "QuarantinedRows"} {
+	for _, tbl := range []string{"retcon.Incidents", "retcon.Actions", "retcon.ReviewItems", "retcon.QuarantinedRows"} {
 		if !IsRecoveryEventTable(tbl) {
 			t.Fatalf("expected %s to be a recovery event table", tbl)
 		}
 	}
-	for _, tbl := range []string{"Customers", "Orders", "DriftEvents", "StreamPartitions"} {
+	for _, tbl := range []string{"Entities", "Records", "Actions", "app.Assets", "retcon.DriftEvents", "retcon.StreamPartitions", "Incidents"} {
 		if IsRecoveryEventTable(tbl) {
 			t.Fatalf("expected %s NOT to be a recovery event table", tbl)
 		}

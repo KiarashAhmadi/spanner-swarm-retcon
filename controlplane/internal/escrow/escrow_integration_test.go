@@ -29,17 +29,17 @@ func readActionState(t *testing.T, client *spanner.Client, actionID string) (sta
 	t.Helper()
 	ctx := context.Background()
 	row, err := client.Single().WithTimestampBound(spanner.StrongRead()).ReadRow(
-		ctx, "Actions", spanner.Key{actionID}, []string{"Status", "SendingAt", "SentAt"},
+		ctx, store.TableActions, spanner.Key{actionID}, []string{"Status", "SendingAt", "SentAt"},
 	)
 	if err != nil {
-		t.Fatalf("read Actions(%s): %v", actionID, err)
+		t.Fatalf("read retcon.Actions(%s): %v", actionID, err)
 	}
 	if err := row.Columns(&status, &sendingAt, &sentAt); err != nil {
-		t.Fatalf("scan Actions(%s): %v", actionID, err)
+		t.Fatalf("scan retcon.Actions(%s): %v", actionID, err)
 	}
 
 	stmt := spanner.Statement{
-		SQL:    "SELECT ActionId FROM ActionQueue WHERE ActionId = @id",
+		SQL:    "SELECT ActionId FROM " + store.QueueAction + " WHERE ActionId = @id",
 		Params: map[string]any{"id": actionID},
 	}
 	iter := client.Single().WithTimestampBound(spanner.StrongRead()).Query(ctx, stmt)
@@ -48,7 +48,7 @@ func readActionState(t *testing.T, client *spanner.Client, actionID string) (sta
 	if err == nil {
 		queueExists = true
 	} else if err != iterator.Done {
-		t.Fatalf("query ActionQueue(%s): %v", actionID, err)
+		t.Fatalf("query retcon_ActionQueue(%s): %v", actionID, err)
 	}
 	return status, sendingAt, sentAt, queueExists
 }
@@ -74,8 +74,8 @@ func TestI9_EscrowHoldWindowAndReceiveDispatch(t *testing.T) {
 	res := testdb.Commit(t, client, testdb.StepSpec{
 		Actions: []testdb.ActionSpec{
 			{
-				ActionType: "issue_refund",
-				Payload:    map[string]any{"order_id": "ord-1", "amount_cents": 2500},
+				ActionType: "dispatch_webhook",
+				Payload:    map[string]any{"record_id": "rec-1", "amount": 2500},
 				HoldUntil:  &holdUntil,
 			},
 		},
@@ -137,7 +137,7 @@ func TestI9_EscrowHoldWindowAndReceiveDispatch(t *testing.T) {
 		t.Fatalf("expected PENDING with queue row intact before hold expiry; got status=%s queueExists=%v", status, qExists)
 	}
 
-	// 2. Run the real RECEIVE_ActionQueue loop; wait for delivery after HoldUntil.
+	// 2. Run the real RECEIVE_retcon_ActionQueue loop; wait for delivery after HoldUntil.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	runDone := make(chan error, 1)
@@ -148,7 +148,7 @@ func TestI9_EscrowHoldWindowAndReceiveDispatch(t *testing.T) {
 	select {
 	case <-gotCh:
 	case <-ctx.Done():
-		t.Fatalf("timed out waiting for RECEIVE_ActionQueue delivery of %s", actionID)
+		t.Fatalf("timed out waiting for RECEIVE_retcon_ActionQueue delivery of %s", actionID)
 	}
 
 	// Allow MarkSent to commit before canceling.
@@ -185,7 +185,7 @@ func TestI9_EscrowHoldWindowAndReceiveDispatch(t *testing.T) {
 	if match.idempotencyKey != actionID {
 		t.Fatalf("Idempotency-Key = %q, want %q", match.idempotencyKey, actionID)
 	}
-	if match.req.StepID != res.StepID || match.req.ActionType != "issue_refund" {
+	if match.req.StepID != res.StepID || match.req.ActionType != "dispatch_webhook" {
 		t.Fatalf("unexpected request metadata: %+v", match.req)
 	}
 }
@@ -198,8 +198,8 @@ func TestI9_EscrowQuarantinedActionNeverSent(t *testing.T) {
 		Status: store.StepStatusQuarantined,
 		Actions: []testdb.ActionSpec{
 			{
-				ActionType: "issue_refund",
-				Payload:    map[string]any{"order_id": "ord-q"},
+				ActionType: "dispatch_webhook",
+				Payload:    map[string]any{"record_id": "rec-q"},
 				HoldUntil:  &past,
 			},
 		},
@@ -232,7 +232,7 @@ func TestI9_EscrowQuarantinedActionNeverSent(t *testing.T) {
 		t.Fatalf("expected PENDING and queue message left for containment; got status=%s queueExists=%v", status, qExists)
 	}
 
-	// Clean up queue message so later tests using RECEIVE_ActionQueue don't see it.
+	// Clean up queue message so later tests using RECEIVE_retcon_ActionQueue don't see it.
 	_, err = client.Apply(context.Background(), []*spanner.Mutation{
 		spanner.Ack(store.QueueAction, spanner.Key{actionID}, spanner.WithIgnoreNotFound(true)),
 	})
@@ -248,8 +248,8 @@ func TestI9_EscrowCrashRecoveryResendsWithSameIdempotencyKey(t *testing.T) {
 	res := testdb.Commit(t, client, testdb.StepSpec{
 		Actions: []testdb.ActionSpec{
 			{
-				ActionType: "send_email",
-				Payload:    map[string]any{"to": "customer@example.com"},
+				ActionType: "send_notice",
+				Payload:    map[string]any{"to": "recipient@example.com"},
 				HoldUntil:  &past,
 			},
 		},
@@ -321,8 +321,8 @@ func TestI9_EscrowQuarantineDuringSendingMarksCompensationRequiredWithSentAt(t *
 	res := testdb.Commit(t, client, testdb.StepSpec{
 		Actions: []testdb.ActionSpec{
 			{
-				ActionType: "issue_refund",
-				Payload:    map[string]any{"order_id": "ord-race"},
+				ActionType: "dispatch_webhook",
+				Payload:    map[string]any{"record_id": "rec-race"},
 				HoldUntil:  &past,
 			},
 		},
@@ -333,8 +333,8 @@ func TestI9_EscrowQuarantineDuringSendingMarksCompensationRequiredWithSentAt(t *
 	// and the SENDING action COMPENSATION_REQUIRED.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, err := client.Apply(context.Background(), []*spanner.Mutation{
-			spanner.Update("AgentSteps", []string{"StepId", "Status"}, []any{res.StepID, store.StepStatusQuarantined}),
-			spanner.Update("Actions", []string{"ActionId", "Status"}, []any{actionID, store.ActionStatusCompensationRequired}),
+			spanner.Update(store.TableAgentSteps, []string{"StepId", "Status"}, []any{res.StepID, store.StepStatusQuarantined}),
+			spanner.Update(store.TableActions, []string{"ActionId", "Status"}, []any{actionID, store.ActionStatusCompensationRequired}),
 		})
 		if err != nil {
 			t.Errorf("simulate containment during SENDING: %v", err)

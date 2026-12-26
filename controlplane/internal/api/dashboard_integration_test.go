@@ -19,6 +19,7 @@ import (
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/api"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/contain"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/dashboard"
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/resolve"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/testdb"
 )
@@ -45,15 +46,20 @@ func getJSON(t *testing.T, rawURL string, dst any) int {
 func snapshotTableCounts(t *testing.T, client *spanner.Client) map[string]int64 {
 	t.Helper()
 	tables := []string{
-		"AgentSteps", "RowWrites", "StepInputs", "StepScopes",
-		"Handoffs", "Actions", "Incidents", "QuarantinedRows",
-		"ReviewItems", "DriftEvents", "StreamPartitions",
+		store.TableAgentSteps, store.TableRowWrites, store.TableStepInputs, store.TableStepScopes,
+		store.TableHandoffs, store.TableActions, store.TableIncidents, store.TableQuarantinedRows,
+		store.TableReviewItems, store.TableDriftEvents, store.TableStreamPartitions,
+		store.TableTrackedTables, store.TableRowHeads,
 	}
 	ro := client.ReadOnlyTransaction().WithTimestampBound(spanner.StrongRead())
 	defer ro.Close()
 	out := make(map[string]int64, len(tables))
 	for _, tbl := range tables {
-		iter := ro.Query(context.Background(), spanner.Statement{SQL: "SELECT COUNT(*) FROM `" + tbl + "`"})
+		quoted, err := store.QuoteTableName(tbl)
+		if err != nil {
+			t.Fatalf("quote %s: %v", tbl, err)
+		}
+		iter := ro.Query(context.Background(), spanner.Statement{SQL: "SELECT COUNT(*) FROM " + quoted})
 		row, err := iter.Next()
 		iter.Stop()
 		if err != nil {
@@ -77,8 +83,8 @@ func TestI6_I12_DashboardReadOnly_AllEndpointsAndZeroMutations(t *testing.T) {
 	tag := "dash-" + uuid.NewString()[:8]
 	agentID := "agent-" + tag
 	runID := "run-" + tag
-	custID := "cust-" + tag
-	custRK := store.MustRowKey(custID)
+	entID := "ent-" + tag
+	entRK := store.MustRowKey(entID)
 
 	rowLimit := int64(25)
 	s0 := testdb.Commit(t, client, testdb.StepSpec{
@@ -86,24 +92,24 @@ func TestI6_I12_DashboardReadOnly_AllEndpointsAndZeroMutations(t *testing.T) {
 		RunID:   runID,
 		TurnSeq: 1,
 		Scopes: []testdb.ScopeSpec{{
-			TableName: "Customers",
+			TableName: "Entities",
 			Kind:      store.ScopeKindGet,
-			Filters:   map[string]any{"CustomerId": custID},
+			Filters:   map[string]any{"EntityId": entID},
 			RowLimit:  &rowLimit,
 		}},
 		Writes: []testdb.RowMutation{{
-			TableName: "Customers",
+			TableName: "Entities",
 			Op:        store.OpInsert,
-			RowKey:    custRK,
-			Columns:   map[string]any{"CustomerId": custID, "Name": "Alice", "Tier": "standard"},
+			RowKey:    entRK,
+			Columns:   map[string]any{"EntityId": entID, "Label": "Alpha", "AttrB": "alpha"},
 		}},
 		Handoffs: []testdb.HandoffSpec{{
-			ToAgent: "billing-" + tag,
+			ToAgent: "worker-" + tag,
 			Payload: map[string]any{"note": "check"},
 		}},
 		Actions: []testdb.ActionSpec{{
-			ActionType: "email_customer",
-			Payload:    map[string]any{"to": "alice@example.com"},
+			ActionType: "send_notice",
+			Payload:    map[string]any{"to": "alpha@example.com"},
 			Status:     store.ActionStatusSent,
 		}},
 	})
@@ -113,7 +119,7 @@ func TestI6_I12_DashboardReadOnly_AllEndpointsAndZeroMutations(t *testing.T) {
 		TurnSeq:    2,
 		PrevStepID: s0.StepID,
 		SnapshotTs: s0.CommitTs,
-		Reads:      []testdb.ReadInput{{SourceStepID: s0.StepID, TableName: "Customers", RowKey: custRK, SnapshotTs: s0.CommitTs}},
+		Reads:      []testdb.ReadInput{{SourceStepID: s0.StepID, TableName: "Entities", RowKey: entRK, SnapshotTs: s0.CommitTs}},
 	})
 	s2 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID:    agentID,
@@ -123,16 +129,16 @@ func TestI6_I12_DashboardReadOnly_AllEndpointsAndZeroMutations(t *testing.T) {
 		SnapshotTs: s1.CommitTs,
 	})
 
-	// Seed a DriftEvents row and StreamPartitions rows owned strictly by this test tag.
+	// Seed a retcon.DriftEvents row and retcon.StreamPartitions row owned strictly by this test tag.
 	streamName := "DashStream_" + uuid.NewString()[:8]
 	partToken := "tok-" + tag
 	driftTs := s0.CommitTs.UTC()
 	_, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.Insert("DriftEvents",
+		spanner.Insert(store.TableDriftEvents,
 			[]string{"TableName", "RowKey", "CommitTs", "ModType", "ServerTransactionId", "DetectedAt"},
-			[]any{"Customers", custRK, driftTs, "UPDATE", "txn-" + tag, spanner.CommitTimestamp},
+			[]any{"Entities", entRK, driftTs, "UPDATE", "txn-" + tag, spanner.CommitTimestamp},
 		),
-		spanner.Insert("StreamPartitions",
+		spanner.Insert(store.TableStreamPartitions,
 			[]string{"StreamName", "PartitionToken", "StartTs", "Watermark", "State"},
 			[]any{streamName, partToken, driftTs.Add(-2 * time.Second), driftTs, store.StreamStateRunning},
 		),
@@ -142,8 +148,8 @@ func TestI6_I12_DashboardReadOnly_AllEndpointsAndZeroMutations(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_, _ = client.Apply(context.Background(), []*spanner.Mutation{
-			spanner.Delete("DriftEvents", spanner.Key{"Customers", custRK, driftTs}),
-			spanner.Delete("StreamPartitions", spanner.Key{streamName, partToken}),
+			spanner.Delete(store.TableDriftEvents, spanner.Key{"Entities", entRK, driftTs}),
+			spanner.Delete(store.TableStreamPartitions, spanner.Key{streamName, partToken}),
 		})
 	})
 
@@ -183,7 +189,7 @@ func TestI6_I12_DashboardReadOnly_AllEndpointsAndZeroMutations(t *testing.T) {
 		}
 	}
 	for _, d := range ov.RecentDrift {
-		if d.Table == "Customers" && d.RowKey == custRK {
+		if d.Table == "Entities" && d.RowKey == entRK {
 			foundDrift = true
 		}
 	}
@@ -268,20 +274,20 @@ func TestI6_I12_DashboardReadOnly_LineageForwardUpstreamRowCarryAndRestoredCutof
 	defer srv.Close()
 
 	tag := "lin-" + uuid.NewString()[:8]
-	custID := "c-" + tag
-	custRK := store.MustRowKey(custID)
-	orderID := "o-" + tag
-	orderRK := store.MustRowKey(orderID)
+	entID := "e-" + tag
+	entRK := store.MustRowKey(entID)
+	recID := "r-" + tag
+	recRK := store.MustRowKey(recID)
 
-	// s0 inserts Customer and Order.
+	// s0 inserts Entity and Record.
 	s0 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "a-" + tag,
 		Writes: []testdb.RowMutation{
-			{TableName: "Customers", Op: store.OpInsert, RowKey: custRK, Columns: map[string]any{"CustomerId": custID, "Name": "Bob", "Tier": "basic"}},
-			{TableName: "Orders", Op: store.OpInsert, RowKey: orderRK, Columns: map[string]any{"OrderId": orderID, "CustomerId": custID, "AmountCents": int64(1000), "DiscountPct": int64(0), "Status": "open"}},
+			{TableName: "Entities", Op: store.OpInsert, RowKey: entRK, Columns: map[string]any{"EntityId": entID, "Label": "Beta", "AttrB": "alpha"}},
+			{TableName: "Records", Op: store.OpInsert, RowKey: recRK, Columns: map[string]any{"RecordId": recID, "EntityId": entID, "Amount": int64(1000), "Score": int64(0), "State": "open"}},
 		},
 	})
-	// sPoison (child turn of s0) poisons Orders.DiscountPct.
+	// sPoison (child turn of s0) poisons Records.Score.
 	sPoison := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID:    "a-" + tag,
 		RunID:      "run-" + tag,
@@ -289,27 +295,27 @@ func TestI6_I12_DashboardReadOnly_LineageForwardUpstreamRowCarryAndRestoredCutof
 		PrevStepID: s0.StepID,
 		SnapshotTs: s0.CommitTs,
 		Writes: []testdb.RowMutation{{
-			TableName: "Orders",
+			TableName: "Records",
 			Op:        store.OpUpdate,
-			RowKey:    orderRK,
-			Columns:   map[string]any{"OrderId": orderID, "DiscountPct": int64(90)},
+			RowKey:    recRK,
+			Columns:   map[string]any{"RecordId": recID, "Score": int64(90)},
 		}},
 	})
-	// sClean blindly updates Orders.Status, overwriting RetconStepId.
+	// sClean blindly updates Records.State, overwriting RetconStepId.
 	sClean := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "clean-" + tag,
 		Writes: []testdb.RowMutation{{
-			TableName: "Orders",
+			TableName: "Records",
 			Op:        store.OpUpdate,
-			RowKey:    orderRK,
-			Columns:   map[string]any{"OrderId": orderID, "Status": "packed"},
+			RowKey:    recRK,
+			Columns:   map[string]any{"RecordId": recID, "State": "queued"},
 		}},
 	})
-	// sReader reads Orders after sClean (SourceStepId = sClean) -> reached via ROW_CARRY from sPoison.
+	// sReader reads Records after sClean (SourceStepId = sClean) -> reached via ROW_CARRY from sPoison.
 	sReader := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID:    "reader-" + tag,
 		SnapshotTs: sClean.CommitTs,
-		Reads:      []testdb.ReadInput{{SourceStepID: sClean.StepID, TableName: "Orders", RowKey: orderRK, SnapshotTs: sClean.CommitTs}},
+		Reads:      []testdb.ReadInput{{SourceStepID: sClean.StepID, TableName: "Records", RowKey: recRK, SnapshotTs: sClean.CommitTs}},
 	})
 
 	// Flag sPoison -> contains sPoison and sReader (not sClean), then resolve so RestoredTs is set.
@@ -331,7 +337,7 @@ func TestI6_I12_DashboardReadOnly_LineageForwardUpstreamRowCarryAndRestoredCutof
 		t.Fatalf("resolve status = %d", resResp.StatusCode)
 	}
 
-	// Read a post-restore timestamp and commit sAfter reading Orders after restore.
+	// Read a post-restore timestamp and commit sAfter reading Records after restore.
 	var afterTs time.Time
 	tsIter := client.Single().Query(ctx, spanner.Statement{SQL: "SELECT CURRENT_TIMESTAMP()"})
 	row, err := tsIter.Next()
@@ -345,7 +351,7 @@ func TestI6_I12_DashboardReadOnly_LineageForwardUpstreamRowCarryAndRestoredCutof
 	sAfter := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID:    "after-" + tag,
 		SnapshotTs: afterTs,
-		Reads:      []testdb.ReadInput{{SourceStepID: sClean.StepID, TableName: "Orders", RowKey: orderRK, SnapshotTs: afterTs}},
+		Reads:      []testdb.ReadInput{{SourceStepID: sClean.StepID, TableName: "Records", RowKey: recRK, SnapshotTs: afterTs}},
 	})
 
 	// Forward + upstream from sPoison.
@@ -406,20 +412,23 @@ func TestI6_I12_DashboardReadOnly_TablesFilterVectorSummaryHistoryAndMVCCDiff(t 
 	srv := httptest.NewServer(api.NewServer(client))
 	defer srv.Close()
 
-	// 1. GET /v1/tables discovers business tables and flags AgentMemory.Embedding as vector.
+	// 1. GET /v1/tables discovers business tables (incl. app.Assets) and flags Embeddings.Embedding as vector.
 	var tblList dashboard.TableList
 	if code := getJSON(t, srv.URL+"/v1/tables", &tblList); code != http.StatusOK {
 		t.Fatalf("GET /v1/tables = %d", code)
 	}
-	sawCustomers, sawEmbeddingVec := false, false
+	sawEntities, sawAssets, sawEmbeddingVec := false, false, false
 	for _, tbl := range tblList.Tables {
-		if tbl.Name == "AgentSteps" {
-			t.Fatalf("internal table AgentSteps must not appear in GET /v1/tables")
+		if tbl.Name == store.TableAgentSteps || tbl.Name == "AgentSteps" || tbl.Name == "Actions" || tbl.Name == "UntrackedNotes" {
+			t.Fatalf("internal/untracked table %s must not appear in GET /v1/tables", tbl.Name)
 		}
-		if tbl.Name == "Customers" {
-			sawCustomers = true
+		if tbl.Name == "Entities" {
+			sawEntities = true
 		}
-		if tbl.Name == "AgentMemory" {
+		if tbl.Name == "app.Assets" {
+			sawAssets = true
+		}
+		if tbl.Name == "Embeddings" {
 			for _, c := range tbl.Columns {
 				if c.Name == "Embedding" && c.IsVector {
 					sawEmbeddingVec = true
@@ -427,25 +436,25 @@ func TestI6_I12_DashboardReadOnly_TablesFilterVectorSummaryHistoryAndMVCCDiff(t 
 			}
 		}
 	}
-	if !sawCustomers || !sawEmbeddingVec {
-		t.Fatalf("tables = %+v (sawCustomers=%v sawEmbeddingVec=%v)", tblList.Tables, sawCustomers, sawEmbeddingVec)
+	if !sawEntities || !sawAssets || !sawEmbeddingVec {
+		t.Fatalf("tables = %+v (sawEntities=%v sawAssets=%v sawEmbeddingVec=%v)", tblList.Tables, sawEntities, sawAssets, sawEmbeddingVec)
 	}
 
-	// Unknown, internal, and SQL-injection table names -> 404.
-	for _, bad := range []string{"NoSuchTable", "AgentSteps", url.PathEscape("Customers;DROP TABLE Incidents")} {
+	// Unknown, internal, untracked, and SQL-injection table names -> 404.
+	for _, bad := range []string{"NoSuchTable", store.TableAgentSteps, "Actions", "UntrackedNotes", "a.b.c", "app.", url.PathEscape("Entities;DROP TABLE retcon.Incidents")} {
 		if code := getJSON(t, srv.URL+"/v1/tables/"+bad+"/rows", nil); code != http.StatusNotFound {
 			t.Fatalf("GET /v1/tables/%s/rows = %d, want 404", bad, code)
 		}
 	}
 
-	// Seed Customers (insert -> update), CustomerLinks (composite PK), and AgentMemory (768-dim vector insert -> update).
+	// Seed Entities (insert -> update), EntityLinks (composite PK), and Embeddings (768-dim vector insert -> update).
 	tag := "tbl-" + uuid.NewString()[:8]
-	c1 := "c1-" + tag
-	c2 := "c2-" + tag
-	c1RK := store.MustRowKey(c1)
-	linkRK := store.MustRowKey(c1, c2)
-	memID := "m-" + tag
-	memRK := store.MustRowKey(memID)
+	e1 := "e1-" + tag
+	e2 := "e2-" + tag
+	e1RK := store.MustRowKey(e1)
+	linkRK := store.MustRowKey(e1, e2)
+	embID := "m-" + tag
+	embRK := store.MustRowKey(embID)
 
 	vec1 := make([]float32, 768)
 	vec1[0] = 0.5
@@ -455,21 +464,21 @@ func TestI6_I12_DashboardReadOnly_TablesFilterVectorSummaryHistoryAndMVCCDiff(t 
 	sIns := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "a-" + tag,
 		Writes: []testdb.RowMutation{
-			{TableName: "Customers", Op: store.OpInsert, RowKey: c1RK, Columns: map[string]any{"CustomerId": c1, "Name": "Ada", "Tier": "bronze"}},
-			{TableName: "Customers", Op: store.OpInsert, RowKey: store.MustRowKey(c2), Columns: map[string]any{"CustomerId": c2, "Name": "Grace", "Tier": "gold"}},
-			{TableName: "CustomerLinks", Op: store.OpInsert, RowKey: linkRK, Columns: map[string]any{"CustomerId": c1, "LinkedCustomerId": c2, "Relation": "referral"}},
-			{TableName: "AgentMemory", Op: store.OpInsert, RowKey: memRK, Columns: map[string]any{"MemoryId": memID, "CustomerId": c1, "AgentId": "a-" + tag, "Content": "v1", "Embedding": vec1}},
+			{TableName: "Entities", Op: store.OpInsert, RowKey: e1RK, Columns: map[string]any{"EntityId": e1, "Label": "Ada", "AttrB": "alpha"}},
+			{TableName: "Entities", Op: store.OpInsert, RowKey: store.MustRowKey(e2), Columns: map[string]any{"EntityId": e2, "Label": "Grace", "AttrB": "beta"}},
+			{TableName: "EntityLinks", Op: store.OpInsert, RowKey: linkRK, Columns: map[string]any{"EntityId": e1, "LinkedEntityId": e2, "Relation": "linked"}},
+			{TableName: "Embeddings", Op: store.OpInsert, RowKey: embRK, Columns: map[string]any{"EmbeddingId": embID, "EntityId": e1, "OwnerId": "a-" + tag, "Content": "v1", "Embedding": vec1}},
 		},
 	})
 	sUpd := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "a-" + tag,
 		Writes: []testdb.RowMutation{
-			{TableName: "Customers", Op: store.OpUpdate, RowKey: c1RK, Columns: map[string]any{"CustomerId": c1, "Tier": "platinum"}},
-			{TableName: "AgentMemory", Op: store.OpUpdate, RowKey: memRK, Columns: map[string]any{"MemoryId": memID, "Embedding": vec2}},
+			{TableName: "Entities", Op: store.OpUpdate, RowKey: e1RK, Columns: map[string]any{"EntityId": e1, "AttrB": "gamma"}},
+			{TableName: "Embeddings", Op: store.OpUpdate, RowKey: embRK, Columns: map[string]any{"EmbeddingId": embID, "Embedding": vec2}},
 		},
 	})
 
-	// Quarantine sUpd so c1 is quarantined and c2 is not.
+	// Quarantine sUpd so e1 is quarantined and e2 is not.
 	flagResp, err := http.Post(srv.URL+"/v1/incidents", "application/json",
 		bytes.NewBufferString(`{"step_id":"`+sUpd.StepID+`","reason":"`+tag+`","flagged_by":"op@example.com"}`))
 	if err != nil {
@@ -479,48 +488,48 @@ func TestI6_I12_DashboardReadOnly_TablesFilterVectorSummaryHistoryAndMVCCDiff(t 
 	_ = json.NewDecoder(flagResp.Body).Decode(&inc)
 	_ = flagResp.Body.Close()
 
-	// Exact RowKey on composite PK CustomerLinks.
+	// Exact RowKey on composite PK EntityLinks.
 	var linkRows dashboard.TableRowList
-	if code := getJSON(t, srv.URL+"/v1/tables/CustomerLinks/rows?pk="+url.QueryEscape(linkRK), &linkRows); code != http.StatusOK {
-		t.Fatalf("GET CustomerLinks rows = %d", code)
+	if code := getJSON(t, srv.URL+"/v1/tables/EntityLinks/rows?pk="+url.QueryEscape(linkRK), &linkRows); code != http.StatusOK {
+		t.Fatalf("GET EntityLinks rows = %d", code)
 	}
 	if len(linkRows.Rows) != 1 || linkRows.Rows[0].RowKey != linkRK {
-		t.Fatalf("CustomerLinks rows = %+v", linkRows.Rows)
+		t.Fatalf("EntityLinks rows = %+v", linkRows.Rows)
 	}
 
-	// Substring PK + quarantined=true/false + step_id on Customers.
+	// Substring PK + quarantined=true/false + step_id on Entities.
 	var qRows dashboard.TableRowList
-	if code := getJSON(t, srv.URL+"/v1/tables/Customers/rows?pk="+url.QueryEscape(tag)+"&quarantined=true", &qRows); code != http.StatusOK {
-		t.Fatalf("GET quarantined Customers = %d", code)
+	if code := getJSON(t, srv.URL+"/v1/tables/Entities/rows?pk="+url.QueryEscape(tag)+"&quarantined=true", &qRows); code != http.StatusOK {
+		t.Fatalf("GET quarantined Entities = %d", code)
 	}
-	if len(qRows.Rows) != 1 || qRows.Rows[0].RowKey != c1RK || !qRows.Rows[0].Quarantined || len(qRows.Rows[0].IncidentIDs) != 1 {
-		t.Fatalf("quarantined Customers = %+v", qRows.Rows)
+	if len(qRows.Rows) != 1 || qRows.Rows[0].RowKey != e1RK || !qRows.Rows[0].Quarantined || len(qRows.Rows[0].IncidentIDs) != 1 {
+		t.Fatalf("quarantined Entities = %+v", qRows.Rows)
 	}
 
 	var cleanRows dashboard.TableRowList
-	if code := getJSON(t, srv.URL+"/v1/tables/Customers/rows?pk="+url.QueryEscape(tag)+"&quarantined=false", &cleanRows); code != http.StatusOK {
-		t.Fatalf("GET clean Customers = %d", code)
+	if code := getJSON(t, srv.URL+"/v1/tables/Entities/rows?pk="+url.QueryEscape(tag)+"&quarantined=false", &cleanRows); code != http.StatusOK {
+		t.Fatalf("GET clean Entities = %d", code)
 	}
-	if len(cleanRows.Rows) != 1 || cleanRows.Rows[0].RowKey != store.MustRowKey(c2) || cleanRows.Rows[0].Quarantined {
-		t.Fatalf("clean Customers = %+v", cleanRows.Rows)
+	if len(cleanRows.Rows) != 1 || cleanRows.Rows[0].RowKey != store.MustRowKey(e2) || cleanRows.Rows[0].Quarantined {
+		t.Fatalf("clean Entities = %+v", cleanRows.Rows)
 	}
 
-	// Vector summarization on AgentMemory/rows.
-	var memRows dashboard.TableRowList
-	if code := getJSON(t, srv.URL+"/v1/tables/AgentMemory/rows?step_id="+url.QueryEscape(sUpd.StepID), &memRows); code != http.StatusOK {
-		t.Fatalf("GET AgentMemory rows = %d", code)
+	// Vector summarization on Embeddings/rows.
+	var embRows dashboard.TableRowList
+	if code := getJSON(t, srv.URL+"/v1/tables/Embeddings/rows?step_id="+url.QueryEscape(sUpd.StepID), &embRows); code != http.StatusOK {
+		t.Fatalf("GET Embeddings rows = %d", code)
 	}
-	if len(memRows.Rows) != 1 {
-		t.Fatalf("AgentMemory rows = %+v", memRows.Rows)
+	if len(embRows.Rows) != 1 {
+		t.Fatalf("Embeddings rows = %+v", embRows.Rows)
 	}
-	embMap, ok := memRows.Rows[0].Values["Embedding"].(map[string]any)
+	embMap, ok := embRows.Rows[0].Values["Embedding"].(map[string]any)
 	if !ok || embMap["__retcon_vector__"] != true || embMap["length"] != float64(768) || embMap["element_type"] != "FLOAT32" {
-		t.Fatalf("Embedding not summarized: %#v", memRows.Rows[0].Values["Embedding"])
+		t.Fatalf("Embedding not summarized: %#v", embRows.Rows[0].Values["Embedding"])
 	}
 
-	// History on c1 (ordered CommitTs DESC, includes quarantine interval).
+	// History on e1 (ordered CommitTs DESC, includes quarantine interval).
 	var hist dashboard.RowHistory
-	if code := getJSON(t, srv.URL+"/v1/tables/Customers/history?row_key="+url.QueryEscape(c1RK), &hist); code != http.StatusOK {
+	if code := getJSON(t, srv.URL+"/v1/tables/Entities/history?row_key="+url.QueryEscape(e1RK), &hist); code != http.StatusOK {
 		t.Fatalf("GET history = %d", code)
 	}
 	if len(hist.Writes) != 2 || hist.Writes[0].StepID != sUpd.StepID || hist.Writes[1].StepID != sIns.StepID {
@@ -530,27 +539,27 @@ func TestI6_I12_DashboardReadOnly_TablesFilterVectorSummaryHistoryAndMVCCDiff(t 
 		t.Fatalf("unexpected quarantine intervals: %+v", hist.QuarantineIntervals)
 	}
 
-	// MVCC diff: insert (before == nil) and update (Tier changed, tracking cols excluded).
+	// MVCC diff: insert (before == nil) and update (AttrB changed, tracking cols excluded).
 	var diffIns dashboard.RowDiff
-	if code := getJSON(t, srv.URL+"/v1/tables/Customers/diff?row_key="+url.QueryEscape(c1RK)+"&commit_ts="+url.QueryEscape(sIns.CommitTs.UTC().Format(time.RFC3339Nano)), &diffIns); code != http.StatusOK {
+	if code := getJSON(t, srv.URL+"/v1/tables/Entities/diff?row_key="+url.QueryEscape(e1RK)+"&commit_ts="+url.QueryEscape(sIns.CommitTs.UTC().Format(time.RFC3339Nano)), &diffIns); code != http.StatusOK {
 		t.Fatalf("GET insert diff = %d", code)
 	}
-	if diffIns.RetentionExpired || diffIns.Before != nil || diffIns.After == nil || diffIns.After["Tier"] != "bronze" {
+	if diffIns.RetentionExpired || diffIns.Before != nil || diffIns.After == nil || diffIns.After["AttrB"] != "alpha" {
 		t.Fatalf("insert diff = %+v", diffIns)
 	}
 
 	var diffUpd dashboard.RowDiff
-	if code := getJSON(t, srv.URL+"/v1/tables/Customers/diff?row_key="+url.QueryEscape(c1RK)+"&commit_ts="+url.QueryEscape(sUpd.CommitTs.UTC().Format(time.RFC3339Nano)), &diffUpd); code != http.StatusOK {
+	if code := getJSON(t, srv.URL+"/v1/tables/Entities/diff?row_key="+url.QueryEscape(e1RK)+"&commit_ts="+url.QueryEscape(sUpd.CommitTs.UTC().Format(time.RFC3339Nano)), &diffUpd); code != http.StatusOK {
 		t.Fatalf("GET update diff = %d", code)
 	}
-	if diffUpd.RetentionExpired || len(diffUpd.ChangedColumns) != 1 || diffUpd.ChangedColumns[0] != "Tier" ||
-		diffUpd.Before["Tier"] != "bronze" || diffUpd.After["Tier"] != "platinum" {
+	if diffUpd.RetentionExpired || len(diffUpd.ChangedColumns) != 1 || diffUpd.ChangedColumns[0] != "AttrB" ||
+		diffUpd.Before["AttrB"] != "alpha" || diffUpd.After["AttrB"] != "gamma" {
 		t.Fatalf("update diff = %+v", diffUpd)
 	}
 
-	// MVCC diff on AgentMemory detects Embedding change while summarizing both sides.
+	// MVCC diff on Embeddings detects Embedding change while summarizing both sides.
 	var diffVec dashboard.RowDiff
-	if code := getJSON(t, srv.URL+"/v1/tables/AgentMemory/diff?row_key="+url.QueryEscape(memRK)+"&commit_ts="+url.QueryEscape(sUpd.CommitTs.UTC().Format(time.RFC3339Nano)), &diffVec); code != http.StatusOK {
+	if code := getJSON(t, srv.URL+"/v1/tables/Embeddings/diff?row_key="+url.QueryEscape(embRK)+"&commit_ts="+url.QueryEscape(sUpd.CommitTs.UTC().Format(time.RFC3339Nano)), &diffVec); code != http.StatusOK {
 		t.Fatalf("GET vector diff = %d", code)
 	}
 	if len(diffVec.ChangedColumns) != 1 || diffVec.ChangedColumns[0] != "Embedding" {
@@ -560,13 +569,9 @@ func TestI6_I12_DashboardReadOnly_TablesFilterVectorSummaryHistoryAndMVCCDiff(t 
 		t.Fatalf("vector diff did not summarize after Embedding: %#v", diffVec.After["Embedding"])
 	}
 
-	// MVCC diff at a pre-creation/absent-row timestamp on a fresh temp DB (7d retention,
-	// no version GC yet) returns HTTP 200 with null before/after and empty changed_columns
-	// (Spanner ReadRow returns NotFound rather than FailedPrecondition/OutOfRange; the
-	// retention_expired=true branch is verified offline in TestComputeTableRowDiff_RetentionExpiredAndTimestamps
-	// and resolve.TestIsRetentionExpiredError).
+	// MVCC diff at a pre-creation/absent-row timestamp returns HTTP 200 with null before/after and empty changed_columns.
 	var diffPre dashboard.RowDiff
-	if code := getJSON(t, srv.URL+"/v1/tables/Customers/diff?row_key="+url.QueryEscape(c1RK)+"&commit_ts=2020-01-01T00:00:00Z", &diffPre); code != http.StatusOK {
+	if code := getJSON(t, srv.URL+"/v1/tables/Entities/diff?row_key="+url.QueryEscape(e1RK)+"&commit_ts=2020-01-01T00:00:00Z", &diffPre); code != http.StatusOK {
 		t.Fatalf("GET pre-creation diff = %d, want 200", code)
 	}
 	if diffPre.Before != nil || diffPre.After != nil || len(diffPre.ChangedColumns) != 0 {
@@ -574,7 +579,175 @@ func TestI6_I12_DashboardReadOnly_TablesFilterVectorSummaryHistoryAndMVCCDiff(t 
 	}
 
 	// MVCC diff with future timestamp fails fast with HTTP 400 instead of stalling on TrueTime.
-	if code := getJSON(t, srv.URL+"/v1/tables/Customers/diff?row_key="+url.QueryEscape(c1RK)+"&commit_ts=2099-01-01T00:00:00Z", nil); code != http.StatusBadRequest {
+	if code := getJSON(t, srv.URL+"/v1/tables/Entities/diff?row_key="+url.QueryEscape(e1RK)+"&commit_ts=2099-01-01T00:00:00Z", nil); code != http.StatusBadRequest {
 		t.Fatalf("GET future diff = %d, want 400", code)
+	}
+}
+
+func TestM6_1_I6_I7_I12_NamedSchemaAsset_ContainResolveAndDashboard(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Client(t)
+	srv := httptest.NewServer(api.NewServer(client))
+	defer srv.Close()
+
+	tag := "asset-" + uuid.NewString()[:8]
+	assetID := "ast-" + tag
+	healthyAssetID := "ast-ok-" + tag
+	assetRK := store.MustRowKey(assetID)
+	healthyAssetRK := store.MustRowKey(healthyAssetID)
+
+	// 1. Seed initial clean rows in named-schema table app.Assets.
+	seed := testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "importer",
+		Kind:    store.StepKindImport,
+		Writes: []testdb.RowMutation{
+			{
+				TableName: "app.Assets",
+				Op:        store.OpInsert,
+				RowKey:    assetRK,
+				Columns:   map[string]any{"AssetId": assetID, "OwnerEntityId": "ent-1", "Status": "ACTIVE", "Value": int64(100)},
+			},
+			{
+				TableName: "app.Assets",
+				Op:        store.OpInsert,
+				RowKey:    healthyAssetRK,
+				Columns:   map[string]any{"AssetId": healthyAssetID, "OwnerEntityId": "ent-2", "Status": "ACTIVE", "Value": int64(50)},
+			},
+		},
+	})
+
+	// 2. Poison step mutates Status on app.Assets[assetID].
+	poison := testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "agent-" + tag,
+		Writes: []testdb.RowMutation{{
+			TableName: "app.Assets",
+			Op:        store.OpUpdate,
+			RowKey:    assetRK,
+			Columns:   map[string]any{"AssetId": assetID, "Status": "COMPROMISED"},
+		}},
+	})
+
+	// 3. Disjoint healthy edit updates Value on app.Assets[assetID] (I7 merge target).
+	testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "human-" + tag,
+		Kind:    store.StepKindHuman,
+		Writes: []testdb.RowMutation{{
+			TableName: "app.Assets",
+			Op:        store.OpUpdate,
+			RowKey:    assetRK,
+			Columns:   map[string]any{"AssetId": assetID, "Value": int64(250)},
+		}},
+	})
+
+	// 4. Dry-run preview (I12) plans MERGE on app.Assets without mutating it.
+	prevResp, err := http.Post(srv.URL+"/v1/preview", "application/json",
+		bytes.NewBufferString(`{"step_id":"`+poison.StepID+`"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/preview: %v", err)
+	}
+	var preview resolve.PreviewResult
+	if err := json.NewDecoder(prevResp.Body).Decode(&preview); err != nil {
+		t.Fatalf("decode preview: %v", err)
+	}
+	_ = prevResp.Body.Close()
+	if prevResp.StatusCode != http.StatusOK || preview.Summary.RowsToMerge != 1 {
+		t.Fatalf("POST /v1/preview = %d summary=%+v", prevResp.StatusCode, preview.Summary)
+	}
+	var statusAfterPreview string
+	if row, err := client.Single().ReadRow(ctx, "app.Assets", spanner.Key{assetID}, []string{"Status"}); err != nil || row.Columns(&statusAfterPreview) != nil || statusAfterPreview != "COMPROMISED" {
+		t.Fatalf("I12 violated on app.Assets: status=%q err=%v", statusAfterPreview, err)
+	}
+
+	// 5. Flag & contain poison step.
+	flagResp, err := http.Post(srv.URL+"/v1/incidents", "application/json",
+		bytes.NewBufferString(`{"step_id":"`+poison.StepID+`","reason":"`+tag+`","flagged_by":"op@example.com"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/incidents: %v", err)
+	}
+	var inc contain.Incident
+	if err := json.NewDecoder(flagResp.Body).Decode(&inc); err != nil {
+		t.Fatalf("decode incident: %v", err)
+	}
+	_ = flagResp.Body.Close()
+	if flagResp.StatusCode != http.StatusOK || inc.Phase != store.IncidentPhaseContained {
+		t.Fatalf("POST /v1/incidents = %d %+v", flagResp.StatusCode, inc)
+	}
+
+	// 6. Dashboard browsing endpoints on named-schema app.Assets (I12).
+	var tblList dashboard.TableList
+	if code := getJSON(t, srv.URL+"/v1/tables", &tblList); code != http.StatusOK {
+		t.Fatalf("GET /v1/tables = %d", code)
+	}
+	foundAssetTbl := false
+	for _, tbl := range tblList.Tables {
+		if tbl.Name == "app.Assets" {
+			foundAssetTbl = true
+			break
+		}
+	}
+	if !foundAssetTbl {
+		t.Fatalf("GET /v1/tables missing app.Assets: %+v", tblList.Tables)
+	}
+
+	var qRows dashboard.TableRowList
+	if code := getJSON(t, srv.URL+"/v1/tables/app.Assets/rows?pk="+url.QueryEscape(tag)+"&quarantined=true", &qRows); code != http.StatusOK {
+		t.Fatalf("GET /v1/tables/app.Assets/rows (quarantined) = %d", code)
+	}
+	if len(qRows.Rows) != 1 || qRows.Rows[0].RowKey != assetRK || !qRows.Rows[0].Quarantined {
+		t.Fatalf("unexpected quarantined app.Assets rows: %+v", qRows.Rows)
+	}
+
+	var hist dashboard.RowHistory
+	if code := getJSON(t, srv.URL+"/v1/tables/app.Assets/history?row_key="+url.QueryEscape(assetRK), &hist); code != http.StatusOK {
+		t.Fatalf("GET /v1/tables/app.Assets/history = %d", code)
+	}
+	if len(hist.Writes) != 3 || len(hist.QuarantineIntervals) != 1 || hist.QuarantineIntervals[0].IncidentID != inc.IncidentID {
+		t.Fatalf("unexpected app.Assets history: writes=%d intervals=%+v", len(hist.Writes), hist.QuarantineIntervals)
+	}
+
+	var diff dashboard.RowDiff
+	if code := getJSON(t, srv.URL+"/v1/tables/app.Assets/diff?row_key="+url.QueryEscape(assetRK)+"&commit_ts="+url.QueryEscape(poison.CommitTs.UTC().Format(time.RFC3339Nano)), &diff); code != http.StatusOK {
+		t.Fatalf("GET /v1/tables/app.Assets/diff = %d", code)
+	}
+	if diff.RetentionExpired || len(diff.ChangedColumns) != 1 || diff.ChangedColumns[0] != "Status" ||
+		diff.Before["Status"] != "ACTIVE" || diff.After["Status"] != "COMPROMISED" {
+		t.Fatalf("unexpected app.Assets diff: %+v", diff)
+	}
+
+	// 7. Resolve incident -> MVCC column-level merge restores Status=ACTIVE while keeping Value=250 (I6, I7).
+	resResp, err := http.Post(srv.URL+"/v1/incidents/"+inc.IncidentID+"/resolve", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST resolve: %v", err)
+	}
+	var res resolve.ResolveResult
+	if err := json.NewDecoder(resResp.Body).Decode(&res); err != nil {
+		t.Fatalf("decode resolve: %v", err)
+	}
+	_ = resResp.Body.Close()
+	if resResp.StatusCode != http.StatusOK || res.Phase != store.IncidentPhaseResolved {
+		t.Fatalf("POST resolve = %d %+v", resResp.StatusCode, res)
+	}
+
+	var gotStatus string
+	var gotValue int64
+	row, err := client.Single().WithTimestampBound(spanner.StrongRead()).
+		ReadRow(ctx, "app.Assets", spanner.Key{assetID}, []string{"Status", "Value"})
+	if err != nil || row.Columns(&gotStatus, &gotValue) != nil {
+		t.Fatalf("read app.Assets after resolve: err=%v", err)
+	}
+	if gotStatus != "ACTIVE" || gotValue != 250 {
+		t.Fatalf("I7 merge failed on app.Assets: status=%q value=%d, want (ACTIVE, 250)", gotStatus, gotValue)
+	}
+
+	// Healthy row in app.Assets outside the cone must remain untouched (I6).
+	var hStatus, hStep string
+	var hValue int64
+	hRow, err := client.Single().WithTimestampBound(spanner.StrongRead()).
+		ReadRow(ctx, "app.Assets", spanner.Key{healthyAssetID}, []string{"Status", "Value", store.ColRetconStepID})
+	if err != nil || hRow.Columns(&hStatus, &hValue, &hStep) != nil {
+		t.Fatalf("read healthy app.Assets: err=%v", err)
+	}
+	if hStatus != "ACTIVE" || hValue != 50 || hStep != seed.StepID {
+		t.Fatalf("I6 violated on healthy app.Assets: (%q, %d, %q), want (ACTIVE, 50, %q)", hStatus, hValue, hStep, seed.StepID)
 	}
 }

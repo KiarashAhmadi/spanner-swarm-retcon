@@ -26,7 +26,7 @@ func TestM5_4_HealingReplay_RequeuesLegitimateWorkAndIsIdempotent(t *testing.T) 
 	extSender1 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "intake-agent",
 		Handoffs: []testdb.HandoffSpec{
-			{ToAgent: "agent-7", Payload: map[string]any{"ticket": "injected-email"}},
+			{ToAgent: "agent-7", Payload: map[string]any{"item": "injected-input"}},
 		},
 	})
 	hRoot := extSender1.HandoffIDs[0]
@@ -34,7 +34,7 @@ func TestM5_4_HealingReplay_RequeuesLegitimateWorkAndIsIdempotent(t *testing.T) 
 	extSender2 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "intake-agent",
 		Handoffs: []testdb.HandoffSpec{
-			{ToAgent: "agent-8", Payload: map[string]any{"ticket": "real-customer-ticket", "priority": "high"}},
+			{ToAgent: "agent-8", Payload: map[string]any{"item": "valid-work-item", "priority": "high"}},
 		},
 	})
 	hLegit := extSender2.HandoffIDs[0]
@@ -54,7 +54,7 @@ func TestM5_4_HealingReplay_RequeuesLegitimateWorkAndIsIdempotent(t *testing.T) 
 		AgentID:         "agent-8",
 		ConsumedHandoff: hLegit,
 		Reads: []testdb.ReadInput{
-			{SourceStepID: rootPoison.StepID, TableName: "Customers", RowKey: `["c42"]`},
+			{SourceStepID: rootPoison.StepID, TableName: "Entities", RowKey: `["e42"]`},
 		},
 	})
 
@@ -73,7 +73,7 @@ func TestM5_4_HealingReplay_RequeuesLegitimateWorkAndIsIdempotent(t *testing.T) 
 	// Create incident initially in CONTAINED phase -> replay must reject with ErrNotResolved.
 	incidentID := uuid.NewString()
 	_, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.InsertMap("Incidents", map[string]any{
+		spanner.InsertMap(store.TableIncidents, map[string]any{
 			"IncidentId":    incidentID,
 			"FlaggedStepId": rootPoison.StepID,
 			"Reason":        "test replay",
@@ -94,7 +94,7 @@ func TestM5_4_HealingReplay_RequeuesLegitimateWorkAndIsIdempotent(t *testing.T) 
 
 	// Transition incident to RESOLVED.
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.UpdateMap("Incidents", map[string]any{
+		spanner.UpdateMap(store.TableIncidents, map[string]any{
 			"IncidentId": incidentID,
 			"Phase":      store.IncidentPhaseResolved,
 			"ResolvedAt": spanner.CommitTimestamp,
@@ -119,10 +119,10 @@ func TestM5_4_HealingReplay_RequeuesLegitimateWorkAndIsIdempotent(t *testing.T) 
 		t.Fatalf("expected RETCON StepID to be set")
 	}
 
-	// Verify the new Handoffs row has ReplayOf=hLegit, Status=QUEUED, StepId=RETCON step, and original payload preserved.
+	// Verify the new retcon.Handoffs row has ReplayOf=hLegit, Status=QUEUED, StepId=RETCON step, and original payload preserved.
 	var stepID, status, replayOf, toAgent string
 	var payload spanner.NullJSON
-	hRow, err := client.Single().ReadRow(ctx, "Handoffs", spanner.Key{rh.NewHandoffID}, []string{"StepId", "Status", "ReplayOf", "ToAgent", "Payload"})
+	hRow, err := client.Single().ReadRow(ctx, store.TableHandoffs, spanner.Key{rh.NewHandoffID}, []string{"StepId", "Status", "ReplayOf", "ToAgent", "Payload"})
 	if err != nil {
 		t.Fatalf("read replayed Handoffs row: %v", err)
 	}
@@ -133,19 +133,19 @@ func TestM5_4_HealingReplay_RequeuesLegitimateWorkAndIsIdempotent(t *testing.T) 
 		t.Fatalf("unexpected replayed Handoffs row: stepID=%q status=%q replayOf=%q toAgent=%q", stepID, status, replayOf, toAgent)
 	}
 
-	// Verify HandoffQueue contains the queued message for rh.NewHandoffID.
+	// Verify retcon_HandoffQueue contains the queued message for rh.NewHandoffID.
 	qIter := client.Single().Query(ctx, spanner.Statement{
-		SQL:    "SELECT HandoffId FROM HandoffQueue WHERE HandoffId = @hid",
+		SQL:    "SELECT HandoffId FROM " + store.QueueHandoff + " WHERE HandoffId = @hid",
 		Params: map[string]any{"hid": rh.NewHandoffID},
 	})
 	qRow, err := qIter.Next()
 	qIter.Stop()
 	if err == iterator.Done || err != nil {
-		t.Fatalf("expected HandoffQueue message for %s, got err=%v", rh.NewHandoffID, err)
+		t.Fatalf("expected retcon_HandoffQueue message for %s, got err=%v", rh.NewHandoffID, err)
 	}
 	var qID string
 	if err := qRow.Columns(&qID); err != nil || qID != rh.NewHandoffID {
-		t.Fatalf("unexpected HandoffQueue row: id=%q err=%v", qID, err)
+		t.Fatalf("unexpected retcon_HandoffQueue row: id=%q err=%v", qID, err)
 	}
 
 	// Verify idempotency: running replay again returns AlreadyExisted=true with same NewHandoffID and no new step.
@@ -162,9 +162,9 @@ func TestM5_4_HealingReplay_RequeuesLegitimateWorkAndIsIdempotent(t *testing.T) 
 		AgentID:         "agent-8",
 		ConsumedHandoff: rh.NewHandoffID,
 	})
-	// Check StepInputs recorded HANDOFF edge from RETCON step -> cleanConsumer.
+	// Check retcon.StepInputs recorded HANDOFF edge from RETCON step -> cleanConsumer.
 	inIter := client.Single().Query(ctx, spanner.Statement{
-		SQL:    `SELECT SourceStepId, Kind, RowKey FROM StepInputs WHERE StepId = @sid`,
+		SQL:    `SELECT SourceStepId, Kind, RowKey FROM retcon.StepInputs WHERE StepId = @sid`,
 		Params: map[string]any{"sid": cleanConsumer.StepID},
 	})
 	inRow, err := inIter.Next()

@@ -227,7 +227,7 @@ func ResolveFromCone(
 	var phase string
 	var alreadyFinal bool
 	_, err := client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-		row, err := txn.ReadRow(ctx, "Incidents", spanner.Key{incidentID}, []string{"Phase"})
+		row, err := txn.ReadRow(ctx, store.TableIncidents, spanner.Key{incidentID}, []string{"Phase"})
 		if err != nil {
 			if spanner.ErrCode(err) == codes.NotFound {
 				return fmt.Errorf("%w: incident %s", ErrNotFound, incidentID)
@@ -249,7 +249,7 @@ func ResolveFromCone(
 			alreadyFinal = false
 			phase = store.IncidentPhaseResolving
 			return txn.BufferWrite([]*spanner.Mutation{
-				spanner.UpdateMap("Incidents", map[string]any{
+				spanner.UpdateMap(store.TableIncidents, map[string]any{
 					"IncidentId": incidentID,
 					"Phase":      store.IncidentPhaseResolving,
 				}),
@@ -379,7 +379,7 @@ func ResolveFromCone(
 	_, err = client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		// Check remaining open reviews.
 		stmt := spanner.Statement{
-			SQL: `SELECT COUNT(*) FROM ReviewItems
+			SQL: `SELECT COUNT(*) FROM retcon.ReviewItems
 			      WHERE IncidentId = @incidentID AND Status = @openStatus`,
 			Params: map[string]any{
 				"incidentID": incidentID,
@@ -399,7 +399,7 @@ func ResolveFromCone(
 		if openReviews > 0 {
 			finalPhase = store.IncidentPhaseReview
 			return txn.BufferWrite([]*spanner.Mutation{
-				spanner.UpdateMap("Incidents", map[string]any{
+				spanner.UpdateMap(store.TableIncidents, map[string]any{
 					"IncidentId": incidentID,
 					"Phase":      store.IncidentPhaseReview,
 				}),
@@ -408,7 +408,7 @@ func ResolveFromCone(
 
 		finalPhase = store.IncidentPhaseResolved
 		return txn.BufferWrite([]*spanner.Mutation{
-			spanner.UpdateMap("Incidents", map[string]any{
+			spanner.UpdateMap(store.TableIncidents, map[string]any{
 				"IncidentId": incidentID,
 				"Phase":      store.IncidentPhaseResolved,
 				"ResolvedAt": spanner.CommitTimestamp,
@@ -457,7 +457,7 @@ func applyResolveBatch(
 
 		// 1. Perform ALL reads (QuarantinedRows, ReviewItems, current business rows) before buffering mutations.
 		for _, hist := range chunk {
-			qRow, err := txn.ReadRow(ctx, "QuarantinedRows", spanner.Key{hist.Target.TableName, hist.Target.RowKey, incidentID}, []string{"RestoredTs"})
+			qRow, err := txn.ReadRow(ctx, store.TableQuarantinedRows, spanner.Key{hist.Target.TableName, hist.Target.RowKey, incidentID}, []string{"RestoredTs"})
 			if err != nil {
 				if spanner.ErrCode(err) == codes.NotFound {
 					// Not quarantined by this incident; skip (I6).
@@ -475,7 +475,7 @@ func applyResolveBatch(
 			}
 
 			// Skip if a ReviewItem already exists for this row in this incident.
-			_, err = txn.ReadRow(ctx, "ReviewItems", spanner.Key{incidentID, hist.Target.TableName, hist.Target.RowKey}, []string{"Status"})
+			_, err = txn.ReadRow(ctx, store.TableReviewItems, spanner.Key{incidentID, hist.Target.TableName, hist.Target.RowKey}, []string{"Status"})
 			if err == nil {
 				continue
 			}
@@ -578,7 +578,7 @@ func applyResolveBatch(
 				if conflicts == nil {
 					conflicts = []string{}
 				}
-				metaMuts = append(metaMuts, spanner.InsertMap("ReviewItems", map[string]any{
+				metaMuts = append(metaMuts, spanner.InsertMap(store.TableReviewItems, map[string]any{
 					"IncidentId":      incidentID,
 					"TableName":       tableName,
 					"RowKey":          rowKey,
@@ -639,7 +639,7 @@ func hasCleanWriteAfterPoison(
 	minPoisonTs := commitTimes[0]
 	stmt := spanner.Statement{
 		SQL: `SELECT StepId
-		      FROM RowWrites@{FORCE_INDEX=RowWritesByRow}
+		      FROM retcon.RowWrites@{FORCE_INDEX=` + "`retcon.RowWritesByRow`" + `}
 		      WHERE TableName = @tableName
 		        AND RowKey = @rowKey
 		        AND CommitTs > @minPoisonTs`,
@@ -676,8 +676,8 @@ func loadPendingQuarantinedRows(ctx context.Context, client *spanner.Client, inc
 	// Find QuarantinedRows for this incident with RestoredTs IS NULL that do not already have a ReviewItem.
 	stmt := spanner.Statement{
 		SQL: `SELECT q.TableName, q.RowKey, q.PoisonTs
-		      FROM QuarantinedRows q
-		      LEFT JOIN ReviewItems r
+		      FROM retcon.QuarantinedRows q
+		      LEFT JOIN retcon.ReviewItems r
 		        ON r.IncidentId = q.IncidentId
 		       AND r.TableName = q.TableName
 		       AND r.RowKey = q.RowKey
@@ -711,7 +711,7 @@ func loadPendingQuarantinedRows(ctx context.Context, client *spanner.Client, inc
 
 func countOpenReviewsReadOnly(ctx context.Context, client *spanner.Client, incidentID string) (int, error) {
 	stmt := spanner.Statement{
-		SQL: `SELECT COUNT(*) FROM ReviewItems
+		SQL: `SELECT COUNT(*) FROM retcon.ReviewItems
 		      WHERE IncidentId = @incidentID AND Status = @openStatus`,
 		Params: map[string]any{
 			"incidentID": incidentID,
@@ -732,7 +732,7 @@ func countOpenReviewsReadOnly(ctx context.Context, client *spanner.Client, incid
 }
 
 func restoredMutation(tableName, rowKey, incidentID string) *spanner.Mutation {
-	return spanner.UpdateMap("QuarantinedRows", map[string]any{
+	return spanner.UpdateMap(store.TableQuarantinedRows, map[string]any{
 		"TableName":  tableName,
 		"RowKey":     rowKey,
 		"IncidentId": incidentID,

@@ -70,7 +70,7 @@ func Preview(ctx context.Context, client *spanner.Client, stepID string) (*Previ
 	// upper bounds on QuarantinedRows are respected.
 	var incidentID string
 	incIter := ro.Query(ctx, spanner.Statement{
-		SQL:    `SELECT IncidentId FROM Incidents WHERE FlaggedStepId = @stepID`,
+		SQL:    `SELECT IncidentId FROM retcon.Incidents WHERE FlaggedStepId = @stepID`,
 		Params: map[string]any{"stepID": stepID},
 	})
 	if row, err := incIter.Next(); err == nil {
@@ -106,7 +106,7 @@ func ResolveWithOptions(ctx context.Context, client *spanner.Client, incidentID 
 	ro := client.ReadOnlyTransaction().WithTimestampBound(spanner.StrongRead())
 	defer ro.Close()
 
-	incRow, err := ro.ReadRow(ctx, "Incidents", spanner.Key{incidentID}, []string{"FlaggedStepId", "Phase"})
+	incRow, err := ro.ReadRow(ctx, store.TableIncidents, spanner.Key{incidentID}, []string{"FlaggedStepId", "Phase"})
 	if err != nil {
 		if spanner.ErrCode(err) == codes.NotFound {
 			return nil, fmt.Errorf("%w: incident %s", ErrNotFound, incidentID)

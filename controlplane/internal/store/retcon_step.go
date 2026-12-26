@@ -27,7 +27,7 @@ func RetconStep(stepID, runID string, writes []Write) []*spanner.Mutation {
 
 	muts := make([]*spanner.Mutation, 0, 1+len(writes))
 	muts = append(muts, spanner.Insert(
-		"AgentSteps",
+		TableAgentSteps,
 		[]string{"StepId", "AgentId", "RunId", "TurnSeq", "Kind", "CommitTs", "Status"},
 		[]any{
 			stepID,
@@ -42,7 +42,7 @@ func RetconStep(stepID, runID string, writes []Write) []*spanner.Mutation {
 
 	for _, w := range writes {
 		muts = append(muts, spanner.Insert(
-			"RowWrites",
+			TableRowWrites,
 			[]string{"StepId", "TableName", "RowKey", "Op", "CommitTs"},
 			[]any{
 				stepID,

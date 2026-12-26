@@ -2,57 +2,192 @@
 
 from __future__ import annotations
 
+from typing import Any, Self
+
 import pytest
 from google.cloud.spanner_v1 import param_types
 
-from retcon.catalog import Catalog, spanner_base_type, spanner_param_type
+from retcon.catalog import (
+    _COLUMNS_SQL,
+    _PK_SQL,
+    _TRACKED_TABLES_SQL,
+    Catalog,
+    ColumnSchema,
+    TableSchema,
+    canonical_table_name,
+    spanner_base_type,
+    spanner_param_type,
+)
+from retcon.types import TRACKING_MODE_INLINE, TRACKING_MODE_SIDECAR
 
 
 def test_catalog_discovers_only_business_tables_and_skips_generated_cols() -> None:
     col_rows = [
-        # System table (no RetconStepId) -> excluded
-        ("AgentSteps", "StepId", "STRING(36)", "NO", "NEVER"),
-        ("AgentSteps", "Status", "STRING(16)", "NO", "NEVER"),
-        # Business table with generated column
-        ("Customers", "CustomerId", "STRING(64)", "NO", "NEVER"),
-        ("Customers", "Name", "STRING(256)", "YES", "NEVER"),
-        ("Customers", "NameLower", "STRING(256)", "YES", "ALWAYS"),
-        ("Customers", "RetconStepId", "STRING(36)", "YES", "NEVER"),
-        ("Customers", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
-        # Composite PK business table
-        ("CustomerLinks", "CustomerId", "STRING(64)", "NO", "NEVER"),
-        ("CustomerLinks", "LinkedCustomerId", "STRING(64)", "NO", "NEVER"),
-        ("CustomerLinks", "Relation", "STRING(64)", "YES", "NEVER"),
-        ("CustomerLinks", "RetconStepId", "STRING(36)", "YES", "NEVER"),
-        ("CustomerLinks", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+        # System schemas -> always excluded, even if carrying RetconStepId
+        ("retcon", "AgentSteps", "StepId", "STRING(36)", "NO", "NEVER"),
+        ("retcon", "AgentSteps", "Status", "STRING(16)", "NO", "NEVER"),
+        ("retcon", "Actions", "ActionId", "STRING(36)", "NO", "NEVER"),
+        ("retcon", "Actions", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ("INFORMATION_SCHEMA", "TABLES", "TABLE_NAME", "STRING(MAX)", "NO", "NEVER"),
+        ("SPANNER_SYS", "LOCK_STATS_TOTAL", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        # Untracked default-schema tables (no RetconStepId, not in retcon.TrackedTables) -> excluded
+        ("", "Actions", "ActionId", "STRING(64)", "NO", "NEVER"),
+        ("", "Actions", "Note", "STRING(128)", "YES", "NEVER"),
+        ("", "UntrackedNotes", "NoteId", "STRING(64)", "NO", "NEVER"),
+        ("", "UntrackedNotes", "Body", "STRING(MAX)", "YES", "NEVER"),
+        # Inline business table with generated column
+        ("", "Entities", "EntityId", "STRING(64)", "NO", "NEVER"),
+        ("", "Entities", "Label", "STRING(256)", "YES", "NEVER"),
+        ("", "Entities", "LabelLower", "STRING(256)", "YES", "ALWAYS"),
+        ("", "Entities", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ("", "Entities", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+        # Composite PK business table (PK rows intentionally given out of order below)
+        ("", "EntityLinks", "EntityId", "STRING(64)", "NO", "NEVER"),
+        ("", "EntityLinks", "LinkedEntityId", "STRING(64)", "NO", "NEVER"),
+        ("", "EntityLinks", "Relation", "STRING(64)", "YES", "NEVER"),
+        ("", "EntityLinks", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ("", "EntityLinks", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+        # Named-schema inline business table
+        ("app", "Assets", "AssetId", "STRING(64)", "NO", "NEVER"),
+        ("app", "Assets", "OwnerEntityId", "STRING(64)", "YES", "NEVER"),
+        ("app", "Assets", "Value", "INT64", "YES", "NEVER"),
+        ("app", "Assets", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ("app", "Assets", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+        # Named-schema sidecar table (no RetconStepId, included via retcon.TrackedTables)
+        ("app", "ExternalDocs", "DocId", "STRING(64)", "NO", "NEVER"),
+        ("app", "ExternalDocs", "Body", "STRING(MAX)", "YES", "NEVER"),
     ]
     pk_rows = [
-        ("AgentSteps", "StepId", 1),
-        ("Customers", "CustomerId", 1),
-        ("CustomerLinks", "CustomerId", 1),
-        ("CustomerLinks", "LinkedCustomerId", 2),
+        ("retcon", "AgentSteps", "StepId", 1),
+        ("", "Actions", "ActionId", 1),
+        ("", "UntrackedNotes", "NoteId", 1),
+        ("", "Entities", "EntityId", 1),
+        ("", "EntityLinks", "LinkedEntityId", 2),
+        ("", "EntityLinks", "EntityId", 1),
+        ("app", "Assets", "AssetId", 1),
+        ("app", "ExternalDocs", "DocId", 1),
+    ]
+    tracked_rows = [
+        ("app.ExternalDocs", TRACKING_MODE_SIDECAR),
+        ("app.Assets", TRACKING_MODE_INLINE),
+        # Non-existent table entry is ignored cleanly
+        ("app.DroppedTable", TRACKING_MODE_SIDECAR),
     ]
 
-    catalog = Catalog.from_rows(col_rows, pk_rows)
+    catalog = Catalog.from_rows(col_rows, pk_rows, tracked_rows)
+    assert set(catalog.tables) == {"Entities", "EntityLinks", "app.Assets", "app.ExternalDocs"}
+    assert "retcon.AgentSteps" not in catalog
     assert "AgentSteps" not in catalog
-    assert "Customers" in catalog
-    assert "CustomerLinks" in catalog
+    assert "retcon.Actions" not in catalog
+    assert "Actions" not in catalog
+    assert "UntrackedNotes" not in catalog
+    assert "app.DroppedTable" not in catalog
 
-    customers = catalog.get_table("Customers")
-    assert customers.pk_column_names == ["CustomerId"]
-    assert customers.readable_column_names == [
-        "CustomerId",
-        "Name",
+    entities = catalog.get_table("Entities")
+    assert entities.schema == ""
+    assert entities.raw_name == "Entities"
+    assert entities.tracking_mode == TRACKING_MODE_INLINE
+    assert entities.pk_column_names == ["EntityId"]
+    assert entities.readable_column_names == [
+        "EntityId",
+        "Label",
         "RetconStepId",
         "RetconCommitTs",
     ]
-    assert customers.column_map["NameLower"].is_generated is True
+    assert entities.column_map["LabelLower"].is_generated is True
 
-    links = catalog.get_table("CustomerLinks")
-    assert links.pk_column_names == ["CustomerId", "LinkedCustomerId"]
+    links = catalog.get_table("EntityLinks")
+    assert links.pk_column_names == ["EntityId", "LinkedEntityId"]
+
+    assets = catalog.get_table("app.Assets")
+    assert assets.name == "app.Assets"
+    assert assets.schema == "app"
+    assert assets.raw_name == "Assets"
+    assert assets.tracking_mode == TRACKING_MODE_INLINE
+    assert assets.pk_column_names == ["AssetId"]
+
+    docs = catalog.get_table("app.ExternalDocs")
+    assert docs.name == "app.ExternalDocs"
+    assert docs.schema == "app"
+    assert docs.raw_name == "ExternalDocs"
+    assert docs.tracking_mode == TRACKING_MODE_SIDECAR
+    assert docs.pk_column_names == ["DocId"]
 
     with pytest.raises(KeyError):
-        catalog.get_table("AgentSteps")
+        catalog.get_table("retcon.AgentSteps")
+    with pytest.raises(KeyError):
+        catalog.get_table("Actions")
+
+
+def test_table_schema_defaults_schema_and_raw_name() -> None:
+    assert canonical_table_name("", "Entities") == "Entities"
+    assert canonical_table_name("app", "Assets") == "app.Assets"
+
+    pk = (ColumnSchema("AssetId", "STRING(64)", False, False),)
+    named = TableSchema(name="app.Assets", columns=pk, pk_columns=pk)
+    assert named.schema == "app"
+    assert named.raw_name == "Assets"
+    assert named.tracking_mode == TRACKING_MODE_INLINE
+
+    default_tbl = TableSchema(name="Entities", columns=pk, pk_columns=pk)
+    assert default_tbl.schema == ""
+    assert default_tbl.raw_name == "Entities"
+
+
+def test_catalog_rejects_invalid_tracking_mode() -> None:
+    col_rows = [("", "Entities", "EntityId", "STRING(64)", "NO", "NEVER")]
+    pk_rows = [("", "Entities", "EntityId", 1)]
+    with pytest.raises(ValueError, match="Invalid tracking mode"):
+        Catalog.from_rows(col_rows, pk_rows, [("Entities", "UNKNOWN")])
+
+
+def test_catalog_load_queries_base_tables_and_tracked_tables() -> None:
+    executed: list[str] = []
+
+    class _FakeSnap:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def execute_sql(self, sql: str) -> list[Any]:
+            executed.append(sql)
+            if "INFORMATION_SCHEMA.COLUMNS" in sql:
+                return [
+                    ("", "Entities", "EntityId", "STRING(64)", "NO", "NEVER"),
+                    ("", "Entities", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+                    ("app", "Assets", "AssetId", "STRING(64)", "NO", "NEVER"),
+                ]
+            if "INFORMATION_SCHEMA.INDEX_COLUMNS" in sql:
+                return [
+                    ("", "Entities", "EntityId", 1),
+                    ("app", "Assets", "AssetId", 1),
+                ]
+            if "FROM retcon.TrackedTables" in sql:
+                return [("app.Assets", "SIDECAR")]
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+    class _FakeDB:
+        def __init__(self) -> None:
+            self.multi_use_calls: list[bool] = []
+
+        def snapshot(self, *, multi_use: bool = False) -> _FakeSnap:
+            self.multi_use_calls.append(multi_use)
+            return _FakeSnap()
+
+    db = _FakeDB()
+    catalog = Catalog.load(db)
+    assert db.multi_use_calls == [True]
+    assert executed == [_COLUMNS_SQL, _PK_SQL, _TRACKED_TABLES_SQL]
+    assert "t.TABLE_TYPE = 'BASE TABLE'" in _COLUMNS_SQL
+    assert "c.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', 'retcon')" in _COLUMNS_SQL
+    assert "t.TABLE_TYPE = 'BASE TABLE'" in _PK_SQL
+    assert "ic.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', 'retcon')" in _PK_SQL
+    assert "FROM retcon.TrackedTables" in _TRACKED_TABLES_SQL
+    assert set(catalog.tables) == {"Entities", "app.Assets"}
+    assert catalog.get_table("Entities").tracking_mode == TRACKING_MODE_INLINE
+    assert catalog.get_table("app.Assets").tracking_mode == TRACKING_MODE_SIDECAR
 
 
 def test_spanner_type_mapping() -> None:

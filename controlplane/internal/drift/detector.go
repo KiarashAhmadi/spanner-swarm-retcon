@@ -7,15 +7,29 @@ import (
 	"log"
 	"sync"
 	"time"
+
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
 const (
-	// DefaultStreamName is the Spanner change stream created by 0002_support_swarm.sql.
-	DefaultStreamName = "RetconChanges"
+	// DefaultStreamName is the Spanner change stream created by 0001_retcon_core.sql.
+	DefaultStreamName = store.DefaultChangeStream
 
 	// DefaultHeartbeatMillis is the change stream heartbeat interval.
 	DefaultHeartbeatMillis int64 = 5000
+
+	// DefaultCatalogRefreshInterval is the default interval for periodic catalog refreshes.
+	DefaultCatalogRefreshInterval = 60 * time.Second
+
+	// DefaultCatalogMissCooldown is the minimum interval between cache-miss catalog refreshes.
+	DefaultCatalogMissCooldown = 5 * time.Second
 )
+
+// CatalogProvider loads the current mapping of canonical business table names
+// to primary-key column names in ordinal order.
+type CatalogProvider interface {
+	LoadBusinessPKs(ctx context.Context) (map[string][]string, error)
+}
 
 // Partition mirrors one row in StreamPartitions.
 type Partition struct {
@@ -72,12 +86,15 @@ type LineageChecker interface {
 
 // DetectorConfig controls Detector behavior.
 type DetectorConfig struct {
-	StreamName       string
-	StartTimestamp   time.Time
-	EndTimestamp     time.Time // zero means continuous streaming (end_timestamp => NULL)
-	HeartbeatMillis  int64
-	ReconnectBackoff time.Duration
-	Logger           *log.Logger
+	StreamName             string
+	StartTimestamp         time.Time
+	EndTimestamp           time.Time // zero means continuous streaming (end_timestamp => NULL)
+	HeartbeatMillis        int64
+	ReconnectBackoff       time.Duration
+	Logger                 *log.Logger
+	CatalogProvider        CatalogProvider
+	CatalogRefreshInterval time.Duration
+	CatalogMissCooldown    time.Duration
 }
 
 func (c DetectorConfig) withDefaults() DetectorConfig {
@@ -96,6 +113,12 @@ func (c DetectorConfig) withDefaults() DetectorConfig {
 	if c.Logger == nil {
 		c.Logger = log.Default()
 	}
+	if c.CatalogRefreshInterval <= 0 {
+		c.CatalogRefreshInterval = DefaultCatalogRefreshInterval
+	}
+	if c.CatalogMissCooldown <= 0 {
+		c.CatalogMissCooldown = DefaultCatalogMissCooldown
+	}
 	return c
 }
 
@@ -104,16 +127,19 @@ func (c DetectorConfig) withDefaults() DetectorConfig {
 // emit DriftEvents (M4.1), and optionally archives all change records to
 // BigQuery (M4.2).
 type Detector struct {
-	partitions    PartitionStore
-	reader        StreamReader
-	lineage       LineageChecker
-	archiver      Archiver
-	businessPKs   map[string][]string // tableName -> primary key column names in ordinal order
-	cfg           DetectorConfig
-	now           func() time.Time
-	mu            sync.Mutex
-	driftDetected int64
-	archivedCount int64
+	partitions      PartitionStore
+	reader          StreamReader
+	lineage         LineageChecker
+	archiver        Archiver
+	catalogMu       sync.RWMutex
+	businessPKs     map[string][]string // tableName -> primary key column names in ordinal order
+	refreshMu       sync.Mutex          // serializes catalog refreshes and guards lastMissRefresh
+	lastMissRefresh time.Time
+	cfg             DetectorConfig
+	now             func() time.Time
+	mu              sync.Mutex
+	driftDetected   int64
+	archivedCount   int64
 }
 
 // NewDetector creates a Detector.
@@ -137,19 +163,76 @@ func NewDetector(
 	if archiver == nil {
 		archiver = NoopArchiver{}
 	}
-	pksCopy := make(map[string][]string, len(businessPKs))
-	for k, v := range businessPKs {
-		pksCopy[k] = append([]string(nil), v...)
-	}
 	return &Detector{
 		partitions:  partitions,
 		reader:      reader,
 		lineage:     lineage,
 		archiver:    archiver,
-		businessPKs: pksCopy,
+		businessPKs: copyBusinessPKs(businessPKs),
 		cfg:         cfg.withDefaults(),
 		now:         time.Now,
 	}, nil
+}
+
+func copyBusinessPKs(src map[string][]string) map[string][]string {
+	dst := make(map[string][]string, len(src))
+	for k, v := range src {
+		dst[k] = append([]string(nil), v...)
+	}
+	return dst
+}
+
+// RefreshCatalog reloads the tracked business-table PK mapping from
+// DetectorConfig.CatalogProvider and atomically swaps the in-memory cache.
+// When no CatalogProvider is configured, RefreshCatalog is a no-op returning nil.
+func (d *Detector) RefreshCatalog(ctx context.Context) error {
+	if d.cfg.CatalogProvider == nil {
+		return nil
+	}
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	return d.refreshCatalogLocked(ctx)
+}
+
+func (d *Detector) refreshCatalogLocked(ctx context.Context) error {
+	fresh, err := d.cfg.CatalogProvider.LoadBusinessPKs(ctx)
+	if err != nil {
+		return err
+	}
+	pksCopy := copyBusinessPKs(fresh)
+	d.catalogMu.Lock()
+	d.businessPKs = pksCopy
+	d.catalogMu.Unlock()
+	return nil
+}
+
+func (d *Detector) lookupBusinessPKs(tableName string) ([]string, bool) {
+	d.catalogMu.RLock()
+	pkCols, ok := d.businessPKs[tableName]
+	d.catalogMu.RUnlock()
+	return pkCols, ok
+}
+
+func (d *Detector) refreshOnMiss(ctx context.Context, tableName string) ([]string, bool) {
+	if d.cfg.CatalogProvider == nil || store.IsRetconTable(tableName) {
+		return nil, false
+	}
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+
+	if pkCols, ok := d.lookupBusinessPKs(tableName); ok {
+		return pkCols, true
+	}
+	now := d.now()
+	if !d.lastMissRefresh.IsZero() && now.Sub(d.lastMissRefresh) < d.cfg.CatalogMissCooldown {
+		return nil, false
+	}
+	d.lastMissRefresh = now
+	if err := d.refreshCatalogLocked(ctx); err != nil {
+		d.cfg.Logger.Printf("drift detector: catalog refresh on unknown table %q failed: %v", tableName, err)
+		return nil, false
+	}
+	return d.lookupBusinessPKs(tableName)
 }
 
 // Stats returns counts of drift events recorded and rows archived during this
@@ -229,10 +312,40 @@ func (d *Detector) Run(ctx context.Context) error {
 		}(p)
 	}
 
+	var (
+		cancelTicker context.CancelFunc
+		tickerDone   chan struct{}
+	)
+	if d.cfg.CatalogProvider != nil && d.cfg.CatalogRefreshInterval > 0 {
+		var tickerCtx context.Context
+		tickerCtx, cancelTicker = context.WithCancel(runCtx)
+		defer cancelTicker()
+		tickerDone = make(chan struct{})
+		go func() {
+			defer close(tickerDone)
+			ticker := time.NewTicker(d.cfg.CatalogRefreshInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-tickerCtx.Done():
+					return
+				case <-ticker.C:
+					if err := d.RefreshCatalog(tickerCtx); err != nil && !errors.Is(err, context.Canceled) {
+						d.cfg.Logger.Printf("drift detector: periodic catalog refresh failed: %v", err)
+					}
+				}
+			}
+		}()
+	}
+
 	for _, p := range active {
 		spawn(p)
 	}
 	wg.Wait()
+	if cancelTicker != nil {
+		cancelTicker()
+		<-tickerDone
+	}
 
 	if firstErr != nil {
 		return firstErr
@@ -346,7 +459,10 @@ func (d *Detector) runPartition(ctx context.Context, p Partition, spawn func(Par
 }
 
 func (d *Detector) handleDataChange(ctx context.Context, dcr DataChangeRecord) error {
-	pkCols, isBusiness := d.businessPKs[dcr.TableName]
+	pkCols, isBusiness := d.lookupBusinessPKs(dcr.TableName)
+	if !isBusiness {
+		pkCols, isBusiness = d.refreshOnMiss(ctx, dcr.TableName)
+	}
 
 	archiveRows, err := FormatArchiveRows(dcr, pkCols, d.now().UTC())
 	if err != nil {

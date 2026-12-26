@@ -33,7 +33,7 @@ func loadDriftEventsForRow(t *testing.T, client *spanner.Client, tableName, rowK
 	t.Helper()
 	stmt := spanner.Statement{
 		SQL: `SELECT TableName, RowKey, CommitTs, ModType, ServerTransactionId
-		      FROM DriftEvents
+		      FROM retcon.DriftEvents
 		      WHERE TableName = @table AND RowKey = @row_key`,
 		Params: map[string]any{"table": tableName, "row_key": rowKey},
 	}
@@ -65,16 +65,16 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Client(t)
 
-	// Clear StreamPartitions for RetconChanges before starting this bounded test
+	// Clear retcon.StreamPartitions for RetconChanges before starting this bounded test
 	// so root partition starts fresh at startTs.
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.Delete("StreamPartitions", spanner.KeyRange{
+		spanner.Delete(store.TableStreamPartitions, spanner.KeyRange{
 			Start: spanner.Key{drift.DefaultStreamName},
 			End:   spanner.Key{drift.DefaultStreamName},
 			Kind:  spanner.ClosedClosed,
 		}),
 	}); err != nil {
-		t.Fatalf("clear StreamPartitions: %v", err)
+		t.Fatalf("clear retcon.StreamPartitions: %v", err)
 	}
 
 	catalog, err := store.LoadCatalog(ctx, client)
@@ -82,45 +82,45 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 		t.Fatalf("LoadCatalog: %v", err)
 	}
 	businessPKs := drift.BusinessPKsFromCatalog(catalog)
-	if len(businessPKs["Customers"]) != 1 || businessPKs["Customers"][0] != "CustomerId" {
-		t.Fatalf("unexpected Customers PKs from catalog: %v", businessPKs["Customers"])
+	if len(businessPKs["Entities"]) != 1 || businessPKs["Entities"][0] != "EntityId" {
+		t.Fatalf("unexpected Entities PKs from catalog: %v", businessPKs["Entities"])
 	}
 
 	startTs := spannerNow(t, client)
 
-	sdkCustID := "cust-sdk-" + uuid.NewString()
-	sdkRowKey := store.MustRowKey(sdkCustID)
-	rogueCustID := "cust-rogue-" + uuid.NewString()
-	rogueRowKey := store.MustRowKey(rogueCustID)
-	resumeCustID := "cust-resume-" + uuid.NewString()
-	resumeRowKey := store.MustRowKey(resumeCustID)
+	sdkEntID := "ent-sdk-" + uuid.NewString()
+	sdkRowKey := store.MustRowKey(sdkEntID)
+	rogueEntID := "ent-rogue-" + uuid.NewString()
+	rogueRowKey := store.MustRowKey(rogueEntID)
+	resumeEntID := "ent-resume-" + uuid.NewString()
+	resumeRowKey := store.MustRowKey(resumeEntID)
 
-	// 1. SDK-style tracked INSERT via testdb.Commit (writes RowWrites).
+	// 1. SDK-style tracked INSERT via testdb.Commit (writes retcon.RowWrites).
 	testdb.Commit(t, client, testdb.StepSpec{
 		Writes: []testdb.RowMutation{
 			{
-				TableName: "Customers",
+				TableName: "Entities",
 				Op:        store.OpInsert,
 				RowKey:    sdkRowKey,
 				Columns: map[string]any{
-					"CustomerId": sdkCustID,
-					"Name":       "SDK Customer",
-					"Email":      "sdk@example.com",
-					"Tier":       "STANDARD",
+					"EntityId": sdkEntID,
+					"Label":    "SDK Entity",
+					"AttrA":    "sdk@example.com",
+					"AttrB":    "BASE",
 				},
 			},
 		},
 	})
 
-	// 2. Coordinator RETCON recovery write using store.RetconStep (D7; writes RowWrites).
+	// 2. Coordinator RETCON recovery write using store.RetconStep (D7; writes retcon.RowWrites).
 	retconStepID := uuid.NewString()
 	_, err = client.ReadWriteTransaction(ctx, func(_ context.Context, txn *spanner.ReadWriteTransaction) error {
 		muts := store.RetconStep(retconStepID, "inc-drift-test", []store.Write{
-			{TableName: "Customers", RowKey: sdkRowKey, Op: store.OpUpdate},
+			{TableName: "Entities", RowKey: sdkRowKey, Op: store.OpUpdate},
 		})
-		muts = append(muts, spanner.UpdateMap("Customers", map[string]any{
-			"CustomerId":            sdkCustID,
-			"Tier":                  "GOLD",
+		muts = append(muts, spanner.UpdateMap("Entities", map[string]any{
+			"EntityId":              sdkEntID,
+			"AttrB":                 "TIER_B",
 			store.ColRetconStepID:   retconStepID,
 			store.ColRetconCommitTs: spanner.CommitTimestamp,
 		}))
@@ -130,41 +130,54 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 		t.Fatalf("commit RETCON recovery write: %v", err)
 	}
 
-	// 3. Rogue direct INSERT, UPDATE, and DELETE bypassing RowWrites (single PK + composite PK).
+	// 3. Rogue direct INSERT, UPDATE, and DELETE bypassing retcon.RowWrites (single PK + composite PK + named schema).
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.InsertMap("Customers", map[string]any{
-			"CustomerId": rogueCustID,
-			"Name":       "Rogue User",
-			"Email":      "rogue@example.com",
-			"Tier":       "VIP",
+		spanner.InsertMap("Entities", map[string]any{
+			"EntityId": rogueEntID,
+			"Label":    "Rogue Entity",
+			"AttrA":    "rogue@example.com",
+			"AttrB":    "ELEVATED",
 		}),
 	}); err != nil {
 		t.Fatalf("rogue INSERT: %v", err)
 	}
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.UpdateMap("Customers", map[string]any{
-			"CustomerId": rogueCustID,
-			"Tier":       "SUPER_VIP",
+		spanner.UpdateMap("Entities", map[string]any{
+			"EntityId": rogueEntID,
+			"AttrB":    "MAX_TIER",
 		}),
 	}); err != nil {
 		t.Fatalf("rogue UPDATE: %v", err)
 	}
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.Delete("Customers", spanner.Key{rogueCustID}),
+		spanner.Delete("Entities", spanner.Key{rogueEntID}),
 	}); err != nil {
 		t.Fatalf("rogue DELETE: %v", err)
 	}
 
-	linkTargetID := "cust-link-" + uuid.NewString()
-	linkRowKey := store.MustRowKey(sdkCustID, linkTargetID)
+	linkTargetID := "ent-link-" + uuid.NewString()
+	linkRowKey := store.MustRowKey(sdkEntID, linkTargetID)
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.InsertMap("CustomerLinks", map[string]any{
-			"CustomerId":       sdkCustID,
-			"LinkedCustomerId": linkTargetID,
-			"Relation":         "FAMILY",
+		spanner.InsertMap("EntityLinks", map[string]any{
+			"EntityId":       sdkEntID,
+			"LinkedEntityId": linkTargetID,
+			"Relation":       "PEER",
 		}),
 	}); err != nil {
 		t.Fatalf("rogue composite-PK INSERT: %v", err)
+	}
+
+	rogueAssetID := "ast-rogue-" + uuid.NewString()
+	rogueAssetRK := store.MustRowKey(rogueAssetID)
+	if _, err := client.Apply(ctx, []*spanner.Mutation{
+		spanner.InsertMap("app.Assets", map[string]any{
+			"AssetId":       rogueAssetID,
+			"OwnerEntityId": sdkEntID,
+			"Status":        "ACTIVE",
+			"Value":         int64(42),
+		}),
+	}); err != nil {
+		t.Fatalf("rogue named-schema app.Assets INSERT: %v", err)
 	}
 
 	endTs1 := spannerNow(t, client)
@@ -191,12 +204,12 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 	}
 
 	// Verify SDK + RETCON writes were NOT flagged.
-	if got := loadDriftEventsForRow(t, client, "Customers", sdkRowKey); len(got) != 0 {
-		t.Fatalf("SDK/RETCON tracked row unexpectedly flagged in DriftEvents: %+v", got)
+	if got := loadDriftEventsForRow(t, client, "Entities", sdkRowKey); len(got) != 0 {
+		t.Fatalf("SDK/RETCON tracked row unexpectedly flagged in retcon.DriftEvents: %+v", got)
 	}
 
 	// Verify rogue INSERT, UPDATE, DELETE were ALL flagged.
-	rogueDrifts := loadDriftEventsForRow(t, client, "Customers", rogueRowKey)
+	rogueDrifts := loadDriftEventsForRow(t, client, "Entities", rogueRowKey)
 	for _, modType := range []string{"INSERT", "UPDATE", "DELETE"} {
 		ev, ok := rogueDrifts[modType]
 		if !ok {
@@ -207,15 +220,21 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 		}
 	}
 
-	// Verify composite-PK rogue write on CustomerLinks was flagged with exact RowKey.
-	linkDrifts := loadDriftEventsForRow(t, client, "CustomerLinks", linkRowKey)
+	// Verify composite-PK rogue write on EntityLinks was flagged with exact RowKey.
+	linkDrifts := loadDriftEventsForRow(t, client, "EntityLinks", linkRowKey)
 	if _, ok := linkDrifts["INSERT"]; !ok {
 		t.Fatalf("missing DriftEvent for rogue composite-PK INSERT on %s; got %+v", linkRowKey, linkDrifts)
 	}
 
-	// Verify StreamPartitions checkpointed root -> FINISHED and child partition(s) -> RUNNING.
+	// Verify named-schema rogue write on app.Assets was flagged with canonical table name.
+	assetDrifts := loadDriftEventsForRow(t, client, "app.Assets", rogueAssetRK)
+	if _, ok := assetDrifts["INSERT"]; !ok {
+		t.Fatalf("missing DriftEvent for rogue app.Assets INSERT on %s; got %+v", rogueAssetRK, assetDrifts)
+	}
+
+	// Verify retcon.StreamPartitions checkpointed root -> FINISHED and child partition(s) -> RUNNING.
 	rootRow, err := client.Single().WithTimestampBound(spanner.StrongRead()).ReadRow(
-		ctx, "StreamPartitions", spanner.Key{drift.DefaultStreamName, drift.RootPartitionToken}, []string{"State"},
+		ctx, store.TableStreamPartitions, spanner.Key{drift.DefaultStreamName, drift.RootPartitionToken}, []string{"State"},
 	)
 	if err != nil {
 		t.Fatalf("read root StreamPartitions row: %v", err)
@@ -246,11 +265,11 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 
 	// 4. Write one more rogue row AFTER endTs1 and verify a second Detector resumes from checkpoints.
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.InsertMap("Customers", map[string]any{
-			"CustomerId": resumeCustID,
-			"Name":       "Resumed Rogue",
-			"Email":      "resume@example.com",
-			"Tier":       "VIP",
+		spanner.InsertMap("Entities", map[string]any{
+			"EntityId": resumeEntID,
+			"Label":    "Resumed Rogue",
+			"AttrA":    "resume@example.com",
+			"AttrB":    "ELEVATED",
 		}),
 	}); err != nil {
 		t.Fatalf("post-checkpoint rogue INSERT: %v", err)
@@ -272,7 +291,7 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 		t.Fatalf("Detector Run 2 (resume): %v", err)
 	}
 
-	resumeDrifts := loadDriftEventsForRow(t, client, "Customers", resumeRowKey)
+	resumeDrifts := loadDriftEventsForRow(t, client, "Entities", resumeRowKey)
 	if _, ok := resumeDrifts["INSERT"]; !ok {
 		t.Fatalf("missing DriftEvent for resumed rogue INSERT on %s; got %+v", resumeRowKey, resumeDrifts)
 	}

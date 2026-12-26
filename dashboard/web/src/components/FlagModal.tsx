@@ -190,7 +190,7 @@ export function FlagModal() {
             data-testid="flag-reason-input"
             className="field-input"
             style={{ width: '100%' }}
-            placeholder="e.g. Prompt injection caused unauthorized refund"
+            placeholder="e.g. Compromised agent turn wrote invalid state"
             value={reason}
             onChange={(e) => setReason(e.target.value)}
           />

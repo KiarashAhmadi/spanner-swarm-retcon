@@ -1,6 +1,8 @@
 package migrate
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -41,32 +43,96 @@ func TestLoadDefaultMigrations(t *testing.T) {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
 	if len(stmts) < 20 {
-		t.Fatalf("expected >= 20 DDL statements across core + support swarm migrations, got %d", len(stmts))
+		t.Fatalf("expected >= 20 DDL statements in core schema migrations, got %d", len(stmts))
 	}
 
-	var hasAlter, hasRetconGraph, hasSupportGraph, hasChangeStream, hasHandoffQueue, hasActionQueue bool
+	var (
+		hasAlter        bool
+		hasSchema       bool
+		hasRetconGraph  bool
+		hasTracked      bool
+		hasRowHeads     bool
+		hasChangeStream bool
+		hasHandoffQueue bool
+		hasActionQueue  bool
+	)
 	for _, s := range stmts {
 		if strings.Contains(s, "${DATABASE}") {
 			t.Fatalf("statement still contains ${DATABASE}: %q", s)
 		}
+		if strings.Contains(s, "CREATE TABLE ") && !strings.Contains(s, "CREATE TABLE retcon.") {
+			t.Fatalf("core schema/migrations must not create tables outside retcon schema: %q", s)
+		}
+		if strings.Contains(s, "CREATE PROPERTY GRAPH ") && !strings.Contains(s, "CREATE PROPERTY GRAPH retcon.RetconGraph") {
+			t.Fatalf("core schema/migrations must not create extra property graphs: %q", s)
+		}
 		switch {
 		case strings.Contains(s, "ALTER DATABASE `rt_sample`"):
 			hasAlter = true
-		case strings.Contains(s, "CREATE PROPERTY GRAPH RetconGraph"):
+		case strings.Contains(s, "CREATE SCHEMA") && strings.Contains(s, "retcon"):
+			hasSchema = true
+		case strings.Contains(s, "CREATE PROPERTY GRAPH retcon.RetconGraph"):
 			hasRetconGraph = true
-		case strings.Contains(s, "CREATE PROPERTY GRAPH SupportGraph"):
-			hasSupportGraph = true
+		case strings.Contains(s, "CREATE TABLE retcon.TrackedTables"):
+			hasTracked = true
+		case strings.Contains(s, "CREATE TABLE retcon.RowHeads"):
+			hasRowHeads = true
 		case strings.Contains(s, "CREATE CHANGE STREAM RetconChanges"):
 			hasChangeStream = true
-		case strings.Contains(s, "CREATE QUEUE HandoffQueue"):
+		case strings.Contains(s, "CREATE QUEUE retcon_HandoffQueue"):
 			hasHandoffQueue = true
-		case strings.Contains(s, "CREATE QUEUE ActionQueue"):
+		case strings.Contains(s, "CREATE QUEUE retcon_ActionQueue"):
 			hasActionQueue = true
 		}
 	}
 
-	if !hasAlter || !hasRetconGraph || !hasSupportGraph || !hasChangeStream || !hasHandoffQueue || !hasActionQueue {
-		t.Fatalf("missing expected DDL objects: alter=%v retconGraph=%v supportGraph=%v changeStream=%v handoffQ=%v actionQ=%v",
-			hasAlter, hasRetconGraph, hasSupportGraph, hasChangeStream, hasHandoffQueue, hasActionQueue)
+	if !hasAlter || !hasSchema || !hasRetconGraph || !hasTracked || !hasRowHeads || !hasChangeStream || !hasHandoffQueue || !hasActionQueue {
+		t.Fatalf("missing expected core DDL objects: alter=%v schema=%v retconGraph=%v tracked=%v rowHeads=%v changeStream=%v handoffQ=%v actionQ=%v",
+			hasAlter, hasSchema, hasRetconGraph, hasTracked, hasRowHeads, hasChangeStream, hasHandoffQueue, hasActionQueue)
+	}
+}
+
+func TestLoadDDLPaths(t *testing.T) {
+	tmp := t.TempDir()
+	singleFile := filepath.Join(tmp, "extra.sql")
+	if err := os.WriteFile(singleFile, []byte("ALTER DATABASE `${DATABASE}` SET OPTIONS (version_retention_period = '7d');\nCREATE TABLE One (Id STRING(36)) PRIMARY KEY (Id);\n"), 0o600); err != nil {
+		t.Fatalf("write singleFile: %v", err)
+	}
+
+	subDir := filepath.Join(tmp, "dir")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatalf("mkdir subDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "02_second.sql"), []byte("CREATE TABLE Three (Id STRING(36)) PRIMARY KEY (Id);"), 0o600); err != nil {
+		t.Fatalf("write 02_second.sql: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "01_first.sql"), []byte("CREATE TABLE Two (Id STRING(36)) PRIMARY KEY (Id);"), 0o600); err != nil {
+		t.Fatalf("write 01_first.sql: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "README.txt"), []byte("ignored"), 0o600); err != nil {
+		t.Fatalf("write README.txt: %v", err)
+	}
+
+	stmts, err := LoadDDLPaths([]string{singleFile, subDir}, "rt_extra")
+	if err != nil {
+		t.Fatalf("LoadDDLPaths: %v", err)
+	}
+	if len(stmts) != 4 {
+		t.Fatalf("got %d statements, want 4: %#v", len(stmts), stmts)
+	}
+	if !strings.Contains(stmts[0], "`rt_extra`") {
+		t.Fatalf("expected ${DATABASE} substitution in %q", stmts[0])
+	}
+	if !strings.Contains(stmts[1], "TABLE One") || !strings.Contains(stmts[2], "TABLE Two") || !strings.Contains(stmts[3], "TABLE Three") {
+		t.Fatalf("unexpected statement order: %#v", stmts)
+	}
+
+	empty, err := LoadDDLPaths(nil, "rt_extra")
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("LoadDDLPaths(nil) = (%v, %v), want empty, nil", empty, err)
+	}
+
+	if _, err := LoadDDLPaths([]string{filepath.Join(tmp, "missing.sql")}, "rt_extra"); err == nil {
+		t.Fatal("expected error for missing path")
 	}
 }
