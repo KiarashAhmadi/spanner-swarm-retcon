@@ -1,129 +1,118 @@
-# You Can't PITR a Hallucination
+# Retcon: live recovery for AI agents on Cloud Spanner
 
-#### Live, Zero-Stop-the-World Causal Recovery for Agent Swarms on Cloud Spanner
+A support agent mistakes a customer's claim of VIP status for a verified fact. Other agents read the new tier, store it in memory, and request refunds. Meanwhile, a support representative corrects the customer's email address.
 
-**Problem:** 200 autonomous agents share a live operational database for 45 minutes. At 10:02, Agent #7 hallucinates—or ingests a prompt-injected customer email—and commits one poisoned fact. By 10:05, 14 downstream agents have read it (via SQL, vector memory, or graph traversal) and produced 60 derived rows, queued handoffs, and external side effects—while 50,000 healthy transactions from other agents and humans committed in parallel.
+Restoring the database to a point before the mistake would also discard the email correction. Restoring just the customer row would still leave the derived memories and refund requests in place. **Retcon follows the dependencies of a bad decision rather than rolling back a time range.** It stops affected work, repairs what it can, and leaves unrelated traffic running.
 
-You cannot run Point-in-Time Recovery (PITR) to 10:01:59 without erasing 3 minutes of valid business reality. Async tracing drifts from actual committed writes and cannot drive a transactional rollback. And single-node selective revocation or offline saga logs break the moment *other agents are still running* against the poisoned graph.
+## 1. What Retcon recovers
 
-Production swarms need **live surgical retroactive undo** — reinvented for **concurrent, probabilistic, distributed LLM agents** on operational databases.
+The unit of recovery is a **step**: one committed agent turn. An operator or guardrail identifies the bad step. Retcon does not decide whether a model's answer was wrong.
 
-Spanner features that can be used for solving this:
+The flagged step and its direct and indirect dependents form the **causal cone**. Its **blast radius** includes the rows those steps wrote, the handoffs they sent, and the external actions they requested. Retcon is conservative: a read means the model *could* have used a value, not that it did.
 
-**TrueTime + strict serializability (provably acyclic lineage)**  
-**Spanner Graph (zero-drift provenance)**  
-**MVCC time-travel (free undo log + exact replay)**  
-**Spanner queues (atomic handoffs, instant kill-switch & escrow)**  
-**Change Streams (drift detector & long-term audit)**
+Recovery proceeds in three stages:
 
-## High-Level Design
+- **Containment** blocks new commits that depend on quarantined inputs and cancels pending work. The bad values may still be in the database.
+- **Resolution** repairs affected rows and sends ambiguous edits to a person. It does not reverse an external payment.
+- **Healing replay** optionally returns legitimate incoming work to the queue so agents can process it against current data.
 
-### 1. Problem
+## 2. Architecture
 
-200 autonomous agents share one live operational database. At 10:02, Agent #7 hallucinates (or gets prompt-injected) and commits one poisoned fact. By 10:05, 14 downstream agents have read it through SQL, vector memory, or graph traversal. They've produced 60 derived rows, queued handoffs, and scheduled external actions. Meanwhile, 50,000 healthy transactions committed alongside them.
+The [Python SDK](../sdk/README.md) and [Go control plane](../controlplane/README.md) communicate through a shared [Spanner schema](../schema/README.md). Agents commit without calling the coordinator. Recovery can follow those commits immediately, without waiting for a separate tracing system.
 
-Today's tools don't fit:
+![The SDK commits data, lineage, and queued work to Spanner. The coordinator manages recovery, the dispatcher calls external services, and the detector archives changes to BigQuery.](images/architecture.png)
 
-* **PITR** rolls back everything, including 3 minutes of valid business.  
-* **Async tracing** drifts from what actually committed, so it can't safely drive a rollback.  
-* **Offline saga logs** assume the system is quiet, but other agents keep reading and writing the poisoned data while you clean up.
+The **coordinator** serves the recovery API and stores progress in Spanner so it can resume after a crash. Two independent workers handle external actions (the **dispatcher**) and untracked writes (the **drift detector**).
 
-**What we need:** a surgical, retroactive undo of one causal chain that runs while the rest of the swarm keeps going.
+Operators use the [dashboard](../dashboard/README.md) to inspect lineage, compare row versions, and run recovery. In the [Cloud Run deployment](../infra/README.md), its proxy verifies the operator's Identity-Aware Proxy (IAP) identity and records it on flags and review decisions. The dashboard calls the coordinator and has no direct Spanner or BigQuery access.
 
-### 2. Goals and Non-Goals
+## 3. How a turn records its dependencies
 
-| Goals | Non-Goals |
-| :---- | :---- |
-| Undo only the poisoned causal cone. Leave healthy writes untouched. | Deciding *whether* something is a hallucination (that comes from an operator, a guardrail, or a detector). |
-| No downtime and no global locks during recovery. | Recalling external actions that already happened (we flag and compensate). |
-| Lineage that can never drift from committed data. | Bit-identical LLM replay. |
-| Stop poison from spreading *while* recovery runs. | Tracking channels outside the database (Slack, email inboxes). |
-| Full audit trail of what was undone and why. |  |
+Business tables carry two tracking columns: `RetconStepId` identifies the last writer and `RetconCommitTs` records when it committed. Both the SDK and the control plane discover these tables and their keys from Spanner's catalog. The current schema supports `STRING` and `INT64` key parts.
 
-### 3. Core Idea
+1. **Read.** The first strong read establishes a snapshot timestamp. Subsequent reads use that timestamp, including SQL, graph queries, and vector searches. The SDK records row identities and query scopes, and checks for quarantine so it can fail early. Custom SQL and graph queries must identify their source rows. Aggregates require a filter and run locally over a bounded set of rows.
+2. **Think.** The model runs with no Spanner transaction open. Other agents can commit, and an operator can start recovery, while the model is working.
+3. **Commit.** A short serializable transaction checks the inputs again. If they pass, it writes the business changes, lineage, outgoing handoffs, and queued actions together. It also acknowledges any handoff the turn consumed. A transaction retry repeats the checks, not the model call.
 
-Every agent turn records **what it read and what it wrote in the same transaction as the write itself**. That turns the database into its own causal graph. When a write is flagged, we walk that graph forward to find everything it contaminated, fence it off live, and restore pre-images from Spanner's own version history. Nothing outside the cone gets touched.
+`AgentSteps` records the turn. `StepInputs` links it to the writers of rows it read, its previous turn in the conversation, and the sender of any handoff it consumed. `RowWrites` records its inserts, updates, and deletes. The lineage records hold identifiers, scopes, and timestamps rather than copies of business payloads. Spanner exposes these same tables as `RetconGraph`.
 
-### 4. Architecture
+## 4. How containment catches work in flight
 
-![Architecture](images/architecture.png)
+An optional read-only **preview** shows the blast radius and proposed repairs. The results can change as agents commit new work.
 
-* **Retcon SDK:** the only way agents touch data. It captures lineage automatically and blocks commits that depend on quarantined data.  
-* **Cloud Spanner:** one database holding business tables, vector memory, the lineage graph, and the work queues, all under one clock.  
-* **Coordinator:** a stateless service that runs containment, resolution, and replay. It's crash-safe because all state lives in Spanner.  
-* **Escrow Dispatcher:** sends external actions (refunds, emails) only after a short hold window, and only if the source is still clean.  
-* **Drift Detector:** watches every change for writes that bypassed the SDK, and archives history for audit.
+Flagging opens an incident and quarantines the root step in one transaction. The coordinator then searches forward, one hop at a time, using two rules:
 
-### 5. What Each Spanner Feature Solves
+- **Follow step dependencies.** Include readers, subsequent conversation turns, and handoff consumers of every affected step.
+- **Follow the row across writers.** Include readers of an affected row from the contaminated write until restoration, even if a later writer replaced its `RetconStepId`.
 
-| Feature | Problem it solves | How Retcon uses it |
-| :---- | :---- | :---- |
-| **TrueTime + strict serializability** | Clock skew makes "who caused what" ambiguous. Live recovery races against agents that are mid-flight. | Global commit ordering means a reader always commits after the writer it read from, so the lineage is **provably acyclic**. Serializable commits mean an agent that read poisoned data either finishes before quarantine (and gets caught on the next sweep) or is **rejected at commit**. Nothing slips through. |
-| **Spanner Graph** | A separate graph database for lineage lags behind and drifts from the real data. | Lineage tables are exposed as a property graph inside the same database. **Blast-radius queries run on the exact live state** with no ETL. |
-| **MVCC time-travel** | Rollback normally needs a hand-built undo log, and debugging needs exact historical inputs. | Spanner keeps every row version for up to 7 days. Reading just before the poisoned commit returns the **exact pre-image** to restore. Reading at an agent's original snapshot returns its **exact inputs** for replay. |
-| **Spanner Queues** | External brokers can't cancel a handoff atomically with the quarantine. Once a message is sent, it's gone. | Handoffs and external actions are queued **inside the agent's own transaction**. A delayed delivery time creates an **escrow window**. Quarantine deletes pending messages in the same transaction that fences the data: an instant kill-switch. |
-| **Change Streams** | Some writes bypass the SDK (humans, legacy jobs, bugs). MVCC history expires after 7 days. | Every change is checked against recorded lineage, and **untracked writes are flagged**. The stream also feeds BigQuery for **long-term audit** and recovery past the 7-day window. |
+The second rule matters for the VIP example. Suppose the representative updates only `Email` without reading the bad tier. That edit is independent. A refund agent reading the row afterward still sees `Tier = VIP`, even though the representative is now the last writer. Retcon includes the refund agent, not the representative, in the cone.
 
-*Bonus:* vector search and graph queries run in the same engine, so an agent's SQL, memory, and graph reads all come from **one consistent snapshot**.
+The coordinator quarantines newly discovered steps in small batches. Each batch records the affected rows' earliest contaminated timestamps and cancels queued handoffs and pending actions **in the same transaction** that quarantines their source steps. The coordinator repeats the search on fresh, strongly consistent snapshots until a sweep finds nothing new. Only then is the incident `CONTAINED`.
 
-### 6. How It Works
+### What if the refund agent is still thinking?
 
-#### Normal operation: Read, Think, Commit
+The SDK's commit check and quarantine are serializable. For a recorded dependency, there are two possible orders:
 
-1. **Read:** the agent gathers context from one consistent snapshot without taking locks. The SDK records every row version it saw.  
-2. **Think:** the LLM call happens outside any transaction, so slow models never hold locks.  
-3. **Commit:** a short transaction checks that nothing the agent read has been quarantined, then writes the business changes, lineage, and queued handoffs and actions together.
+| Which commits first? | What happens next? |
+| --- | --- |
+| The agent | Its lineage is already visible with its writes. The next sweep can find and quarantine the new step. |
+| Quarantine | The SDK rejects the dependent commit with `QuarantinedError`, even if the initial read succeeded. |
 
-#### Recovery
+The check covers quarantined source steps, the previous turn, the handoff sender, and cancelled handoffs. It also compares each row's **read timestamp** with its quarantine interval, `[PoisonTs, RestoredTs)`. Before restoration the interval has no upper bound. Closing it lets new readers use the repaired row without letting a slow agent commit a decision based on the old VIP value.
 
-![Recovery flow](images/recovery.png)
+## 5. How resolution preserves independent edits
 
-**1. Contain (live, in milliseconds)**
+After containment, the operator can request resolution. Preview and resolution use the same planner. For each affected row, the planner uses Spanner's version history (MVCC) to find the **base**: the row as it was one microsecond before the earliest contaminated write.
 
-* Walk the lineage graph forward from the flagged step to find every contaminated step, row, handoff, and pending action.  
-* Mark them quarantined in small batches. At the same time, delete their pending queue messages.  
-* Repeat until a sweep finds nothing new. Strict serializability means any agent racing the sweep is either caught by the next one or rejected at commit.  
-* Healthy traffic never waits.
+The planner compares versions immediately before and after each contaminated write to identify the columns it changed. To find independent edits, it compares the result of each bad write with the version just before the next one. For the last bad write, it compares the result with the live row. The coordinator reads the live row inside the transaction that applies the repair.
 
-**2. Resolve (surgical undo)**
+| Row history | Decision |
+| --- | --- |
+| A contaminated step inserted a row and nobody else edited it. | Delete the row. |
+| A contaminated step deleted a row with no conflicting edits. | Reinsert the base. Leave a later independent deletion intact. |
+| The agent changed `Tier` and the representative changed only `Email`. | Restore the original tier and keep the corrected email. |
+| Both changed `Tier`, or someone edited a row created by the bad step. | Leave the row quarantined for review. |
+| The required version has expired. | Open a `RETENTION_EXPIRED` review. Do not guess the old value. |
 
-* **Poisoned inserts:** removed.  
-* **Poisoned updates or deletes:** restored to the exact pre-image from version history.  
-* **A healthy edit landed on top of poison:** never silently overwritten. Merge if the columns don't overlap. Otherwise send to a human with a 3-way diff.  
-* **Older than 7 days:** recover from the BigQuery archive, with operator approval.  
-* A **dry-run preview** shows the full blast radius before anything changes.
+Even an unchanged value can matter. Suppose the representative independently verified the customer's eligibility and wrote `VIP` again. `RowWrites` shows a later clean write, but no column difference explains it. The planner requests review rather than silently restoring the old tier.
 
-**3. Replay (optional)**
+A reviewer can keep the current row or restore the base if it is still available. Each repair records a `RETCON` step and closes the row's quarantine interval atomically with the write. The incident reaches `RESOLVED` only after all open reviews are closed.
 
-* **Forensic:** re-run an affected step on its original inputs with the poison removed, to ask "would it have acted differently?"  
-* **Healing:** re-queue legitimate work (a real customer ticket, say) so agents redo it against today's clean data.
+## 6. External actions and healing replay
 
-#### External side effects
+### When can a refund still be cancelled?
 
-Risky actions wait in escrow for a configurable window, longer for riskier actions. If quarantine lands inside the window, the action is cancelled. If it already went out, Retcon marks it for compensation (a refund reversal, a follow-up email, a ticket).
+The SDK holds each action in escrow for a configurable period. After the hold expires, the dispatcher checks that the action is `PENDING` and its source step is clean. It marks the action `SENDING` and removes the queue message in one transaction, then calls the external service **outside** that transaction.
 
-### 7. Limitations and Mitigations
+- **Before the claim**, containment cancels the pending action and removes its message.
+- **After the claim**, the request may already have reached the service. Containment marks both `SENDING` and `SENT` actions `COMPENSATION_REQUIRED`. Retcon does not issue a reversal automatically.
 
-| Risk | Mitigation |
-| :---- | :---- |
-| **Aggregate or "missing row" reads** (counts, top-k pushed out by poison) | The SDK records the *scope* that was queried, not just rows. Unbounded global aggregates aren't allowed in agent tools. |
-| **Over-tainting** (agent read 100 rows, only 1 was bad) | Safe by default. Narrow tool queries reduce noise, and forensic replay can clear false positives. |
-| **Agent memory between turns** | Each turn links to the previous one, so poison carried in conversation history is still traced. |
-| **Writes outside the SDK** | Change Streams flags them, and Retcon won't blindly overwrite them. |
-| **Side channels outside Spanner** | Out of scope. Route agent coordination through Spanner queues. |
-| **7-day version limit** | BigQuery archive serves as a slower fallback. |
-| **Overhead** | A few small lineage rows per turn (IDs only, no payload copies), plus one extra check at commit. |
+If the dispatcher crashes mid-send, it retries stuck sends with the same `ActionId` as the HTTP idempotency key. The receiving service must honor that key to prevent duplicate effects.
 
-### 8. Proof-of-Concept Plan
+### Which work is replayed?
 
-An **e-commerce support swarm**. A prompt-injected email makes Agent #7 grant a fake VIP status. The status spreads through SQL, vector memory, and graph links to 14 agents and 3 refund actions. Healthy background traffic runs throughout.
+For a resolved incident, healing replay selects handoffs **sent from outside the cone and consumed inside it**. It skips the flagged step's own incoming handoff by default, so the original prompt-injected ticket is not automatically reintroduced. It does not resend refunds or reproduce the model's previous output.
 
-**The demo shows:**
+The coordinator creates new handoffs under a `RETCON` step. Each points to its original through a unique `ReplayOf` reference, so retrying replay does not enqueue the same work twice. Agents process the new handoffs against current data and record fresh lineage.
 
-1. Containment finishes in under a second while healthy throughput stays flat.  
-2. An agent paused mid-thought is rejected when it tries to commit.  
-3. Two escrowed refunds are cancelled. One already-sent refund goes to compensation.  
-4. Poisoned rows are restored exactly. A human's overlapping edit goes to review instead of being overwritten.  
-5. A rogue direct write is caught by the drift detector.
+## 7. Coverage and limits
 
-**Milestones:** SDK and lineage, then live containment and kill-switch, then resolution and escrow, then drift detection and audit, then replay and demo.
+- **Untracked writes.** The drift detector compares business changes in the Spanner change stream with `RowWrites` by table, key, and commit timestamp. A missing match produces a drift event. Detection is asynchronous: it cannot block a direct write or reconstruct what its author read.
+- **Missing rows.** The SDK records query scopes, but containment and the commit check do not yet use them to infer dependencies on absent results. For example, a bad deletion can change a count without leaving a returned row to trace. Messages exchanged outside tracked channels are also invisible.
+- **History and audit.** The schema configures seven days of row versions. The detector archives change records and recovery events in BigQuery for audit. Archive recovery and forensic replay (rerunning a model against a corrected historical snapshot) are both deferred.
+
+The MVP (M0–M5) is complete. The [roadmap](../tasks/README.md) separates deferred work from planned platform extensions (M6–M8). See the [decisions](decisions.md) for rationale, [invariants](invariants.md) for safety guarantees and tests, and [contracts](contracts.md) for exact schema and API rules.
+
+## 8. Support swarm acceptance checks
+
+The [support swarm demo](../demo/README.md) exercises the VIP incident on real Cloud Spanner with Gemini on the affected path. Fourteen downstream agents produce 60 derived rows and request three refunds through a workflow that uses SQL, vector memory, graph queries, and handoffs. Twenty simulated agents generate unrelated traffic.
+
+`make check-demo` runs the [five end-to-end checks](../e2e/tests/test_m5_2_demo_acceptance.py):
+
+1. Containment finishes in under one second, healthy throughput stays at or above 80% of baseline, and no healthy step is quarantined.
+2. An agent paused after reading the bad data cannot commit once quarantine takes effect.
+3. Two pending refunds are cancelled and one dispatched refund is marked for compensation.
+4. Recovery restores uncontested data and sends an overlapping human edit to review.
+5. The drift detector flags a direct write that bypassed the SDK.
+
+The performance thresholds apply to this workload, not to every deployment. The [demo results](../demo/README.md) report measured latency and throughput; the [commit race tests](../e2e/tests/test_m2_2_commit_gate_race.py) exercise both transaction orders from §4.
