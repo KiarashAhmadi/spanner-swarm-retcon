@@ -9,6 +9,7 @@ Python agent SDK (`retcon`) for consistent single-snapshot reads, transactional 
 - **Lock-free thinking (`I3`):** The first read in a turn captures a strong single-use snapshot timestamp; all subsequent reads reuse that exact timestamp, keeping no transaction open during `turn.think(...)`.
 - **Bounded queries (`I11`):** `turn.aggregate(...)` requires a `where` filter and caps rows locally (1,000 rows); `turn.sql(...)` rejects `GROUP BY`, `HAVING`, and SQL aggregate functions.
 - **Multi-schema dynamic discovery:** Base tables outside `INFORMATION_SCHEMA`, `SPANNER_SYS`, and `retcon` are discovered automatically by merging `retcon.TrackedTables` with any remaining base tables carrying `RetconStepId` (`client.refresh_catalog()` reloads after DDL or tracking changes). Default-schema tables use their bare name (e.g. `Entities`); named-schema tables use `schema.table` (e.g. `app.Assets`).
+- **Universal primary-key types:** Single and composite primary keys support all 7 Cloud Spanner scalar PK types: `STRING`, `INT64`, `BOOL`, `UUID`, `DATE`, `TIMESTAMP`, and `BYTES` (canonicalized per [docs/contracts.md](../docs/contracts.md) §1 and [schema/rowkey_vectors.json](../schema/rowkey_vectors.json)). Following `google-cloud-spanner`'s wire convention, `BYTES` values are standard padded RFC 4648 base64-encoded `bytes` (e.g. `b"3q2+7w=="`, `b""`; ASCII base64 `str` is also accepted) — raw non-base64 bytes are rejected and values are never double-encoded.
 
 ## Usage
 

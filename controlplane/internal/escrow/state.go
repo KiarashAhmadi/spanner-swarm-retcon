@@ -15,7 +15,7 @@ const (
 	// stuck SENDING actions.
 	DefaultSweepInterval = 10 * time.Second
 
-	// DefaultReceiveDuration is the server-side RECEIVE_ActionQueue window.
+	// DefaultReceiveDuration is the server-side RECEIVE_retcon_ActionQueue window.
 	DefaultReceiveDuration = "20m"
 )
 

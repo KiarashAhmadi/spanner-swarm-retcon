@@ -5,14 +5,17 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/civil"
 	"cloud.google.com/go/spanner"
 	"github.com/google/uuid"
 
@@ -749,5 +752,173 @@ func TestM6_1_I6_I7_I12_NamedSchemaAsset_ContainResolveAndDashboard(t *testing.T
 	}
 	if hStatus != "ACTIVE" || hValue != 50 || hStep != seed.StepID {
 		t.Fatalf("I6 violated on healthy app.Assets: (%q, %d, %q), want (ACTIVE, 50, %q)", hStatus, hValue, hStep, seed.StepID)
+	}
+}
+
+func mustRat(t *testing.T, s string) *big.Rat {
+	t.Helper()
+	r, ok := new(big.Rat).SetString(s)
+	if !ok {
+		t.Fatalf("invalid numeric literal %q", s)
+	}
+	return r
+}
+
+func TestM6_2_I6_I12_Dashboard_TypedItemsAndBinaryKeys(t *testing.T) {
+	client := testdb.Client(t)
+	srv := httptest.NewServer(api.NewServer(client))
+	defer srv.Close()
+
+	// 1. GET /v1/tables discovers TypedItems (7 PKs) and BinaryKeys (BYTES PK).
+	var tblList dashboard.TableList
+	if code := getJSON(t, srv.URL+"/v1/tables", &tblList); code != http.StatusOK {
+		t.Fatalf("GET /v1/tables = %d", code)
+	}
+	var sawTyped, sawBinary bool
+	for _, tbl := range tblList.Tables {
+		if tbl.Name == "TypedItems" && len(tbl.PrimaryKeys) == 7 {
+			sawTyped = true
+		}
+		if tbl.Name == "BinaryKeys" && len(tbl.PrimaryKeys) == 1 && tbl.PrimaryKeys[0] == "KeyBytes" {
+			sawBinary = true
+		}
+	}
+	if !sawTyped || !sawBinary {
+		t.Fatalf("expected TypedItems(7 PKs) and BinaryKeys in GET /v1/tables (sawTyped=%v sawBinary=%v)", sawTyped, sawBinary)
+	}
+
+	// 2. Seed two TypedItems rows sharing the same UUID (differing in KeyStr) plus a BinaryKeys row with non-UTF8 bytes.
+	sharedUUID := uuid.New()
+	ts1 := time.Date(2026, 12, 26, 12, 0, 0, 500_000_000, time.UTC)
+	ts2 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	d := civil.Date{Year: 2026, Month: time.December, Day: 26}
+	raw1 := []byte{0xde, 0xad, 0xbe, 0xef, 0x11, 0x22}
+	raw2 := []byte{}
+	binRaw := append([]byte{0xca, 0xfe, 0xba, 0xbe}, sharedUUID[:6]...)
+	binB64 := base64.StdEncoding.EncodeToString(binRaw)
+
+	pkTypes := []string{"UUID", "TIMESTAMP", "DATE", "BYTES", "BOOL", "INT64", "STRING"}
+	rk1, err := store.RowKeyTyped([]any{sharedUUID, ts1, d, raw1, true, int64(-10), "q-row"}, pkTypes)
+	if err != nil {
+		t.Fatalf("RowKeyTyped rk1: %v", err)
+	}
+	rk2, err := store.RowKeyTyped([]any{sharedUUID, ts2, d, raw2, false, int64(20), "clean-row"}, pkTypes)
+	if err != nil {
+		t.Fatalf("RowKeyTyped rk2: %v", err)
+	}
+	rkBin, err := store.RowKeyTyped([]any{binRaw}, []string{"BYTES"})
+	if err != nil {
+		t.Fatalf("RowKeyTyped rkBin: %v", err)
+	}
+
+	sIns := testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "typed-seed",
+		Writes: []testdb.RowMutation{
+			{
+				TableName: "TypedItems",
+				Op:        store.OpInsert,
+				RowKey:    rk1,
+				Columns: map[string]any{
+					"KeyUuid": sharedUUID, "KeyTs": ts1, "KeyDate": d, "KeyBytes": raw1,
+					"KeyBool": true, "KeyInt": int64(-10), "KeyStr": "q-row",
+					"Payload": "v1", "Amount": mustRat(t, "12.50"),
+				},
+			},
+			{
+				TableName: "TypedItems",
+				Op:        store.OpInsert,
+				RowKey:    rk2,
+				Columns: map[string]any{
+					"KeyUuid": sharedUUID, "KeyTs": ts2, "KeyDate": d, "KeyBytes": raw2,
+					"KeyBool": false, "KeyInt": int64(20), "KeyStr": "clean-row",
+					"Payload": "ok", "Amount": mustRat(t, "99.00"),
+				},
+			},
+			{
+				TableName: "BinaryKeys",
+				Op:        store.OpInsert,
+				RowKey:    rkBin,
+				Columns:   map[string]any{"KeyBytes": binRaw, "Label": "bin-v1"},
+			},
+		},
+	})
+
+	sUpd := testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "typed-upd",
+		Writes: []testdb.RowMutation{{
+			TableName: "TypedItems",
+			Op:        store.OpUpdate,
+			RowKey:    rk1,
+			Columns: map[string]any{
+				"KeyUuid": sharedUUID, "KeyTs": ts1, "KeyDate": d, "KeyBytes": raw1,
+				"KeyBool": true, "KeyInt": int64(-10), "KeyStr": "q-row",
+				"Payload": "v2",
+			},
+		}},
+	})
+
+	// 3. Flag & contain sUpd so rk1 is quarantined while rk2 stays clean (I6).
+	flagResp, err := http.Post(srv.URL+"/v1/incidents", "application/json",
+		bytes.NewBufferString(`{"step_id":"`+sUpd.StepID+`","reason":"typed-pk-test","flagged_by":"op@example.com"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/incidents: %v", err)
+	}
+	var inc contain.Incident
+	_ = json.NewDecoder(flagResp.Body).Decode(&inc)
+	_ = flagResp.Body.Close()
+	if flagResp.StatusCode != http.StatusOK || inc.Phase != store.IncidentPhaseContained {
+		t.Fatalf("POST /v1/incidents = %d %+v", flagResp.StatusCode, inc)
+	}
+
+	// 4. Exact pk= lookup + quarantined=true/false 7-type UNNEST CTE filters on TypedItems (I12).
+	var exactRows dashboard.TableRowList
+	if code := getJSON(t, srv.URL+"/v1/tables/TypedItems/rows?pk="+url.QueryEscape(rk1), &exactRows); code != http.StatusOK {
+		t.Fatalf("GET TypedItems exact pk = %d", code)
+	}
+	if len(exactRows.Rows) != 1 || exactRows.Rows[0].RowKey != rk1 || !exactRows.Rows[0].Quarantined {
+		t.Fatalf("TypedItems exact pk rows = %+v", exactRows.Rows)
+	}
+
+	var qRows dashboard.TableRowList
+	if code := getJSON(t, srv.URL+"/v1/tables/TypedItems/rows?pk="+url.QueryEscape(sharedUUID.String())+"&quarantined=true", &qRows); code != http.StatusOK {
+		t.Fatalf("GET TypedItems quarantined=true = %d", code)
+	}
+	if len(qRows.Rows) != 1 || qRows.Rows[0].RowKey != rk1 {
+		t.Fatalf("TypedItems quarantined=true = %+v, want [%s]", qRows.Rows, rk1)
+	}
+
+	var cleanRows dashboard.TableRowList
+	if code := getJSON(t, srv.URL+"/v1/tables/TypedItems/rows?pk="+url.QueryEscape(sharedUUID.String())+"&quarantined=false", &cleanRows); code != http.StatusOK {
+		t.Fatalf("GET TypedItems quarantined=false = %d", code)
+	}
+	if len(cleanRows.Rows) != 1 || cleanRows.Rows[0].RowKey != rk2 || cleanRows.Rows[0].Quarantined {
+		t.Fatalf("TypedItems quarantined=false = %+v, want [%s]", cleanRows.Rows, rk2)
+	}
+
+	// 5. Substring pk= filter on BinaryKeys (exercises TO_BASE64 on non-UTF8 BYTES).
+	var binRows dashboard.TableRowList
+	if code := getJSON(t, srv.URL+"/v1/tables/BinaryKeys/rows?pk="+url.QueryEscape(binB64[:10]), &binRows); code != http.StatusOK {
+		t.Fatalf("GET BinaryKeys rows = %d", code)
+	}
+	if len(binRows.Rows) != 1 || binRows.Rows[0].RowKey != rkBin {
+		t.Fatalf("BinaryKeys rows = %+v, want [%s]", binRows.Rows, rkBin)
+	}
+
+	// 6. History and MVCC diff on TypedItems (I12).
+	var hist dashboard.RowHistory
+	if code := getJSON(t, srv.URL+"/v1/tables/TypedItems/history?row_key="+url.QueryEscape(rk1), &hist); code != http.StatusOK {
+		t.Fatalf("GET TypedItems history = %d", code)
+	}
+	if len(hist.Writes) != 2 || hist.Writes[0].StepID != sUpd.StepID || hist.Writes[1].StepID != sIns.StepID || len(hist.QuarantineIntervals) != 1 {
+		t.Fatalf("unexpected TypedItems history: %+v", hist)
+	}
+
+	var diff dashboard.RowDiff
+	if code := getJSON(t, srv.URL+"/v1/tables/TypedItems/diff?row_key="+url.QueryEscape(rk1)+"&commit_ts="+url.QueryEscape(sUpd.CommitTs.UTC().Format(time.RFC3339Nano)), &diff); code != http.StatusOK {
+		t.Fatalf("GET TypedItems diff = %d", code)
+	}
+	if diff.RetentionExpired || len(diff.ChangedColumns) != 1 || diff.ChangedColumns[0] != "Payload" ||
+		diff.Before["Payload"] != "v1" || diff.After["Payload"] != "v2" {
+		t.Fatalf("unexpected TypedItems diff: %+v", diff)
 	}
 }

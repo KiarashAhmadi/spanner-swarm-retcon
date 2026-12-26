@@ -13,6 +13,10 @@ import (
 	"time"
 )
 
+func strPK(name string) []PKColumn {
+	return []PKColumn{{Name: name, BaseType: "STRING"}}
+}
+
 type memPartitionStore struct {
 	mu    sync.Mutex
 	parts map[string]Partition
@@ -267,7 +271,7 @@ func TestDetectorFlagsRogueWritesAndIgnoresTrackedWrites(t *testing.T) {
 		reader,
 		lineage,
 		archiver,
-		map[string][]string{"Entities": {"EntityId"}},
+		map[string][]PKColumn{"Entities": strPK("EntityId")},
 		DetectorConfig{
 			StreamName:     DefaultStreamName,
 			StartTimestamp: t0,
@@ -372,7 +376,7 @@ func TestDetectorChildPartitionsAndCheckpointResume(t *testing.T) {
 	// Run 1: bounded up to t3. Root splits into child-a and child-b; root becomes FINISHED, children stay RUNNING at t3.
 	det1, err := NewDetector(
 		parts, reader, lineage, archiver,
-		map[string][]string{"Entities": {"EntityId"}},
+		map[string][]PKColumn{"Entities": strPK("EntityId")},
 		DetectorConfig{StartTimestamp: t0, EndTimestamp: t3},
 	)
 	if err != nil {
@@ -396,7 +400,7 @@ func TestDetectorChildPartitionsAndCheckpointResume(t *testing.T) {
 	prevReads := len(reader.reads)
 	det2, err := NewDetector(
 		parts, reader, lineage, archiver,
-		map[string][]string{"Entities": {"EntityId"}},
+		map[string][]PKColumn{"Entities": strPK("EntityId")},
 		DetectorConfig{StartTimestamp: t0, EndTimestamp: t4},
 	)
 	if err != nil {
@@ -477,7 +481,7 @@ func TestDetectorPartitionMergeDeduplicated(t *testing.T) {
 	archiver := &memArchiver{}
 	det, err := NewDetector(
 		parts, reader, lineage, archiver,
-		map[string][]string{"Entities": {"EntityId"}},
+		map[string][]PKColumn{"Entities": strPK("EntityId")},
 		DetectorConfig{StartTimestamp: t0, EndTimestamp: t2},
 	)
 	if err != nil {
@@ -528,18 +532,18 @@ func TestBigQuerySchemaDDLMatchesRecoveryTables(t *testing.T) {
 
 type memCatalogProvider struct {
 	mu    sync.Mutex
-	pks   map[string][]string
+	pks   map[string][]PKColumn
 	calls atomic.Int64
 	onReq func()
 }
 
-func (p *memCatalogProvider) Set(pks map[string][]string) {
+func (p *memCatalogProvider) Set(pks map[string][]PKColumn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.pks = copyBusinessPKs(pks)
 }
 
-func (p *memCatalogProvider) LoadBusinessPKs(_ context.Context) (map[string][]string, error) {
+func (p *memCatalogProvider) LoadBusinessPKs(_ context.Context) (map[string][]PKColumn, error) {
 	p.calls.Add(1)
 	p.mu.Lock()
 	out := copyBusinessPKs(p.pks)
@@ -570,8 +574,8 @@ func TestDetectorLiveCatalogRefresh(t *testing.T) {
 	now := t0
 
 	provider := &memCatalogProvider{
-		pks: map[string][]string{
-			"Entities": {"EntityId"},
+		pks: map[string][]PKColumn{
+			"Entities": strPK("EntityId"),
 		},
 	}
 	parts := newMemPartitionStore()
@@ -581,7 +585,7 @@ func TestDetectorLiveCatalogRefresh(t *testing.T) {
 
 	det, err := NewDetector(
 		parts, reader, lineage, archiver,
-		map[string][]string{"Entities": {"EntityId"}},
+		map[string][]PKColumn{"Entities": strPK("EntityId")},
 		DetectorConfig{
 			CatalogProvider:        provider,
 			CatalogRefreshInterval: time.Hour,
@@ -610,9 +614,9 @@ func TestDetectorLiveCatalogRefresh(t *testing.T) {
 	}
 
 	// 2. Newly attached named-schema table app.Assets triggers cache-miss refresh and flags drift.
-	provider.Set(map[string][]string{
-		"Entities":   {"EntityId"},
-		"app.Assets": {"AssetId"},
+	provider.Set(map[string][]PKColumn{
+		"Entities":   strPK("EntityId"),
+		"app.Assets": strPK("AssetId"),
 	})
 	if err := det.handleDataChange(ctx, DataChangeRecord{
 		CommitTimestamp:     t0.Add(time.Second),
@@ -632,10 +636,10 @@ func TestDetectorLiveCatalogRefresh(t *testing.T) {
 	}
 
 	// 3. Another unknown table within CatalogMissCooldown is rate-limited (no immediate refresh).
-	provider.Set(map[string][]string{
-		"Entities":   {"EntityId"},
-		"app.Assets": {"AssetId"},
-		"NewTable":   {"Id"},
+	provider.Set(map[string][]PKColumn{
+		"Entities":   strPK("EntityId"),
+		"app.Assets": strPK("AssetId"),
+		"NewTable":   strPK("Id"),
 	})
 	now = t0.Add(2 * time.Second)
 	if err := det.handleDataChange(ctx, DataChangeRecord{
@@ -676,11 +680,11 @@ func TestDetectorLiveCatalogRefresh(t *testing.T) {
 	}
 
 	// 5. Explicit RefreshCatalog picks up a newly attached table without restarting Detector.
-	provider.Set(map[string][]string{
-		"Entities":   {"EntityId"},
-		"app.Assets": {"AssetId"},
-		"NewTable":   {"Id"},
-		"LateTable":  {"Key"},
+	provider.Set(map[string][]PKColumn{
+		"Entities":   strPK("EntityId"),
+		"app.Assets": strPK("AssetId"),
+		"NewTable":   strPK("Id"),
+		"LateTable":  strPK("Key"),
 	})
 	if err := det.RefreshCatalog(ctx); err != nil {
 		t.Fatalf("RefreshCatalog: %v", err)
@@ -705,7 +709,7 @@ func TestDetectorLiveCatalogRefresh(t *testing.T) {
 	// 6. Periodic refresh during Run picks up a table on ticker without restart.
 	refreshed := make(chan struct{}, 4)
 	periodicProvider := &memCatalogProvider{
-		pks: map[string][]string{"Entities": {"EntityId"}, "PeriodicTable": {"Id"}},
+		pks: map[string][]PKColumn{"Entities": strPK("EntityId"), "PeriodicTable": strPK("Id")},
 		onReq: func() {
 			select {
 			case refreshed <- struct{}{}:
@@ -718,7 +722,7 @@ func TestDetectorLiveCatalogRefresh(t *testing.T) {
 	blk := &blockingStreamReader{started: make(chan struct{}, 1)}
 	periodicDet, err := NewDetector(
 		newMemPartitionStore(), blk, newMemLineage(), &memArchiver{},
-		map[string][]string{"Entities": {"EntityId"}},
+		map[string][]PKColumn{"Entities": strPK("EntityId")},
 		DetectorConfig{
 			CatalogProvider:        periodicProvider,
 			CatalogRefreshInterval: 15 * time.Millisecond,
@@ -740,7 +744,7 @@ func TestDetectorLiveCatalogRefresh(t *testing.T) {
 	cancel()
 	<-done
 
-	if pks, ok := periodicDet.lookupBusinessPKs("PeriodicTable"); !ok || len(pks) != 1 || pks[0] != "Id" {
+	if pks, ok := periodicDet.lookupBusinessPKs("PeriodicTable"); !ok || len(pks) != 1 || pks[0].Name != "Id" || pks[0].BaseType != "STRING" {
 		t.Fatalf("PeriodicTable not populated by periodic refresh: pks=%v ok=%v", pks, ok)
 	}
 }

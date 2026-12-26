@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import base64
 import datetime
 import decimal
 import re
+import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -15,7 +15,7 @@ from google.cloud.spanner_v1.data_types import JsonObject
 
 from retcon.catalog import Catalog, TableSchema
 from retcon.errors import QuarantinedError, UnboundedQueryError
-from retcon.rowkey import encode_row_key, extract_table_key
+from retcon.rowkey import encode_row_key_typed, extract_table_key, normalize_base64_bytes
 from retcon.types import (
     AGGREGATE_ROW_LIMIT,
     HANDOFF_CANCELLED,
@@ -33,7 +33,11 @@ from retcon.types import (
     ReadRecord,
     RowSource,
     ScopeRecord,
+    format_date_iso,
+    format_timestamp_rfc3339_utc,
     normalize_timestamp,
+    parse_date_iso,
+    parse_timestamp_rfc3339,
 )
 
 _AGGREGATE_OPS = frozenset({"COUNT", "SUM", "MIN", "MAX", "AVG"})
@@ -119,15 +123,19 @@ def _quote_table_name(name: str) -> str:
 
 
 def _json_safe(value: Any) -> Any:
-    """Convert filter values into JSON-serializable primitives for StepScopes.Filters (I10)."""
+    """Convert filter values into JSON-serializable primitives for retcon.StepScopes.Filters (I10)."""
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
-    if isinstance(value, (datetime.datetime, datetime.date)):
-        return value.isoformat()
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, datetime.datetime):
+        return format_timestamp_rfc3339_utc(value)
+    if isinstance(value, datetime.date):
+        return format_date_iso(value)
     if isinstance(value, decimal.Decimal):
         return str(value)
     if isinstance(value, bytes):
-        return base64.b64encode(value).decode("ascii")
+        return normalize_base64_bytes(value).decode("ascii")
     if isinstance(value, JsonObject):
         return value.serialize()
     if isinstance(value, Mapping):
@@ -135,6 +143,43 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_json_safe(v) for v in value]
     return str(value)
+
+
+def _encode_where_value(value: Any, base_type: str, col_name: str) -> Any:
+    """Normalize a parameterized equality filter value for google-cloud-spanner."""
+    if base_type == "UUID":
+        if isinstance(value, uuid.UUID):
+            return str(value)
+        if isinstance(value, str):
+            return str(uuid.UUID(value))
+        raise TypeError(f"UUID filter on {col_name!r} expects uuid.UUID or str")
+    if base_type == "BYTES":
+        return normalize_base64_bytes(value)
+    if base_type == "TIMESTAMP":
+        if isinstance(value, datetime.datetime):
+            return normalize_timestamp(value)
+        if isinstance(value, str):
+            return parse_timestamp_rfc3339(value)
+        raise TypeError(f"TIMESTAMP filter on {col_name!r} expects datetime or RFC 3339 str")
+    if base_type == "DATE":
+        if isinstance(value, datetime.datetime):
+            raise TypeError(f"DATE filter on {col_name!r} expects datetime.date, not datetime")
+        if isinstance(value, datetime.date):
+            return value
+        if isinstance(value, str):
+            return parse_date_iso(value)
+        raise TypeError(f"DATE filter on {col_name!r} expects datetime.date or YYYY-MM-DD str")
+    if base_type == "BOOL":
+        if not isinstance(value, bool):
+            raise TypeError(f"BOOL filter on {col_name!r} expects bool")
+        return value
+    if base_type == "NUMERIC":
+        if isinstance(value, decimal.Decimal):
+            return value
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise TypeError(f"NUMERIC filter on {col_name!r} expects Decimal, int, or str")
+        return decimal.Decimal(value)
+    return value
 
 
 def normalize_scope_filters(where: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -166,9 +211,7 @@ def _build_where_clause(
         else:
             pname = f"{param_prefix}_{idx}"
             clauses.append(f"{_quote_ident(col_name)} = @{pname}")
-            params[pname] = (
-                normalize_timestamp(value) if isinstance(value, datetime.datetime) else value
-            )
+            params[pname] = _encode_where_value(value, col.base_type, col_name)
             p_types[pname] = col.param_type
     return clauses, params, p_types
 
@@ -708,7 +751,8 @@ class SnapshotReader:
                     raise ValueError(
                         f"Partial NULL primary key for source table {src.table!r}: {key_vals!r}"
                     )
-                row_key = encode_row_key(key_vals)
+                pk_types = [col.base_type for col in table_meta.pk_columns]
+                row_key = encode_row_key_typed(key_vals, pk_types)
                 src_step = row_dict[src.step] or UNTRACKED_STEP_ID
                 row_pairs.append((table_meta.name, row_key))
                 step_ids.append(src_step)

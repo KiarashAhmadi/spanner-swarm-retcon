@@ -26,9 +26,9 @@ const (
 )
 
 // CatalogProvider loads the current mapping of canonical business table names
-// to primary-key column names in ordinal order.
+// to primary-key columns in ordinal order.
 type CatalogProvider interface {
-	LoadBusinessPKs(ctx context.Context) (map[string][]string, error)
+	LoadBusinessPKs(ctx context.Context) (map[string][]PKColumn, error)
 }
 
 // Partition mirrors one row in StreamPartitions.
@@ -132,8 +132,8 @@ type Detector struct {
 	lineage         LineageChecker
 	archiver        Archiver
 	catalogMu       sync.RWMutex
-	businessPKs     map[string][]string // tableName -> primary key column names in ordinal order
-	refreshMu       sync.Mutex          // serializes catalog refreshes and guards lastMissRefresh
+	businessPKs     map[string][]PKColumn // tableName -> primary key columns in ordinal order
+	refreshMu       sync.Mutex            // serializes catalog refreshes and guards lastMissRefresh
 	lastMissRefresh time.Time
 	cfg             DetectorConfig
 	now             func() time.Time
@@ -148,7 +148,7 @@ func NewDetector(
 	reader StreamReader,
 	lineage LineageChecker,
 	archiver Archiver,
-	businessPKs map[string][]string,
+	businessPKs map[string][]PKColumn,
 	cfg DetectorConfig,
 ) (*Detector, error) {
 	if partitions == nil {
@@ -174,10 +174,10 @@ func NewDetector(
 	}, nil
 }
 
-func copyBusinessPKs(src map[string][]string) map[string][]string {
-	dst := make(map[string][]string, len(src))
+func copyBusinessPKs(src map[string][]PKColumn) map[string][]PKColumn {
+	dst := make(map[string][]PKColumn, len(src))
 	for k, v := range src {
-		dst[k] = append([]string(nil), v...)
+		dst[k] = append([]PKColumn(nil), v...)
 	}
 	return dst
 }
@@ -206,14 +206,14 @@ func (d *Detector) refreshCatalogLocked(ctx context.Context) error {
 	return nil
 }
 
-func (d *Detector) lookupBusinessPKs(tableName string) ([]string, bool) {
+func (d *Detector) lookupBusinessPKs(tableName string) ([]PKColumn, bool) {
 	d.catalogMu.RLock()
 	pkCols, ok := d.businessPKs[tableName]
 	d.catalogMu.RUnlock()
 	return pkCols, ok
 }
 
-func (d *Detector) refreshOnMiss(ctx context.Context, tableName string) ([]string, bool) {
+func (d *Detector) refreshOnMiss(ctx context.Context, tableName string) ([]PKColumn, bool) {
 	if d.cfg.CatalogProvider == nil || store.IsRetconTable(tableName) {
 		return nil, false
 	}

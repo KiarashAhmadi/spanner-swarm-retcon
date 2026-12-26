@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import datetime
+import decimal
 import json
+import uuid
 from dataclasses import dataclass
 from typing import Any, Self
 
 import pytest
+from google.api_core import datetime_helpers
 from google.api_core.exceptions import Aborted
 from google.cloud import spanner
 
@@ -546,3 +549,88 @@ def test_I1_untracked_row_read_records_untracked_source_step() -> None:
     ops = db.txn_attempts[0].ops
     inputs_op = next(op for op in ops if op[0] == "insert" and op[1] == "retcon.StepInputs")
     assert inputs_op[3] == [["untracked", res.step_id, "READ", "Entities", '["e-rogue"]', ts]]
+
+
+def test_I1_universal_pk_types_and_numeric_mutation_encoding() -> None:
+    """I1 (M6.2): Committer normalizes UUID, BYTES (no double-encode), TIMESTAMP, DATE, NUMERIC."""
+    snap_ts = normalize_timestamp(datetime.datetime(2026, 12, 26, 12, 0, 0, tzinfo=datetime.UTC))
+    plus2 = datetime.timezone(datetime.timedelta(hours=2))
+    ts_offset = datetime_helpers.DatetimeWithNanoseconds(
+        2026, 12, 26, 14, 0, 0, nanosecond=123456789, tzinfo=plus2
+    )
+    uid_str = "550e8400-e29b-41d4-a716-446655440000"
+    catalog = Catalog.from_rows(
+        [
+            ("", "TypedItems", "KeyUuid", "UUID", "NO", "NEVER"),
+            ("", "TypedItems", "KeyTs", "TIMESTAMP", "NO", "NEVER"),
+            ("", "TypedItems", "KeyDate", "DATE", "NO", "NEVER"),
+            ("", "TypedItems", "KeyBytes", "BYTES(16)", "NO", "NEVER"),
+            ("", "TypedItems", "KeyBool", "BOOL", "NO", "NEVER"),
+            ("", "TypedItems", "KeyInt", "INT64", "NO", "NEVER"),
+            ("", "TypedItems", "KeyStr", "STRING(32)", "NO", "NEVER"),
+            ("", "TypedItems", "Amount", "NUMERIC", "YES", "NEVER"),
+            ("", "TypedItems", "UpdatedAt", "TIMESTAMP", "YES", "NEVER"),
+            ("", "TypedItems", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+            ("", "TypedItems", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+        ],
+        [
+            ("", "TypedItems", "KeyUuid", 1),
+            ("", "TypedItems", "KeyTs", 2),
+            ("", "TypedItems", "KeyDate", 3),
+            ("", "TypedItems", "KeyBytes", 4),
+            ("", "TypedItems", "KeyBool", 5),
+            ("", "TypedItems", "KeyInt", 6),
+            ("", "TypedItems", "KeyStr", 7),
+        ],
+    )
+    db = _FakeSpannerDB(snap_ts, snap_ts, snap_ts)
+    client = Client("p", "i", "d", spanner_database=db, catalog=catalog)
+    turn = client.agent("a1").turn()
+    turn.insert(
+        "TypedItems",
+        {
+            "KeyUuid": uid_str.upper(),
+            "KeyTs": ts_offset,
+            "KeyDate": datetime.date(2026, 12, 26),
+            "KeyBytes": "3q2+7w==",
+            "KeyBool": True,
+            "KeyInt": 9007199254740993,
+            "KeyStr": "row:1",
+            "Amount": decimal.Decimal("99.95"),
+            "UpdatedAt": spanner.COMMIT_TIMESTAMP,
+        },
+    )
+    # Canonicalized duplicate write with lowercase UUID + UTC timestamp + base64 bytes is rejected.
+    with pytest.raises(DuplicateWriteError):
+        turn.update(
+            "TypedItems",
+            {
+                "KeyUuid": uuid.UUID(uid_str),
+                "KeyTs": normalize_timestamp(ts_offset),
+                "KeyDate": datetime.date(2026, 12, 26),
+                "KeyBytes": b"3q2+7w==",
+                "KeyBool": True,
+                "KeyInt": 9007199254740993,
+                "KeyStr": "row:1",
+            },
+        )
+
+    turn.commit()
+    ops = db.txn_attempts[0].ops
+    ins = next(op for op in ops if op[0] == "insert" and op[1] == "TypedItems")
+    row = dict(zip(ins[2], ins[3][0], strict=True))
+    assert row["KeyUuid"] == uid_str
+    assert isinstance(row["KeyTs"], datetime_helpers.DatetimeWithNanoseconds)
+    assert row["KeyTs"].tzinfo == datetime.UTC and row["KeyTs"].nanosecond == 123456789
+    assert row["KeyDate"] == datetime.date(2026, 12, 26)
+    assert row["KeyBytes"] == b"3q2+7w=="
+    assert row["KeyBool"] is True
+    assert row["KeyInt"] == 9007199254740993
+    assert row["Amount"] == decimal.Decimal("99.95")
+    assert row["UpdatedAt"] == spanner.COMMIT_TIMESTAMP
+
+    rw_op = next(op for op in ops if op[0] == "insert" and op[1] == "retcon.RowWrites")
+    assert rw_op[3][0][2] == (
+        f'["{uid_str}","2026-12-26T12:00:00.123456789Z",'
+        '"2026-12-26","3q2+7w==","true","9007199254740993","row:1"]'
+    )

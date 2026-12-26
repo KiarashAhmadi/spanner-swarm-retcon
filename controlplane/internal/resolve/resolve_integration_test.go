@@ -5,14 +5,17 @@ package resolve_test
 import (
 	"context"
 	"errors"
+	"math/big"
 	"reflect"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/civil"
 	"cloud.google.com/go/spanner"
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/contain"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/resolve"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/testdb"
@@ -839,5 +842,219 @@ func TestI7_SameValueCleanWriteAfterPoisonRoutesToReview(t *testing.T) {
 	}
 	if rrFinal.IncidentPhase != store.IncidentPhaseResolved {
 		t.Fatalf("expected RESOLVED after resolving both reviews, got %q", rrFinal.IncidentPhase)
+	}
+}
+
+func mustNumeric(t *testing.T, s string) *big.Rat {
+	t.Helper()
+	r, ok := new(big.Rat).SetString(s)
+	if !ok {
+		t.Fatalf("invalid numeric literal %q", s)
+	}
+	return r
+}
+
+func TestM6_2_I4_I5_I6_I7_I12_UniversalPKTypes_ContainResolveAndMerge(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Client(t)
+
+	pkTypes := []string{"UUID", "TIMESTAMP", "DATE", "BYTES", "BOOL", "INT64", "STRING"}
+	baseUUID := uuid.New()
+	healthyUUID := uuid.New()
+	d := civil.Date{Year: 2026, Month: time.December, Day: 26}
+	tsMerge := time.Date(2026, 12, 26, 12, 0, 0, 123_456_789, time.UTC)
+	tsIns := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	tsHealthy := time.Date(2026, 12, 26, 13, 30, 0, 500_000_000, time.UTC)
+
+	bytesMerge := []byte{0xde, 0xad, 0xbe, 0xef}
+	bytesEmpty := []byte{}
+	bytesHealthy := []byte{0x01, 0x02, 0x03}
+	binPK := append([]byte{0xff, 0x00, 0xab, 0xcd}, baseUUID[:6]...)
+
+	rkMerge, err := store.RowKeyTyped([]any{baseUUID, tsMerge, d, bytesMerge, true, int64(-42), "merge"}, pkTypes)
+	if err != nil {
+		t.Fatalf("RowKeyTyped rkMerge: %v", err)
+	}
+	rkIns, err := store.RowKeyTyped([]any{baseUUID, tsIns, d, bytesEmpty, false, int64(0), "ins"}, pkTypes)
+	if err != nil {
+		t.Fatalf("RowKeyTyped rkIns: %v", err)
+	}
+	rkHealthy, err := store.RowKeyTyped([]any{healthyUUID, tsHealthy, d, bytesHealthy, true, int64(9007199254740993), "ok"}, pkTypes)
+	if err != nil {
+		t.Fatalf("RowKeyTyped rkHealthy: %v", err)
+	}
+	rkBin, err := store.RowKeyTyped([]any{binPK}, []string{"BYTES"})
+	if err != nil {
+		t.Fatalf("RowKeyTyped rkBin: %v", err)
+	}
+
+	// 1. Seed initial clean TypedItems (merge + healthy) and BinaryKeys rows.
+	seed := testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "importer",
+		Kind:    store.StepKindImport,
+		Writes: []testdb.RowMutation{
+			{
+				TableName: "TypedItems",
+				Op:        store.OpInsert,
+				RowKey:    rkMerge,
+				Columns: map[string]any{
+					"KeyUuid": baseUUID, "KeyTs": tsMerge, "KeyDate": d, "KeyBytes": bytesMerge,
+					"KeyBool": true, "KeyInt": int64(-42), "KeyStr": "merge",
+					"Payload": "base", "Amount": mustNumeric(t, "100.50"),
+				},
+			},
+			{
+				TableName: "TypedItems",
+				Op:        store.OpInsert,
+				RowKey:    rkHealthy,
+				Columns: map[string]any{
+					"KeyUuid": healthyUUID, "KeyTs": tsHealthy, "KeyDate": d, "KeyBytes": bytesHealthy,
+					"KeyBool": true, "KeyInt": int64(9007199254740993), "KeyStr": "ok",
+					"Payload": "healthy", "Amount": mustNumeric(t, "10.25"),
+				},
+			},
+			{
+				TableName: "BinaryKeys",
+				Op:        store.OpInsert,
+				RowKey:    rkBin,
+				Columns:   map[string]any{"KeyBytes": binPK, "Label": "orig"},
+			},
+		},
+	})
+
+	// 2. Poison step updates TypedItems[merge].Payload, inserts TypedItems[ins], and updates BinaryKeys[binPK].Label.
+	holdLong := int64(600)
+	poison := testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "agent-typed",
+		Writes: []testdb.RowMutation{
+			{
+				TableName: "TypedItems",
+				Op:        store.OpUpdate,
+				RowKey:    rkMerge,
+				Columns: map[string]any{
+					"KeyUuid": baseUUID, "KeyTs": tsMerge, "KeyDate": d, "KeyBytes": bytesMerge,
+					"KeyBool": true, "KeyInt": int64(-42), "KeyStr": "merge",
+					"Payload": "poisoned",
+				},
+			},
+			{
+				TableName: "TypedItems",
+				Op:        store.OpInsert,
+				RowKey:    rkIns,
+				Columns: map[string]any{
+					"KeyUuid": baseUUID, "KeyTs": tsIns, "KeyDate": d, "KeyBytes": bytesEmpty,
+					"KeyBool": false, "KeyInt": int64(0), "KeyStr": "ins",
+					"Payload": "bad-insert", "Amount": mustNumeric(t, "999.99"),
+				},
+			},
+			{
+				TableName: "BinaryKeys",
+				Op:        store.OpUpdate,
+				RowKey:    rkBin,
+				Columns:   map[string]any{"KeyBytes": binPK, "Label": "bad"},
+			},
+		},
+		Actions: []testdb.ActionSpec{{
+			ActionType:  "dispatch_webhook",
+			Payload:     map[string]any{"k": "v"},
+			HoldSeconds: &holdLong,
+		}},
+	})
+
+	// 3. Disjoint healthy update on TypedItems[merge].Amount (NUMERIC) -> 3-way merge (I7).
+	testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "human-ops",
+		Kind:    store.StepKindHuman,
+		Writes: []testdb.RowMutation{{
+			TableName: "TypedItems",
+			Op:        store.OpUpdate,
+			RowKey:    rkMerge,
+			Columns: map[string]any{
+				"KeyUuid": baseUUID, "KeyTs": tsMerge, "KeyDate": d, "KeyBytes": bytesMerge,
+				"KeyBool": true, "KeyInt": int64(-42), "KeyStr": "merge",
+				"Amount": mustNumeric(t, "250.75"),
+			},
+		}},
+	})
+
+	// 4. Dry-run preview (I12): 1 merge + 1 delete + 1 restore, 1 action to cancel, zero mutations.
+	preview, err := resolve.Preview(ctx, client, poison.StepID)
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	if preview.Summary.RowsToMerge != 1 || preview.Summary.InsertsToDelete != 1 || preview.Summary.RowsToRestore != 1 || preview.Summary.ActionsToCancel != 1 {
+		t.Fatalf("unexpected preview summary: %+v", preview.Summary)
+	}
+
+	// 5. Contain via contain.Runner (I4, I5).
+	inc, err := contain.NewRunner(client).FlagAndContain(ctx, contain.FlagRequest{
+		StepID:    poison.StepID,
+		Reason:    "m6.2 universal pk test",
+		FlaggedBy: "test-op",
+	})
+	if err != nil {
+		t.Fatalf("FlagAndContain: %v", err)
+	}
+	if inc.Phase != store.IncidentPhaseContained {
+		t.Fatalf("Phase = %q, want CONTAINED", inc.Phase)
+	}
+
+	// 6. Resolve (MVCC undo + 3-way merge across all 7 PK types + NUMERIC).
+	res, err := resolve.Resolve(ctx, client, inc.IncidentID)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if res.Phase != store.IncidentPhaseResolved {
+		t.Fatalf("Phase = %q, want RESOLVED", res.Phase)
+	}
+
+	// Verify TypedItems[merge] restored Payload="base" while preserving healthy NUMERIC Amount=250.75 (I7).
+	mergeKey := spanner.Key{baseUUID, tsMerge, d, bytesMerge, true, int64(-42), "merge"}
+	row, err := client.Single().WithTimestampBound(spanner.StrongRead()).
+		ReadRow(ctx, "TypedItems", mergeKey, []string{"Payload", "Amount", store.ColRetconStepID})
+	if err != nil {
+		t.Fatalf("read TypedItems[merge]: %v", err)
+	}
+	var payload, sid string
+	var amt spanner.NullNumeric
+	if err := row.Columns(&payload, &amt, &sid); err != nil {
+		t.Fatalf("scan TypedItems[merge]: %v", err)
+	}
+	if payload != "base" || !amt.Valid || amt.Numeric.Cmp(mustNumeric(t, "250.75")) != 0 {
+		t.Fatalf("I7 merge failed on TypedItems[merge]: payload=%q amount=%s valid=%v", payload, amt.Numeric.FloatString(2), amt.Valid)
+	}
+
+	// Verify TypedItems[ins] (empty BYTES PK) was deleted.
+	insKey := spanner.Key{baseUUID, tsIns, d, bytesEmpty, false, int64(0), "ins"}
+	if _, err := client.Single().WithTimestampBound(spanner.StrongRead()).
+		ReadRow(ctx, "TypedItems", insKey, []string{"Payload"}); spanner.ErrCode(err) != codes.NotFound {
+		t.Fatalf("expected TypedItems[ins] deleted, got err=%v", err)
+	}
+
+	// Verify BinaryKeys[binPK] restored to "orig".
+	bRow, err := client.Single().WithTimestampBound(spanner.StrongRead()).
+		ReadRow(ctx, "BinaryKeys", spanner.Key{binPK}, []string{"Label"})
+	if err != nil {
+		t.Fatalf("read BinaryKeys[binPK]: %v", err)
+	}
+	var bLabel string
+	if err := bRow.Columns(&bLabel); err != nil || bLabel != "orig" {
+		t.Fatalf("BinaryKeys[binPK] = (%q, %v), want ('orig', nil)", bLabel, err)
+	}
+
+	// Verify healthy TypedItems row untouched (I6).
+	hKey := spanner.Key{healthyUUID, tsHealthy, d, bytesHealthy, true, int64(9007199254740993), "ok"}
+	hRow, err := client.Single().WithTimestampBound(spanner.StrongRead()).
+		ReadRow(ctx, "TypedItems", hKey, []string{"Payload", "Amount", store.ColRetconStepID})
+	if err != nil {
+		t.Fatalf("read TypedItems[healthy]: %v", err)
+	}
+	var hPayload, hSID string
+	var hAmt spanner.NullNumeric
+	if err := hRow.Columns(&hPayload, &hAmt, &hSID); err != nil {
+		t.Fatalf("scan TypedItems[healthy]: %v", err)
+	}
+	if hPayload != "healthy" || !hAmt.Valid || hAmt.Numeric.Cmp(mustNumeric(t, "10.25")) != 0 || hSID != seed.StepID {
+		t.Fatalf("I6 violated on TypedItems[healthy]: (%q, %s, %q), want ('healthy', 10.25, %q)", hPayload, hAmt.Numeric.FloatString(2), hSID, seed.StepID)
 	}
 }

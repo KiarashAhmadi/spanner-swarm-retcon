@@ -67,7 +67,7 @@ func (NoopArchiver) Archive(context.Context, []ArchiveRow) error { return nil }
 // FormatArchiveRows converts a DataChangeRecord into one ArchiveRow per mod.
 // pkCols, if non-empty, is used to reconstruct the canonical Retcon RowKey;
 // otherwise primary key columns are derived from rec.ColumnTypes.
-func FormatArchiveRows(rec DataChangeRecord, pkCols []string, archivedAt time.Time) ([]ArchiveRow, error) {
+func FormatArchiveRows(rec DataChangeRecord, pkCols []PKColumn, archivedAt time.Time) ([]ArchiveRow, error) {
 	if len(rec.Mods) == 0 {
 		return nil, nil
 	}

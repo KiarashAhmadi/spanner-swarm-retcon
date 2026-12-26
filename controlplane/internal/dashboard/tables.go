@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
+	"cloud.google.com/go/civil"
 	"cloud.google.com/go/spanner"
+	"github.com/google/uuid"
 
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
@@ -117,7 +120,16 @@ func buildTableRowsQuery(
 
 	if filter.PK != "" {
 		params["pkSub"] = filter.PK
-		subCond := fmt.Sprintf("STRPOS(LOWER(CAST(t.%s AS STRING)), LOWER(@pkSub)) > 0", quotedPKs[0])
+		var subExpr string
+		switch strings.ToUpper(strings.TrimSpace(tbl.PrimaryKey[0].BaseType)) {
+		case "BYTES":
+			subExpr = fmt.Sprintf("TO_BASE64(t.%s)", quotedPKs[0])
+		case "TIMESTAMP":
+			subExpr = fmt.Sprintf("FORMAT_TIMESTAMP('%%Y-%%m-%%dT%%H:%%M:%%E*SZ', t.%s, 'UTC')", quotedPKs[0])
+		default:
+			subExpr = fmt.Sprintf("CAST(t.%s AS STRING)", quotedPKs[0])
+		}
+		subCond := fmt.Sprintf("STRPOS(LOWER(%s), LOWER(@pkSub)) > 0", subExpr)
 		if exactParts, err := store.ParseRowKeyTyped(filter.PK, tbl.PrimaryKeyTypes()); err == nil {
 			exactConds := make([]string, len(exactParts))
 			for i, val := range exactParts {
@@ -167,7 +179,7 @@ func buildQuarantinedCTE(pkCols []store.Column, quotedPKs []string, tuples [][]a
 
 	for i, pk := range pkCols {
 		pname := fmt.Sprintf("qPK%d", i)
-		switch pk.BaseType {
+		switch strings.ToUpper(strings.TrimSpace(pk.BaseType)) {
 		case "STRING":
 			arr := make([]string, len(tuples))
 			for j, tup := range tuples {
@@ -186,6 +198,56 @@ func buildQuarantinedCTE(pkCols []store.Column, quotedPKs []string, tuples [][]a
 					return "", nil, nil, fmt.Errorf("quarantined key part %d has type %T, want int64", i, tup[i])
 				}
 				arr[j] = n
+			}
+			params[pname] = arr
+		case "BOOL":
+			arr := make([]bool, len(tuples))
+			for j, tup := range tuples {
+				b, ok := tup[i].(bool)
+				if !ok {
+					return "", nil, nil, fmt.Errorf("quarantined key part %d has type %T, want bool", i, tup[i])
+				}
+				arr[j] = b
+			}
+			params[pname] = arr
+		case "UUID":
+			arr := make([]uuid.UUID, len(tuples))
+			for j, tup := range tuples {
+				u, ok := tup[i].(uuid.UUID)
+				if !ok {
+					return "", nil, nil, fmt.Errorf("quarantined key part %d has type %T, want uuid.UUID", i, tup[i])
+				}
+				arr[j] = u
+			}
+			params[pname] = arr
+		case "DATE":
+			arr := make([]civil.Date, len(tuples))
+			for j, tup := range tuples {
+				d, ok := tup[i].(civil.Date)
+				if !ok {
+					return "", nil, nil, fmt.Errorf("quarantined key part %d has type %T, want civil.Date", i, tup[i])
+				}
+				arr[j] = d
+			}
+			params[pname] = arr
+		case "TIMESTAMP":
+			arr := make([]time.Time, len(tuples))
+			for j, tup := range tuples {
+				ts, ok := tup[i].(time.Time)
+				if !ok {
+					return "", nil, nil, fmt.Errorf("quarantined key part %d has type %T, want time.Time", i, tup[i])
+				}
+				arr[j] = ts
+			}
+			params[pname] = arr
+		case "BYTES":
+			arr := make([][]byte, len(tuples))
+			for j, tup := range tuples {
+				b, ok := tup[i].([]byte)
+				if !ok {
+					return "", nil, nil, fmt.Errorf("quarantined key part %d has type %T, want []byte", i, tup[i])
+				}
+				arr[j] = b
 			}
 			params[pname] = arr
 		default:

@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/civil"
 	"cloud.google.com/go/spanner"
 	sppb "cloud.google.com/go/spanner/apiv1/spannerpb"
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/resolve"
@@ -842,5 +844,108 @@ func TestTraverseLineage_ForwardUpstreamRowCarryAndRestoredCutoff(t *testing.T) 
 	// 5. Missing root returns ErrStepNotFound.
 	if _, err := traverseLineage(context.Background(), r, "does-not-exist", LineageOptions{}); !errors.Is(err, ErrStepNotFound) {
 		t.Fatalf("missing root err = %v, want ErrStepNotFound", err)
+	}
+}
+
+func TestBuildTableRowsQuery_UniversalPKTypes(t *testing.T) {
+	u := uuid.MustParse("550e8400-e29b-41d4-a716-446655440000")
+	ts := time.Date(2026, 12, 26, 12, 0, 0, 500_000_000, time.UTC)
+	d := civil.Date{Year: 2026, Month: time.December, Day: 26}
+	b := []byte{0xde, 0xad, 0xbe, 0xef}
+
+	pks := []store.Column{
+		{Name: "KeyUuid", SpannerType: "UUID", BaseType: "UUID", IsPrimaryKey: true, KeyOrdinal: 1},
+		{Name: "KeyTs", SpannerType: "TIMESTAMP", BaseType: "TIMESTAMP", IsPrimaryKey: true, KeyOrdinal: 2},
+		{Name: "KeyDate", SpannerType: "DATE", BaseType: "DATE", IsPrimaryKey: true, KeyOrdinal: 3},
+		{Name: "KeyBytes", SpannerType: "BYTES(16)", BaseType: "BYTES", IsPrimaryKey: true, KeyOrdinal: 4},
+		{Name: "KeyBool", SpannerType: "BOOL", BaseType: "BOOL", IsPrimaryKey: true, KeyOrdinal: 5},
+		{Name: "KeyInt", SpannerType: "INT64", BaseType: "INT64", IsPrimaryKey: true, KeyOrdinal: 6},
+		{Name: "KeyStr", SpannerType: "STRING(32)", BaseType: "STRING", IsPrimaryKey: true, KeyOrdinal: 7},
+	}
+	tbl := store.Table{
+		Name:       "TypedItems",
+		PrimaryKey: pks,
+		Columns: append(append([]store.Column(nil), pks...),
+			store.Column{Name: "Payload", BaseType: "STRING"},
+			store.Column{Name: store.ColRetconStepID, BaseType: "STRING"},
+			store.Column{Name: store.ColRetconCommitTs, BaseType: "TIMESTAMP"},
+		),
+	}
+
+	encodedPK := store.MustRowKey(u, ts, d, b, true, int64(-42), "abc")
+	qTrue := true
+	stmt, err := buildTableRowsQuery(tbl, TableRowFilter{
+		PK:          encodedPK,
+		Quarantined: &qTrue,
+		Page:        Page{Limit: 10},
+	}, [][]any{{u, ts, d, b, true, int64(-42), "abc"}})
+	if err != nil {
+		t.Fatalf("buildTableRowsQuery(TypedItems): %v", err)
+	}
+
+	if !reflect.DeepEqual(stmt.Params["qPK0"], []uuid.UUID{u}) {
+		t.Errorf("qPK0 = %#v (%T), want []uuid.UUID", stmt.Params["qPK0"], stmt.Params["qPK0"])
+	}
+	if !reflect.DeepEqual(stmt.Params["qPK1"], []time.Time{ts}) {
+		t.Errorf("qPK1 = %#v (%T), want []time.Time", stmt.Params["qPK1"], stmt.Params["qPK1"])
+	}
+	if !reflect.DeepEqual(stmt.Params["qPK2"], []civil.Date{d}) {
+		t.Errorf("qPK2 = %#v (%T), want []civil.Date", stmt.Params["qPK2"], stmt.Params["qPK2"])
+	}
+	if !reflect.DeepEqual(stmt.Params["qPK3"], [][]byte{b}) {
+		t.Errorf("qPK3 = %#v (%T), want [][]byte", stmt.Params["qPK3"], stmt.Params["qPK3"])
+	}
+	if !reflect.DeepEqual(stmt.Params["qPK4"], []bool{true}) {
+		t.Errorf("qPK4 = %#v (%T), want []bool", stmt.Params["qPK4"], stmt.Params["qPK4"])
+	}
+	if !reflect.DeepEqual(stmt.Params["qPK5"], []int64{-42}) {
+		t.Errorf("qPK5 = %#v (%T), want []int64", stmt.Params["qPK5"], stmt.Params["qPK5"])
+	}
+	if !reflect.DeepEqual(stmt.Params["qPK6"], []string{"abc"}) {
+		t.Errorf("qPK6 = %#v (%T), want []string", stmt.Params["qPK6"], stmt.Params["qPK6"])
+	}
+	if stmt.Params["pkExact0"] != u || !stmt.Params["pkExact1"].(time.Time).Equal(ts) || stmt.Params["pkExact2"] != d ||
+		!reflect.DeepEqual(stmt.Params["pkExact3"], b) || stmt.Params["pkExact4"] != true ||
+		stmt.Params["pkExact5"] != int64(-42) || stmt.Params["pkExact6"] != "abc" {
+		t.Fatalf("unexpected pkExact params: %#v", stmt.Params)
+	}
+	if !strings.Contains(stmt.SQL, "STRPOS(LOWER(CAST(t.`KeyUuid` AS STRING)), LOWER(@pkSub)) > 0") {
+		t.Fatalf("expected CAST AS STRING substring predicate for UUID pk0: %s", stmt.SQL)
+	}
+
+	// BYTES pk0 must use TO_BASE64 (CAST on non-UTF8 BYTES fails in Spanner).
+	bytesTbl := store.Table{
+		Name:       "BinaryKeys",
+		PrimaryKey: []store.Column{{Name: "KeyBytes", BaseType: "BYTES", IsPrimaryKey: true, KeyOrdinal: 1}},
+		Columns:    []store.Column{{Name: "KeyBytes", BaseType: "BYTES", IsPrimaryKey: true, KeyOrdinal: 1}},
+	}
+	bStmt, err := buildTableRowsQuery(bytesTbl, TableRowFilter{PK: "3q2+", Page: Page{Limit: 10}}, nil)
+	if err != nil {
+		t.Fatalf("buildTableRowsQuery(BinaryKeys): %v", err)
+	}
+	if !strings.Contains(bStmt.SQL, "STRPOS(LOWER(TO_BASE64(t.`KeyBytes`)), LOWER(@pkSub)) > 0") {
+		t.Fatalf("expected TO_BASE64 substring predicate for BYTES pk0: %s", bStmt.SQL)
+	}
+
+	// TIMESTAMP pk0 must use FORMAT_TIMESTAMP in UTC (CAST uses session timezone).
+	tsTbl := store.Table{
+		Name:       "TimeSeries",
+		PrimaryKey: []store.Column{{Name: "KeyTs", BaseType: "TIMESTAMP", IsPrimaryKey: true, KeyOrdinal: 1}},
+		Columns:    []store.Column{{Name: "KeyTs", BaseType: "TIMESTAMP", IsPrimaryKey: true, KeyOrdinal: 1}},
+	}
+	tStmt, err := buildTableRowsQuery(tsTbl, TableRowFilter{PK: "2026-12-26T12:", Page: Page{Limit: 10}}, nil)
+	if err != nil {
+		t.Fatalf("buildTableRowsQuery(TimeSeries): %v", err)
+	}
+	if !strings.Contains(tStmt.SQL, "STRPOS(LOWER(FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E*SZ', t.`KeyTs`, 'UTC')), LOWER(@pkSub)) > 0") {
+		t.Fatalf("expected UTC FORMAT_TIMESTAMP substring predicate for TIMESTAMP pk0: %s", tStmt.SQL)
+	}
+
+	// Unsupported PK base type and mismatched tuple element type are rejected.
+	if _, _, _, err := buildQuarantinedCTE([]store.Column{{Name: "F", BaseType: "FLOAT64"}}, []string{"`F`"}, [][]any{{1.5}}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for FLOAT64 PK, got %v", err)
+	}
+	if _, _, _, err := buildQuarantinedCTE([]store.Column{{Name: "U", BaseType: "UUID"}}, []string{"`U`"}, [][]any{{"not-a-uuid-type"}}); err == nil {
+		t.Fatal("expected error for mismatched UUID tuple element type")
 	}
 }

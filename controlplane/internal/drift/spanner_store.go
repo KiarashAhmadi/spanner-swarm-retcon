@@ -17,11 +17,15 @@ import (
 var validStreamNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // BusinessPKsFromCatalog converts a store.LoadCatalog result into the
-// tableName -> PK-column-names map consumed by Detector.
-func BusinessPKsFromCatalog(catalog map[string]store.Table) map[string][]string {
-	out := make(map[string][]string, len(catalog))
+// tableName -> PK-columns map consumed by Detector.
+func BusinessPKsFromCatalog(catalog map[string]store.Table) map[string][]PKColumn {
+	out := make(map[string][]PKColumn, len(catalog))
 	for name, tbl := range catalog {
-		out[name] = tbl.PrimaryKeyNames()
+		cols := make([]PKColumn, len(tbl.PrimaryKey))
+		for i, pk := range tbl.PrimaryKey {
+			cols[i] = PKColumn{Name: pk.Name, BaseType: pk.BaseType}
+		}
+		out[name] = cols
 	}
 	return out
 }
@@ -35,7 +39,7 @@ func NewSpannerCatalogProvider(client *spanner.Client) CatalogProvider {
 	return &spannerCatalogProvider{client: client}
 }
 
-func (p *spannerCatalogProvider) LoadBusinessPKs(ctx context.Context) (map[string][]string, error) {
+func (p *spannerCatalogProvider) LoadBusinessPKs(ctx context.Context) (map[string][]PKColumn, error) {
 	if p == nil || p.client == nil {
 		return nil, fmt.Errorf("spanner client is required")
 	}

@@ -53,8 +53,8 @@ func (t Table) PrimaryKeyNames() []string {
 	return names
 }
 
-// PrimaryKeyTypes returns the normalized base types (STRING or INT64) of the
-// primary-key columns in key ordinal order.
+// PrimaryKeyTypes returns the normalized base types (e.g. STRING, INT64, BOOL,
+// UUID, DATE, TIMESTAMP, BYTES) of the primary-key columns in key ordinal order.
 func (t Table) PrimaryKeyTypes() []string {
 	types := make([]string, len(t.PrimaryKey))
 	for i, c := range t.PrimaryKey {
@@ -68,7 +68,7 @@ func (t Table) SpannerKey(rowKey string) (spanner.Key, error) {
 	return SpannerKey(rowKey, t.PrimaryKeyTypes())
 }
 
-// RowKeyFromValues encodes the primary-key columns from a column->value map.
+// RowKeyFromValues encodes the primary-key columns from a column->value map using RowKeyTyped.
 func (t Table) RowKeyFromValues(vals map[string]any) (string, error) {
 	parts := make([]any, len(t.PrimaryKey))
 	for i, pk := range t.PrimaryKey {
@@ -78,7 +78,21 @@ func (t Table) RowKeyFromValues(vals map[string]any) (string, error) {
 		}
 		parts[i] = v
 	}
-	return RowKey(parts...)
+	return RowKeyTyped(parts, t.PrimaryKeyTypes())
+}
+
+// RowKeyFromGenericValues encodes the primary-key columns from raw Spanner
+// GenericColumnValue values using RowKeyTyped (without double-encoding BYTES).
+func (t Table) RowKeyFromGenericValues(vals map[string]spanner.GenericColumnValue) (string, error) {
+	parts := make([]any, len(t.PrimaryKey))
+	for i, pk := range t.PrimaryKey {
+		v, ok := vals[pk.Name]
+		if !ok {
+			return "", fmt.Errorf("table %s: missing primary-key column %s", t.Name, pk.Name)
+		}
+		parts[i] = v
+	}
+	return RowKeyTyped(parts, t.PrimaryKeyTypes())
 }
 
 // IsTrackingColumn reports whether col is one of the Retcon tracking columns.

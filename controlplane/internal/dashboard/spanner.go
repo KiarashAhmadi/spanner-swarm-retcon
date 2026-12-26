@@ -871,10 +871,14 @@ func (s *Service) ListTableRows(ctx context.Context, tableName string, filter Ta
 		}
 
 		vals := make(map[string]any, len(dataCols))
+		pkGCVs := make(map[string]spanner.GenericColumnValue, len(tbl.PrimaryKey))
 		for i, c := range dataCols {
 			var gcv spanner.GenericColumnValue
 			if err := row.Column(i, &gcv); err != nil {
 				return nil, fmt.Errorf("scan %s.%s: %w", tbl.Name, c.Name, err)
+			}
+			if c.IsPrimaryKey {
+				pkGCVs[c.Name] = gcv
 			}
 			vals[c.Name] = SummarizeGenericValue(gcv)
 		}
@@ -890,7 +894,7 @@ func (s *Service) ListTableRows(ctx context.Context, tableName string, filter Ta
 			return nil, fmt.Errorf("scan %s.%s: %w", tbl.Name, store.ColRetconCommitTs, err)
 		}
 
-		rk, err := tbl.RowKeyFromValues(vals)
+		rk, err := tbl.RowKeyFromGenericValues(pkGCVs)
 		if err != nil {
 			return nil, fmt.Errorf("encode row_key for %s: %w", tbl.Name, err)
 		}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import decimal
 import uuid
 from collections.abc import Sequence
 from typing import Any
@@ -13,6 +14,7 @@ from google.cloud.spanner_v1.data_types import JsonObject
 
 from retcon.catalog import Catalog, ColumnSchema
 from retcon.errors import HandoffConsumedError, QuarantinedError
+from retcon.rowkey import normalize_base64_bytes
 from retcon.types import (
     ACTION_PENDING,
     DEFAULT_HOLD_SECONDS,
@@ -48,6 +50,8 @@ from retcon.types import (
     ScopeRecord,
     WriteOp,
     normalize_timestamp,
+    parse_date_iso,
+    parse_timestamp_rfc3339,
 )
 
 # Primary-key-seeking commit-gate query against retcon.QuarantinedRows
@@ -81,8 +85,47 @@ def _encode_business_value(value: Any, col: ColumnSchema) -> Any:
     base = col.base_type
     if base == "JSON":
         return _to_json_value(value)
-    if base == "TIMESTAMP" and isinstance(value, datetime.datetime):
-        return normalize_timestamp(value)
+    if base == "UUID":
+        if isinstance(value, uuid.UUID):
+            return str(value)
+        if isinstance(value, str):
+            return str(uuid.UUID(value))
+        raise TypeError(
+            f"UUID column {col.name!r} expects uuid.UUID or str, got {type(value).__name__}"
+        )
+    if base == "BYTES":
+        return normalize_base64_bytes(value)
+    if base == "TIMESTAMP":
+        if value == spanner.COMMIT_TIMESTAMP:
+            return value
+        if isinstance(value, datetime.datetime):
+            return normalize_timestamp(value)
+        if isinstance(value, str):
+            return parse_timestamp_rfc3339(value)
+        raise TypeError(
+            f"TIMESTAMP column {col.name!r} expects datetime or RFC 3339 str, "
+            f"got {type(value).__name__}"
+        )
+    if base == "DATE":
+        if isinstance(value, datetime.datetime):
+            raise TypeError(f"DATE column {col.name!r} expects datetime.date, not datetime")
+        if isinstance(value, datetime.date):
+            return value
+        if isinstance(value, str):
+            return parse_date_iso(value)
+        raise TypeError(
+            f"DATE column {col.name!r} expects datetime.date or YYYY-MM-DD str, "
+            f"got {type(value).__name__}"
+        )
+    if base == "NUMERIC":
+        if isinstance(value, decimal.Decimal):
+            return value
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise TypeError(
+                f"NUMERIC column {col.name!r} expects Decimal, int, or str, "
+                f"got {type(value).__name__}"
+            )
+        return decimal.Decimal(value)
     if base == "ARRAY" and "FLOAT32" in col.spanner_type.upper():
         return [float(v) for v in value]
     return value

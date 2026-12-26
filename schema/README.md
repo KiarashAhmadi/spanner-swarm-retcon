@@ -9,7 +9,9 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
 
 ## Row Key Encoding (`rowkey_vectors.json`)
 
-`RowKey` is a compact JSON array of primary-key parts encoded as strings in primary-key ordinal order (e.g. `["c42"]`, `["42","a"]`), supporting `STRING` and `INT64` primary-key columns, with no extra whitespace and no HTML escaping.
+`RowKey` is a compact JSON array of primary-key parts encoded as canonical strings in primary-key ordinal order (e.g. `["c42"]`, `["42","a"]`), with no extra whitespace and no HTML escaping. All 7 Cloud Spanner scalar primary-key types are supported: `STRING`, `INT64`, `BOOL` (`"true"`/`"false"`), `UUID` (lowercase hyphenated RFC 4122), `DATE` (`YYYY-MM-DD`), `TIMESTAMP` (UTC RFC3339Nano `Z` with trailing fractional zeros and trailing `.` trimmed), and `BYTES` (standard padded RFC 4648 base64, `""` for empty).
+
+[rowkey_vectors.json](rowkey_vectors.json) contains both untyped vectors (no `"types"` field) and typed vectors (with `"types"`, covering all 7 PK types, normalization edge cases, and a 7-column composite key), verified for byte-identical encoding and decoding across Go and Python (see [docs/contracts.md](../docs/contracts.md) §1).
 
 ## Namespace & Canonical Table Names (D18)
 

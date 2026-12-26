@@ -85,6 +85,28 @@ CREATE TABLE UntrackedNotes (
   Body STRING(MAX)
 ) PRIMARY KEY (NoteId);
 
+-- Universal primary-key type fixture tables (M6.2).
+CREATE TABLE TypedItems (
+  KeyUuid UUID NOT NULL,
+  KeyTs TIMESTAMP NOT NULL,
+  KeyDate DATE NOT NULL,
+  KeyBytes BYTES(16) NOT NULL,
+  KeyBool BOOL NOT NULL,
+  KeyInt INT64 NOT NULL,
+  KeyStr STRING(32) NOT NULL,
+  Payload STRING(256),
+  Amount NUMERIC,
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (KeyUuid, KeyTs, KeyDate, KeyBytes, KeyBool, KeyInt, KeyStr);
+
+CREATE TABLE BinaryKeys (
+  KeyBytes BYTES(16) NOT NULL,
+  Label STRING(64),
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (KeyBytes);
+
 ALTER CHANGE STREAM RetconChanges
-  SET FOR Entities, EntityLinks, Records, Embeddings, app.Assets,
+  SET FOR Entities, EntityLinks, Records, Embeddings, app.Assets, TypedItems, BinaryKeys,
           retcon.Incidents, retcon.Actions, retcon.ReviewItems, retcon.QuarantinedRows;

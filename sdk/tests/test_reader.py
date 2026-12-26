@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import datetime
+import decimal
+import uuid
 from dataclasses import dataclass
 from typing import Any, Self
 
 import pytest
+from google.api_core import datetime_helpers
 
 from retcon.catalog import Catalog
 from retcon.client import Client
@@ -504,3 +507,144 @@ def test_named_schema_table_quoting_and_reads() -> None:
     assert all("FROM `app`.`Assets`" in s for s in seen_data_sql)
     assert all(r.table == "app.Assets" for r in reader.reads)
     assert all(s.table == "app.Assets" for s in reader.scopes)
+
+
+def test_universal_pk_types_where_sql_and_scope_filters() -> None:
+    """M6.2: where=, turn.sql(), and StepScopes.Filters normalize all 7 PK types + NUMERIC."""
+    snap_ts = normalize_timestamp(datetime.datetime(2026, 12, 26, 12, 0, 0, tzinfo=datetime.UTC))
+    plus2 = datetime.timezone(datetime.timedelta(hours=2))
+    key_ts = datetime_helpers.DatetimeWithNanoseconds(
+        2026, 12, 26, 14, 0, 0, nanosecond=123456789, tzinfo=plus2
+    )
+    key_uuid_str = "550e8400-e29b-41d4-a716-446655440000"
+    key_date = datetime.date(2026, 12, 26)
+    expected_rk = (
+        f'["{key_uuid_str}","2026-12-26T12:00:00.123456789Z",'
+        '"2026-12-26","3q2+7w==","false","42","k1"]'
+    )
+
+    catalog = Catalog.from_rows(
+        [
+            ("", "TypedItems", "KeyUuid", "UUID", "NO", "NEVER"),
+            ("", "TypedItems", "KeyTs", "TIMESTAMP", "NO", "NEVER"),
+            ("", "TypedItems", "KeyDate", "DATE", "NO", "NEVER"),
+            ("", "TypedItems", "KeyBytes", "BYTES(16)", "NO", "NEVER"),
+            ("", "TypedItems", "KeyBool", "BOOL", "NO", "NEVER"),
+            ("", "TypedItems", "KeyInt", "INT64", "NO", "NEVER"),
+            ("", "TypedItems", "KeyStr", "STRING(32)", "NO", "NEVER"),
+            ("", "TypedItems", "Amount", "NUMERIC", "YES", "NEVER"),
+            ("", "TypedItems", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ],
+        [
+            ("", "TypedItems", "KeyUuid", 1),
+            ("", "TypedItems", "KeyTs", 2),
+            ("", "TypedItems", "KeyDate", 3),
+            ("", "TypedItems", "KeyBytes", 4),
+            ("", "TypedItems", "KeyBool", 5),
+            ("", "TypedItems", "KeyInt", 6),
+            ("", "TypedItems", "KeyStr", 7),
+        ],
+    )
+    db = _FakeDatabase(snap_ts)
+    captured_params: dict[str, Any] = {}
+
+    def handle_sql(
+        sql: str, params: dict[str, Any], read_ts: datetime.datetime | None
+    ) -> tuple[list[list[Any]], list[str]]:
+        if "retcon.QuarantinedRows" in sql or "retcon.AgentSteps" in sql:
+            return [], ["Kind", "Id"]
+        if "/* typed_sql */" in sql:
+            return [
+                [
+                    key_uuid_str.upper(),
+                    key_ts,
+                    key_date,
+                    b"3q2+7w==",
+                    False,
+                    42,
+                    "k1",
+                    "step-sql",
+                ]
+            ], [
+                "KeyUuid",
+                "KeyTs",
+                "KeyDate",
+                "KeyBytes",
+                "KeyBool",
+                "KeyInt",
+                "KeyStr",
+                "RetconStepId",
+            ]
+        captured_params.update(params)
+        return [
+            [
+                uuid.UUID(key_uuid_str),
+                normalize_timestamp(key_ts),
+                key_date,
+                b"3q2+7w==",
+                False,
+                42,
+                "k1",
+                decimal.Decimal("12.34"),
+                "step-q",
+            ]
+        ], [
+            "KeyUuid",
+            "KeyTs",
+            "KeyDate",
+            "KeyBytes",
+            "KeyBool",
+            "KeyInt",
+            "KeyStr",
+            "Amount",
+            "RetconStepId",
+        ]
+
+    db._sql_handler = handle_sql
+    reader = SnapshotReader(db, catalog)
+
+    rows = reader.query(
+        "TypedItems",
+        where={
+            "KeyUuid": key_uuid_str.upper(),
+            "KeyTs": key_ts,
+            "KeyDate": key_date,
+            "KeyBytes": b"3q2+7w==",
+            "KeyBool": False,
+            "Amount": decimal.Decimal("12.34"),
+        },
+    )
+    assert len(rows) == 1
+    assert captured_params["w_0"] == key_uuid_str
+    assert isinstance(captured_params["w_1"], datetime_helpers.DatetimeWithNanoseconds)
+    assert captured_params["w_1"].tzinfo == datetime.UTC
+    assert captured_params["w_1"].nanosecond == 123456789
+    assert captured_params["w_2"] == key_date
+    assert captured_params["w_3"] == b"3q2+7w=="
+    assert captured_params["w_4"] is False
+    assert captured_params["w_5"] == decimal.Decimal("12.34")
+    assert reader.reads[0].row_key == expected_rk
+    assert reader.scopes[0].filters["KeyBytes"] == "3q2+7w=="
+    assert reader.scopes[0].filters["KeyTs"] == "2026-12-26T12:00:00.123456789Z"
+    assert reader.scopes[0].filters["KeyDate"] == "2026-12-26"
+    assert reader.scopes[0].filters["Amount"] == "12.34"
+
+    # turn.sql() uses encode_row_key_typed (handles uppercase UUID string + base64 bytes + bool False).
+    sql_rows = reader.sql(
+        "SELECT KeyUuid, KeyTs, KeyDate, KeyBytes, KeyBool, KeyInt, KeyStr, RetconStepId "
+        "FROM `TypedItems` /* typed_sql */",
+        sources=[
+            RowSource(
+                "TypedItems",
+                key=["KeyUuid", "KeyTs", "KeyDate", "KeyBytes", "KeyBool", "KeyInt", "KeyStr"],
+            )
+        ],
+    )
+    assert len(sql_rows) == 1
+    assert reader.reads[1].row_key == expected_rk
+
+    # Invalid raw non-base64 bytes and non-bool filter rejected.
+    with pytest.raises(ValueError):
+        reader.query("TypedItems", where={"KeyBytes": b"\xde\xad\xbe\xef"})
+    with pytest.raises(TypeError):
+        reader.query("TypedItems", where={"KeyBool": 1})

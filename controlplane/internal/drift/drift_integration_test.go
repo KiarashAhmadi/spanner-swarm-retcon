@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/civil"
 	"cloud.google.com/go/spanner"
 	"github.com/google/uuid"
 	"google.golang.org/api/iterator"
@@ -82,8 +83,12 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 		t.Fatalf("LoadCatalog: %v", err)
 	}
 	businessPKs := drift.BusinessPKsFromCatalog(catalog)
-	if len(businessPKs["Entities"]) != 1 || businessPKs["Entities"][0] != "EntityId" {
-		t.Fatalf("unexpected Entities PKs from catalog: %v", businessPKs["Entities"])
+	wantEntPK := drift.PKColumn{Name: "EntityId", BaseType: "STRING"}
+	if len(businessPKs["Entities"]) != 1 || businessPKs["Entities"][0] != wantEntPK {
+		t.Fatalf("unexpected Entities PKs from catalog: %+v, want [%+v]", businessPKs["Entities"], wantEntPK)
+	}
+	if len(businessPKs["TypedItems"]) != 7 {
+		t.Fatalf("unexpected TypedItems PK count from catalog: %+v", businessPKs["TypedItems"])
 	}
 
 	startTs := spannerNow(t, client)
@@ -180,6 +185,33 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 		t.Fatalf("rogue named-schema app.Assets INSERT: %v", err)
 	}
 
+	// Rogue 7-type composite PK INSERT on TypedItems (non-UTF8 bytes, fractional UTC ts, uuid, date, bool, int64, string).
+	typedUUID := uuid.New()
+	typedTs := time.Date(2026, 12, 26, 12, 0, 0, 500_000_000, time.UTC)
+	typedDate := civil.Date{Year: 2026, Month: time.December, Day: 26}
+	typedBytes := []byte{0xde, 0xad, 0xbe, 0xef, 0x01, 0x02}
+	typedRK, err := store.RowKeyTyped(
+		[]any{typedUUID, typedTs, typedDate, typedBytes, true, int64(-77), "rogue"},
+		[]string{"UUID", "TIMESTAMP", "DATE", "BYTES", "BOOL", "INT64", "STRING"},
+	)
+	if err != nil {
+		t.Fatalf("RowKeyTyped(TypedItems): %v", err)
+	}
+	if _, err := client.Apply(ctx, []*spanner.Mutation{
+		spanner.InsertMap("TypedItems", map[string]any{
+			"KeyUuid":  typedUUID,
+			"KeyTs":    typedTs,
+			"KeyDate":  typedDate,
+			"KeyBytes": typedBytes,
+			"KeyBool":  true,
+			"KeyInt":   int64(-77),
+			"KeyStr":   "rogue",
+			"Payload":  "direct-write",
+		}),
+	}); err != nil {
+		t.Fatalf("rogue TypedItems INSERT: %v", err)
+	}
+
 	endTs1 := spannerNow(t, client)
 
 	st, err := drift.NewSpannerStore(client)
@@ -230,6 +262,12 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 	assetDrifts := loadDriftEventsForRow(t, client, "app.Assets", rogueAssetRK)
 	if _, ok := assetDrifts["INSERT"]; !ok {
 		t.Fatalf("missing DriftEvent for rogue app.Assets INSERT on %s; got %+v", rogueAssetRK, assetDrifts)
+	}
+
+	// Verify 7-type composite PK rogue write on TypedItems was flagged with exact RowKeyTyped match.
+	typedDrifts := loadDriftEventsForRow(t, client, "TypedItems", typedRK)
+	if _, ok := typedDrifts["INSERT"]; !ok {
+		t.Fatalf("missing DriftEvent for rogue TypedItems INSERT on %s; got %+v", typedRK, typedDrifts)
 	}
 
 	// Verify retcon.StreamPartitions checkpointed root -> FINISHED and child partition(s) -> RUNNING.

@@ -6,12 +6,16 @@ late commits after undo, agent turn chaining (M1.3), and exactly-once handoffs.
 
 from __future__ import annotations
 
+import base64
 import datetime
+import decimal
+import json
 import uuid
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from google.api_core import datetime_helpers
 from google.cloud import spanner
 from google.cloud.spanner_v1 import param_types
 from google.cloud.spanner_v1.types import ExecuteSqlRequest
@@ -28,6 +32,7 @@ from retcon import (
 )
 from retcon.committer import QUARANTINED_ROWS_GATE_SQL
 from retcon.reader import EARLY_QUARANTINED_ROWS_BRANCH_SQL
+from retcon.rowkey import encode_row_key_typed
 from retcon.types import (
     GRAPH_RETCON,
     QUEUE_HANDOFF,
@@ -816,6 +821,188 @@ def test_I1_I2_named_schema_table_and_catalog_exclusions(retcon_client: Client) 
     )
     with pytest.raises(QuarantinedError):
         retcon_client.agent(_uid("asset-blocked")).turn().get("app.Assets", a1)
+
+
+@pytest.mark.integration
+def test_I1_I2_universal_pk_types_roundtrip_and_quarantine(retcon_client: Client) -> None:
+    """I1 & I2 (M6.2): TypedItems (all 7 PK types + NUMERIC) and BinaryKeys round-trip through
+    insert, get, query, sql, update, commit, and quarantine rejection with canonical RowKeys."""
+    db = retcon_client.database
+    catalog = retcon_client.refresh_catalog()
+    assert "TypedItems" in catalog
+    assert "BinaryKeys" in catalog
+
+    plus2 = datetime.timezone(datetime.timedelta(hours=2))
+    key_uuid = uuid.uuid4()
+    key_ts_plus2 = datetime_helpers.DatetimeWithNanoseconds(
+        2026, 12, 26, 14, 0, 0, nanosecond=123456789, tzinfo=plus2
+    )
+    key_ts_utc = datetime_helpers.DatetimeWithNanoseconds(
+        2026, 12, 26, 12, 0, 0, nanosecond=123456789, tzinfo=datetime.UTC
+    )
+    key_date = datetime.date(2026, 12, 26)
+    key_bytes = b"3q2+7w=="
+    key_bool = True
+    key_int = 9007199254740993
+    key_str = _uid("row")
+    pk_types = ["UUID", "TIMESTAMP", "DATE", "BYTES", "BOOL", "INT64", "STRING"]
+    expected_rk = encode_row_key_typed(
+        [
+            str(key_uuid),
+            "2026-12-26T12:00:00.123456789Z",
+            "2026-12-26",
+            "3q2+7w==",
+            True,
+            key_int,
+            key_str,
+        ],
+        pk_types,
+    )
+    unique_bin_key = base64.b64encode(b"\xde\xad\xbe\xef" + uuid.uuid4().bytes[:12])
+
+    # Raw non-base64 bytes are rejected before touching Spanner.
+    with pytest.raises(ValueError):
+        retcon_client.agent(_uid("bad-bytes")).turn().get("BinaryKeys", b"\xde\xad\xbe\xef")
+
+    # Turn 1: insert TypedItems (using uppercase UUID + +02:00 timestamp + base64 str) & BinaryKeys.
+    t1 = retcon_client.agent(_uid("typed-writer")).turn()
+    t1.insert(
+        "TypedItems",
+        {
+            "KeyUuid": str(key_uuid).upper(),
+            "KeyTs": key_ts_plus2,
+            "KeyDate": key_date,
+            "KeyBytes": "3q2+7w==",
+            "KeyBool": key_bool,
+            "KeyInt": key_int,
+            "KeyStr": key_str,
+            "Payload": "initial",
+            "Amount": decimal.Decimal("12345.6789"),
+        },
+    )
+    t1.insert("BinaryKeys", {"KeyBytes": unique_bin_key, "Label": "bin-row"})
+    res1 = t1.commit()
+
+    # Turn 2: get, query, sql, and update using native Python values.
+    composite_key = (key_uuid, key_ts_utc, key_date, key_bytes, key_bool, key_int, key_str)
+    t2 = retcon_client.agent(_uid("typed-reader")).turn()
+    got = t2.get("TypedItems", composite_key)
+    assert got is not None
+    assert got["KeyUuid"] == key_uuid
+    assert got["KeyTs"].tzinfo == datetime.UTC and got["KeyTs"].nanosecond == 123456789
+    assert got["KeyDate"] == key_date
+    assert got["KeyBytes"] == key_bytes  # base64 bytes, NOT double-encoded
+    assert got["KeyBool"] is True
+    assert got["KeyInt"] == key_int
+    assert got["KeyStr"] == key_str
+    assert got["Payload"] == "initial"
+    assert got["Amount"] == decimal.Decimal("12345.6789")
+    assert got["RetconStepId"] == res1.step_id
+
+    # BinaryKeys single-column BYTES lookup works with both base64 bytes and base64 str.
+    got_bin = t2.get("BinaryKeys", unique_bin_key)
+    assert got_bin is not None and got_bin["KeyBytes"] == unique_bin_key
+    got_bin_str = t2.get("BinaryKeys", unique_bin_key.decode("ascii"))
+    assert got_bin_str is not None and got_bin_str["Label"] == "bin-row"
+
+    queried = t2.query(
+        "TypedItems",
+        where={
+            "KeyUuid": str(key_uuid).upper(),
+            "KeyTs": key_ts_plus2,
+            "KeyDate": key_date,
+            "KeyBytes": key_bytes,
+            "KeyBool": True,
+            "KeyInt": key_int,
+            "KeyStr": key_str,
+        },
+    )
+    assert len(queried) == 1
+
+    sql_rows = t2.sql(
+        "SELECT KeyUuid, KeyTs, KeyDate, KeyBytes, KeyBool, KeyInt, KeyStr, RetconStepId "
+        "FROM TypedItems WHERE KeyUuid = @u",
+        params={"u": key_uuid},
+        param_types={"u": param_types.UUID},
+        sources=[
+            RowSource(
+                "TypedItems",
+                key=["KeyUuid", "KeyTs", "KeyDate", "KeyBytes", "KeyBool", "KeyInt", "KeyStr"],
+            )
+        ],
+    )
+    assert len(sql_rows) == 1
+
+    t2.update(
+        "TypedItems",
+        {
+            "KeyUuid": key_uuid,
+            "KeyTs": key_ts_utc,
+            "KeyDate": key_date,
+            "KeyBytes": key_bytes,
+            "KeyBool": key_bool,
+            "KeyInt": key_int,
+            "KeyStr": key_str,
+            "Payload": "updated",
+            "Amount": decimal.Decimal("-0.05"),
+        },
+    )
+    res2 = t2.commit()
+
+    with db.snapshot(multi_use=True) as snap:
+        rw1 = list(
+            snap.execute_sql(
+                f"SELECT TableName, RowKey, Op FROM {TABLE_ROW_WRITES} "
+                "WHERE StepId = @s AND TableName = 'TypedItems'",
+                params={"s": res1.step_id},
+                param_types={"s": param_types.STRING},
+            )
+        )
+        assert rw1 == [["TypedItems", expected_rk, "INSERT"]]
+
+        # get, query, and sql all produced the exact same deduplicated RowKey in retcon.StepInputs.
+        reads2 = list(
+            snap.execute_sql(
+                f"SELECT SourceStepId, RowKey FROM {TABLE_STEP_INPUTS} "
+                "WHERE StepId = @s AND Kind = 'READ' AND TableName = 'TypedItems'",
+                params={"s": res2.step_id},
+                param_types={"s": param_types.STRING},
+            )
+        )
+        assert reads2 == [[res1.step_id, expected_rk]]
+
+        scopes2 = list(
+            snap.execute_sql(
+                f"SELECT TO_JSON_STRING(Filters) FROM {TABLE_STEP_SCOPES} "
+                "WHERE StepId = @s AND TableName = 'TypedItems' AND Kind = 'GET' "
+                "ORDER BY ScopeSeq LIMIT 1",
+                params={"s": res2.step_id},
+                param_types={"s": param_types.STRING},
+            )
+        )
+        assert len(scopes2) == 1
+        get_filters = json.loads(scopes2[0][0])
+        assert get_filters["KeyBytes"] == "3q2+7w=="
+        assert get_filters["KeyTs"] == "2026-12-26T12:00:00.123456789Z"
+
+        updated_row = list(
+            snap.execute_sql(
+                "SELECT Payload, Amount FROM TypedItems WHERE KeyUuid = @u",
+                params={"u": key_uuid},
+                param_types={"u": param_types.UUID},
+            )
+        )
+        assert updated_row == [["updated", decimal.Decimal("-0.05")]]
+
+    # Quarantine res2 and verify early read rejection with composite 7-type key (I2/D8).
+    _quarantine_step_and_rows(
+        db,
+        step_id=res2.step_id,
+        incident_id=_uid("inc-typed"),
+        rows=[("TypedItems", expected_rk, res2.commit_ts)],
+    )
+    with pytest.raises(QuarantinedError):
+        retcon_client.agent(_uid("typed-blocked")).turn().get("TypedItems", composite_key)
 
 
 def _quarantined_rows_scan_nodes(plan_nodes: list[Any]) -> list[Any]:

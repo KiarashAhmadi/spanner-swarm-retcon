@@ -4,12 +4,26 @@ Binding shared contract across the Go control plane (`controlplane/`), operator 
 
 ## 1. Row Key Encoding
 
-- `RowKey` is a compact JSON array of primary-key parts encoded as strings, in primary-key ordinal order: e.g. `["c42"]`, `["42","a"]`.
-- Only `STRING` and `INT64` primary-key columns are supported.
+- `RowKey` is a compact JSON array of primary-key parts encoded as canonical strings, in primary-key ordinal order: e.g. `["c42"]`, `["42","a"]`.
 - No HTML escaping and no extra whitespace:
   - Go: `json.Encoder` with `SetEscapeHTML(false)` (trimmed of trailing newline).
   - Python: `json.dumps(parts, separators=(",", ":"), ensure_ascii=False)`.
-- Shared golden test vectors live in `schema/rowkey_vectors.json` (covering quotes, backslashes, `<&>`, non-ASCII `é`, and `INT64` keys) and are tested by both Go and Python.
+- Seven Cloud Spanner scalar primary-key types are supported:
+
+| Spanner PK Type | Canonical String in `RowKey` JSON Array | Go Typed Value | Python Typed Value |
+| :--- | :--- | :--- | :--- |
+| `STRING` | Raw UTF-8 string | `string` | `str` |
+| `INT64` | Base-10 integer string (`"-42"`, `"0"`, `"9007199254740993"`) | `int64` | `int` (non-`bool`) |
+| `BOOL` | Lowercase `"true"` or `"false"` | `bool` | `bool` |
+| `UUID` | Lowercase canonical 36-char hyphenated RFC 4122 (`"550e8400-e29b-41d4-a716-446655440000"`); typed encoders normalize uppercase, hyphenless, and braced forms | `uuid.UUID` | `uuid.UUID` (accepts `str` or `uuid.UUID`) |
+| `DATE` | ISO 8601 `"YYYY-MM-DD"` | `civil.Date` | `datetime.date` (non-`datetime`) |
+| `TIMESTAMP` | UTC RFC3339Nano with `Z` suffix; trailing fractional zeros and trailing `.` trimmed (`"2026-12-26T12:00:00Z"`, `"2026-12-26T12:00:00.5Z"`, `"2026-12-26T12:00:00.123456789Z"`). Python explicitly strips trailing zeros and `.` before `Z` (since `DatetimeWithNanoseconds.rfc3339()` emits `.000000Z` on whole seconds). | `time.Time` (UTC) | `DatetimeWithNanoseconds` (UTC) |
+| `BYTES` | Standard padded RFC 4648 base64 (`""` for empty bytes, `"3q2+7w=="`) | `[]byte` (raw) | `bytes` (base64-encoded) |
+
+- **Go vs. Python `BYTES` convention (no double-encoding):**
+  - **Go:** `[]byte` holds raw bytes (base64-encoded on `RowKey` encode, raw `[]byte` returned by `ParseRowKeyTyped`). When `RowKeyTyped` receives a `string` for `baseType == "BYTES"` (e.g. from Change Stream `mods[].keys` or `GenericColumnValue`), it validates standard padded base64 and emits it directly without double-encoding.
+  - **Python:** `google-cloud-spanner` accepts and returns **base64-encoded** `bytes` (e.g. `b"3q2+7w=="`, `b""`). The `retcon` Python SDK follows that exact convention: `BYTES` values are validated base64-encoded `bytes` (or ASCII `str`), validated with `base64.b64decode(v, validate=True)` and canonicalized to `base64.b64encode(raw).decode("ascii")` without double-encoding. `KeySet`, mutations, and query params pass canonical base64 `bytes`.
+- Shared golden test vectors live in `schema/rowkey_vectors.json` (7 untyped legacy vectors without `"types"` plus typed vectors with `"types"` covering all 7 PK types, normalization edge cases, and a 7-column composite key) and are tested for both encoding and decoding by Go and Python.
 
 ## 2. Business Tables & Multi-Schema Discovery
 
@@ -363,7 +377,7 @@ Read-only dashboard inspection endpoints (D15; Spanner-only via lock-free strong
 - `GET /v1/steps/{id}` — returns `{step, next_step_ids, inputs, scopes, writes, handoffs, actions}` (`404` if missing).
 - `GET /v1/lineage/{step_id}?direction=both&max_depth=10&max_nodes=200` — bounded lineage graph (`direction` in `both|forward|upstream`; caps `max_depth<=25`, `max_nodes<=500`; `404` if root missing). Returns `{root_step_id, direction, truncated, nodes, edges, rows, handoffs, actions}`, where `nodes` include `depth` (`0` root, `+k` downstream, `-k` upstream) and `relation` (`root|downstream|upstream`), and `edges` carry `kind` (`READ|TURN|HANDOFF|ROW_CARRY`). Forward traversal follows §4 (including row-carry with `SnapshotTs >= CommitTs` and `< RestoredTs` when set); upstream walks `retcon.StepInputs` and reverse row-carry (`retcon.RowWritesByRow` with `CommitTs <= input.SnapshotTs`).
 - `GET /v1/tables` — returns dynamically discovered business tables `{tables: [{name, primary_keys, columns: [{name, type, nullable, is_vector}]}]}` (`columns` lists non-generated data columns, excluding tracking columns).
-- `GET /v1/tables/{table}/rows?pk=&step_id=&quarantined=&limit=50&offset=0` — returns `{table, primary_keys, columns, rows: [{row_key, values, retcon_step_id, retcon_commit_ts, quarantined, incident_ids}], has_more, next_offset}` (`pk` matches exact `RowKey` or first PK column cast to `STRING`).
+- `GET /v1/tables/{table}/rows?pk=&step_id=&quarantined=&limit=50&offset=0` — returns `{table, primary_keys, columns, rows: [{row_key, values, retcon_step_id, retcon_commit_ts, quarantined, incident_ids}], has_more, next_offset}` (`pk` matches exact `RowKey` or case-insensitive substring on the first PK column: `TO_BASE64(t.<pk0>)` for `BYTES`, `FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E*SZ', t.<pk0>, 'UTC')` for `TIMESTAMP`, and `CAST(t.<pk0> AS STRING)` for all other supported PK types; `quarantined` builds typed `UNNEST` arrays for all 7 PK types; `row_key` is computed from raw `GenericColumnValue` PK columns before display summarization).
 - `GET /v1/tables/{table}/history?row_key=...` — returns `{table, row_key, quarantine_intervals: [{incident_id, poison_ts, restored_ts}], writes: [{step_id, agent_id, kind, status, incident_id, op, commit_ts}]}` ordered by `CommitTs DESC` (``retcon.RowWrites@{FORCE_INDEX=`retcon.RowWritesByRow`}``).
 - `GET /v1/tables/{table}/diff?row_key=...&commit_ts=...` — returns `{table, row_key, commit_ts, retention_expired, before, after, changed_columns}` using single-use MVCC reads at `commit_ts - 1µs` and `commit_ts` (absent row -> `null`; expired version retention -> HTTP `200` with `retention_expired: true`; diffs compare exact full column values before summarizing vectors; tracking columns excluded from `changed_columns`).
 
