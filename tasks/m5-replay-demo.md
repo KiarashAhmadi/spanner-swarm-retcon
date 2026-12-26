@@ -23,10 +23,10 @@
   - **Scope:** Re-queue legitimate affected work (such as a real customer ticket) so agents re-execute it against current clean data. Last v1 task (D6); the M5.2 demo checks do not depend on it.
   - **Done when:** A test shows re-queued legitimate work executes against clean current state and commits new clean lineage.
 
-## Deferred to v2: don't start
+## Deferred past MVP: don't start
 
 - [ ] **M5.3 Forensic replay**
-  - **Needs:** M3.2, owner go-ahead for v2
+  - **Needs:** M3.2, owner go-ahead
   - **Files:** `controlplane/internal/replay/`
   - **Scope:** Re-run an affected agent step against its original MVCC snapshot using the recorded snapshot read timestamp (D6) with poisoned facts removed to inspect whether it would have acted differently. Work out how to re-run a Python agent step since the control plane is Go and neither side calls the other (D4).
   - **Done when:** A test replays a contaminated step against its historical snapshot minus poison and reports the counterfactual result without mutating live business tables.
