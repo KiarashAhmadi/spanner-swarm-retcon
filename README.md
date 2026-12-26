@@ -1,5 +1,7 @@
 # Retcon: You can't PITR a hallucination
 
+**Why Retcon?** In storytelling, a *retcon* (short for *retroactive continuity*) revises an earlier part of the story. Retcon applies the same idea to agent swarms: it can undo an agent’s mistaken write and the changes that depended on it without rolling back unrelated work.
+
 Retcon provides live, surgical causal recovery for AI agent swarms sharing a Cloud Spanner database. Every agent turn records what it read and wrote in the same serializable transaction as its business data, enabling sub-second live containment, atomic queue cancellation, MVCC pre-image undo, healing replay, and drift auditing without halting healthy traffic.
 
 **Status:** MVP implemented (M0–M5 complete) — verified on Cloud Spanner Enterprise and Vertex AI Gemini, with Cloud Run and BigQuery deployment automation ready in `infra/`.
