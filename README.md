@@ -4,7 +4,7 @@
 
 Retcon provides live, surgical causal recovery for AI agent swarms sharing a Cloud Spanner database. Every agent turn records what it read and wrote in the same serializable transaction as its business data, enabling sub-second live containment, atomic queue cancellation, MVCC pre-image undo, healing replay, and drift auditing without halting healthy traffic.
 
-**Status:** MVP implemented (M0–M5 complete) — verified on Cloud Spanner Enterprise and Vertex AI Gemini, with Cloud Run and BigQuery deployment automation ready in `infra/`.
+**Status:** MVP implemented (M0–M5 complete) with a standalone IAP-protected operator dashboard (`dashboard/`), verified on Cloud Spanner Enterprise and Vertex AI Gemini, with Cloud Run and BigQuery deployment automation ready in `infra/`. Pluggable platform roadmap pending in `M6`–`M8`.
 
 ![Architecture](docs/images/architecture.png)
 
@@ -17,7 +17,7 @@ Retcon provides live, surgical causal recovery for AI agent swarms sharing a Clo
 - `demo/` — E-commerce support swarm proof-of-concept scenario (real Gemini on poisoned path + healthy background load)
 - `e2e/` — Mid-thought race tests (M2.2), five PoC acceptance checks (M5.2), and deployed smoke test
 - `infra/` — GCP infrastructure scripts for Cloud Spanner, BigQuery audit archive, and Cloud Run deployment/pause/teardown
-- `docs/` — Design snapshot, invariants (I1–I12), binding contracts, Spanner notes, decisions, and open questions
+- `docs/` — High-level design, invariants (I1–I12), binding contracts, Spanner notes, decisions, and open questions
 - `tasks/` — Milestone task backlog (M0–M5 MVP complete; M6–M8 pluggable platform roadmap)
 
 ## Quick Start
@@ -48,9 +48,12 @@ In production, `./infra/deploy.sh` deploys `retcon-dashboard` on Cloud Run (`--m
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — instructions and rules for AI agents working in this repository
-- [docs/design.md](docs/design.md) — high-level design snapshot
+- [docs/design.md](docs/design.md) — high-level design (source of truth)
 - [docs/contracts.md](docs/contracts.md) — binding schema, Go package, HTTP API, and Python SDK contracts
 - [docs/invariants.md](docs/invariants.md) — system invariants (I1–I12) and test coverage map
+- [controlplane/README.md](controlplane/README.md) — Go control plane binaries, packages, and local run guide
+- [sdk/README.md](sdk/README.md) — Python agent SDK usage and testing guide
+- [dashboard/README.md](dashboard/README.md) — IAP-protected operator dashboard architecture and local dev
 - [demo/README.md](demo/README.md) — PoC support swarm scenario and measured acceptance metrics
 - [infra/README.md](infra/README.md) — Cloud Spanner, BigQuery, and Cloud Run deployment guide
 - [tasks/README.md](tasks/README.md) — milestone backlog and workflow

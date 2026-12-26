@@ -21,7 +21,7 @@ Added by the scaffold because both the Go control plane and the Python SDK depen
   - **Done when:** One Go test and one Python test each write and read a row on the real instance, no temporary database is left behind, and `make check` still passes with no cloud access.
 
 - [ ] **M0.3 CI workflow**
-  - **Needs:** M0.2, owner approval to push and to give CI access to the Google Cloud project
+  - **Needs:** M0.2, owner approval to give CI access to the Google Cloud project
   - **Files:** `.github/workflows/`
   - **Scope:** Run `make check` on every push and pull request; run `make check-integration` only on `main` or by manual trigger, using Workload Identity Federation (no stored keys), never on pull requests from forks because the repo is public.
-  - **Done when:** The workflow runs both targets cleanly under those triggers and passes on GitHub Actions once pushing and Workload Identity Federation are enabled.
+  - **Done when:** The workflow runs both targets cleanly under those triggers and passes on GitHub Actions once Workload Identity Federation is enabled.

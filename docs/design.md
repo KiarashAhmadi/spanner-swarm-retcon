@@ -1,7 +1,5 @@
 # You Can't PITR a Hallucination
 
-> Snapshot of the owner's design doc, taken 2026-12-24. The design doc is the source of truth. Don't edit the design here; raise changes in [open-questions.md](open-questions.md).
-
 #### Live, Zero-Stop-the-World Causal Recovery for Agent Swarms on Cloud Spanner
 
 **Problem:** 200 autonomous agents share a live operational database for 45 minutes. At 10:02, Agent #7 hallucinates—or ingests a prompt-injected customer email—and commits one poisoned fact. By 10:05, 14 downstream agents have read it (via SQL, vector memory, or graph traversal) and produced 60 derived rows, queued handoffs, and external side effects—while 50,000 healthy transactions from other agents and humans committed in parallel.
@@ -18,7 +16,7 @@ Spanner features that can be used for solving this:
 **Spanner queues (atomic handoffs, instant kill-switch & escrow)**  
 **Change Streams (drift detector & long-term audit)**
 
-## High-Level Design (v0.2 draft)
+## High-Level Design
 
 ### 1. Problem
 

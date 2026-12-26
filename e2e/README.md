@@ -13,7 +13,7 @@ Cross-component verification tests exercising the Python `retcon` SDK, the `retc
 ## Running
 
 ```bash
-# Offline checks (Go + sdk + demo + e2e)
+# Offline checks (Go + sdk + demo + e2e + dashboard)
 make check
 
 # Integration tests (includes M5.1 scripted scenario, M2.2 race tests, & multi-run isolation in one temp DB)

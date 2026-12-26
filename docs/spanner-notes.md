@@ -74,17 +74,17 @@ Checked on the real Cloud Spanner Enterprise instance via `withdb` integration t
 - After DML uses `PENDING_COMMIT_TIMESTAMP()` on a table, that table can't be read again in the same transaction. So the commit path must do its quarantine check first and write timestamps last.
 - `version_retention_period` defaults to 1 hour. The 7-day window in the design has to be set explicitly.
 - Database IDs are 2 to 30 characters.
-- Instances under 1 node allow 10 databases per 100 processing units, 1 node and larger allow 100, and a free trial instance allows 5.
+- Instances under 1 node allow 10 databases per 100 processing units, and 1 node and larger allow 100.
 - Schema changes usually take minutes, so create tables and their indexes together when creating the database.
 - When two transactions conflict, the older one can abort the younger (wound-wait) and the client library retries the aborted one, so the quarantine check must be inside the retried function and run again on every attempt.
 
 ## Not checked yet
 
-- Whether a free trial instance accepts `CREATE QUEUE`.
+- Whether `CREATE QUEUE`, `CREATE PROPERTY GRAPH`, and `CREATE CHANGE STREAM` work inside or across a Spanner named schema (`CREATE SCHEMA retcon`) (M6.1).
+- Whether `ALTER TABLE ... ADD COLUMN ... HIDDEN` works for nullable non-generated tracking columns in GoogleSQL so legacy `SELECT *` queries remain unaffected (M6.4).
 
 ## References
 
 - Spanner queues overview: https://docs.cloud.google.com/spanner/docs/queues/queues-overview
 - Spanner quotas and limits: https://docs.cloud.google.com/spanner/quotas
-- Spanner free trial instances: https://docs.cloud.google.com/spanner/docs/free-trial-instance
 - Spanner transactions: https://docs.cloud.google.com/spanner/docs/transactions

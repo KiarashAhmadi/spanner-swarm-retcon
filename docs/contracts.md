@@ -356,6 +356,7 @@ Dashboard proxy contract (`dashboard/`, D14; listens on `PORT`, default `8081`, 
 
 ```python
 client = retcon.Client(project, instance, database)
+client.refresh_catalog()
 agent = client.agent(agent_id, run_id=None, kind="AGENT")  # resumes the conversation's last step
 turn = agent.turn(handoff=None)
 turn.get(table, key) -> dict | None
@@ -370,8 +371,8 @@ turn.delete(table, key)
 turn.handoff(to_agent, payload) -> str
 turn.action(action_type, payload) -> str
 turn.commit() -> CommitResult(step_id, commit_ts)
-client.receive_handoffs(max_duration) -> Iterator[Handoff]
-# Errors: QuarantinedError, UnboundedQueryError, HandoffConsumedError
+client.receive_handoffs(max_duration="5s", *, to_agent=None) -> Iterator[Handoff]
+# Errors: QuarantinedError, UnboundedQueryError, HandoffConsumedError, DuplicateWriteError, TransactionStateError
 ```
 
 - All reads in a turn share one snapshot timestamp: the first read is a strong single-use read that captures the read timestamp; subsequent reads use single-use reads at that exact timestamp, so no transaction stays open during `think()` (I3).

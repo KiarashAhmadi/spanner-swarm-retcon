@@ -5,7 +5,7 @@ Status: MVP implemented (M0–M5 complete; deferred post-MVP tasks are M0.3, M2.
 
 ## Read First
 
-1. [docs/design.md](docs/design.md) — high-level design snapshot (source of truth is the owner's Google Doc).
+1. [docs/design.md](docs/design.md) — high-level design (source of truth).
 2. [docs/invariants.md](docs/invariants.md) — system invariants (I1–I12) that every change must preserve.
 3. [docs/contracts.md](docs/contracts.md) — binding schema, row-key, Go package, HTTP API, Python SDK, and operational contracts.
 4. [tasks/README.md](tasks/README.md) and your assigned milestone file in `tasks/`.
@@ -20,7 +20,7 @@ Status: MVP implemented (M0–M5 complete; deferred post-MVP tasks are M0.3, M2.
 - `demo/` — E-commerce support swarm proof-of-concept workload.
 - `e2e/` — Cross-component integration and demo verification tests.
 - `infra/` — Cloud infrastructure provisioning (Spanner, BigQuery archive, deployment configs).
-- `docs/` — Design snapshot, invariants, Spanner notes, decisions, and open questions.
+- `docs/` — High-level design, invariants, binding contracts, Spanner notes, decisions, and open questions.
 - `tasks/` — Milestone task backlog (M0–M5 MVP complete; M6–M8 pluggable platform roadmap) with dependencies, owned files, and done criteria.
 
 ## Commands
@@ -46,6 +46,6 @@ A task is done when:
 
 1. Its `Done when` condition in `tasks/` holds.
 2. Tests exist and explicitly name the invariant IDs (I1–I12) they cover, with [docs/invariants.md](docs/invariants.md) updated.
-3. `make check` passes cleanly, and once M0.2 is done, `make check-integration` passes too.
+3. `make check` and `make check-integration` pass cleanly.
 4. The task's checkbox in `tasks/` is ticked in the same commit.
 5. Changes are committed on `main` and pushed.
