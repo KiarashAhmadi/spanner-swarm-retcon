@@ -20,7 +20,7 @@ Make Retcon plug cleanly into any existing (brownfield retail) or new (greenfiel
   - **Scope:** Extend `LoadCatalog` to discover `INTERLEAVE IN PARENT` hierarchies (`INFORMATION_SCHEMA.TABLES.PARENT_TABLE_NAME`, `ON_DELETE_ACTION`) and `FOREIGN KEY` dependencies (`INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS` / `KEY_COLUMN_USAGE`). Update the resolve planner and batch executor to topologically sort undo mutations—deleting child/referencing rows before parent/referenced rows and re-inserting parent/referenced rows before children—and group tightly coupled parent/child undos in the same transaction when required by referential constraints, preserving I6, I7, I8, and I12.
   - **Done when:** Unit and real-Spanner integration tests naming I6, I7, I8, and I12 verify surgical undo of poisoned inserts, updates, and deletes across interleaved parent-child tables and foreign-key hierarchies without constraint violations or unintended cascades.
 
-- [ ] **M6.4 `retcon inspect`, `retcon attach`, and `retcon detach` onboarding CLI**
+- [x] **M6.4 `retcon inspect`, `retcon attach`, and `retcon detach` onboarding CLI**
   - **Needs:** M6.1, M6.2, M6.3
   - **Files:** `controlplane/internal/migrate/`, `controlplane/cmd/retcon/`, `schema/`, `docs/spanner-notes.md`
   - **Scope:** Build an onboarding CLI for both existing (brownfield) and new (greenfield) Cloud Spanner databases:

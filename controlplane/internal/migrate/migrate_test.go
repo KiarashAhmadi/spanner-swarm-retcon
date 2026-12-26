@@ -136,3 +136,31 @@ func TestLoadDDLPaths(t *testing.T) {
 		t.Fatal("expected error for missing path")
 	}
 }
+
+func TestEmbeddedCoreSchemaMatchesMigration(t *testing.T) {
+	dir, err := DefaultMigrationsDir()
+	if err != nil {
+		t.Fatalf("DefaultMigrationsDir: %v", err)
+	}
+	diskBytes, err := os.ReadFile(filepath.Join(dir, "0001_retcon_core.sql"))
+	if err != nil {
+		t.Fatalf("read 0001_retcon_core.sql: %v", err)
+	}
+	if CoreSchemaSQL != string(diskBytes) {
+		t.Fatal("migrate.CoreSchemaSQL diverged from schema/migrations/0001_retcon_core.sql; run `cp schema/migrations/0001_retcon_core.sql controlplane/internal/migrate/core_schema.sql`")
+	}
+
+	embeddedStmts := EmbeddedCoreStatements("rt_embed")
+	diskStmts, err := LoadMigrations(dir, "rt_embed")
+	if err != nil {
+		t.Fatalf("LoadMigrations: %v", err)
+	}
+	if len(embeddedStmts) != len(diskStmts) {
+		t.Fatalf("EmbeddedCoreStatements len = %d, want %d", len(embeddedStmts), len(diskStmts))
+	}
+	for i := range diskStmts {
+		if embeddedStmts[i] != diskStmts[i] {
+			t.Fatalf("statement %d mismatch:\ngot:  %q\nwant: %q", i, embeddedStmts[i], diskStmts[i])
+		}
+	}
+}

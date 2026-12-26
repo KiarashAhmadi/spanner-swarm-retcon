@@ -3,6 +3,7 @@ package migrate
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,19 @@ import (
 	database "cloud.google.com/go/spanner/admin/database/apiv1"
 	"cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
 )
+
+// CoreSchemaSQL is the embedded copy of schema/migrations/0001_retcon_core.sql
+// so standalone binaries (such as cmd/retcon inside containers) do not depend
+// on the repository filesystem at runtime.
+//
+//go:embed core_schema.sql
+var CoreSchemaSQL string
+
+// EmbeddedCoreStatements returns the ordered DDL statements from CoreSchemaSQL
+// with ${DATABASE} replaced by databaseID.
+func EmbeddedCoreStatements(databaseID string) []string {
+	return SplitStatements(CoreSchemaSQL, databaseID)
+}
 
 // DefaultMigrationsDir returns the repository's schema/migrations directory.
 func DefaultMigrationsDir() (string, error) {
@@ -229,6 +243,19 @@ func CreateDatabaseWithExtraDDL(ctx context.Context, project, instance, database
 		stmts = append(stmts, extra...)
 	}
 
+	return CreateDatabaseRaw(ctx, project, instance, databaseID, stmts)
+}
+
+// CreateDatabaseRaw creates a Cloud Spanner database and applies the given DDL
+// statements in a single CreateDatabase operation.
+func CreateDatabaseRaw(ctx context.Context, project, instance, databaseID string, stmts []string) error {
+	if project == "" || instance == "" || databaseID == "" {
+		return fmt.Errorf("create database: project, instance, and databaseID are all required")
+	}
+	if len(databaseID) < 2 || len(databaseID) > 30 {
+		return fmt.Errorf("create database: database ID %q must be 2 to 30 characters", databaseID)
+	}
+
 	adminClient, err := database.NewDatabaseAdminClient(ctx)
 	if err != nil {
 		return fmt.Errorf("create database admin client: %w", err)
@@ -246,6 +273,36 @@ func CreateDatabaseWithExtraDDL(ctx context.Context, project, instance, database
 	}
 	if _, err := op.Wait(ctx); err != nil {
 		return fmt.Errorf("wait CreateDatabase %s/%s: %w", parent, databaseID, err)
+	}
+	return nil
+}
+
+// UpdateDatabaseDDL applies DDL statements to an existing Cloud Spanner database
+// in a single UpdateDatabaseDdl operation and waits for completion.
+func UpdateDatabaseDDL(ctx context.Context, project, instance, databaseID string, stmts []string) error {
+	if project == "" || instance == "" || databaseID == "" {
+		return fmt.Errorf("update database ddl: project, instance, and databaseID are all required")
+	}
+	if len(stmts) == 0 {
+		return nil
+	}
+
+	adminClient, err := database.NewDatabaseAdminClient(ctx)
+	if err != nil {
+		return fmt.Errorf("create database admin client: %w", err)
+	}
+	defer adminClient.Close()
+
+	dbName := fmt.Sprintf("projects/%s/instances/%s/databases/%s", project, instance, databaseID)
+	op, err := adminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
+		Database:   dbName,
+		Statements: stmts,
+	})
+	if err != nil {
+		return fmt.Errorf("start UpdateDatabaseDdl %s: %w", dbName, err)
+	}
+	if err := op.Wait(ctx); err != nil {
+		return fmt.Errorf("wait UpdateDatabaseDdl %s: %w", dbName, err)
 	}
 	return nil
 }

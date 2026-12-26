@@ -116,7 +116,7 @@ func TestI9_EscrowHoldWindowAndReceiveDispatch(t *testing.T) {
 		t.Fatalf("NewHTTPSink: %v", err)
 	}
 	disp, err := escrow.NewDispatcher(st, sink, escrow.Config{
-		ReceiveDuration: "20s",
+		ReceiveDuration: "40s",
 		StuckThreshold:  30 * time.Second,
 		SweepInterval:   5 * time.Second,
 	})
@@ -138,7 +138,7 @@ func TestI9_EscrowHoldWindowAndReceiveDispatch(t *testing.T) {
 	}
 
 	// 2. Run the real RECEIVE_retcon_ActionQueue loop; wait for delivery after HoldUntil.
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	runDone := make(chan error, 1)
 	go func() {

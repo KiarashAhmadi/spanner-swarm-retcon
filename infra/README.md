@@ -10,7 +10,7 @@ Never commit real GCP project IDs, instance names, emails, credentials, or inter
 export RETCON_SPANNER_PROJECT="<your-gcp-project>"
 export RETCON_SPANNER_INSTANCE="<your-spanner-instance>"
 export RETCON_REGION="europe-west1"
-export RETCON_DATABASE="retcon"
+export RETCON_DATABASE="<your-app-database>"   # required (e.g. support-swarm)
 export RETCON_BIGQUERY_DATASET="retcon_audit"
 # Optional: defaults to active `gcloud config get-value account`
 # export RETCON_INVOKER_EMAIL="<your-email>"
@@ -23,7 +23,7 @@ export RETCON_BIGQUERY_DATASET="retcon_audit"
 
 Retcon uses a regional Cloud Spanner **Enterprise** edition instance (required for Spanner Queues and Spanner Graph) with `200` processing units and no default backup schedule (D11).
 
-> **Quota note:** At 200 processing units, Cloud Spanner permits up to 20 queues per instance (and 20 databases). Because the Retcon schema creates 2 queues (`HandoffQueue` and `ActionQueue`) per database, at most 10 Retcon databases can exist concurrently on a 200 PU instance. Always drop temporary test databases after use.
+> **Quota note:** At 200 processing units, Cloud Spanner permits up to 20 queues per instance (and 20 databases). Because the Retcon schema creates 2 top-level queues (`retcon_HandoffQueue` and `retcon_ActionQueue`) per database, at most 10 Retcon databases can exist concurrently on a 200 PU instance. Always drop temporary test databases after use.
 
 ### Create
 
@@ -65,9 +65,22 @@ gcloud spanner instances delete "$RETCON_SPANNER_INSTANCE" \
 
 See [bigquery/README.md](bigquery/README.md) for the `change_records` table and `recovery_events` view schema. `infra/deploy.sh` invokes `infra/bigquery/setup.sh` automatically.
 
+## Onboarding an Existing Database (`retcon` CLI)
+
+To attach Retcon to an existing Cloud Spanner database without recreating it or touching customer rows, run the self-contained `retcon` CLI (embedded `0001_retcon_core.sql`, also packaged at `/usr/local/bin/retcon` in the `controlplane` image):
+
+```bash
+cd controlplane
+go run ./cmd/retcon inspect --database="$RETCON_DATABASE"
+go run ./cmd/retcon attach --database="$RETCON_DATABASE" --tables=TableA,app.TableB --dry-run
+go run ./cmd/retcon attach --database="$RETCON_DATABASE" --tables=TableA,app.TableB --apply
+```
+
+`attach` defaults to `--dry-run` (printing `;`-terminated DDL suitable for DBA migration pipelines such as Flyway/Liquibase/Terraform). Use `--all-tables` to attach every customer base table, `--mode=inline|sidecar` (default `inline` with `HIDDEN` tracking columns so legacy `SELECT *` queries stay unchanged), and `retcon detach [--tables=... | --all] [--drop-columns] [--force] [--dry-run | --apply]` to cleanly remove Retcon objects.
+
 ## Control Plane & Dashboard Deployment on Cloud Run (D12, D14)
 
-A single multi-stage container image ([controlplane/Dockerfile](../controlplane/Dockerfile), built with [controlplane/cloudbuild.yaml](../controlplane/cloudbuild.yaml) on `gcr.io/distroless/static-debian12:nonroot`) packages static binaries for `coordinator`, `dispatcher`, and `detector`:
+A single multi-stage container image ([controlplane/Dockerfile](../controlplane/Dockerfile), built with [controlplane/cloudbuild.yaml](../controlplane/cloudbuild.yaml) on `gcr.io/distroless/static-debian12:nonroot`) packages static binaries for `coordinator`, `dispatcher`, `detector`, and `retcon`:
 
 - **`retcon-coordinator`**: Cloud Run service (`--no-allow-unauthenticated`, `--min-instances=0`, `--max-instances=2`, `/health` probes).
 - **`retcon-detector`**: Cloud Run worker pool (`1` instance, `1` vCPU, `512Mi`, `-archive-dataset=$RETCON_BIGQUERY_DATASET`, `-ensure-archive-schema=false`).
@@ -122,7 +135,7 @@ In addition, Google's IAP service agent (`service-<PROJECT_NUMBER>@gcp-sa-iap.ia
 
 ### Deploy
 
-`infra/deploy.sh` is idempotent and safe to re-run (it never drops or recreates an existing Spanner database):
+`infra/deploy.sh` requires `RETCON_DATABASE` explicitly (no default) and is idempotent and safe to re-run: it leaves existing Spanner databases untouched (creating a core-only database via `cmd/migrate create` only if absent):
 
 ```bash
 ./infra/deploy.sh

@@ -13,7 +13,7 @@ Options:
                      pause the Cloud Scheduler job (non-destructive; re-run deploy.sh to resume).
   --yes, -y          Skip interactive confirmation prompt for full teardown.
   --delete-bigquery  Also delete the BigQuery audit dataset ($RETCON_BIGQUERY_DATASET).
-  --delete-database  Also drop the Spanner database (${RETCON_DATABASE:-retcon}).
+  --delete-database  Also drop the Spanner database ($RETCON_DATABASE; required).
   -h, --help         Show this help message.
 EOF
 }
@@ -56,7 +56,7 @@ done
 PROJECT="${RETCON_SPANNER_PROJECT:?Set RETCON_SPANNER_PROJECT to your GCP project ID}"
 INSTANCE="${RETCON_SPANNER_INSTANCE:?Set RETCON_SPANNER_INSTANCE to your Spanner instance ID}"
 REGION="${RETCON_REGION:-europe-west1}"
-DATABASE="${RETCON_DATABASE:-retcon}"
+DATABASE="${RETCON_DATABASE:?Set RETCON_DATABASE to your target Spanner database ID}"
 BQ_DATASET="${RETCON_BIGQUERY_DATASET:-retcon_audit}"
 AR_REPO="${RETCON_AR_REPO:-retcon}"
 BUILD_BUCKET="${RETCON_BUILD_BUCKET:-${PROJECT}-retcon-build-sources}"

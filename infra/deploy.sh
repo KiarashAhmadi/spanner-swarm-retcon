@@ -4,7 +4,7 @@ set -euo pipefail
 # Idempotent deployment script for the Retcon control plane on Google Cloud:
 # - Artifact Registry repo + regional Cloud Build source bucket
 # - Dedicated least-privilege service accounts (runtime, build, scheduler, dashboard)
-# - Spanner database (created only if absent; never dropped or recreated)
+# - Spanner database (created core-only if absent; never dropped or recreated)
 # - BigQuery audit dataset + schema
 # - Cloud Build images from controlplane/ and dashboard/
 # - Cloud Run coordinator service, IAP-protected dashboard service, and worker pools
@@ -13,7 +13,7 @@ set -euo pipefail
 PROJECT="${RETCON_SPANNER_PROJECT:?Set RETCON_SPANNER_PROJECT to your GCP project ID}"
 INSTANCE="${RETCON_SPANNER_INSTANCE:?Set RETCON_SPANNER_INSTANCE to your Spanner instance ID}"
 REGION="${RETCON_REGION:-europe-west1}"
-DATABASE="${RETCON_DATABASE:-retcon}"
+DATABASE="${RETCON_DATABASE:?Set RETCON_DATABASE to your target Spanner database ID}"
 BQ_DATASET="${RETCON_BIGQUERY_DATASET:-retcon_audit}"
 AR_REPO="${RETCON_AR_REPO:-retcon}"
 BUILD_BUCKET="${RETCON_BUILD_BUCKET:-${PROJECT}-retcon-build-sources}"
@@ -184,7 +184,7 @@ if gcloud spanner databases describe "${DATABASE}" \
   --instance="${INSTANCE}" \
   --project="${PROJECT}" \
   --quiet >/dev/null 2>&1; then
-  echo "Spanner database '${DATABASE}' already exists; leaving untouched."
+  echo "Spanner database '${DATABASE}' already exists; leaving untouched (run 'retcon attach' if Retcon is not yet attached)."
 else
   (
     cd "${REPO_ROOT}/controlplane"

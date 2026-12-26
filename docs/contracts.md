@@ -355,7 +355,8 @@ For a `RESOLVED` incident:
 
 Packages under `controlplane/`:
 - `internal/store`: centralized core object names & canonical table-name helpers (`names.go`: `SchemaRetcon`, `Table*`, `Index*`, `GraphRetcon`, `QueueHandoff`, `QueueAction`, `DefaultChangeStream`, `CanonicalTableName`, `SplitTableName`, `IsValidTableName`, `QuoteTableName`, `IsRetconTable`), status/kind/tracking-mode constants, `RowKey`, `ParseRowKey`, `LoadCatalog(ctx, client) (map[string]Table, error)`, `RetconStep(stepID, runID string, writes []Write) []*spanner.Mutation`.
-- `internal/migrate` & `cmd/migrate`: create database with all core migrations (plus `LoadDDLPaths` and `CreateDatabaseWithExtraDDL` for extra workload/fixture DDL) / drop database.
+- `internal/migrate` & `cmd/migrate`: embeds a byte-for-byte copy of `schema/migrations/0001_retcon_core.sql` (`core_schema.sql` / `CoreSchemaSQL`, verified by `TestEmbeddedCoreSchemaMatchesMigration`) so container builds (`controlplane/Dockerfile`, whose build context is `controlplane/`) stay self-contained; exports `EmbeddedCoreStatements`, `LoadDDLPaths`, `CreateDatabaseWithExtraDDL`, `CreateDatabaseRaw`, and `UpdateDatabaseDDL`.
+- `internal/attach` & `cmd/retcon`: onboarding CLI (`inspect [--json]`, `attach --tables=... | --all-tables [--mode=inline|sidecar] [--hidden-columns=auto|true|false] [--retention=7d] [--stream=RetconChanges] [--dry-run | --apply]`, `detach [--tables=... | --all] [--drop-columns] [--force] [--dry-run | --apply]`). `attach` and `detach` default to `--dry-run` (printing `;`-terminated DDL); `--apply` executes via `UpdateDatabaseDdl` and transactional `retcon.TrackedTables` updates without recreating the database or touching customer rows. Packaged at `/usr/local/bin/retcon` alongside `coordinator`, `dispatcher`, and `detector`.
 - `internal/testdb`: `Client(t)`, `Commit(t, StepSpec)` fixture matching SDK writes, neutral fixture `testdata/generic_fixture.sql`, and `cmd` `internal/testdb/withdb` (supporting repeatable `--extra-ddl <path>`).
 - `internal/lineage`: `BlastRadius(ctx, txn *spanner.ReadOnlyTransaction, stepID, incidentID string) (*Cone, error)` returning `Cone` (`Steps`, `Rows` with contaminated commit times, `Handoffs`, `Actions`).
 - `internal/contain`, `internal/api` + `cmd/coordinator` (`internal/api/resolve.go`, `internal/api/replay.go`, and `internal/api/dashboard.go` wire resolve, replay, and read-only dashboard routes).
@@ -363,7 +364,7 @@ Packages under `controlplane/`:
 - `internal/resolve`, `internal/replay`.
 - `internal/escrow` + `cmd/dispatcher`, `internal/drift` (including `CatalogProvider` / `RefreshCatalog` for live periodic and rate-limited cache-miss catalog refresh) + `cmd/detector`.
 
-Every Go binary reads `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, `RETCON_DATABASE`.
+Every Go binary (and `infra/deploy.sh` / `infra/teardown.sh`) requires `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE` explicitly (no default database name; e.g. `<your-app-database>` / `support-swarm`).
 
 Coordinator HTTP API (JSON, listens on `PORT`, default `8080`; `/healthz` is reserved by Cloud Run):
 - `GET /health`
