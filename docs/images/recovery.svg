@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1100" viewBox="0 0 1400 1100" role="img" aria-labelledby="title desc">
+  <title id="title">Retcon recovery flow</title>
+  <desc id="desc">A poisoned step is flagged. Retcon contains everything it affected, resolves each affected row, and can then replay legitimate work.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="15" markerHeight="15" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#3c4043"/>
+    </marker>
+    <style>
+      text { font-family: Roboto, "Helvetica Neue", Arial, sans-serif; fill: #202124; }
+      .h { font-size: 29px; font-weight: 700; }
+      .h2 { font-size: 25px; font-weight: 700; }
+      .p { font-size: 22px; }
+      .tag { font-size: 22px; fill: #174ea6; }
+      .l { font-size: 21px; fill: #3c4043; }
+      .outside { fill: #f1f3f4; stroke: #80868b; stroke-width: 2; }
+      .retcon { fill: #e8f0fe; stroke: #1a73e8; stroke-width: 2.5; }
+      .part { fill: #ffffff; stroke: #8ab4f8; stroke-width: 2; }
+      .a { stroke: #3c4043; stroke-width: 2.5; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect width="1400" height="1100" fill="#ffffff"/>
+
+  <!-- Flag -->
+  <rect class="outside" x="60" y="40" width="1280" height="104" rx="14"/>
+  <text class="h" x="84" y="84">Flag a poisoned step</text>
+  <text class="p" x="84" y="120">An operator or guardrail reports it. A dry-run preview can show everything it affected first.</text>
+
+  <path class="a" d="M110 144 V214"/>
+  <text class="l" x="128" y="186">Incident opened</text>
+
+  <!-- Contain -->
+  <rect class="retcon" x="60" y="216" width="1280" height="294" rx="14"/>
+  <text class="h" x="84" y="262">1. Contain</text>
+  <text class="tag" x="1316" y="261" text-anchor="end">Runs live, healthy traffic never waits</text>
+
+  <rect class="part" x="84" y="286" width="476" height="200" rx="10"/>
+  <text class="h2" x="104" y="327">Find the spread</text>
+  <text class="p" x="104" y="365">Follow the lineage graph from the</text>
+  <text class="p" x="104" y="396">flagged step to every step, row,</text>
+  <text class="p" x="104" y="427">handoff and action it affected</text>
+
+  <rect class="part" x="840" y="286" width="476" height="200" rx="10"/>
+  <text class="h2" x="860" y="327">Quarantine it</text>
+  <text class="p" x="860" y="365">Fence off the steps and rows, cancel</text>
+  <text class="p" x="860" y="396">queued handoffs and unsent actions,</text>
+  <text class="p" x="860" y="427">and mark actions already sent for</text>
+  <text class="p" x="860" y="458">compensation</text>
+
+  <path class="a" d="M560 346 H838"/>
+  <text class="l" x="700" y="332" text-anchor="middle">Anything new</text>
+  <path class="a" d="M840 416 H562"/>
+  <text class="l" x="700" y="446" text-anchor="middle">Repeat until a sweep</text>
+  <text class="l" x="700" y="474" text-anchor="middle">finds nothing new</text>
+
+  <path class="a" d="M110 510 V580"/>
+  <text class="l" x="128" y="552">Contained: commits that depend on the poison are rejected</text>
+
+  <!-- Resolve -->
+  <rect class="retcon" x="60" y="582" width="1280" height="266" rx="14"/>
+  <text class="h" x="84" y="628">2. Resolve</text>
+  <text class="tag" x="1316" y="627" text-anchor="end">Undoes only what the poison changed</text>
+
+  <rect class="part" x="84" y="652" width="397" height="172" rx="10"/>
+  <text class="h2" x="104" y="693">Row added by poison</text>
+  <text class="p" x="104" y="731">Remove it. If someone edited it</text>
+  <text class="p" x="104" y="762">later, a person decides.</text>
+
+  <rect class="part" x="501" y="652" width="398" height="172" rx="10"/>
+  <text class="h2" x="521" y="693">Row changed or deleted</text>
+  <text class="p" x="521" y="731">Restore the version from just</text>
+  <text class="p" x="521" y="762">before the poison. If it is over</text>
+  <text class="p" x="521" y="793">7 days old, a person decides.</text>
+
+  <rect class="part" x="919" y="652" width="397" height="172" rx="10"/>
+  <text class="h2" x="939" y="693">Healthy edit on top</text>
+  <text class="p" x="939" y="731">Keep the edit and undo the rest</text>
+  <text class="p" x="939" y="762">if the columns don't overlap.</text>
+  <text class="p" x="939" y="793">Otherwise, a person decides.</text>
+
+  <path class="a" d="M110 848 V918"/>
+  <text class="l" x="128" y="890">Resolved: every human review is closed</text>
+
+  <!-- Replay -->
+  <rect class="retcon" x="60" y="920" width="1280" height="138" rx="14"/>
+  <text class="h" x="84" y="964">3. Replay</text>
+  <text class="tag" x="1316" y="963" text-anchor="end">Optional</text>
+  <text class="p" x="84" y="1000">Puts legitimate handoffs that affected steps had used back in the queue, so agents redo that work</text>
+  <text class="p" x="84" y="1031">on clean data. The flagged step's own handoff is left out by default.</text>
+</svg>
