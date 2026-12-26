@@ -113,13 +113,14 @@ if [[ "${#DASHBOARD_MEMBERS[@]}" -eq 0 ]]; then
   exit 1
 fi
 
-echo "[1/12] Enabling Cloud Run, Cloud Build, Artifact Registry, Cloud Scheduler, and IAP APIs..."
+echo "[1/12] Enabling Cloud Run, Cloud Build, Artifact Registry, Cloud Scheduler, IAP, and Cloud Resource Manager APIs..."
 gcloud services enable \
   run.googleapis.com \
   cloudbuild.googleapis.com \
   artifactregistry.googleapis.com \
   cloudscheduler.googleapis.com \
   iap.googleapis.com \
+  cloudresourcemanager.googleapis.com \
   --project="${PROJECT}" \
   --quiet
 
