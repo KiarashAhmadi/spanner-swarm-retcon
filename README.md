@@ -45,3 +45,7 @@ To deploy, pause, or tear down the Cloud Run control plane and BigQuery archive:
 - [demo/README.md](demo/README.md) — PoC support swarm scenario and measured acceptance metrics
 - [infra/README.md](infra/README.md) — Cloud Spanner, BigQuery, and Cloud Run deployment guide
 - [tasks/README.md](tasks/README.md) — milestone backlog and workflow
+
+## License
+
+Copyright 2026 Kiarash Ahmadi. Licensed under the [Apache License, Version 2.0](LICENSE).

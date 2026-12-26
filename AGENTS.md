@@ -38,7 +38,6 @@ Status: MVP implemented (M0–M5 complete; deferred post-MVP tasks are M0.3, M2.
 - Tests run on a real Cloud Spanner instance; there is no emulator (D5). Create a temporary database per run, drop it afterwards even if the run fails, and never touch a database your run didn't create.
 - Never commit project IDs, instance names, credentials, or internal URLs (private doc links, internal package proxies). The repo is public.
 - Ask the owner before creating any billable Google Cloud resource. Temporary databases inside the approved test instance don't need asking.
-- **Do not push**: the GitHub repo is public and the owner has put pushing on hold. When pushing is later allowed, use `gh` and HTTPS remotes only — never SSH.
 
 ## Definition of Done
 
@@ -48,4 +47,4 @@ A task is done when:
 2. Tests exist and explicitly name the invariant IDs (I1–I12) they cover, with [docs/invariants.md](docs/invariants.md) updated.
 3. `make check` passes cleanly, and once M0.2 is done, `make check-integration` passes too.
 4. The task's checkbox in `tasks/` is ticked in the same commit.
-5. Changes are committed locally on `main` (do not push).
+5. Changes are committed on `main` and pushed.
