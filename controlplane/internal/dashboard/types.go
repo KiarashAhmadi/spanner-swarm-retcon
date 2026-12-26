@@ -280,9 +280,10 @@ type TableColumn struct {
 
 // TableInfo describes a dynamically discovered business table.
 type TableInfo struct {
-	Name        string        `json:"name"`
-	PrimaryKeys []string      `json:"primary_keys"`
-	Columns     []TableColumn `json:"columns"`
+	Name         string        `json:"name"`
+	TrackingMode string        `json:"tracking_mode,omitempty"`
+	PrimaryKeys  []string      `json:"primary_keys"`
+	Columns      []TableColumn `json:"columns"`
 }
 
 // TableList is returned by GET /v1/tables.

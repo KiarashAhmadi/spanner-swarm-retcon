@@ -197,8 +197,18 @@ CREATE TABLE app.ScopedChildren (
   RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (ParentId, ChildId), INTERLEAVE IN PARENT app.ScopedParents ON DELETE NO ACTION;
 
+-- Zero-touch sidecar fixture table (M6.5): intentionally has NO RetconStepId or
+-- RetconCommitTs columns. Tests register it in retcon.TrackedTables with
+-- TrackingMode = 'SIDECAR' before refreshing the catalog.
+CREATE TABLE SidecarItems (
+  ItemId STRING(64) NOT NULL,
+  Title STRING(256),
+  Tag STRING(64),
+  Value INT64
+) PRIMARY KEY (ItemId);
+
 ALTER CHANGE STREAM RetconChanges
   SET FOR Entities, EntityLinks, Records, Embeddings, app.Assets, TypedItems, BinaryKeys,
           AParents, ZChildrenNoAction, ZChildrenCascade, ATargets, ZFkRefs, ZFkRefsCascade,
-          TreeNodes, app.ScopedParents, app.ScopedChildren,
+          TreeNodes, app.ScopedParents, app.ScopedChildren, SidecarItems,
           retcon.Incidents, retcon.Actions, retcon.ReviewItems, retcon.QuarantinedRows;

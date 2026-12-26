@@ -22,6 +22,7 @@ from retcon.types import (
     HANDOFF_CANCELLED,
     HANDOFF_CONSUMED,
     HANDOFF_QUEUED,
+    TRACKING_MODE_SIDECAR,
     Handoff,
     normalize_timestamp,
 )
@@ -77,6 +78,9 @@ class _FakeTransaction:
 
     def insert(self, table: str, columns: list[str], values: list[list[Any]]) -> None:
         self.ops.append(("insert", table, columns, values))
+
+    def insert_or_update(self, table: str, columns: list[str], values: list[list[Any]]) -> None:
+        self.ops.append(("insert_or_update", table, columns, values))
 
     def update(self, table: str, columns: list[str], values: list[list[Any]]) -> None:
         self.ops.append(("update", table, columns, values))
@@ -142,6 +146,7 @@ class _FakeSpannerDB:
         self.conversation_last: dict[tuple[str, str], tuple[str, int]] = {}
         self.receive_queue_rows: list[tuple[str, str]] = []
         self.handoff_details: dict[str, list[Any]] = {}
+        self.row_heads: dict[tuple[str, str], str] = {}
         self.abort_first_n_commits = 0
         self.on_before_retry: Any = None
         self.txn_attempts: list[_FakeTransaction] = []
@@ -159,6 +164,13 @@ class _FakeSpannerDB:
     ) -> list[list[Any]]:
         if "CURRENT_TIMESTAMP()" in sql:
             return [[self.now_ts]]
+        if "FROM retcon.RowHeads " in sql:
+            tbl = params["rh_table"]
+            return [
+                [k, self.row_heads[(tbl, k)]]
+                for k in params["rh_keys"]
+                if (tbl, k) in self.row_heads
+            ]
         if "FROM retcon.EscrowPolicies " in sql:
             return [
                 [at, self.escrow_policies[at]]
@@ -634,3 +646,68 @@ def test_I1_universal_pk_types_and_numeric_mutation_encoding() -> None:
         f'["{uid_str}","2026-12-26T12:00:00.123456789Z",'
         '"2026-12-26","3q2+7w==","true","9007199254740993","row:1"]'
     )
+
+
+def test_I1_I2_sidecar_commit_updates_rowheads_without_tracking_columns() -> None:
+    """I1 & I2 (M6.5): SIDECAR commits emit zero tracking columns on business mutations and
+    atomically upsert/delete retcon.RowHeads; quarantined RowHeads step rejects commit."""
+    snap_ts = normalize_timestamp(datetime.datetime(2026, 12, 26, 12, 0, 0, tzinfo=datetime.UTC))
+    commit_ts = normalize_timestamp(datetime.datetime(2026, 12, 26, 12, 0, 1, tzinfo=datetime.UTC))
+    catalog = Catalog.from_rows(
+        [
+            ("", "SidecarItems", "ItemId", "STRING(64)", "NO", "NEVER"),
+            ("", "SidecarItems", "Title", "STRING(256)", "YES", "NEVER"),
+            ("", "SidecarItems", "Value", "INT64", "YES", "NEVER"),
+        ],
+        [("", "SidecarItems", "ItemId", 1)],
+        [("SidecarItems", TRACKING_MODE_SIDECAR)],
+    )
+    db = _FakeSpannerDB(snap_ts, commit_ts, commit_ts)
+    db.read_rows[("SidecarItems", ("s1",))] = [["s1", "Alpha", 10]]
+    db.row_heads[("SidecarItems", '["s1"]')] = "step-src"
+
+    client = Client("p", "i", "d", spanner_database=db, catalog=catalog)
+    turn = client.agent("a1").turn()
+    assert turn.get("SidecarItems", "s1") == {"ItemId": "s1", "Title": "Alpha", "Value": 10}
+    turn.update("SidecarItems", {"ItemId": "s1", "Value": 20})
+    turn.insert("SidecarItems", {"ItemId": "s2", "Title": "Beta", "Value": 30})
+    turn.delete("SidecarItems", "s3")
+    res = turn.commit()
+
+    ops = db.txn_attempts[0].ops
+    upd = next(op for op in ops if op[0] == "update" and op[1] == "SidecarItems")
+    assert "RetconStepId" not in upd[2] and "RetconCommitTs" not in upd[2]
+    assert upd[2] == ["ItemId", "Value"] and upd[3] == [["s1", 20]]
+
+    ins = next(op for op in ops if op[0] == "insert" and op[1] == "SidecarItems")
+    assert "RetconStepId" not in ins[2] and "RetconCommitTs" not in ins[2]
+    assert ins[2] == ["ItemId", "Title", "Value"] and ins[3] == [["s2", "Beta", 30]]
+
+    rh_upserts = [op for op in ops if op[0] == "insert_or_update" and op[1] == "retcon.RowHeads"]
+    assert rh_upserts == [
+        (
+            "insert_or_update",
+            "retcon.RowHeads",
+            ["TableName", "RowKey", "LastStepId", "LastCommitTs"],
+            [["SidecarItems", '["s1"]', res.step_id, spanner.COMMIT_TIMESTAMP]],
+        ),
+        (
+            "insert_or_update",
+            "retcon.RowHeads",
+            ["TableName", "RowKey", "LastStepId", "LastCommitTs"],
+            [["SidecarItems", '["s2"]', res.step_id, spanner.COMMIT_TIMESTAMP]],
+        ),
+    ]
+    rh_deletes = [op for op in ops if op[0] == "delete" and op[1] == "retcon.RowHeads"]
+    assert rh_deletes == [("delete", "retcon.RowHeads", [["SidecarItems", '["s3"]']])]
+
+    inputs_op = next(op for op in ops if op[0] == "insert" and op[1] == "retcon.StepInputs")
+    assert inputs_op[3] == [["step-src", res.step_id, "READ", "SidecarItems", '["s1"]', snap_ts]]
+
+    # Mid-thought quarantine of RowHeads LastStepId rejects commit (I2).
+    mid_turn = client.agent("a2").turn()
+    assert mid_turn.get("SidecarItems", "s1") is not None
+    db.quarantined_steps.add("step-src")
+    mid_turn.update("SidecarItems", {"ItemId": "s1", "Value": 99})
+    with pytest.raises(QuarantinedError):
+        mid_turn.commit()

@@ -231,7 +231,7 @@ class RowSource:
 
     table: str
     key: Sequence[str]
-    step: str = RETCON_STEP_ID_COL
+    step: str | None = RETCON_STEP_ID_COL
 
     def __post_init__(self) -> None:
         if not self.table:
@@ -242,8 +242,8 @@ class RowSource:
             object.__setattr__(self, "key", tuple(self.key))
         if not self.key:
             raise ValueError("RowSource.key must contain at least one column name")
-        if not self.step:
-            raise ValueError("RowSource.step must be non-empty")
+        if self.step is not None and not self.step:
+            raise ValueError("RowSource.step must be non-empty when provided")
 
 
 @dataclass(frozen=True)

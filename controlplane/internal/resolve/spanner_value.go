@@ -89,15 +89,24 @@ func spannerValueToDisplay(typ *sppb.Type, val *structpb.Value) any {
 	return val.AsInterface()
 }
 
-// ReadRowSnapshot reads all non-generated data columns plus RetconStepId for one row.
+// ReadRowSnapshot reads all non-generated data columns plus the row's latest
+// writer step ID (from RetconStepId for inline tables, or from retcon.RowHeads
+// via the same RowReader for sidecar tables).
 // Returns (nil, "", nil) if the row does not exist.
 func ReadRowSnapshot(ctx context.Context, reader RowReader, table store.Table, key spanner.Key) (*RowSnapshot, string, error) {
+	return readRowSnapshot(ctx, reader, table, key, true)
+}
+
+func readRowSnapshot(ctx context.Context, reader RowReader, table store.Table, key spanner.Key, includeStepID bool) (*RowSnapshot, string, error) {
 	dataCols := table.DataColumns()
+	sidecar := table.IsSidecar()
 	colNames := make([]string, 0, len(dataCols)+1)
 	for _, c := range dataCols {
 		colNames = append(colNames, c.Name)
 	}
-	colNames = append(colNames, store.ColRetconStepID)
+	if !sidecar {
+		colNames = append(colNames, store.ColRetconStepID)
+	}
 
 	row, err := reader.ReadRow(ctx, table.Name, key, colNames)
 	if err != nil {
@@ -108,10 +117,17 @@ func ReadRowSnapshot(ctx context.Context, reader RowReader, table store.Table, k
 	}
 
 	cols := make(map[string]ColumnValue, len(dataCols))
+	var pkGCVs map[string]spanner.GenericColumnValue
+	if sidecar && includeStepID {
+		pkGCVs = make(map[string]spanner.GenericColumnValue, len(table.PrimaryKey))
+	}
 	for i, c := range dataCols {
 		var gcv spanner.GenericColumnValue
 		if err := row.Column(i, &gcv); err != nil {
 			return nil, "", fmt.Errorf("read column %s.%s: %w", table.Name, c.Name, err)
+		}
+		if sidecar && includeStepID && c.IsPrimaryKey {
+			pkGCVs[c.Name] = gcv
 		}
 		cv, err := ColumnValueFromGeneric(gcv)
 		if err != nil {
@@ -120,23 +136,45 @@ func ReadRowSnapshot(ctx context.Context, reader RowReader, table store.Table, k
 		cols[c.Name] = cv
 	}
 
-	var stepID spanner.NullString
-	if err := row.Column(len(dataCols), &stepID); err != nil {
-		return nil, "", fmt.Errorf("read column %s.%s: %w", table.Name, store.ColRetconStepID, err)
+	var retconStepID string
+	if !sidecar {
+		var stepID spanner.NullString
+		if err := row.Column(len(dataCols), &stepID); err != nil {
+			return nil, "", fmt.Errorf("read column %s.%s: %w", table.Name, store.ColRetconStepID, err)
+		}
+		if stepID.Valid {
+			retconStepID = stepID.StringVal
+		}
+	} else if includeStepID {
+		rowKey, err := table.RowKeyFromGenericValues(pkGCVs)
+		if err != nil {
+			return nil, "", fmt.Errorf("encode sidecar row key for %s: %w", table.Name, err)
+		}
+		headRow, err := reader.ReadRow(ctx, store.TableRowHeads, spanner.Key{table.Name, rowKey}, []string{"LastStepId"})
+		if err != nil {
+			if spanner.ErrCode(err) != codes.NotFound {
+				return nil, "", fmt.Errorf("read %s(%s, %s): %w", store.TableRowHeads, table.Name, rowKey, err)
+			}
+		} else {
+			var stepID spanner.NullString
+			if err := headRow.Columns(&stepID); err != nil {
+				return nil, "", fmt.Errorf("scan %s(%s, %s): %w", store.TableRowHeads, table.Name, rowKey, err)
+			}
+			if stepID.Valid {
+				retconStepID = stepID.StringVal
+			}
+		}
 	}
 
-	var retconStepID string
-	if stepID.Valid {
-		retconStepID = stepID.StringVal
-	}
 	return &RowSnapshot{Columns: cols}, retconStepID, nil
 }
 
 // ReadRowAtTimestamp performs an immutable historical MVCC single-use read at ts.
 // Returns (snap, expired, err): if ts is older than version retention, expired is true and err is nil.
+// For sidecar tables, skips retcon.RowHeads lookup since step IDs are not used for MVCC diffs.
 func ReadRowAtTimestamp(ctx context.Context, client *spanner.Client, table store.Table, key spanner.Key, ts time.Time) (*RowSnapshot, bool, error) {
 	ro := client.Single().WithTimestampBound(spanner.ReadTimestamp(ts))
-	snap, _, err := ReadRowSnapshot(ctx, ro, table, key)
+	snap, _, err := readRowSnapshot(ctx, ro, table, key, false)
 	if err != nil {
 		if IsRetentionExpiredError(err) {
 			return nil, true, nil

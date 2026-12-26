@@ -816,23 +816,40 @@ func (s *Service) ListTableRows(ctx context.Context, tableName string, filter Ta
 	info := tableInfoFromStore(tbl)
 
 	var (
-		activeQByRowKey map[string][]string
-		activeQTuples   [][]any
+		activeQByRowKey   map[string][]string
+		activeQTuples     [][]any
+		sidecarStepTuples [][]any
 	)
+	emptyPage := func() *TableRowList {
+		return &TableRowList{
+			Table:       info.Name,
+			PrimaryKeys: info.PrimaryKeys,
+			Columns:     info.Columns,
+			Rows:        []TableRow{},
+			HasMore:     false,
+			NextOffset:  page.Offset,
+		}
+	}
+	if tbl.IsSidecar() && filter.StepID != "" {
+		stepRowKeys, err := loadSidecarRowKeysForStep(ctx, ro, tbl.Name, filter.StepID)
+		if err != nil {
+			return nil, fmt.Errorf("list table rows load sidecar step keys: %w", err)
+		}
+		if len(stepRowKeys) == 0 {
+			return emptyPage(), nil
+		}
+		sidecarStepTuples = decodeUniqueRowKeys(tbl, stepRowKeys)
+		if len(sidecarStepTuples) == 0 {
+			return emptyPage(), nil
+		}
+	}
 	if filter.Quarantined != nil {
 		activeQByRowKey, err = loadAllActiveQuarantinedForTable(ctx, ro, tbl.Name)
 		if err != nil {
 			return nil, fmt.Errorf("list table rows load quarantined: %w", err)
 		}
 		if *filter.Quarantined && len(activeQByRowKey) == 0 {
-			return &TableRowList{
-				Table:       info.Name,
-				PrimaryKeys: info.PrimaryKeys,
-				Columns:     info.Columns,
-				Rows:        []TableRow{},
-				HasMore:     false,
-				NextOffset:  page.Offset,
-			}, nil
+			return emptyPage(), nil
 		}
 		keys := make([]string, 0, len(activeQByRowKey))
 		for rk := range activeQByRowKey {
@@ -840,22 +857,16 @@ func (s *Service) ListTableRows(ctx context.Context, tableName string, filter Ta
 		}
 		activeQTuples = decodeUniqueRowKeys(tbl, keys)
 		if *filter.Quarantined && len(activeQTuples) == 0 {
-			return &TableRowList{
-				Table:       info.Name,
-				PrimaryKeys: info.PrimaryKeys,
-				Columns:     info.Columns,
-				Rows:        []TableRow{},
-				HasMore:     false,
-				NextOffset:  page.Offset,
-			}, nil
+			return emptyPage(), nil
 		}
 	}
 
-	stmt, err := buildTableRowsQuery(tbl, filter, activeQTuples)
+	stmt, err := buildTableRowsQuery(tbl, filter, activeQTuples, sidecarStepTuples)
 	if err != nil {
 		return nil, err
 	}
 
+	sidecar := tbl.IsSidecar()
 	dataCols := tbl.DataColumns()
 	iter := ro.Query(ctx, stmt)
 	defer iter.Stop()
@@ -887,11 +898,13 @@ func (s *Service) ListTableRows(ctx context.Context, tableName string, filter Ta
 			stepID   spanner.NullString
 			commitTs spanner.NullTime
 		)
-		if err := row.Column(len(dataCols), &stepID); err != nil {
-			return nil, fmt.Errorf("scan %s.%s: %w", tbl.Name, store.ColRetconStepID, err)
-		}
-		if err := row.Column(len(dataCols)+1, &commitTs); err != nil {
-			return nil, fmt.Errorf("scan %s.%s: %w", tbl.Name, store.ColRetconCommitTs, err)
+		if !sidecar {
+			if err := row.Column(len(dataCols), &stepID); err != nil {
+				return nil, fmt.Errorf("scan %s.%s: %w", tbl.Name, store.ColRetconStepID, err)
+			}
+			if err := row.Column(len(dataCols)+1, &commitTs); err != nil {
+				return nil, fmt.Errorf("scan %s.%s: %w", tbl.Name, store.ColRetconCommitTs, err)
+			}
 		}
 
 		rk, err := tbl.RowKeyFromGenericValues(pkGCVs)
@@ -916,11 +929,24 @@ func (s *Service) ListTableRows(ctx context.Context, tableName string, filter Ta
 
 	rows, hasMore, nextOffset := paginate(rows, page)
 	if len(rows) > 0 {
-		if activeQByRowKey == nil {
-			pageKeys := make([]string, len(rows))
-			for i, r := range rows {
-				pageKeys[i] = r.RowKey
+		pageKeys := make([]string, len(rows))
+		for i, r := range rows {
+			pageKeys[i] = r.RowKey
+		}
+		if sidecar {
+			heads, err := loadSidecarRowHeadsForKeys(ctx, ro, tbl.Name, pageKeys)
+			if err != nil {
+				return nil, fmt.Errorf("list table rows row heads lookup: %w", err)
 			}
+			for i := range rows {
+				if h, ok := heads[rows[i].RowKey]; ok {
+					rows[i].RetconStepID = h.stepID
+					t := h.commitTs.UTC()
+					rows[i].RetconCommitTs = &t
+				}
+			}
+		}
+		if activeQByRowKey == nil {
 			activeQByRowKey, err = loadActiveQuarantinedForKeys(ctx, ro, tbl.Name, pageKeys)
 			if err != nil {
 				return nil, fmt.Errorf("list table rows quarantine lookup: %w", err)
@@ -1348,6 +1374,69 @@ func lookupCatalogTable(ctx context.Context, ro *spanner.ReadOnlyTransaction, ta
 		return store.Table{}, fmt.Errorf("%w: %s", ErrTableNotFound, tableName)
 	}
 	return tbl, nil
+}
+
+type sidecarRowHead struct {
+	stepID   string
+	commitTs time.Time
+}
+
+func loadSidecarRowKeysForStep(ctx context.Context, ro *spanner.ReadOnlyTransaction, tableName, stepID string) ([]string, error) {
+	iter := ro.Query(ctx, spanner.Statement{
+		SQL: `SELECT RowKey
+		      FROM retcon.RowHeads
+		      WHERE TableName = @tableName AND LastStepId = @stepID
+		      ORDER BY RowKey ASC`,
+		Params: map[string]any{"tableName": tableName, "stepID": stepID},
+	})
+	defer iter.Stop()
+
+	var out []string
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var rk string
+		if err := row.Columns(&rk); err != nil {
+			return nil, err
+		}
+		out = append(out, rk)
+	}
+}
+
+func loadSidecarRowHeadsForKeys(ctx context.Context, ro *spanner.ReadOnlyTransaction, tableName string, rowKeys []string) (map[string]sidecarRowHead, error) {
+	out := make(map[string]sidecarRowHead, len(rowKeys))
+	if len(rowKeys) == 0 {
+		return out, nil
+	}
+	iter := ro.Query(ctx, spanner.Statement{
+		SQL: `SELECT RowKey, LastStepId, LastCommitTs
+		      FROM retcon.RowHeads
+		      WHERE TableName = @tableName AND RowKey IN UNNEST(@rowKeys)`,
+		Params: map[string]any{"tableName": tableName, "rowKeys": rowKeys},
+	})
+	defer iter.Stop()
+
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var rk string
+		var h sidecarRowHead
+		if err := row.Columns(&rk, &h.stepID, &h.commitTs); err != nil {
+			return nil, err
+		}
+		h.commitTs = h.commitTs.UTC()
+		out[rk] = h
+	}
 }
 
 func loadAllActiveQuarantinedForTable(ctx context.Context, ro *spanner.ReadOnlyTransaction, tableName string) (map[string][]string, error) {

@@ -122,3 +122,21 @@ func TestRetconSchemaConstants(t *testing.T) {
 		}
 	}
 }
+
+func TestTableIsSidecarAndRowHeadMutations(t *testing.T) {
+	if (Table{TrackingMode: ""}).IsSidecar() {
+		t.Fatal("empty TrackingMode should not be sidecar")
+	}
+	if (Table{TrackingMode: TrackingModeInline}).IsSidecar() {
+		t.Fatal("INLINE should not be sidecar")
+	}
+	if !(Table{TrackingMode: TrackingModeSidecar}).IsSidecar() {
+		t.Fatal("SIDECAR should report IsSidecar() == true")
+	}
+	if m := RowHeadUpsert("SidecarItems", `["i1"]`, "step-1"); m == nil {
+		t.Fatal("RowHeadUpsert returned nil")
+	}
+	if m := RowHeadDelete("SidecarItems", `["i1"]`); m == nil {
+		t.Fatal("RowHeadDelete returned nil")
+	}
+}

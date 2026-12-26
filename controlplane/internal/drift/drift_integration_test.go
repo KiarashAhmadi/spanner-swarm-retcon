@@ -78,6 +78,17 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 		t.Fatalf("clear retcon.StreamPartitions: %v", err)
 	}
 
+	// Register SidecarItems as SIDECAR before loading catalog so drift detector watches it.
+	if _, err := client.Apply(ctx, []*spanner.Mutation{
+		spanner.InsertOrUpdate(
+			store.TableTrackedTables,
+			[]string{"TableName", "TrackingMode", "AttachedAt"},
+			[]any{"SidecarItems", store.TrackingModeSidecar, spanner.CommitTimestamp},
+		),
+	}); err != nil {
+		t.Fatalf("register SidecarItems in retcon.TrackedTables: %v", err)
+	}
+
 	catalog, err := store.LoadCatalog(ctx, client)
 	if err != nil {
 		t.Fatalf("LoadCatalog: %v", err)
@@ -89,6 +100,10 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 	}
 	if len(businessPKs["TypedItems"]) != 7 {
 		t.Fatalf("unexpected TypedItems PK count from catalog: %+v", businessPKs["TypedItems"])
+	}
+	wantSidecarPK := drift.PKColumn{Name: "ItemId", BaseType: "STRING"}
+	if len(businessPKs["SidecarItems"]) != 1 || businessPKs["SidecarItems"][0] != wantSidecarPK {
+		t.Fatalf("unexpected SidecarItems PKs from catalog: %+v, want [%+v]", businessPKs["SidecarItems"], wantSidecarPK)
 	}
 
 	startTs := spannerNow(t, client)
@@ -212,6 +227,31 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 		t.Fatalf("rogue TypedItems INSERT: %v", err)
 	}
 
+	// Tracked sidecar INSERT (Sidecar: true) vs rogue direct INSERT on zero-touch SidecarItems.
+	sidecarTrackedID := "sc-ok-" + uuid.NewString()
+	sidecarTrackedRK := store.MustRowKey(sidecarTrackedID)
+	testdb.Commit(t, client, testdb.StepSpec{
+		Writes: []testdb.RowMutation{{
+			TableName: "SidecarItems",
+			Op:        store.OpInsert,
+			RowKey:    sidecarTrackedRK,
+			Sidecar:   true,
+			Columns:   map[string]any{"ItemId": sidecarTrackedID, "Title": "tracked", "Tag": "ok", "Value": int64(1)},
+		}},
+	})
+	sidecarRogueID := "sc-rogue-" + uuid.NewString()
+	sidecarRogueRK := store.MustRowKey(sidecarRogueID)
+	if _, err := client.Apply(ctx, []*spanner.Mutation{
+		spanner.InsertMap("SidecarItems", map[string]any{
+			"ItemId": sidecarRogueID,
+			"Title":  "rogue",
+			"Tag":    "bad",
+			"Value":  int64(2),
+		}),
+	}); err != nil {
+		t.Fatalf("rogue SidecarItems INSERT: %v", err)
+	}
+
 	endTs1 := spannerNow(t, client)
 
 	st, err := drift.NewSpannerStore(client)
@@ -268,6 +308,15 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 	typedDrifts := loadDriftEventsForRow(t, client, "TypedItems", typedRK)
 	if _, ok := typedDrifts["INSERT"]; !ok {
 		t.Fatalf("missing DriftEvent for rogue TypedItems INSERT on %s; got %+v", typedRK, typedDrifts)
+	}
+
+	// Verify SidecarItems tracked write produced zero drift while rogue write was flagged.
+	if got := loadDriftEventsForRow(t, client, "SidecarItems", sidecarTrackedRK); len(got) != 0 {
+		t.Fatalf("tracked SidecarItems row unexpectedly flagged in retcon.DriftEvents: %+v", got)
+	}
+	sidecarDrifts := loadDriftEventsForRow(t, client, "SidecarItems", sidecarRogueRK)
+	if _, ok := sidecarDrifts["INSERT"]; !ok {
+		t.Fatalf("missing DriftEvent for rogue SidecarItems INSERT on %s; got %+v", sidecarRogueRK, sidecarDrifts)
 	}
 
 	// Verify retcon.StreamPartitions checkpointed root -> FINISHED and child partition(s) -> RUNNING.

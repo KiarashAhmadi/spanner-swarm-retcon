@@ -449,7 +449,7 @@ func TestQuoteIdentAndBuildTableRowsQuery_Safety(t *testing.T) {
 		PrimaryKey: []store.Column{{Name: "EntityId", BaseType: "STRING", IsPrimaryKey: true}},
 		Columns:    []store.Column{{Name: "EntityId", BaseType: "STRING", IsPrimaryKey: true}},
 	}
-	if _, err := buildTableRowsQuery(badTbl, TableRowFilter{Page: Page{Limit: 10}}, nil); !errors.Is(err, ErrInvalidInput) {
+	if _, err := buildTableRowsQuery(badTbl, TableRowFilter{Page: Page{Limit: 10}}, nil, nil); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for unsafe table name, got %v", err)
 	}
 
@@ -466,7 +466,7 @@ func TestQuoteIdentAndBuildTableRowsQuery_Safety(t *testing.T) {
 			{Name: store.ColRetconCommitTs, BaseType: "TIMESTAMP"},
 		},
 	}
-	assetStmt, err := buildTableRowsQuery(assetTbl, TableRowFilter{Page: Page{Limit: 10}}, nil)
+	assetStmt, err := buildTableRowsQuery(assetTbl, TableRowFilter{Page: Page{Limit: 10}}, nil, nil)
 	if err != nil {
 		t.Fatalf("buildTableRowsQuery(app.Assets): %v", err)
 	}
@@ -497,7 +497,7 @@ func TestQuoteIdentAndBuildTableRowsQuery_Safety(t *testing.T) {
 		StepID:      "step-1",
 		Quarantined: &qTrue,
 		Page:        Page{Limit: 25, Offset: 50},
-	}, [][]any{{"t1", int64(7)}})
+	}, [][]any{{"t1", int64(7)}}, nil)
 	if err != nil {
 		t.Fatalf("buildTableRowsQuery: %v", err)
 	}
@@ -523,7 +523,7 @@ func TestQuoteIdentAndBuildTableRowsQuery_Safety(t *testing.T) {
 		PK:          "t1",
 		Quarantined: &qFalse,
 		Page:        Page{Limit: 10, Offset: 0},
-	}, [][]any{{"t1", int64(7)}})
+	}, [][]any{{"t1", int64(7)}}, nil)
 	if err != nil {
 		t.Fatalf("buildTableRowsQuery quarantined=false: %v", err)
 	}
@@ -878,7 +878,7 @@ func TestBuildTableRowsQuery_UniversalPKTypes(t *testing.T) {
 		PK:          encodedPK,
 		Quarantined: &qTrue,
 		Page:        Page{Limit: 10},
-	}, [][]any{{u, ts, d, b, true, int64(-42), "abc"}})
+	}, [][]any{{u, ts, d, b, true, int64(-42), "abc"}}, nil)
 	if err != nil {
 		t.Fatalf("buildTableRowsQuery(TypedItems): %v", err)
 	}
@@ -919,7 +919,7 @@ func TestBuildTableRowsQuery_UniversalPKTypes(t *testing.T) {
 		PrimaryKey: []store.Column{{Name: "KeyBytes", BaseType: "BYTES", IsPrimaryKey: true, KeyOrdinal: 1}},
 		Columns:    []store.Column{{Name: "KeyBytes", BaseType: "BYTES", IsPrimaryKey: true, KeyOrdinal: 1}},
 	}
-	bStmt, err := buildTableRowsQuery(bytesTbl, TableRowFilter{PK: "3q2+", Page: Page{Limit: 10}}, nil)
+	bStmt, err := buildTableRowsQuery(bytesTbl, TableRowFilter{PK: "3q2+", Page: Page{Limit: 10}}, nil, nil)
 	if err != nil {
 		t.Fatalf("buildTableRowsQuery(BinaryKeys): %v", err)
 	}
@@ -933,7 +933,7 @@ func TestBuildTableRowsQuery_UniversalPKTypes(t *testing.T) {
 		PrimaryKey: []store.Column{{Name: "KeyTs", BaseType: "TIMESTAMP", IsPrimaryKey: true, KeyOrdinal: 1}},
 		Columns:    []store.Column{{Name: "KeyTs", BaseType: "TIMESTAMP", IsPrimaryKey: true, KeyOrdinal: 1}},
 	}
-	tStmt, err := buildTableRowsQuery(tsTbl, TableRowFilter{PK: "2026-12-26T12:", Page: Page{Limit: 10}}, nil)
+	tStmt, err := buildTableRowsQuery(tsTbl, TableRowFilter{PK: "2026-12-26T12:", Page: Page{Limit: 10}}, nil, nil)
 	if err != nil {
 		t.Fatalf("buildTableRowsQuery(TimeSeries): %v", err)
 	}
@@ -947,5 +947,62 @@ func TestBuildTableRowsQuery_UniversalPKTypes(t *testing.T) {
 	}
 	if _, _, _, err := buildQuarantinedCTE([]store.Column{{Name: "U", BaseType: "UUID"}}, []string{"`U`"}, [][]any{{"not-a-uuid-type"}}); err == nil {
 		t.Fatal("expected error for mismatched UUID tuple element type")
+	}
+}
+
+func TestBuildTableRowsQuery_SidecarMode(t *testing.T) {
+	tbl := store.Table{
+		Name:         "SidecarItems",
+		RawName:      "SidecarItems",
+		TrackingMode: store.TrackingModeSidecar,
+		PrimaryKey:   []store.Column{{Name: "ItemId", SpannerType: "STRING(64)", BaseType: "STRING", IsPrimaryKey: true, KeyOrdinal: 1}},
+		Columns: []store.Column{
+			{Name: "ItemId", SpannerType: "STRING(64)", BaseType: "STRING", IsPrimaryKey: true, KeyOrdinal: 1},
+			{Name: "Title", SpannerType: "STRING(256)", BaseType: "STRING"},
+		},
+	}
+
+	info := tableInfoFromStore(tbl)
+	if info.TrackingMode != store.TrackingModeSidecar {
+		t.Fatalf("tableInfoFromStore TrackingMode = %q, want SIDECAR", info.TrackingMode)
+	}
+
+	// 1. Plain SIDECAR query omits RetconStepId and RetconCommitTs.
+	stmt, err := buildTableRowsQuery(tbl, TableRowFilter{Page: Page{Limit: 10}}, nil, nil)
+	if err != nil {
+		t.Fatalf("buildTableRowsQuery(sidecar): %v", err)
+	}
+	if strings.Contains(stmt.SQL, store.ColRetconStepID) || strings.Contains(stmt.SQL, store.ColRetconCommitTs) {
+		t.Fatalf("SIDECAR SELECT leaked tracking columns: %s", stmt.SQL)
+	}
+
+	// 2. Composed step_id + quarantined=true builds both s (sPK0) and q (qPK0) CTEs without referencing RetconStepId.
+	qTrue := true
+	stmtBoth, err := buildTableRowsQuery(tbl, TableRowFilter{
+		StepID:      "step-1",
+		Quarantined: &qTrue,
+		PK:          "sc",
+		Page:        Page{Limit: 10},
+	}, [][]any{{"sc1"}}, [][]any{{"sc1"}, {"sc2"}})
+	if err != nil {
+		t.Fatalf("buildTableRowsQuery(sidecar step+quarantined): %v", err)
+	}
+	if strings.Contains(stmtBoth.SQL, store.ColRetconStepID) {
+		t.Fatalf("SIDECAR filtered query leaked RetconStepId: %s", stmtBoth.SQL)
+	}
+	if !reflect.DeepEqual(stmtBoth.Params["qPK0"], []string{"sc1"}) || !reflect.DeepEqual(stmtBoth.Params["sPK0"], []string{"sc1", "sc2"}) {
+		t.Fatalf("unexpected CTE params: %#v", stmtBoth.Params)
+	}
+
+	// 3. step_id set with empty sidecarStepKeys yields unsatisfiable predicate (FALSE).
+	stmtEmpty, err := buildTableRowsQuery(tbl, TableRowFilter{
+		StepID: "step-missing",
+		Page:   Page{Limit: 10},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("buildTableRowsQuery(sidecar empty step keys): %v", err)
+	}
+	if !strings.Contains(stmtEmpty.SQL, "FALSE") {
+		t.Fatalf("expected FALSE predicate for empty sidecarStepKeys: %s", stmtEmpty.SQL)
 	}
 }

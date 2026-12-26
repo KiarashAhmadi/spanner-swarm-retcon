@@ -57,6 +57,12 @@ type Table struct {
 	ReferencingChildren []ChildRef   // incoming interleave/FK references from child tables
 }
 
+// IsSidecar reports whether this table uses zero-touch sidecar tracking
+// (retcon.RowHeads) instead of inline RetconStepId/RetconCommitTs columns.
+func (t Table) IsSidecar() bool {
+	return t.TrackingMode == TrackingModeSidecar
+}
+
 // DataColumns returns all non-generated columns excluding Retcon tracking columns.
 func (t Table) DataColumns() []Column {
 	out := make([]Column, 0, len(t.Columns))

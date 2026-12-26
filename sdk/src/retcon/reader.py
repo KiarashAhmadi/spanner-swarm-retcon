@@ -29,6 +29,9 @@ from retcon.types import (
     TABLE_AGENT_STEPS,
     TABLE_HANDOFFS,
     TABLE_QUARANTINED_ROWS,
+    TABLE_ROW_HEADS,
+    TRACKING_COLUMNS,
+    TRACKING_MODE_SIDECAR,
     UNTRACKED_STEP_ID,
     ReadRecord,
     RowSource,
@@ -249,6 +252,16 @@ def _extract_read_timestamp(results: Any) -> datetime.datetime:
     return normalize_timestamp(read_ts)
 
 
+def _is_sidecar(table_meta: TableSchema) -> bool:
+    return table_meta.tracking_mode == TRACKING_MODE_SIDECAR
+
+
+def _readable_columns_for_mode(table_meta: TableSchema) -> list[str]:
+    if _is_sidecar(table_meta):
+        return [c for c in table_meta.readable_column_names if c not in TRACKING_COLUMNS]
+    return table_meta.readable_column_names
+
+
 def _row_to_dict(columns: Sequence[str], row: Sequence[Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for col, val in zip(columns, row, strict=True):
@@ -314,6 +327,63 @@ class SnapshotReader:
         if self._snapshot_ts is None:
             self._snapshot_ts = _extract_read_timestamp(results)
         return self._snapshot_ts
+
+    def _lookup_sidecar_step_ids(self, table_name: str, row_keys: Sequence[str]) -> dict[str, str]:
+        """Batch-read LastStepId from retcon.RowHeads at the turn's exact snapshot_ts."""
+        unique_keys = sorted(set(row_keys))
+        if not unique_keys:
+            return {}
+        sql = (
+            f"SELECT RowKey, LastStepId FROM {TABLE_ROW_HEADS} "
+            "WHERE TableName = @rh_table AND RowKey IN UNNEST(@rh_keys)"
+        )
+        with self._open_snapshot() as snap:
+            rows = list(
+                snap.execute_sql(
+                    sql,
+                    params={"rh_table": table_name, "rh_keys": unique_keys},
+                    param_types={
+                        "rh_table": param_types.STRING,
+                        "rh_keys": param_types.Array(param_types.STRING),
+                    },
+                )
+            )
+        return {str(row[0]): str(row[1]) for row in rows}
+
+    def _build_read_records(
+        self,
+        table_meta: TableSchema,
+        row_dicts: Sequence[dict[str, Any]],
+        snapshot_ts: datetime.datetime,
+    ) -> tuple[list[ReadRecord], list[tuple[str, str]], list[str]]:
+        extracted = [
+            (row_dict, extract_table_key(table_meta, row_dict)[0]) for row_dict in row_dicts
+        ]
+        sidecar = _is_sidecar(table_meta)
+        sidecar_heads = (
+            self._lookup_sidecar_step_ids(table_meta.name, [rk for _, rk in extracted])
+            if sidecar and extracted
+            else {}
+        )
+        read_records: list[ReadRecord] = []
+        row_pairs: list[tuple[str, str]] = []
+        step_ids: list[str] = []
+        for row_dict, row_key in extracted:
+            if sidecar:
+                src = sidecar_heads.get(row_key) or UNTRACKED_STEP_ID
+            else:
+                src = row_dict.get(RETCON_STEP_ID_COL) or UNTRACKED_STEP_ID
+            row_pairs.append((table_meta.name, row_key))
+            step_ids.append(src)
+            read_records.append(
+                ReadRecord(
+                    table=table_meta.name,
+                    row_key=row_key,
+                    source_step_id=src,
+                    snapshot_ts=snapshot_ts,
+                )
+            )
+        return read_records, row_pairs, step_ids
 
     def _early_quarantine_check(
         self,
@@ -385,7 +455,7 @@ class SnapshotReader:
         """Fetch a single row by primary key from the turn's consistent snapshot."""
         table_meta = self._catalog.get_table(table)
         row_key, key_values = extract_table_key(table_meta, key)
-        columns = table_meta.readable_column_names
+        columns = _readable_columns_for_mode(table_meta)
 
         with self._open_snapshot() as snap:
             results = snap.read(
@@ -399,7 +469,11 @@ class SnapshotReader:
         row_dict = _row_to_dict(columns, rows[0]) if rows else None
         source_step_ids: list[str] = []
         if row_dict is not None:
-            src = row_dict.get(RETCON_STEP_ID_COL) or UNTRACKED_STEP_ID
+            if _is_sidecar(table_meta):
+                heads = self._lookup_sidecar_step_ids(table_meta.name, [row_key])
+                src = heads.get(row_key) or UNTRACKED_STEP_ID
+            else:
+                src = row_dict.get(RETCON_STEP_ID_COL) or UNTRACKED_STEP_ID
             source_step_ids.append(src)
 
         self._early_quarantine_check(
@@ -442,7 +516,7 @@ class SnapshotReader:
             raise ValueError("limit must be a positive integer")
 
         table_meta = self._catalog.get_table(table)
-        columns = table_meta.readable_column_names
+        columns = _readable_columns_for_mode(table_meta)
         select_cols = ", ".join(_quote_ident(c) for c in columns)
 
         clauses, params, p_types = _build_where_clause(table_meta, where)
@@ -462,23 +536,9 @@ class SnapshotReader:
             snapshot_ts = self._capture_snapshot_ts(results)
 
         row_dicts = [_row_to_dict(columns, r) for r in raw_rows]
-        read_records: list[ReadRecord] = []
-        row_pairs: list[tuple[str, str]] = []
-        step_ids: list[str] = []
-
-        for row_dict in row_dicts:
-            row_key, _ = extract_table_key(table_meta, row_dict)
-            src = row_dict.get(RETCON_STEP_ID_COL) or UNTRACKED_STEP_ID
-            row_pairs.append((table_meta.name, row_key))
-            step_ids.append(src)
-            read_records.append(
-                ReadRecord(
-                    table=table_meta.name,
-                    row_key=row_key,
-                    source_step_id=src,
-                    snapshot_ts=snapshot_ts,
-                )
-            )
+        read_records, row_pairs, step_ids = self._build_read_records(
+            table_meta, row_dicts, snapshot_ts
+        )
 
         self._early_quarantine_check(
             step_ids=step_ids,
@@ -523,7 +583,7 @@ class SnapshotReader:
             raise ValueError(f"Unknown column {column!r} on table {table_meta.name!r}")
 
         select_list: list[str] = list(table_meta.pk_column_names)
-        if RETCON_STEP_ID_COL not in select_list:
+        if not _is_sidecar(table_meta) and RETCON_STEP_ID_COL not in select_list:
             select_list.append(RETCON_STEP_ID_COL)
         if column is not None and column not in select_list:
             select_list.append(column)
@@ -550,23 +610,9 @@ class SnapshotReader:
             )
 
         row_dicts = [_row_to_dict(select_list, r) for r in raw_rows]
-        read_records: list[ReadRecord] = []
-        row_pairs: list[tuple[str, str]] = []
-        step_ids: list[str] = []
-
-        for row_dict in row_dicts:
-            row_key, _ = extract_table_key(table_meta, row_dict)
-            src = row_dict.get(RETCON_STEP_ID_COL) or UNTRACKED_STEP_ID
-            row_pairs.append((table_meta.name, row_key))
-            step_ids.append(src)
-            read_records.append(
-                ReadRecord(
-                    table=table_meta.name,
-                    row_key=row_key,
-                    source_step_id=src,
-                    snapshot_ts=snapshot_ts,
-                )
-            )
+        read_records, row_pairs, step_ids = self._build_read_records(
+            table_meta, row_dicts, snapshot_ts
+        )
 
         self._early_quarantine_check(
             step_ids=step_ids,
@@ -623,7 +669,7 @@ class SnapshotReader:
             raise ValueError(f"Unknown vector column {column!r} on table {table_meta.name!r}")
         vec_col = table_meta.column_map[column]
 
-        columns = table_meta.readable_column_names
+        columns = _readable_columns_for_mode(table_meta)
         select_cols = ", ".join(_quote_ident(c) for c in columns)
 
         clauses, params, p_types = _build_where_clause(table_meta, where)
@@ -652,23 +698,9 @@ class SnapshotReader:
             snapshot_ts = self._capture_snapshot_ts(results)
 
         row_dicts = [_row_to_dict(columns, r[: len(columns)]) for r in raw_rows]
-        read_records: list[ReadRecord] = []
-        row_pairs: list[tuple[str, str]] = []
-        step_ids: list[str] = []
-
-        for row_dict in row_dicts:
-            row_key, _ = extract_table_key(table_meta, row_dict)
-            src = row_dict.get(RETCON_STEP_ID_COL) or UNTRACKED_STEP_ID
-            row_pairs.append((table_meta.name, row_key))
-            step_ids.append(src)
-            read_records.append(
-                ReadRecord(
-                    table=table_meta.name,
-                    row_key=row_key,
-                    source_step_id=src,
-                    snapshot_ts=snapshot_ts,
-                )
-            )
+        read_records, row_pairs, step_ids = self._build_read_records(
+            table_meta, row_dicts, snapshot_ts
+        )
 
         self._early_quarantine_check(
             step_ids=step_ids,
@@ -711,6 +743,10 @@ class SnapshotReader:
                     f"RowSource for {src.table!r} must provide {len(table_meta.pk_columns)} "
                     f"key column(s), got {len(src.key)}"
                 )
+            if not _is_sidecar(table_meta) and src.step is None:
+                raise ValueError(
+                    f"RowSource for INLINE table {src.table!r} requires a step column name"
+                )
             validated_sources.append((src, table_meta))
 
         with self._open_snapshot() as snap:
@@ -724,13 +760,19 @@ class SnapshotReader:
             field_names = [f.name for f in results.fields]
 
         field_set = set(field_names)
-        for src, _ in validated_sources:
+        sidecar_lookup_sources: set[int] = set()
+        for idx, (src, table_meta) in enumerate(validated_sources):
             missing_keys = [k for k in src.key if k not in field_set]
             if missing_keys:
                 raise ValueError(
                     f"turn.sql() result is missing key column(s) {missing_keys} "
                     f"declared for source table {src.table!r}"
                 )
+            if _is_sidecar(table_meta) and (
+                src.step is None or (src.step == RETCON_STEP_ID_COL and src.step not in field_set)
+            ):
+                sidecar_lookup_sources.add(idx)
+                continue
             if src.step not in field_set:
                 raise ValueError(
                     f"turn.sql() result is missing step column {src.step!r} "
@@ -738,12 +780,10 @@ class SnapshotReader:
                 )
 
         row_dicts = [_row_to_dict(field_names, r) for r in raw_rows]
-        read_records: list[ReadRecord] = []
-        row_pairs: list[tuple[str, str]] = []
-        step_ids: list[str] = []
-
+        pending_entries: list[tuple[int, dict[str, Any], TableSchema, str]] = []
+        keys_to_lookup: dict[str, list[str]] = {}
         for row_dict in row_dicts:
-            for src, table_meta in validated_sources:
+            for idx, (src, table_meta) in enumerate(validated_sources):
                 key_vals = [row_dict[k] for k in src.key]
                 if all(v is None for v in key_vals):
                     continue
@@ -753,17 +793,34 @@ class SnapshotReader:
                     )
                 pk_types = [col.base_type for col in table_meta.pk_columns]
                 row_key = encode_row_key_typed(key_vals, pk_types)
+                pending_entries.append((idx, row_dict, table_meta, row_key))
+                if idx in sidecar_lookup_sources:
+                    keys_to_lookup.setdefault(table_meta.name, []).append(row_key)
+
+        sidecar_heads_by_table = {
+            tbl: self._lookup_sidecar_step_ids(tbl, keys) for tbl, keys in keys_to_lookup.items()
+        }
+
+        read_records: list[ReadRecord] = []
+        row_pairs: list[tuple[str, str]] = []
+        step_ids: list[str] = []
+        for idx, row_dict, table_meta, row_key in pending_entries:
+            src, _ = validated_sources[idx]
+            if idx in sidecar_lookup_sources:
+                src_step = sidecar_heads_by_table[table_meta.name].get(row_key) or UNTRACKED_STEP_ID
+            else:
+                assert src.step is not None
                 src_step = row_dict[src.step] or UNTRACKED_STEP_ID
-                row_pairs.append((table_meta.name, row_key))
-                step_ids.append(src_step)
-                read_records.append(
-                    ReadRecord(
-                        table=table_meta.name,
-                        row_key=row_key,
-                        source_step_id=src_step,
-                        snapshot_ts=snapshot_ts,
-                    )
+            row_pairs.append((table_meta.name, row_key))
+            step_ids.append(src_step)
+            read_records.append(
+                ReadRecord(
+                    table=table_meta.name,
+                    row_key=row_key,
+                    source_step_id=src_step,
+                    snapshot_ts=snapshot_ts,
                 )
+            )
 
         self._early_quarantine_check(
             step_ids=step_ids,

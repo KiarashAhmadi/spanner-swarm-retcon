@@ -29,7 +29,7 @@ Make Retcon plug cleanly into any existing (brownfield retail) or new (greenfiel
     3. `retcon detach [--dry-run | --apply]` drains queues and removes Retcon DDL objects cleanly.
   - **Done when:** Real-Spanner integration tests attach Retcon to an already-populated database via `UpdateDatabaseDdl` without recreating it or losing existing data, verify `--dry-run` emits valid DDL, and confirm non-opted-in tables remain untouched.
 
-- [ ] **M6.5 Optional zero-touch sidecar mode (`retcon.RowHeads`)**
+- [x] **M6.5 Optional zero-touch sidecar mode (`retcon.RowHeads`)**
   - **Needs:** M6.4
   - **Files:** `schema/`, `controlplane/internal/store/`, `controlplane/internal/resolve/`, `sdk/src/retcon/`, `docs/contracts.md`
   - **Scope:** For strict regulated or legacy customer tables where `ALTER TABLE` is prohibited, support an opt-in sidecar table `retcon.RowHeads(TableName, RowKey, LastStepId, LastCommitTs)` updated atomically alongside `RowWrites`. Support per-table inline tracking columns or sidecar `RowHeads` transparently across SDK reads, commit gating, and resolution without weakening I1, I2, or I7.

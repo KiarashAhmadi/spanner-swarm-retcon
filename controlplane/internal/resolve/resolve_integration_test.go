@@ -1602,3 +1602,288 @@ func TestM6_3_I6_I7_I8_I12_ForeignKeyUndoUntrackedCascadeAndSelfFK(t *testing.T)
 		t.Fatal("I8: expected TreeNodes root deleted after resume")
 	}
 }
+
+func readRowHead(t *testing.T, client *spanner.Client, tableName, rowKey string) (found bool, lastStepID string) {
+	t.Helper()
+	row, err := client.Single().WithTimestampBound(spanner.StrongRead()).
+		ReadRow(context.Background(), store.TableRowHeads, spanner.Key{tableName, rowKey}, []string{"LastStepId"})
+	if err != nil {
+		if spanner.ErrCode(err) == codes.NotFound {
+			return false, ""
+		}
+		t.Fatalf("read retcon.RowHeads(%s, %s): %v", tableName, rowKey, err)
+	}
+	if err := row.Columns(&lastStepID); err != nil {
+		t.Fatalf("scan retcon.RowHeads(%s, %s): %v", tableName, rowKey, err)
+	}
+	return true, lastStepID
+}
+
+func readSidecarItem(t *testing.T, client *spanner.Client, id string) (found bool, title, tag string, val int64) {
+	t.Helper()
+	row, err := client.Single().WithTimestampBound(spanner.StrongRead()).
+		ReadRow(context.Background(), "SidecarItems", spanner.Key{id}, []string{"Title", "Tag", "Value"})
+	if err != nil {
+		if spanner.ErrCode(err) == codes.NotFound {
+			return false, "", "", 0
+		}
+		t.Fatalf("read SidecarItems(%s): %v", id, err)
+	}
+	var titleNS, tagNS spanner.NullString
+	var valNI spanner.NullInt64
+	if err := row.Columns(&titleNS, &tagNS, &valNI); err != nil {
+		t.Fatalf("scan SidecarItems(%s): %v", id, err)
+	}
+	return true, titleNS.StringVal, tagNS.StringVal, valNI.Int64
+}
+
+func countRowWritesForStep(t *testing.T, client *spanner.Client, stepID string) int64 {
+	t.Helper()
+	iter := client.Single().WithTimestampBound(spanner.StrongRead()).Query(context.Background(), spanner.Statement{
+		SQL:    `SELECT COUNT(*) FROM retcon.RowWrites WHERE StepId = @sid`,
+		Params: map[string]any{"sid": stepID},
+	})
+	defer iter.Stop()
+	row, err := iter.Next()
+	if err != nil {
+		t.Fatalf("count RowWrites for %s: %v", stepID, err)
+	}
+	var n int64
+	if err := row.Columns(&n); err != nil {
+		t.Fatalf("scan RowWrites count for %s: %v", stepID, err)
+	}
+	return n
+}
+
+func TestM6_5_I1_I2_I6_I7_I12_SidecarMode_UndoMergeReviewAndRestamp(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Client(t)
+
+	// 1. Register SidecarItems as SIDECAR and confirm zero tracking columns in INFORMATION_SCHEMA.
+	if _, err := client.Apply(ctx, []*spanner.Mutation{
+		spanner.InsertOrUpdate(
+			store.TableTrackedTables,
+			[]string{"TableName", "TrackingMode", "AttachedAt"},
+			[]any{"SidecarItems", store.TrackingModeSidecar, spanner.CommitTimestamp},
+		),
+	}); err != nil {
+		t.Fatalf("register SidecarItems: %v", err)
+	}
+
+	colIter := client.Single().Query(ctx, spanner.Statement{
+		SQL: `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+		      WHERE TABLE_SCHEMA = '' AND TABLE_NAME = 'SidecarItems'`,
+	})
+	var cols []string
+	if err := colIter.Do(func(r *spanner.Row) error {
+		var c string
+		if err := r.Columns(&c); err != nil {
+			return err
+		}
+		cols = append(cols, c)
+		return nil
+	}); err != nil {
+		t.Fatalf("query SidecarItems columns: %v", err)
+	}
+	for _, c := range cols {
+		if store.IsTrackingColumn(c) {
+			t.Fatalf("SidecarItems must not carry tracking column %q", c)
+		}
+	}
+
+	catalog, err := store.LoadCatalog(ctx, client)
+	if err != nil {
+		t.Fatalf("LoadCatalog: %v", err)
+	}
+	if !catalog["SidecarItems"].IsSidecar() {
+		t.Fatalf("SidecarItems TrackingMode = %q, want SIDECAR", catalog["SidecarItems"].TrackingMode)
+	}
+
+	uid := uuid.NewString()[:8]
+	idIns := "sc-ins-" + uid
+	idMerge := "sc-mrg-" + uid
+	idDel := "sc-del-" + uid
+	idKeep := "sc-keep-" + uid
+	idRest := "sc-rest-" + uid
+	idNoop := "sc-noop-" + uid
+	idOk := "sc-ok-" + uid
+
+	rkIns := store.MustRowKey(idIns)
+	rkMerge := store.MustRowKey(idMerge)
+	rkDel := store.MustRowKey(idDel)
+	rkKeep := store.MustRowKey(idKeep)
+	rkRest := store.MustRowKey(idRest)
+	rkNoop := store.MustRowKey(idNoop)
+	rkOk := store.MustRowKey(idOk)
+
+	// 2. Seed initial clean sidecar rows.
+	seed := testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "importer",
+		Kind:    store.StepKindImport,
+		Writes: []testdb.RowMutation{
+			{TableName: "SidecarItems", Op: store.OpInsert, RowKey: rkMerge, Sidecar: true, Columns: map[string]any{"ItemId": idMerge, "Title": "m", "Tag": "base", "Value": int64(10)}},
+			{TableName: "SidecarItems", Op: store.OpInsert, RowKey: rkDel, Sidecar: true, Columns: map[string]any{"ItemId": idDel, "Title": "d", "Tag": "orig", "Value": int64(20)}},
+			{TableName: "SidecarItems", Op: store.OpInsert, RowKey: rkKeep, Sidecar: true, Columns: map[string]any{"ItemId": idKeep, "Title": "k", "Tag": "base", "Value": int64(30)}},
+			{TableName: "SidecarItems", Op: store.OpInsert, RowKey: rkRest, Sidecar: true, Columns: map[string]any{"ItemId": idRest, "Title": "r", "Tag": "base", "Value": int64(40)}},
+			{TableName: "SidecarItems", Op: store.OpInsert, RowKey: rkNoop, Sidecar: true, Columns: map[string]any{"ItemId": idNoop, "Title": "n", "Tag": "same", "Value": int64(50)}},
+			{TableName: "SidecarItems", Op: store.OpInsert, RowKey: rkOk, Sidecar: true, Columns: map[string]any{"ItemId": idOk, "Title": "ok", "Tag": "healthy", "Value": int64(60)}},
+		},
+	})
+
+	// 3. Poison step performs INSERT, UPDATE (merge), DELETE, UPDATE (keep), UPDATE (restore), and same-value NOOP update.
+	poison := testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "agent-sc",
+		Writes: []testdb.RowMutation{
+			{TableName: "SidecarItems", Op: store.OpInsert, RowKey: rkIns, Sidecar: true, Columns: map[string]any{"ItemId": idIns, "Title": "bad", "Tag": "bad", "Value": int64(99)}},
+			{TableName: "SidecarItems", Op: store.OpUpdate, RowKey: rkMerge, Sidecar: true, Columns: map[string]any{"ItemId": idMerge, "Tag": "poison"}},
+			{TableName: "SidecarItems", Op: store.OpDelete, RowKey: rkDel, Key: spanner.Key{idDel}, Sidecar: true},
+			{TableName: "SidecarItems", Op: store.OpUpdate, RowKey: rkKeep, Sidecar: true, Columns: map[string]any{"ItemId": idKeep, "Tag": "poison"}},
+			{TableName: "SidecarItems", Op: store.OpUpdate, RowKey: rkRest, Sidecar: true, Columns: map[string]any{"ItemId": idRest, "Tag": "poison"}},
+			{TableName: "SidecarItems", Op: store.OpUpdate, RowKey: rkNoop, Sidecar: true, Columns: map[string]any{"ItemId": idNoop, "Tag": "same"}},
+		},
+	})
+
+	// Verify atomic retcon.RowHeads updates on INSERT and DELETE (I1).
+	if found, sid := readRowHead(t, client, "SidecarItems", rkIns); !found || sid != poison.StepID {
+		t.Fatalf("RowHeads(rkIns) = (%v, %q), want (true, %q)", found, sid, poison.StepID)
+	}
+	if found, _ := readRowHead(t, client, "SidecarItems", rkDel); found {
+		t.Fatal("RowHeads(rkDel) should be deleted on DELETE")
+	}
+
+	// 4. Disjoint healthy update on idMerge (Value=77) + overlapping healthy update on idRest (Tag=human).
+	testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "human-ops",
+		Kind:    store.StepKindHuman,
+		Writes: []testdb.RowMutation{
+			{TableName: "SidecarItems", Op: store.OpUpdate, RowKey: rkMerge, Sidecar: true, Columns: map[string]any{"ItemId": idMerge, "Value": int64(77)}},
+			{TableName: "SidecarItems", Op: store.OpUpdate, RowKey: rkRest, Sidecar: true, Columns: map[string]any{"ItemId": idRest, "Tag": "human"}},
+		},
+	})
+	// Direct rogue update on idKeep (leaves retcon.RowHeads.LastStepId = poison.StepID!) -> OVERLAP while head is quarantined.
+	if _, err := client.Apply(ctx, []*spanner.Mutation{
+		spanner.UpdateMap("SidecarItems", map[string]any{"ItemId": idKeep, "Tag": "rogue-keep"}),
+	}); err != nil {
+		t.Fatalf("rogue update idKeep: %v", err)
+	}
+
+	// 5. Dry-run preview (I12) mutates nothing.
+	prev, err := resolve.Preview(ctx, client, poison.StepID)
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	if prev.Summary.InsertsToDelete != 1 || prev.Summary.DeletesToReinsert != 1 ||
+		prev.Summary.RowsToMerge != 1 || prev.Summary.NoopRows != 1 || prev.Summary.ReviewsRequired != 2 {
+		t.Fatalf("unexpected sidecar preview summary: %+v", prev.Summary)
+	}
+
+	// 6. Contain & resolve (I6, I7).
+	inc, err := contain.NewRunner(client).FlagAndContain(ctx, contain.FlagRequest{
+		StepID:    poison.StepID,
+		Reason:    "m6.5 sidecar test",
+		FlaggedBy: "test",
+	})
+	if err != nil {
+		t.Fatalf("FlagAndContain: %v", err)
+	}
+	res, err := resolve.Resolve(ctx, client, inc.IncidentID)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if res.Phase != store.IncidentPhaseReview || res.OpenReviews != 2 {
+		t.Fatalf("Resolve = (phase=%q, open=%d), want (REVIEW, 2)", res.Phase, res.OpenReviews)
+	}
+
+	// INSERT undo: business row AND RowHeads deleted.
+	if found, _, _, _ := readSidecarItem(t, client, idIns); found {
+		t.Fatal("idIns should be deleted")
+	}
+	if found, _ := readRowHead(t, client, "SidecarItems", rkIns); found {
+		t.Fatal("RowHeads(rkIns) should be deleted after INSERT undo")
+	}
+
+	// UPDATE 3-way merge: Tag restored to base, healthy Value=77 preserved, RowHeads updated to clean step.
+	if found, _, tag, val := readSidecarItem(t, client, idMerge); !found || tag != "base" || val != 77 {
+		t.Fatalf("idMerge = (%v, %q, %d), want (true, base, 77)", found, tag, val)
+	}
+	if found, sid := readRowHead(t, client, "SidecarItems", rkMerge); !found || sid == "" || sid == poison.StepID {
+		t.Fatalf("RowHeads(rkMerge) = (%v, %q), want clean RETCON step", found, sid)
+	}
+
+	// DELETE undo: business row reinserted AND RowHeads upserted to clean step.
+	if found, title, tag, val := readSidecarItem(t, client, idDel); !found || title != "d" || tag != "orig" || val != 20 {
+		t.Fatalf("idDel = (%v, %q, %q, %d), want (true, d, orig, 20)", found, title, tag, val)
+	}
+	if found, sid := readRowHead(t, client, "SidecarItems", rkDel); !found || sid == "" || sid == poison.StepID {
+		t.Fatalf("RowHeads(rkDel) = (%v, %q), want clean RETCON step", found, sid)
+	}
+
+	// PlanNoop restamp: RowHeads updated to clean RETCON step, SidecarItems untouched, zero RowWrites for rkNoop.
+	if found, _, tag, val := readSidecarItem(t, client, idNoop); !found || tag != "same" || val != 50 {
+		t.Fatalf("idNoop = (%v, %q, %d), want (true, same, 50)", found, tag, val)
+	}
+	foundNoop, noopHead := readRowHead(t, client, "SidecarItems", rkNoop)
+	if !foundNoop || noopHead == "" || noopHead == poison.StepID {
+		t.Fatalf("RowHeads(rkNoop) = (%v, %q), want clean RETCON step (restamped)", foundNoop, noopHead)
+	}
+	// Verify no RowWrites entry was created for rkNoop by noopHead.
+	rwIter := client.Single().WithTimestampBound(spanner.StrongRead()).Query(ctx, spanner.Statement{
+		SQL:    `SELECT COUNT(*) FROM retcon.RowWrites WHERE StepId = @sid AND TableName = 'SidecarItems' AND RowKey = @rk`,
+		Params: map[string]any{"sid": noopHead, "rk": rkNoop},
+	})
+	rwRow, err := rwIter.Next()
+	rwIter.Stop()
+	if err != nil {
+		t.Fatalf("check noop RowWrites: %v", err)
+	}
+	var noopRW int64
+	if err := rwRow.Columns(&noopRW); err != nil || noopRW != 0 {
+		t.Fatalf("PlanNoop restamp unexpectedly wrote %d RowWrites for sidecar row (err=%v)", noopRW, err)
+	}
+
+	// Healthy row untouched (I6).
+	if found, sid := readRowHead(t, client, "SidecarItems", rkOk); !found || sid != seed.StepID {
+		t.Fatalf("I6 violated: RowHeads(rkOk) = (%v, %q), want (true, %q)", found, sid, seed.StepID)
+	}
+
+	// 7. OVERLAP review -> keep_current while RowHeads.LastStepId == poison.StepID:
+	//    restamps RowHeads to clean RETCON step with ZERO RowWrites and untouched SidecarItems!
+	if found, sid := readRowHead(t, client, "SidecarItems", rkKeep); !found || sid != poison.StepID {
+		t.Fatalf("pre-review RowHeads(rkKeep) = (%v, %q), want (true, %q)", found, sid, poison.StepID)
+	}
+	rrKeep, err := resolve.ResolveReview(ctx, client, inc.IncidentID, resolve.ResolveReviewRequest{
+		TableName:  "SidecarItems",
+		RowKey:     rkKeep,
+		Choice:     store.ReviewChoiceKeepCurrent,
+		ResolvedBy: "ops-reviewer",
+	})
+	if err != nil || rrKeep.RetconStepID == "" {
+		t.Fatalf("ResolveReview keep_current = (%+v, %v), want RetconStepID set", rrKeep, err)
+	}
+	if found, sid := readRowHead(t, client, "SidecarItems", rkKeep); !found || sid != rrKeep.RetconStepID {
+		t.Fatalf("post keep_current RowHeads(rkKeep) = (%v, %q), want (true, %q)", found, sid, rrKeep.RetconStepID)
+	}
+	if n := countRowWritesForStep(t, client, rrKeep.RetconStepID); n != 0 {
+		t.Fatalf("sidecar keep_current restamp wrote %d RowWrites, want 0", n)
+	}
+	if found, _, tag, _ := readSidecarItem(t, client, idKeep); !found || tag != "rogue-keep" {
+		t.Fatalf("keep_current altered idKeep: (%v, %q)", found, tag)
+	}
+
+	// 8. OVERLAP review -> restore_base: restores SidecarItems and updates RowHeads; incident becomes RESOLVED.
+	rrRest, err := resolve.ResolveReview(ctx, client, inc.IncidentID, resolve.ResolveReviewRequest{
+		TableName:  "SidecarItems",
+		RowKey:     rkRest,
+		Choice:     store.ReviewChoiceRestoreBase,
+		ResolvedBy: "ops-reviewer",
+	})
+	if err != nil || rrRest.IncidentPhase != store.IncidentPhaseResolved || rrRest.RetconStepID == "" {
+		t.Fatalf("ResolveReview restore_base = (%+v, %v), want RESOLVED with RetconStepID", rrRest, err)
+	}
+	if found, _, tag, val := readSidecarItem(t, client, idRest); !found || tag != "base" || val != 40 {
+		t.Fatalf("restore_base on idRest = (%v, %q, %d), want (true, base, 40)", found, tag, val)
+	}
+	if found, sid := readRowHead(t, client, "SidecarItems", rkRest); !found || sid != rrRest.RetconStepID {
+		t.Fatalf("post restore_base RowHeads(rkRest) = (%v, %q), want (true, %q)", found, sid, rrRest.RetconStepID)
+	}
+}

@@ -42,11 +42,13 @@ from retcon.types import (
     TABLE_HANDOFFS,
     TABLE_QUARANTINED_ROWS,
     TABLE_REVIEW_ITEMS,
+    TABLE_ROW_HEADS,
     TABLE_ROW_WRITES,
     TABLE_STEP_INPUTS,
     TABLE_STEP_SCOPES,
     TABLE_TRACKED_TABLES,
     TRACKING_MODE_INLINE,
+    TRACKING_MODE_SIDECAR,
 )
 
 
@@ -1003,6 +1005,168 @@ def test_I1_I2_universal_pk_types_roundtrip_and_quarantine(retcon_client: Client
     )
     with pytest.raises(QuarantinedError):
         retcon_client.agent(_uid("typed-blocked")).turn().get("TypedItems", composite_key)
+
+
+@pytest.mark.integration
+def test_I1_I2_I10_sidecar_zero_touch_table(retcon_client: Client) -> None:
+    """I1, I2 & I10 (M6.5): SidecarItems has zero tracking columns; writes atomically upsert/delete
+    retcon.RowHeads, reads resolve LastStepId at snapshot_ts, and quarantining blocks reads/commits."""
+    db = retcon_client.database
+
+    def _register_sidecar(txn: spanner.transaction.Transaction) -> None:
+        txn.insert_or_update(
+            TABLE_TRACKED_TABLES,
+            columns=["TableName", "TrackingMode", "AttachedAt"],
+            values=[["SidecarItems", TRACKING_MODE_SIDECAR, spanner.COMMIT_TIMESTAMP]],
+        )
+
+    db.run_in_transaction(_register_sidecar)
+    catalog = retcon_client.refresh_catalog()
+    assert "SidecarItems" in catalog
+    assert catalog.get_table("SidecarItems").tracking_mode == TRACKING_MODE_SIDECAR
+
+    # Confirm zero Retcon tracking columns exist in INFORMATION_SCHEMA on SidecarItems.
+    with db.snapshot() as snap:
+        col_names = {
+            r[0]
+            for r in snap.execute_sql(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+                "WHERE TABLE_SCHEMA = '' AND TABLE_NAME = 'SidecarItems'"
+            )
+        }
+    assert "RetconStepId" not in col_names
+    assert "RetconCommitTs" not in col_names
+
+    tag = _uid("stag")
+    s1 = _uid("sc")
+    s2 = _uid("sc")
+    s_rogue = _uid("sc-rogue")
+    secret_title = "SECRET_SIDECAR_PAYLOAD_DO_NOT_COPY"
+
+    # Turn 1: insert s1 and s2 -> verify retcon.RowHeads populated atomically.
+    t1 = retcon_client.agent(_uid("sc-writer")).turn()
+    t1.insert("SidecarItems", {"ItemId": s1, "Title": secret_title, "Tag": tag, "Value": 10})
+    t1.insert("SidecarItems", {"ItemId": s2, "Title": "Second", "Tag": tag, "Value": 25})
+    res1 = t1.commit()
+
+    # Direct untracked insert bypassing SDK (no retcon.RowHeads row) -> 'untracked' attribution.
+    def _seed_rogue(txn: spanner.transaction.Transaction) -> None:
+        txn.insert(
+            "SidecarItems",
+            columns=["ItemId", "Title", "Tag", "Value"],
+            values=[[s_rogue, "Direct", tag, 5]],
+        )
+
+    db.run_in_transaction(_seed_rogue)
+
+    # Turn 2: get, query, aggregate, sql(step=None), update s1, delete s2.
+    t2 = retcon_client.agent(_uid("sc-reader")).turn()
+    got1 = t2.get("SidecarItems", s1)
+    assert got1 == {"ItemId": s1, "Title": secret_title, "Tag": tag, "Value": 10}
+    got_rogue = t2.get("SidecarItems", s_rogue)
+    assert got_rogue == {"ItemId": s_rogue, "Title": "Direct", "Tag": tag, "Value": 5}
+
+    queried = t2.query("SidecarItems", where={"Tag": tag}, order_by="ItemId ASC")
+    assert {r["ItemId"] for r in queried} == {s1, s2, s_rogue}
+    assert t2.aggregate("SidecarItems", "SUM", column="Value", where={"Tag": tag}) == 40
+
+    sql_rows = t2.sql(
+        "SELECT ItemId, Title FROM SidecarItems WHERE Tag = @tag ORDER BY ItemId",
+        params={"tag": tag},
+        param_types={"tag": param_types.STRING},
+        sources=[RowSource("SidecarItems", key=["ItemId"], step=None)],
+    )
+    assert len(sql_rows) == 3
+
+    # Default RowSource.step (RetconStepId) also resolves via RowHeads when omitted from SELECT.
+    sql_default_rows = t2.sql(
+        "SELECT ItemId FROM SidecarItems WHERE ItemId = @id",
+        params={"id": s1},
+        param_types={"id": param_types.STRING},
+        sources=[RowSource("SidecarItems", key=["ItemId"])],
+    )
+    assert sql_default_rows == [{"ItemId": s1}]
+
+    t2.update("SidecarItems", {"ItemId": s1, "Value": 99})
+    t2.delete("SidecarItems", s2)
+    res2 = t2.commit()
+
+    with db.snapshot(multi_use=True) as snap:
+        reads2 = {
+            (r[0], r[1])
+            for r in snap.execute_sql(
+                f"SELECT SourceStepId, RowKey FROM {TABLE_STEP_INPUTS} "
+                "WHERE StepId = @s AND Kind = 'READ' AND TableName = 'SidecarItems'",
+                params={"s": res2.step_id},
+                param_types={"s": param_types.STRING},
+            )
+        }
+        assert reads2 == {
+            (res1.step_id, encode_row_key([s1])),
+            (res1.step_id, encode_row_key([s2])),
+            ("untracked", encode_row_key([s_rogue])),
+        }
+
+        scopes2 = [
+            r[0]
+            for r in snap.execute_sql(
+                f"SELECT TO_JSON_STRING(Filters) FROM {TABLE_STEP_SCOPES} WHERE StepId = @s",
+                params={"s": res2.step_id},
+                param_types={"s": param_types.STRING},
+            )
+        ]
+        assert all(secret_title not in f for f in scopes2)  # I10: no payload copies
+
+        heads = {
+            r[0]: r[1]
+            for r in snap.execute_sql(
+                f"SELECT RowKey, LastStepId FROM {TABLE_ROW_HEADS} "
+                "WHERE TableName = 'SidecarItems' AND RowKey IN UNNEST(@ks)",
+                params={"ks": [encode_row_key([s1]), encode_row_key([s2])]},
+                param_types={"ks": param_types.Array(param_types.STRING)},
+            )
+        }
+        assert heads == {encode_row_key([s1]): res2.step_id}
+
+    # Mid-thought read before quarantine; quarantine res2 ONLY (rows=[]) to verify RowHeads path.
+    mid_turn = retcon_client.agent(_uid("sc-mid")).turn()
+    mid_row = mid_turn.get("SidecarItems", s1)
+    assert mid_row is not None and mid_row["Value"] == 99
+
+    _quarantine_step_and_rows(
+        db,
+        step_id=res2.step_id,
+        incident_id=_uid("inc-sc"),
+        rows=[],
+    )
+
+    mid_turn.update("SidecarItems", {"ItemId": s1, "Value": 777})
+    with pytest.raises(QuarantinedError):
+        mid_turn.commit()
+
+    # Fresh read fails early via RowHeads -> retcon.AgentSteps check (D8/I2).
+    with pytest.raises(QuarantinedError):
+        retcon_client.agent(_uid("sc-blocked")).turn().get("SidecarItems", s1)
+
+    # Confirm rejected update never mutated SidecarItems or retcon.RowHeads.
+    with db.snapshot(multi_use=True) as snap:
+        val_rows = list(
+            snap.execute_sql(
+                "SELECT Value FROM SidecarItems WHERE ItemId = @id",
+                params={"id": s1},
+                param_types={"id": param_types.STRING},
+            )
+        )
+        head_rows = list(
+            snap.execute_sql(
+                f"SELECT LastStepId FROM {TABLE_ROW_HEADS} "
+                "WHERE TableName = 'SidecarItems' AND RowKey = @rk",
+                params={"rk": encode_row_key([s1])},
+                param_types={"rk": param_types.STRING},
+            )
+        )
+    assert val_rows == [[99]]
+    assert head_rows == [[res2.step_id]]
 
 
 def _quarantined_rows_scan_nodes(plan_nodes: list[Any]) -> list[Any]:

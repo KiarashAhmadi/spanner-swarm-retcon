@@ -56,7 +56,7 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
 - **`retcon.DriftEvents`**: Rogue writes detected by the change-stream drift detector without a matching `retcon.RowWrites` record (`TableName`, `RowKey`, `CommitTs`, `ModType`, `ServerTransactionId`, `DetectedAt`).
 - **`retcon.StreamPartitions`**: Change-stream reader partition checkpointing (`StreamName`, `PartitionToken`, `ParentTokens`, `StartTs`, `Watermark`, `State` in `CREATED`, `RUNNING`, `FINISHED`).
 - **`retcon.TrackedTables`**: Opt-in tracking registry (`TableName`, `TrackingMode` in `INLINE` | `SIDECAR`, `AttachedAt`). Merged during catalog discovery with any remaining non-`retcon` base table carrying `RetconStepId` (treated as `INLINE`).
-- **`retcon.RowHeads`**: Sidecar per-row head lineage table (`TableName`, `RowKey`, `LastStepId`, `LastCommitTs`) backing zero-touch `SIDECAR` tables.
+- **`retcon.RowHeads`**: Sidecar per-row head lineage table (`TableName`, `RowKey`, `LastStepId`, `LastCommitTs`) backing zero-touch `SIDECAR` tables (customer tables with zero added tracking columns). Atomically upserted on `INSERT`/`UPDATE` and deleted on `DELETE` inside the same `ReadWriteTransaction` as the business write (I1); batch-read at the turn's exact `snapshot_ts` on reads (absent rows default to `'untracked'`). On `PlanNoop` or `keep_current` restamps, only `retcon.RowHeads` is updated so the customer table is not mutated.
 
 ### Property Graph
 

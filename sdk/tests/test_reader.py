@@ -15,7 +15,7 @@ from retcon.catalog import Catalog
 from retcon.client import Client
 from retcon.errors import QuarantinedError, TransactionStateError, UnboundedQueryError
 from retcon.reader import SnapshotReader, _quote_table_name, check_sql_allowed
-from retcon.types import RowSource, normalize_timestamp
+from retcon.types import TRACKING_MODE_SIDECAR, RowSource, normalize_timestamp
 
 
 @dataclass
@@ -648,3 +648,136 @@ def test_universal_pk_types_where_sql_and_scope_filters() -> None:
         reader.query("TypedItems", where={"KeyBytes": b"\xde\xad\xbe\xef"})
     with pytest.raises(TypeError):
         reader.query("TypedItems", where={"KeyBool": 1})
+
+
+def test_M6_5_sidecar_reads_rowheads_at_snapshot_ts_and_early_quarantine() -> None:
+    """M6.5 (I1, I2, I3, D8): SIDECAR reads omit RetconStepId/RetconCommitTs, batch-resolve
+    LastStepId from retcon.RowHeads at the exact snapshot_ts, and support RowSource.step=None."""
+    # RowSource validation: None allowed, empty string still rejected.
+    assert RowSource("SidecarItems", key=["ItemId"], step=None).step is None
+    with pytest.raises(ValueError, match="non-empty"):
+        RowSource("SidecarItems", key=["ItemId"], step="")
+
+    snap_ts = normalize_timestamp(datetime.datetime(2026, 12, 26, 12, 0, 0, tzinfo=datetime.UTC))
+    catalog = Catalog.from_rows(
+        [
+            ("", "SidecarItems", "ItemId", "STRING(64)", "NO", "NEVER"),
+            ("", "SidecarItems", "Title", "STRING(256)", "YES", "NEVER"),
+            ("", "SidecarItems", "Tag", "STRING(64)", "YES", "NEVER"),
+            ("", "SidecarItems", "Value", "INT64", "YES", "NEVER"),
+            ("", "Entities", "EntityId", "STRING(64)", "NO", "NEVER"),
+            ("", "Entities", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ],
+        [
+            ("", "SidecarItems", "ItemId", 1),
+            ("", "Entities", "EntityId", 1),
+        ],
+        [("SidecarItems", TRACKING_MODE_SIDECAR)],
+    )
+    db = _FakeDatabase(snap_ts)
+    row_heads: dict[str, str] = {'["s1"]': "step-s1"}
+    row_head_lookups: list[tuple[datetime.datetime | None, str, list[str]]] = []
+    quarantined_steps: set[str] = set()
+
+    def handle_read(table: str, columns: list[str], keys: list[Any]) -> list[list[Any]]:
+        assert table == "SidecarItems"
+        assert "RetconStepId" not in columns
+        assert "RetconCommitTs" not in columns
+        if keys == [["s1"]]:
+            return [["s1", "Alpha", "t1", 10]]
+        if keys == [["s2"]]:
+            return [["s2", "Beta", "t1", 20]]
+        return []
+
+    def handle_sql(
+        sql: str, params: dict[str, Any], read_ts: datetime.datetime | None
+    ) -> tuple[list[list[Any]], list[str]]:
+        if "FROM retcon.RowHeads " in sql:
+            # Must read at the exact turn snapshot_ts (NOT strong read / None)!
+            assert read_ts == snap_ts
+            row_head_lookups.append((read_ts, params["rh_table"], list(params["rh_keys"])))
+            return [[k, row_heads[k]] for k in params["rh_keys"] if k in row_heads], [
+                "RowKey",
+                "LastStepId",
+            ]
+        if "retcon.QuarantinedRows" in sql or "retcon.AgentSteps" in sql:
+            assert read_ts is None
+            for sid in params.get("q_step_ids", []):
+                if sid in quarantined_steps:
+                    return [["STEP", sid]], ["Kind", "Id"]
+            return [], ["Kind", "Id"]
+        assert "RetconStepId" not in sql
+        assert "RetconCommitTs" not in sql
+        if "/* sidecar_sql */" in sql:
+            return [["s1", "Alpha"], ["s2", "Beta"]], ["ItemId", "Title"]
+        if "`Value`" in sql and "`Title`" not in sql:
+            return [["s1", 10], ["s2", 20]], ["ItemId", "Value"]
+        return [["s1", "Alpha", "t1", 10], ["s2", "Beta", "t1", 20]], [
+            "ItemId",
+            "Title",
+            "Tag",
+            "Value",
+        ]
+
+    db._read_handler = handle_read
+    db._sql_handler = handle_sql
+    reader = SnapshotReader(db, catalog)
+
+    # get() on tracked row, untracked row (missing in RowHeads), and absent row.
+    got1 = reader.get("SidecarItems", "s1")
+    assert got1 == {"ItemId": "s1", "Title": "Alpha", "Tag": "t1", "Value": 10}
+    assert reader.reads[0].source_step_id == "step-s1"
+
+    got2 = reader.get("SidecarItems", "s2")
+    assert got2 is not None
+    assert reader.reads[1].source_step_id == "untracked"
+
+    lookups_before_missing = len(row_head_lookups)
+    assert reader.get("SidecarItems", "missing") is None
+    assert len(row_head_lookups) == lookups_before_missing
+
+    # query() and aggregate() omit RetconStepId and batch-lookup RowHeads at snap_ts.
+    queried = reader.query("SidecarItems", where={"Tag": "t1"})
+    assert len(queried) == 2
+    assert row_head_lookups[-1] == (snap_ts, "SidecarItems", ['["s1"]', '["s2"]'])
+    assert [(r.row_key, r.source_step_id) for r in reader.reads[2:4]] == [
+        ('["s1"]', "step-s1"),
+        ('["s2"]', "untracked"),
+    ]
+
+    assert reader.aggregate("SidecarItems", "SUM", column="Value", where={"Tag": "t1"}) == 30
+    assert [(r.row_key, r.source_step_id) for r in reader.reads[4:6]] == [
+        ('["s1"]', "step-s1"),
+        ('["s2"]', "untracked"),
+    ]
+
+    # sql() accepts step=None AND default step="RetconStepId" when omitted from projection.
+    sql_stmt = "SELECT ItemId, Title FROM `SidecarItems` /* sidecar_sql */"
+    rows_none = reader.sql(sql_stmt, sources=[RowSource("SidecarItems", key=["ItemId"], step=None)])
+    assert len(rows_none) == 2
+    assert [(r.row_key, r.source_step_id) for r in reader.reads[6:8]] == [
+        ('["s1"]', "step-s1"),
+        ('["s2"]', "untracked"),
+    ]
+    rows_default = reader.sql(sql_stmt, sources=[RowSource("SidecarItems", key=["ItemId"])])
+    assert len(rows_default) == 2
+    assert [(r.row_key, r.source_step_id) for r in reader.reads[8:10]] == [
+        ('["s1"]', "step-s1"),
+        ('["s2"]', "untracked"),
+    ]
+
+    # Explicit unknown step alias on SIDECAR still fails loudly; INLINE still rejects step=None.
+    with pytest.raises(ValueError, match="missing step column"):
+        reader.sql(sql_stmt, sources=[RowSource("SidecarItems", key=["ItemId"], step="BogusStep")])
+    with pytest.raises(ValueError, match="INLINE table"):
+        reader.sql(
+            "SELECT EntityId FROM `Entities`",
+            sources=[RowSource("Entities", key=["EntityId"], step=None)],
+        )
+
+    # Early quarantine check rejects when LastStepId from RowHeads is quarantined (D8/I2).
+    quarantined_steps.add("step-s1")
+    reads_before = len(reader.reads)
+    with pytest.raises(QuarantinedError):
+        reader.get("SidecarItems", "s1")
+    assert len(reader.reads) == reads_before

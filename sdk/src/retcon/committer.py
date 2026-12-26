@@ -38,9 +38,11 @@ from retcon.types import (
     TABLE_ESCROW_POLICIES,
     TABLE_HANDOFFS,
     TABLE_QUARANTINED_ROWS,
+    TABLE_ROW_HEADS,
     TABLE_ROW_WRITES,
     TABLE_STEP_INPUTS,
     TABLE_STEP_SCOPES,
+    TRACKING_MODE_SIDECAR,
     UNTRACKED_STEP_ID,
     CommitResult,
     Handoff,
@@ -442,28 +444,50 @@ class TurnCommitter:
                     ],
                 )
 
-            # 3e. Business-table mutations with tracking columns
+            # 3e. Business-table mutations (inline tracking columns or atomic retcon.RowHeads)
             for w in writes:
                 table_meta = self._catalog.get_table(w.table)
                 col_map = table_meta.column_map
+                is_sidecar = table_meta.tracking_mode == TRACKING_MODE_SIDECAR
                 if w.op == OP_INSERT:
                     assert w.row is not None
-                    cols = list(w.row.keys()) + [RETCON_STEP_ID_COL, RETCON_COMMIT_TS_COL]
-                    vals = [_encode_business_value(w.row[c], col_map[c]) for c in w.row] + [
-                        resolved_step_id,
-                        spanner.COMMIT_TIMESTAMP,
-                    ]
+                    cols = list(w.row.keys())
+                    vals = [_encode_business_value(w.row[c], col_map[c]) for c in w.row]
+                    if not is_sidecar:
+                        cols.extend([RETCON_STEP_ID_COL, RETCON_COMMIT_TS_COL])
+                        vals.extend([resolved_step_id, spanner.COMMIT_TIMESTAMP])
                     txn.insert(w.table, columns=cols, values=[vals])
+                    if is_sidecar:
+                        txn.insert_or_update(
+                            TABLE_ROW_HEADS,
+                            columns=["TableName", "RowKey", "LastStepId", "LastCommitTs"],
+                            values=[
+                                [w.table, w.row_key, resolved_step_id, spanner.COMMIT_TIMESTAMP]
+                            ],
+                        )
                 elif w.op == OP_UPDATE:
                     assert w.row is not None
-                    cols = list(w.row.keys()) + [RETCON_STEP_ID_COL, RETCON_COMMIT_TS_COL]
-                    vals = [_encode_business_value(w.row[c], col_map[c]) for c in w.row] + [
-                        resolved_step_id,
-                        spanner.COMMIT_TIMESTAMP,
-                    ]
+                    cols = list(w.row.keys())
+                    vals = [_encode_business_value(w.row[c], col_map[c]) for c in w.row]
+                    if not is_sidecar:
+                        cols.extend([RETCON_STEP_ID_COL, RETCON_COMMIT_TS_COL])
+                        vals.extend([resolved_step_id, spanner.COMMIT_TIMESTAMP])
                     txn.update(w.table, columns=cols, values=[vals])
+                    if is_sidecar:
+                        txn.insert_or_update(
+                            TABLE_ROW_HEADS,
+                            columns=["TableName", "RowKey", "LastStepId", "LastCommitTs"],
+                            values=[
+                                [w.table, w.row_key, resolved_step_id, spanner.COMMIT_TIMESTAMP]
+                            ],
+                        )
                 elif w.op == OP_DELETE:
                     txn.delete(w.table, spanner.KeySet(keys=[list(w.key_values)]))
+                    if is_sidecar:
+                        txn.delete(
+                            TABLE_ROW_HEADS,
+                            spanner.KeySet(keys=[[w.table, w.row_key]]),
+                        )
                 else:
                     raise ValueError(f"Unsupported WriteOp.op: {w.op!r}")
 

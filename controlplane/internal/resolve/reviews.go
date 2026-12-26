@@ -287,6 +287,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 		// or interleaved poison) so we can re-stamp only tracking columns without touching data.
 		var currentSnap *RowSnapshot
 		var needCleanStepRestamp bool
+		sidecar := table.IsSidecar()
 		if req.Choice == store.ReviewChoiceRestoreBase {
 			currentSnap, _, err = ReadRowSnapshot(ctx, txn, table, pkKey)
 			if err != nil {
@@ -302,14 +303,19 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 				}
 			}
 		} else {
-			curRow, err := txn.ReadRow(ctx, table.Name, pkKey, []string{store.ColRetconStepID})
+			var curRow *spanner.Row
+			if sidecar {
+				curRow, err = txn.ReadRow(ctx, store.TableRowHeads, spanner.Key{table.Name, req.RowKey}, []string{"LastStepId"})
+			} else {
+				curRow, err = txn.ReadRow(ctx, table.Name, pkKey, []string{store.ColRetconStepID})
+			}
 			if err != nil && spanner.ErrCode(err) != codes.NotFound {
-				return fmt.Errorf("read current RetconStepId (%s, %s): %w", req.TableName, req.RowKey, err)
+				return fmt.Errorf("read current step id (%s, %s): %w", req.TableName, req.RowKey, err)
 			}
 			if err == nil {
 				var curStepID spanner.NullString
 				if err := curRow.Columns(&curStepID); err != nil {
-					return fmt.Errorf("scan current RetconStepId (%s, %s): %w", req.TableName, req.RowKey, err)
+					return fmt.Errorf("scan current step id (%s, %s): %w", req.TableName, req.RowKey, err)
 				}
 				if curStepID.Valid && curStepID.StringVal != "" {
 					stepRow, err := txn.ReadRow(ctx, store.TableAgentSteps, spanner.Key{curStepID.StringVal}, []string{"Status"})
@@ -346,6 +352,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 			stepID := uuid.NewString()
 			var writes []store.Write
 			var rowMut *spanner.Mutation
+			var headMut *spanner.Mutation
 
 			if baseSnap == nil {
 				// EDITED_INSERT: base did not exist, so restore_base deletes the row if still present.
@@ -356,14 +363,21 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 						Op:        store.OpDelete,
 					}}
 					rowMut = spanner.Delete(table.Name, pkKey)
+					if sidecar {
+						headMut = store.RowHeadDelete(table.Name, req.RowKey)
+					}
 				}
 			} else {
 				colMap := make(map[string]any, len(baseSnap.Columns)+2)
 				for col, cv := range baseSnap.Columns {
 					colMap[col] = cv.Raw
 				}
-				colMap[store.ColRetconStepID] = stepID
-				colMap[store.ColRetconCommitTs] = spanner.CommitTimestamp
+				if sidecar {
+					headMut = store.RowHeadUpsert(table.Name, req.RowKey, stepID)
+				} else {
+					colMap[store.ColRetconStepID] = stepID
+					colMap[store.ColRetconCommitTs] = spanner.CommitTimestamp
+				}
 
 				if currentSnap != nil {
 					writes = []store.Write{{
@@ -385,25 +399,34 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 			if len(writes) > 0 {
 				muts = append(muts, store.RetconStep(stepID, incidentID, writes)...)
 				muts = append(muts, rowMut)
+				if headMut != nil {
+					muts = append(muts, headMut)
+				}
 				result.RetconStepID = stepID
 			}
 		} else if needCleanStepRestamp {
-			// Keep all business columns verbatim, but replace the quarantined RetconStepId
+			// Keep all business columns verbatim, but replace the quarantined writer step
 			// with a clean RETCON step so future SDK readers are not blocked by commit gate rule 1.
+			// For SIDECAR tables, update only retcon.RowHeads without mutating the customer table.
 			stepID := uuid.NewString()
-			colMap := make(map[string]any, len(table.PrimaryKey)+2)
-			for i, pk := range table.PrimaryKey {
-				colMap[pk.Name] = pkKey[i]
+			if sidecar {
+				muts = append(muts, store.RetconStep(stepID, incidentID, nil)...)
+				muts = append(muts, store.RowHeadUpsert(table.Name, req.RowKey, stepID))
+			} else {
+				colMap := make(map[string]any, len(table.PrimaryKey)+2)
+				for i, pk := range table.PrimaryKey {
+					colMap[pk.Name] = pkKey[i]
+				}
+				colMap[store.ColRetconStepID] = stepID
+				colMap[store.ColRetconCommitTs] = spanner.CommitTimestamp
+				writes := []store.Write{{
+					TableName: table.Name,
+					RowKey:    req.RowKey,
+					Op:        store.OpUpdate,
+				}}
+				muts = append(muts, store.RetconStep(stepID, incidentID, writes)...)
+				muts = append(muts, spanner.UpdateMap(table.Name, colMap))
 			}
-			colMap[store.ColRetconStepID] = stepID
-			colMap[store.ColRetconCommitTs] = spanner.CommitTimestamp
-			writes := []store.Write{{
-				TableName: table.Name,
-				RowKey:    req.RowKey,
-				Op:        store.OpUpdate,
-			}}
-			muts = append(muts, store.RetconStep(stepID, incidentID, writes)...)
-			muts = append(muts, spanner.UpdateMap(table.Name, colMap))
 			result.RetconStepID = stepID
 		}
 

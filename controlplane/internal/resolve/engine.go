@@ -643,20 +643,25 @@ func applyResolveBatch(
 		}
 		entries = orderedEntries
 
-		// 2. Build mutations atomically: RETCON step + RowWrites + business writes + QuarantinedRows / ReviewItems.
+		// 2. Build mutations atomically: RETCON step + RowWrites + business writes + QuarantinedRows / RowHeads / ReviewItems.
 		stepID := uuid.NewString()
 		var writes []store.Write
 		var bizMuts []*spanner.Mutation
 		var metaMuts []*spanner.Mutation
+		var needRetconStep bool
 
 		for _, e := range entries {
 			tableName := e.hist.Target.TableName
 			rowKey := e.hist.Target.RowKey
+			sidecar := e.hist.Table.IsSidecar()
 
 			switch e.plan.Action {
 			case PlanDelete:
 				writes = append(writes, store.Write{TableName: tableName, RowKey: rowKey, Op: store.OpDelete})
 				bizMuts = append(bizMuts, spanner.Delete(tableName, e.hist.PKKey))
+				if sidecar {
+					metaMuts = append(metaMuts, store.RowHeadDelete(tableName, rowKey))
+				}
 				metaMuts = append(metaMuts, restoredMutation(tableName, rowKey, incidentID))
 
 			case PlanReinsert:
@@ -664,8 +669,12 @@ func applyResolveBatch(
 				for col, cv := range e.plan.RestoreValues {
 					colMap[col] = cv.Raw
 				}
-				colMap[store.ColRetconStepID] = stepID
-				colMap[store.ColRetconCommitTs] = spanner.CommitTimestamp
+				if sidecar {
+					metaMuts = append(metaMuts, store.RowHeadUpsert(tableName, rowKey, stepID))
+				} else {
+					colMap[store.ColRetconStepID] = stepID
+					colMap[store.ColRetconCommitTs] = spanner.CommitTimestamp
+				}
 				writes = append(writes, store.Write{TableName: tableName, RowKey: rowKey, Op: store.OpInsert})
 				bizMuts = append(bizMuts, spanner.InsertMap(tableName, colMap))
 				metaMuts = append(metaMuts, restoredMutation(tableName, rowKey, incidentID))
@@ -678,25 +687,41 @@ func applyResolveBatch(
 				for col, cv := range e.plan.RestoreValues {
 					colMap[col] = cv.Raw
 				}
-				colMap[store.ColRetconStepID] = stepID
-				colMap[store.ColRetconCommitTs] = spanner.CommitTimestamp
-				writes = append(writes, store.Write{TableName: tableName, RowKey: rowKey, Op: store.OpUpdate})
-				bizMuts = append(bizMuts, spanner.UpdateMap(tableName, colMap))
-				metaMuts = append(metaMuts, restoredMutation(tableName, rowKey, incidentID))
-
-			case PlanNoop:
-				// If row still exists and its RetconStepId still points at a quarantined step
-				// (e.g. a no-op poison update), re-stamp RetconStepId to a clean RETCON step
-				// so future healthy readers are not falsely blocked by the commit gate.
-				if e.currentSnap != nil && coneStepSet[e.currentStepID] {
-					colMap := make(map[string]any, len(e.hist.Table.PrimaryKey)+2)
-					for i, pk := range e.hist.Table.PrimaryKey {
-						colMap[pk.Name] = e.hist.PKKey[i]
+				if sidecar {
+					metaMuts = append(metaMuts, store.RowHeadUpsert(tableName, rowKey, stepID))
+					if len(e.plan.RestoreValues) > 0 {
+						writes = append(writes, store.Write{TableName: tableName, RowKey: rowKey, Op: store.OpUpdate})
+						bizMuts = append(bizMuts, spanner.UpdateMap(tableName, colMap))
+					} else {
+						needRetconStep = true
 					}
+				} else {
 					colMap[store.ColRetconStepID] = stepID
 					colMap[store.ColRetconCommitTs] = spanner.CommitTimestamp
 					writes = append(writes, store.Write{TableName: tableName, RowKey: rowKey, Op: store.OpUpdate})
 					bizMuts = append(bizMuts, spanner.UpdateMap(tableName, colMap))
+				}
+				metaMuts = append(metaMuts, restoredMutation(tableName, rowKey, incidentID))
+
+			case PlanNoop:
+				// If row still exists and its latest writer step still points at a quarantined step
+				// (e.g. a no-op poison update), re-stamp to a clean RETCON step so future healthy
+				// readers are not falsely blocked by the commit gate. For SIDECAR tables, update
+				// only retcon.RowHeads without mutating the customer table or emitting RowWrites.
+				if e.currentSnap != nil && coneStepSet[e.currentStepID] {
+					if sidecar {
+						needRetconStep = true
+						metaMuts = append(metaMuts, store.RowHeadUpsert(tableName, rowKey, stepID))
+					} else {
+						colMap := make(map[string]any, len(e.hist.Table.PrimaryKey)+2)
+						for i, pk := range e.hist.Table.PrimaryKey {
+							colMap[pk.Name] = e.hist.PKKey[i]
+						}
+						colMap[store.ColRetconStepID] = stepID
+						colMap[store.ColRetconCommitTs] = spanner.CommitTimestamp
+						writes = append(writes, store.Write{TableName: tableName, RowKey: rowKey, Op: store.OpUpdate})
+						bizMuts = append(bizMuts, spanner.UpdateMap(tableName, colMap))
+					}
 				}
 				metaMuts = append(metaMuts, restoredMutation(tableName, rowKey, incidentID))
 
@@ -722,7 +747,7 @@ func applyResolveBatch(
 		}
 
 		var allMuts []*spanner.Mutation
-		if len(writes) > 0 {
+		if len(writes) > 0 || needRetconStep {
 			// Parent AgentSteps before interleaved RowWrites (store.RetconStep preserves order).
 			allMuts = append(allMuts, store.RetconStep(stepID, incidentID, writes)...)
 			allMuts = append(allMuts, bizMuts...)

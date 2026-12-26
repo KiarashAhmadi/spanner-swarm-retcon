@@ -357,6 +357,7 @@ export interface TableColumn {
 
 export interface TableSchema {
   name: string;
+  tracking_mode?: 'INLINE' | 'SIDECAR';
   primary_keys: string[];
   columns: TableColumn[];
 }

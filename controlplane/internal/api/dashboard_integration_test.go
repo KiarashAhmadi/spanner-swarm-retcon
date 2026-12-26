@@ -922,3 +922,123 @@ func TestM6_2_I6_I12_Dashboard_TypedItemsAndBinaryKeys(t *testing.T) {
 		t.Fatalf("unexpected TypedItems diff: %+v", diff)
 	}
 }
+
+func TestM6_5_I6_I12_Dashboard_SidecarTableRowsStepFilterAndDiff(t *testing.T) {
+	ctx := context.Background()
+	client := testdb.Client(t)
+	srv := httptest.NewServer(api.NewServer(client))
+	defer srv.Close()
+
+	// Register SidecarItems as SIDECAR in retcon.TrackedTables.
+	if _, err := client.Apply(ctx, []*spanner.Mutation{
+		spanner.InsertOrUpdate(
+			store.TableTrackedTables,
+			[]string{"TableName", "TrackingMode", "AttachedAt"},
+			[]any{"SidecarItems", store.TrackingModeSidecar, spanner.CommitTimestamp},
+		),
+	}); err != nil {
+		t.Fatalf("register SidecarItems: %v", err)
+	}
+
+	// 1. GET /v1/tables returns SidecarItems with tracking_mode == "SIDECAR".
+	var tblList dashboard.TableList
+	if code := getJSON(t, srv.URL+"/v1/tables", &tblList); code != http.StatusOK {
+		t.Fatalf("GET /v1/tables = %d", code)
+	}
+	var sawSidecar bool
+	for _, tbl := range tblList.Tables {
+		if tbl.Name == "SidecarItems" {
+			if tbl.TrackingMode != store.TrackingModeSidecar {
+				t.Fatalf("SidecarItems TrackingMode = %q, want SIDECAR", tbl.TrackingMode)
+			}
+			sawSidecar = true
+		}
+	}
+	if !sawSidecar {
+		t.Fatalf("SidecarItems missing from GET /v1/tables: %+v", tblList.Tables)
+	}
+
+	tag := "scdash-" + uuid.NewString()[:8]
+	id1 := "sc1-" + tag
+	id2 := "sc2-" + tag
+	rk1 := store.MustRowKey(id1)
+	rk2 := store.MustRowKey(id2)
+
+	sIns := testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "a-" + tag,
+		Writes: []testdb.RowMutation{
+			{TableName: "SidecarItems", Op: store.OpInsert, RowKey: rk1, Sidecar: true, Columns: map[string]any{"ItemId": id1, "Title": "one", "Tag": "v1", "Value": int64(1)}},
+			{TableName: "SidecarItems", Op: store.OpInsert, RowKey: rk2, Sidecar: true, Columns: map[string]any{"ItemId": id2, "Title": "two", "Tag": "v1", "Value": int64(2)}},
+		},
+	})
+	sUpd := testdb.Commit(t, client, testdb.StepSpec{
+		AgentID: "a-" + tag,
+		Writes: []testdb.RowMutation{
+			{TableName: "SidecarItems", Op: store.OpUpdate, RowKey: rk1, Sidecar: true, Columns: map[string]any{"ItemId": id1, "Tag": "v2"}},
+		},
+	})
+
+	// Flag & contain sUpd so id1 is quarantined while id2 stays clean.
+	flagResp, err := http.Post(srv.URL+"/v1/incidents", "application/json",
+		bytes.NewBufferString(`{"step_id":"`+sUpd.StepID+`","reason":"`+tag+`","flagged_by":"op@example.com"}`))
+	if err != nil {
+		t.Fatalf("POST /v1/incidents: %v", err)
+	}
+	var inc contain.Incident
+	_ = json.NewDecoder(flagResp.Body).Decode(&inc)
+	_ = flagResp.Body.Close()
+
+	// 2. /rows populates RetconStepID and RetconCommitTs from retcon.RowHeads.
+	var rows dashboard.TableRowList
+	if code := getJSON(t, srv.URL+"/v1/tables/SidecarItems/rows?pk="+url.QueryEscape(tag), &rows); code != http.StatusOK {
+		t.Fatalf("GET SidecarItems rows = %d", code)
+	}
+	if len(rows.Rows) != 2 {
+		t.Fatalf("SidecarItems rows len = %d, want 2: %+v", len(rows.Rows), rows.Rows)
+	}
+	byRK := map[string]dashboard.TableRow{}
+	for _, r := range rows.Rows {
+		byRK[r.RowKey] = r
+	}
+	if r := byRK[rk1]; r.RetconStepID != sUpd.StepID || r.RetconCommitTs == nil || !r.Quarantined {
+		t.Fatalf("unexpected sidecar row rk1: %+v", r)
+	}
+	if r := byRK[rk2]; r.RetconStepID != sIns.StepID || r.RetconCommitTs == nil || r.Quarantined {
+		t.Fatalf("unexpected sidecar row rk2: %+v", r)
+	}
+
+	// 3. step_id= filter, step_id= + quarantined=true composition, and empty step_id match.
+	var byStep dashboard.TableRowList
+	if code := getJSON(t, srv.URL+"/v1/tables/SidecarItems/rows?step_id="+url.QueryEscape(sUpd.StepID)+"&quarantined=true", &byStep); code != http.StatusOK {
+		t.Fatalf("GET SidecarItems step_id+quarantined = %d", code)
+	}
+	if len(byStep.Rows) != 1 || byStep.Rows[0].RowKey != rk1 {
+		t.Fatalf("step_id+quarantined rows = %+v, want [%s]", byStep.Rows, rk1)
+	}
+
+	var emptyStep dashboard.TableRowList
+	if code := getJSON(t, srv.URL+"/v1/tables/SidecarItems/rows?step_id="+url.QueryEscape(uuid.NewString()), &emptyStep); code != http.StatusOK {
+		t.Fatalf("GET SidecarItems missing step_id = %d", code)
+	}
+	if len(emptyStep.Rows) != 0 || emptyStep.HasMore {
+		t.Fatalf("missing step_id rows = %+v, want empty", emptyStep)
+	}
+
+	// 4. /history and /diff on SidecarItems (I12).
+	var hist dashboard.RowHistory
+	if code := getJSON(t, srv.URL+"/v1/tables/SidecarItems/history?row_key="+url.QueryEscape(rk1), &hist); code != http.StatusOK {
+		t.Fatalf("GET SidecarItems history = %d", code)
+	}
+	if len(hist.Writes) != 2 || len(hist.QuarantineIntervals) != 1 || hist.QuarantineIntervals[0].IncidentID != inc.IncidentID {
+		t.Fatalf("unexpected SidecarItems history: %+v", hist)
+	}
+
+	var diff dashboard.RowDiff
+	if code := getJSON(t, srv.URL+"/v1/tables/SidecarItems/diff?row_key="+url.QueryEscape(rk1)+"&commit_ts="+url.QueryEscape(sUpd.CommitTs.UTC().Format(time.RFC3339Nano)), &diff); code != http.StatusOK {
+		t.Fatalf("GET SidecarItems diff = %d", code)
+	}
+	if diff.RetentionExpired || len(diff.ChangedColumns) != 1 || diff.ChangedColumns[0] != "Tag" ||
+		diff.Before["Tag"] != "v1" || diff.After["Tag"] != "v2" {
+		t.Fatalf("unexpected SidecarItems diff: %+v", diff)
+	}
+}

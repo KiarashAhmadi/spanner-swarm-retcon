@@ -57,6 +57,22 @@ func RetconStep(stepID, runID string, writes []Write) []*spanner.Mutation {
 	return muts
 }
 
+// RowHeadUpsert returns a mutation upserting the latest writer step metadata for
+// a sidecar-tracked business row in retcon.RowHeads.
+func RowHeadUpsert(tableName, rowKey, stepID string) *spanner.Mutation {
+	return spanner.InsertOrUpdate(
+		TableRowHeads,
+		[]string{"TableName", "RowKey", "LastStepId", "LastCommitTs"},
+		[]any{tableName, rowKey, stepID, spanner.CommitTimestamp},
+	)
+}
+
+// RowHeadDelete returns a mutation removing the retcon.RowHeads row for a
+// deleted sidecar-tracked business row.
+func RowHeadDelete(tableName, rowKey string) *spanner.Mutation {
+	return spanner.Delete(TableRowHeads, spanner.Key{tableName, rowKey})
+}
+
 func turnSeqForStep(stepID string) int64 {
 	sum := sha256.Sum256([]byte(stepID))
 	v := int64(binary.BigEndian.Uint64(sum[:8]) & 0x7fffffffffffffff)

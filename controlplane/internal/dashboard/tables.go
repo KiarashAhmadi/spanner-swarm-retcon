@@ -32,9 +32,10 @@ func tableInfoFromStore(tbl store.Table) TableInfo {
 		}
 	}
 	return TableInfo{
-		Name:        tbl.Name,
-		PrimaryKeys: pks,
-		Columns:     cols,
+		Name:         tbl.Name,
+		TrackingMode: tbl.TrackingMode,
+		PrimaryKeys:  pks,
+		Columns:      cols,
 	}
 }
 
@@ -43,10 +44,13 @@ func tableInfoFromStore(tbl store.Table) TableInfo {
 // tbl must already have been looked up in store.LoadCatalog.
 // activeQuarantinedKeys supplies the unique decoded PK tuples of actively
 // quarantined rows when filter.Quarantined != nil (and is ignored otherwise).
+// sidecarStepKeys supplies the unique decoded PK tuples matching filter.StepID
+// in retcon.RowHeads when tbl.IsSidecar() && filter.StepID != "".
 func buildTableRowsQuery(
 	tbl store.Table,
 	filter TableRowFilter,
 	activeQuarantinedKeys [][]any,
+	sidecarStepKeys [][]any,
 ) (spanner.Statement, error) {
 	if len(tbl.PrimaryKey) == 0 {
 		return spanner.Statement{}, fmt.Errorf("%w: table %q has no primary key columns", ErrInvalidInput, tbl.Name)
@@ -56,6 +60,7 @@ func buildTableRowsQuery(
 		return spanner.Statement{}, err
 	}
 
+	sidecar := tbl.IsSidecar()
 	dataCols := tbl.DataColumns()
 	selectExprs := make([]string, 0, len(dataCols)+2)
 	for _, c := range dataCols {
@@ -65,15 +70,18 @@ func buildTableRowsQuery(
 		}
 		selectExprs = append(selectExprs, "t."+qc)
 	}
-	qStepCol, err := QuoteIdent(store.ColRetconStepID)
-	if err != nil {
-		return spanner.Statement{}, err
+	var qStepCol string
+	if !sidecar {
+		qStepCol, err = QuoteIdent(store.ColRetconStepID)
+		if err != nil {
+			return spanner.Statement{}, err
+		}
+		qCommitCol, err := QuoteIdent(store.ColRetconCommitTs)
+		if err != nil {
+			return spanner.Statement{}, err
+		}
+		selectExprs = append(selectExprs, "t."+qStepCol, "t."+qCommitCol)
 	}
-	qCommitCol, err := QuoteIdent(store.ColRetconCommitTs)
-	if err != nil {
-		return spanner.Statement{}, err
-	}
-	selectExprs = append(selectExprs, "t."+qStepCol, "t."+qCommitCol)
 
 	quotedPKs := make([]string, len(tbl.PrimaryKey))
 	for i, pk := range tbl.PrimaryKey {
@@ -90,17 +98,18 @@ func buildTableRowsQuery(
 	}
 
 	var (
-		cte        string
-		fromClause = "FROM " + quotedTable + " AS t"
-		whereParts []string
+		cteParts         []string
+		fromClause       = "FROM " + quotedTable + " AS t"
+		fromJoinedViaCTE bool
+		whereParts       []string
 	)
 
 	if filter.Quarantined != nil && len(activeQuarantinedKeys) > 0 {
-		cteSQL, joinConds, qParams, err := buildQuarantinedCTE(tbl.PrimaryKey, quotedPKs, activeQuarantinedKeys)
+		cteBody, joinConds, qParams, err := buildKeyTupleCTE("q", "qPK", tbl.PrimaryKey, quotedPKs, activeQuarantinedKeys)
 		if err != nil {
 			return spanner.Statement{}, err
 		}
-		cte = cteSQL + " "
+		cteParts = append(cteParts, cteBody)
 		for k, v := range qParams {
 			params[k] = v
 		}
@@ -110,6 +119,7 @@ func buildTableRowsQuery(
 				quotedTable,
 				strings.Join(joinConds, " AND "),
 			)
+			fromJoinedViaCTE = true
 		} else {
 			whereParts = append(whereParts, fmt.Sprintf(
 				"NOT EXISTS (SELECT 1 FROM q WHERE %s)",
@@ -144,8 +154,40 @@ func buildTableRowsQuery(
 	}
 
 	if filter.StepID != "" {
-		params["stepID"] = filter.StepID
-		whereParts = append(whereParts, fmt.Sprintf("t.%s = @stepID", qStepCol))
+		if sidecar {
+			if len(sidecarStepKeys) == 0 {
+				whereParts = append(whereParts, "FALSE")
+			} else {
+				cteBody, joinConds, sParams, err := buildKeyTupleCTE("s", "sPK", tbl.PrimaryKey, quotedPKs, sidecarStepKeys)
+				if err != nil {
+					return spanner.Statement{}, err
+				}
+				cteParts = append(cteParts, cteBody)
+				for k, v := range sParams {
+					params[k] = v
+				}
+				if !fromJoinedViaCTE {
+					fromClause = fmt.Sprintf(
+						"FROM s JOIN@{JOIN_METHOD=APPLY_JOIN} %s AS t ON %s",
+						quotedTable,
+						strings.Join(joinConds, " AND "),
+					)
+				} else {
+					whereParts = append(whereParts, fmt.Sprintf(
+						"EXISTS (SELECT 1 FROM s WHERE %s)",
+						strings.Join(joinConds, " AND "),
+					))
+				}
+			}
+		} else {
+			params["stepID"] = filter.StepID
+			whereParts = append(whereParts, fmt.Sprintf("t.%s = @stepID", qStepCol))
+		}
+	}
+
+	var cte string
+	if len(cteParts) > 0 {
+		cte = "WITH " + strings.Join(cteParts, ", ") + " "
 	}
 
 	orderParts := make([]string, len(quotedPKs))
@@ -171,6 +213,14 @@ func buildTableRowsQuery(
 }
 
 func buildQuarantinedCTE(pkCols []store.Column, quotedPKs []string, tuples [][]any) (string, []string, map[string]any, error) {
+	body, joinConds, params, err := buildKeyTupleCTE("q", "qPK", pkCols, quotedPKs, tuples)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return "WITH " + body, joinConds, params, nil
+}
+
+func buildKeyTupleCTE(cteName, paramPrefix string, pkCols []store.Column, quotedPKs []string, tuples [][]any) (string, []string, map[string]any, error) {
 	numPK := len(pkCols)
 	params := make(map[string]any, numPK)
 	selectCols := make([]string, numPK)
@@ -178,7 +228,7 @@ func buildQuarantinedCTE(pkCols []store.Column, quotedPKs []string, tuples [][]a
 	joinConds := make([]string, numPK)
 
 	for i, pk := range pkCols {
-		pname := fmt.Sprintf("qPK%d", i)
+		pname := fmt.Sprintf("%s%d", paramPrefix, i)
 		switch strings.ToUpper(strings.TrimSpace(pk.BaseType)) {
 		case "STRING":
 			arr := make([]string, len(tuples))
@@ -260,11 +310,11 @@ func buildQuarantinedCTE(pkCols []store.Column, quotedPKs []string, tuples [][]a
 		} else {
 			fromParts[i] = fmt.Sprintf("JOIN UNNEST(@%s) AS p%d WITH OFFSET pos%d ON pos0 = pos%d", pname, i, i, i)
 		}
-		joinConds[i] = fmt.Sprintf("t.%s = q.k%d", quotedPKs[i], i)
+		joinConds[i] = fmt.Sprintf("t.%s = %s.k%d", quotedPKs[i], cteName, i)
 	}
 
-	cte := fmt.Sprintf("WITH q AS (SELECT %s FROM %s)", strings.Join(selectCols, ", "), strings.Join(fromParts, " "))
-	return cte, joinConds, params, nil
+	body := fmt.Sprintf("%s AS (SELECT %s FROM %s)", cteName, strings.Join(selectCols, ", "), strings.Join(fromParts, " "))
+	return body, joinConds, params, nil
 }
 
 func decodeUniqueRowKeys(tbl store.Table, rowKeys []string) [][]any {

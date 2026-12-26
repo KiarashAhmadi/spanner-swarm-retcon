@@ -31,13 +31,15 @@ type ScopeSpec struct {
 }
 
 // RowMutation describes a business-table write performed by a fixture step.
-// RetconStepId and RetconCommitTs are injected automatically for INSERT/UPDATE.
+// RetconStepId and RetconCommitTs are injected automatically for INSERT/UPDATE
+// unless Sidecar is true, in which case tracking metadata is written to retcon.RowHeads.
 type RowMutation struct {
 	TableName string
 	Op        string         // store.OpInsert | store.OpUpdate | store.OpDelete
 	RowKey    string         // encoded store.RowKey
 	Key       spanner.Key    // required for DELETE
 	Columns   map[string]any // required for INSERT/UPDATE
+	Sidecar   bool           // omit inline tracking cols and sync retcon.RowHeads
 }
 
 // HandoffSpec describes an outgoing handoff written to Handoffs + HandoffQueue.
@@ -231,16 +233,33 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 
 			switch w.Op {
 			case store.OpInsert:
-				cols := copyWithTracking(w.Columns, stepID)
-				muts = append(muts, spanner.InsertMap(w.TableName, cols))
+				if w.Sidecar {
+					muts = append(muts,
+						spanner.InsertMap(w.TableName, copyMap(w.Columns)),
+						store.RowHeadUpsert(w.TableName, w.RowKey, stepID),
+					)
+				} else {
+					cols := copyWithTracking(w.Columns, stepID)
+					muts = append(muts, spanner.InsertMap(w.TableName, cols))
+				}
 			case store.OpUpdate:
-				cols := copyWithTracking(w.Columns, stepID)
-				muts = append(muts, spanner.UpdateMap(w.TableName, cols))
+				if w.Sidecar {
+					muts = append(muts,
+						spanner.UpdateMap(w.TableName, copyMap(w.Columns)),
+						store.RowHeadUpsert(w.TableName, w.RowKey, stepID),
+					)
+				} else {
+					cols := copyWithTracking(w.Columns, stepID)
+					muts = append(muts, spanner.UpdateMap(w.TableName, cols))
+				}
 			case store.OpDelete:
 				if len(w.Key) == 0 {
 					return fmt.Errorf("DELETE mutation on %s (%s) requires Key", w.TableName, w.RowKey)
 				}
 				muts = append(muts, spanner.Delete(w.TableName, w.Key))
+				if w.Sidecar {
+					muts = append(muts, store.RowHeadDelete(w.TableName, w.RowKey))
+				}
 			default:
 				return fmt.Errorf("unsupported RowMutation Op %q", w.Op)
 			}
@@ -411,6 +430,14 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 		HandoffIDs: handoffIDs,
 		ActionIDs:  actionIDs,
 	}, nil
+}
+
+func copyMap(src map[string]any) map[string]any {
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }
 
 func copyWithTracking(src map[string]any, stepID string) map[string]any {
