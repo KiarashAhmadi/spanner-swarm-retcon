@@ -87,9 +87,16 @@ const (
 
 // ReviewItems.Reason values.
 const (
-	ReviewReasonOverlap          = "OVERLAP"
-	ReviewReasonEditedInsert     = "EDITED_INSERT"
-	ReviewReasonRetentionExpired = "RETENTION_EXPIRED"
+	ReviewReasonOverlap             = "OVERLAP"
+	ReviewReasonEditedInsert        = "EDITED_INSERT"
+	ReviewReasonRetentionExpired    = "RETENTION_EXPIRED"
+	ReviewReasonReferentialConflict = "REFERENTIAL_CONFLICT"
+)
+
+// ChildRef.Kind values describing parent-child referential relationships.
+const (
+	ChildRefKindInterleave = "INTERLEAVE"
+	ChildRefKindForeignKey = "FOREIGN_KEY"
 )
 
 // ReviewItems.Status values.

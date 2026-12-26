@@ -403,7 +403,7 @@ export function IncidentDetailView() {
                 <EmptyState
                   icon="check_circle"
                   title="No review items"
-                  description="Conflicting overlapping edits, edited inserts, or expired MVCC rows appear here after running Resolve."
+                  description="Conflicting overlapping edits, edited inserts, referential conflicts, or expired MVCC rows appear here after running Resolve."
                 />
               </div>
             ) : (
@@ -445,7 +445,9 @@ export function IncidentDetailView() {
                               title={
                                 cannotRestore
                                   ? 'Cannot restore base because MVCC version retention expired.'
-                                  : 'Restore the pre-poison MVCC base image'
+                                  : item.reason === 'REFERENTIAL_CONFLICT'
+                                    ? 'Delete poisoned parent once blocking referencing child rows are removed (returns 409 Conflict if any remain).'
+                                    : 'Restore the pre-poison MVCC base image'
                               }
                               onClick={() => setPendingDecision({ item, choice: 'restore_base' })}
                               data-testid="review-restore-base-btn"

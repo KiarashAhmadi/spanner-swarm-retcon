@@ -37,7 +37,7 @@ Binding shared contract across the Go control plane (`controlplane/`), operator 
   - `RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)`.
 - `SIDECAR` business tables carry zero tracking columns on the customer table and store per-row head lineage in `retcon.RowHeads(TableName, RowKey, LastStepId, LastCommitTs)`.
 - Skip generated columns when reading/restoring. Tracking columns (`RetconStepId`, `RetconCommitTs`) are never counted in column diffs.
-- `store.Table` (Go) exposes `Schema`, `RawName`, `Name` (canonical), and `TrackingMode` (`INLINE` | `SIDECAR`). `TableSchema` (Python) exposes `schema`, `raw_name`, `name` (canonical), and `tracking_mode`.
+- `store.Table` (Go) exposes `Schema`, `RawName`, `Name` (canonical), and `TrackingMode` (`INLINE` | `SIDECAR`), plus referential-integrity topology discovered from `INFORMATION_SCHEMA` (see `docs/spanner-notes.md`): `ParentTable` (canonical schema-qualified `INTERLEAVE IN PARENT` target; `PARENT_TABLE_NAME` is unqualified in Spanner and is prefixed with `TABLE_SCHEMA || '.'` when non-empty), `OnDeleteAction` (`"CASCADE"` | `"NO ACTION"` | `""`), `ForeignKeys` (outgoing FKs resolved via the schema-matched 3-way join across `REFERENTIAL_CONSTRAINTS` and `KEY_COLUMN_USAGE`), and `ReferencingChildren` (incoming `INTERLEAVE` and `FOREIGN_KEY` edges scanned across **all** non-system, non-`retcon` base tables, including untracked tables, with `ChildTracked` indicating whether the child table is in the tracked catalog). `TableSchema` (Python) exposes `schema`, `raw_name`, `name` (canonical), and `tracking_mode`.
 
 ## 3. Schema & Migrations
 
@@ -166,7 +166,7 @@ CREATE TABLE retcon.ReviewItems (
   IncidentId STRING(36) NOT NULL,
   TableName STRING(260) NOT NULL,
   RowKey STRING(1024) NOT NULL,
-  Reason STRING(24) NOT NULL,          -- OVERLAP | EDITED_INSERT | RETENTION_EXPIRED
+  Reason STRING(24) NOT NULL,          -- OVERLAP | EDITED_INSERT | RETENTION_EXPIRED | REFERENTIAL_CONFLICT
   ConflictColumns ARRAY<STRING(128)>,
   BaseImage JSON, PoisonImage JSON, CurrentImage JSON,
   Status STRING(16) NOT NULL,          -- OPEN | RESOLVED
@@ -314,7 +314,7 @@ For each `(TableName, RowKey)` written by contaminated steps with contaminated c
 - `cleanWriteAfterPoison` = true when ``retcon.RowWrites@{FORCE_INDEX=`retcon.RowWritesByRow`}`` has any row for `(TableName, RowKey)` with `CommitTs > C1` authored by a `StepId` outside the contaminated cone (read in the same transaction as `current`).
 
 Decision rules (implemented as one pure planner function shared by dry-run preview and resolve):
-- `base` absent, `current` present, `healthyCols` empty, and `cleanWriteAfterPoison` false → delete the row.
+- `base` absent, `current` present, `healthyCols` empty, and `cleanWriteAfterPoison` false → delete the row, **unless** a live referencing child row (interleaved or FK, tracked or untracked) exists outside the current transaction's delete set, in which case route the parent to human review (`REFERENTIAL_CONFLICT`, D19) leaving it untouched and quarantined (demotion propagates transitively upward within the batch).
 - `base` absent, `current` present, and (`healthyCols` non-empty or `cleanWriteAfterPoison` true) → route to human review (`EDITED_INSERT`), row stays untouched and quarantined.
 - Poison deleted the row and it is still absent → re-insert `base`.
 - A healthy write deleted the row after poison → leave it deleted.
@@ -327,7 +327,14 @@ Known limitation: if a clean write after poison repeats a poisoned value in one 
 
 Execution:
 - Historical MVCC images are immutable and may be read outside the write transaction.
-- `current` rows must be read inside the read-write transaction that writes the undo.
+- `current` rows must be read inside the read-write transaction that writes the undo. (A preliminary strong read-only snapshot may be used solely to assign tentative execution phases; every batch re-reads `current` and re-plans inside its write transaction, preserving I7 and I8.)
+- **Three-phase topological execution (M6.3):** Using directed `Parent -> Child` edges (from `INTERLEAVE IN PARENT` and `FOREIGN KEY`), Tarjan strongly connected components (SCCs), and topological depths (`depth(Parent) < depth(Child)`):
+  1. **Phase 1 (`REINSERT`):** top-down (`depth ASC`, parents before children).
+  2. **Phase 2 (`RESTORE` / `MERGE` / `NOOP` / `REVIEW`):** middle (so FK updates run after reinserts and before deletes).
+  3. **Phase 3 (`DELETE`):** bottom-up (`depth DESC`, children before parents).
+  - Self-referential FKs are sorted by row-level edges (`REINSERT` ancestor before descendant, `DELETE` descendant before ancestor). Multi-table FK cycles (SCC size `> 1`) stay together in a single batch (when `<= 1000` rows), and `batchSize` chunking respects phase and SCC boundaries. Intra-transaction mutations are ordered so parent inserts precede child inserts and child deletes precede parent deletes.
+  - Before buffering `PlanDelete` mutations (and before any `PENDING_COMMIT_TIMESTAMP()` write), each write transaction executes a fixed-point live-child referential check across `ReferencingChildren` (skipping FKs with any `NULL` referenced column, and scanning untracked child tables too). Any parent with a surviving child row outside the batch's delete set is demoted to `REVIEW` (`REFERENTIAL_CONFLICT`), preventing both `ON DELETE CASCADE` destruction of healthy/under-review rows (I6/I7) and `NO ACTION` aborts.
+  - Resolving a review item with `choice = "restore_base"` when `base` is absent (delete) runs the same live-child check inside the transaction and returns `409 Conflict` while any blocking child row remains.
 - Each undo write is recorded as a step with `AgentId = 'retcon'`, `Kind = 'RETCON'`, `retcon.RowWrites`, updated business-table tracking columns (or `retcon.RowHeads` for `SIDECAR` tables), and `retcon.QuarantinedRows.RestoredTs = PENDING_COMMIT_TIMESTAMP()`, all in the same transaction.
 
 ## 9. Healing Replay (D6)

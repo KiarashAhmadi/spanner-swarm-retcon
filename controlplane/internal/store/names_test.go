@@ -107,4 +107,18 @@ func TestRetconSchemaConstants(t *testing.T) {
 			t.Errorf("expected IsRetconTable(%q) == true", tbl)
 		}
 	}
+	if ReviewReasonReferentialConflict != "REFERENTIAL_CONFLICT" {
+		t.Fatalf("ReviewReasonReferentialConflict = %q, want REFERENTIAL_CONFLICT", ReviewReasonReferentialConflict)
+	}
+	if ChildRefKindInterleave != "INTERLEAVE" || ChildRefKindForeignKey != "FOREIGN_KEY" {
+		t.Fatalf("ChildRef kinds = (%q, %q), want (INTERLEAVE, FOREIGN_KEY)", ChildRefKindInterleave, ChildRefKindForeignKey)
+	}
+	if got, err := QuoteIdent("Parent_Id1"); err != nil || got != "`Parent_Id1`" {
+		t.Fatalf("QuoteIdent(Parent_Id1) = (%q, %v)", got, err)
+	}
+	for _, bad := range []string{"", "1bad", "app.Assets", "bad;DROP", "bad-name"} {
+		if _, err := QuoteIdent(bad); err == nil {
+			t.Errorf("QuoteIdent(%q) succeeded, want error", bad)
+		}
+	}
 }

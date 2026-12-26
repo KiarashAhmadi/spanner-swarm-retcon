@@ -14,7 +14,7 @@ Make Retcon plug cleanly into any existing (brownfield retail) or new (greenfiel
   - **Scope:** Extend canonical `RowKey` encoding and decoding across Go and Python beyond `STRING` and `INT64` to support `UUID`, `TIMESTAMP` (nanosecond RFC3339 UTC), `DATE` (ISO `YYYY-MM-DD`), `BYTES` (canonical base64), and `BOOL`. Expand `schema/rowkey_vectors.json` with shared composite-key golden vectors and update dashboard filtering and change-stream key reconstruction (`ReconstructRowKey`) for every supported PK type.
   - **Done when:** Go and Python pass identical golden vectors for all supported PK types, and real-Spanner integration tests verify SDK read/commit, containment, MVCC undo, drift detection, and dashboard browsing on tables with `UUID`, `TIMESTAMP`, `DATE`, and `BYTES` composite primary keys.
 
-- [ ] **M6.3 Foreign-key and interleave-aware topological undo ordering**
+- [x] **M6.3 Foreign-key and interleave-aware topological undo ordering**
   - **Needs:** M6.2
   - **Files:** `controlplane/internal/store/catalog.go`, `controlplane/internal/resolve/`, `docs/contracts.md`
   - **Scope:** Extend `LoadCatalog` to discover `INTERLEAVE IN PARENT` hierarchies (`INFORMATION_SCHEMA.TABLES.PARENT_TABLE_NAME`, `ON_DELETE_ACTION`) and `FOREIGN KEY` dependencies (`INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS` / `KEY_COLUMN_USAGE`). Update the resolve planner and batch executor to topologically sort undo mutations—deleting child/referencing rows before parent/referenced rows and re-inserting parent/referenced rows before children—and group tightly coupled parent/child undos in the same transaction when required by referential constraints, preserving I6, I7, I8, and I12.

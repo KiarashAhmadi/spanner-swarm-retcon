@@ -20,16 +20,41 @@ type Column struct {
 	KeyOrdinal      int64
 }
 
+// ForeignKey describes an outgoing enforced foreign-key constraint on a table.
+type ForeignKey struct {
+	ConstraintName    string
+	Columns           []string
+	ReferencedTable   string
+	ReferencedColumns []string
+	DeleteRule        string
+}
+
+// ChildRef describes an incoming parent-child referential edge (interleaving or
+// foreign key) pointing from ChildTable (tracked or untracked) to a parent table.
+type ChildRef struct {
+	ChildTable     string
+	ChildColumns   []string
+	ParentColumns  []string
+	Kind           string // ChildRefKindInterleave or ChildRefKindForeignKey
+	DeleteRule     string
+	ConstraintName string
+	ChildTracked   bool
+}
+
 // Table describes a dynamically discovered business table (either registered in
 // retcon.TrackedTables or a non-system base table carrying RetconStepId).
 type Table struct {
-	Name         string // canonical name: "Table" (default schema) or "schema.Table"
-	Schema       string // empty for default schema
-	RawName      string // unqualified table name
-	TrackingMode string // TrackingModeInline or TrackingModeSidecar
-	Columns      []Column
-	PrimaryKey   []Column
-	ByName       map[string]Column
+	Name                string // canonical name: "Table" (default schema) or "schema.Table"
+	Schema              string // empty for default schema
+	RawName             string // unqualified table name
+	TrackingMode        string // TrackingModeInline or TrackingModeSidecar
+	Columns             []Column
+	PrimaryKey          []Column
+	ByName              map[string]Column
+	ParentTable         string       // canonical parent table if interleaved, else ""
+	OnDeleteAction      string       // "NO ACTION" or "CASCADE" if interleaved, else ""
+	ForeignKeys         []ForeignKey // outgoing foreign keys declared on this table
+	ReferencingChildren []ChildRef   // incoming interleave/FK references from child tables
 }
 
 // DataColumns returns all non-generated columns excluding Retcon tracking columns.
@@ -132,7 +157,8 @@ func LoadCatalogWithTx(ctx context.Context, ro *spanner.ReadOnlyTransaction) (ma
 	}
 
 	colStmt := spanner.Statement{
-		SQL: `SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.ORDINAL_POSITION, c.IS_NULLABLE, c.SPANNER_TYPE
+		SQL: `SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.ORDINAL_POSITION, c.IS_NULLABLE, c.SPANNER_TYPE,
+                     t.PARENT_TABLE_NAME, t.ON_DELETE_ACTION
               FROM INFORMATION_SCHEMA.COLUMNS c
               JOIN INFORMATION_SCHEMA.TABLES t
                 ON c.TABLE_SCHEMA = t.TABLE_SCHEMA
@@ -146,6 +172,8 @@ func LoadCatalogWithTx(ctx context.Context, ro *spanner.ReadOnlyTransaction) (ma
 	colsByTable := make(map[string][]Column)
 	schemaByTable := make(map[string]string)
 	rawByTable := make(map[string]string)
+	parentByTable := make(map[string]string)
+	onDeleteByTable := make(map[string]string)
 	hasStepID := make(map[string]bool)
 
 	colIter := ro.Query(ctx, colStmt)
@@ -160,12 +188,21 @@ func LoadCatalogWithTx(ctx context.Context, ro *spanner.ReadOnlyTransaction) (ma
 		}
 		var tableSchema, tableName, colName, isNullable, spannerType string
 		var ordinal int64
-		if err := row.Columns(&tableSchema, &tableName, &colName, &ordinal, &isNullable, &spannerType); err != nil {
+		var parentTableName, onDeleteAction spanner.NullString
+		if err := row.Columns(&tableSchema, &tableName, &colName, &ordinal, &isNullable, &spannerType, &parentTableName, &onDeleteAction); err != nil {
 			return nil, fmt.Errorf("scan catalog column: %w", err)
 		}
 		canonical := CanonicalTableName(tableSchema, tableName)
 		schemaByTable[canonical] = tableSchema
 		rawByTable[canonical] = tableName
+		if parentTableName.Valid && parentTableName.StringVal != "" {
+			// Spanner reports PARENT_TABLE_NAME unqualified even in named schemas
+			// (cross-schema interleaving is disallowed).
+			parentByTable[canonical] = CanonicalTableName(tableSchema, parentTableName.StringVal)
+			if onDeleteAction.Valid {
+				onDeleteByTable[canonical] = onDeleteAction.StringVal
+			}
+		}
 		if colName == ColRetconStepID {
 			hasStepID[canonical] = true
 		}
@@ -248,14 +285,166 @@ func LoadCatalogWithTx(ctx context.Context, ro *spanner.ReadOnlyTransaction) (ma
 		})
 
 		catalog[canonical] = Table{
-			Name:         canonical,
-			Schema:       schemaByTable[canonical],
-			RawName:      rawByTable[canonical],
-			TrackingMode: mode,
-			Columns:      cols,
-			PrimaryKey:   pkCols,
-			ByName:       byName,
+			Name:           canonical,
+			Schema:         schemaByTable[canonical],
+			RawName:        rawByTable[canonical],
+			TrackingMode:   mode,
+			Columns:        cols,
+			PrimaryKey:     pkCols,
+			ByName:         byName,
+			ParentTable:    parentByTable[canonical],
+			OnDeleteAction: onDeleteByTable[canonical],
 		}
+	}
+
+	// Populate incoming INTERLEAVE references across ALL non-system base tables
+	// (including untracked interleaved children).
+	for childCanonical, parentCanonical := range parentByTable {
+		parentTbl, ok := catalog[parentCanonical]
+		if !ok {
+			continue
+		}
+		pkNames := parentTbl.PrimaryKeyNames()
+		parentTbl.ReferencingChildren = append(parentTbl.ReferencingChildren, ChildRef{
+			ChildTable:    childCanonical,
+			ChildColumns:  append([]string(nil), pkNames...),
+			ParentColumns: append([]string(nil), pkNames...),
+			Kind:          ChildRefKindInterleave,
+			DeleteRule:    onDeleteByTable[childCanonical],
+			ChildTracked:  included[childCanonical] != "",
+		})
+		catalog[parentCanonical] = parentTbl
+	}
+
+	// Populate outgoing ForeignKeys and incoming FOREIGN_KEY ReferencingChildren
+	// across ALL non-system base tables (including untracked referencing children).
+	fkStmt := spanner.Statement{
+		SQL: `SELECT
+                rc.CONSTRAINT_SCHEMA, rc.CONSTRAINT_NAME, rc.DELETE_RULE,
+                kcu.TABLE_SCHEMA AS child_schema, kcu.TABLE_NAME AS child_table,
+                kcu.COLUMN_NAME AS child_column, kcu.ORDINAL_POSITION,
+                pkcu.TABLE_SCHEMA AS parent_schema, pkcu.TABLE_NAME AS parent_table,
+                pkcu.COLUMN_NAME AS parent_column
+              FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS rc
+              JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu
+                ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA
+               AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
+              JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE pkcu
+                ON rc.UNIQUE_CONSTRAINT_SCHEMA = pkcu.CONSTRAINT_SCHEMA
+               AND rc.UNIQUE_CONSTRAINT_NAME = pkcu.CONSTRAINT_NAME
+               AND kcu.POSITION_IN_UNIQUE_CONSTRAINT = pkcu.ORDINAL_POSITION
+              WHERE kcu.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', 'retcon')
+                AND pkcu.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', 'retcon')
+              ORDER BY rc.CONSTRAINT_SCHEMA, rc.CONSTRAINT_NAME, kcu.ORDINAL_POSITION`,
+	}
+
+	type fkKey struct {
+		schema, name string
+	}
+	type fkAccum struct {
+		name            string
+		deleteRule      string
+		childCanonical  string
+		parentCanonical string
+		childCols       []string
+		parentCols      []string
+	}
+	fkByKey := make(map[fkKey]*fkAccum)
+	var fkOrder []fkKey
+
+	fkIter := ro.Query(ctx, fkStmt)
+	defer fkIter.Stop()
+	for {
+		row, err := fkIter.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("load catalog foreign keys: %w", err)
+		}
+		var (
+			constraintSchema, constraintName string
+			deleteRule                       spanner.NullString
+			childSchema, childTable          string
+			childCol                         string
+			ordinal                          int64
+			parentSchema, parentTable        string
+			parentCol                        string
+		)
+		if err := row.Columns(
+			&constraintSchema, &constraintName, &deleteRule,
+			&childSchema, &childTable, &childCol, &ordinal,
+			&parentSchema, &parentTable, &parentCol,
+		); err != nil {
+			return nil, fmt.Errorf("scan catalog foreign key: %w", err)
+		}
+		k := fkKey{schema: constraintSchema, name: constraintName}
+		acc, exists := fkByKey[k]
+		if !exists {
+			rule := "NO ACTION"
+			if deleteRule.Valid && deleteRule.StringVal != "" {
+				rule = deleteRule.StringVal
+			}
+			acc = &fkAccum{
+				name:            constraintName,
+				deleteRule:      rule,
+				childCanonical:  CanonicalTableName(childSchema, childTable),
+				parentCanonical: CanonicalTableName(parentSchema, parentTable),
+			}
+			fkByKey[k] = acc
+			fkOrder = append(fkOrder, k)
+		}
+		acc.childCols = append(acc.childCols, childCol)
+		acc.parentCols = append(acc.parentCols, parentCol)
+	}
+
+	for _, k := range fkOrder {
+		acc := fkByKey[k]
+		if childTbl, ok := catalog[acc.childCanonical]; ok {
+			childTbl.ForeignKeys = append(childTbl.ForeignKeys, ForeignKey{
+				ConstraintName:    acc.name,
+				Columns:           append([]string(nil), acc.childCols...),
+				ReferencedTable:   acc.parentCanonical,
+				ReferencedColumns: append([]string(nil), acc.parentCols...),
+				DeleteRule:        acc.deleteRule,
+			})
+			catalog[acc.childCanonical] = childTbl
+		}
+		if parentTbl, ok := catalog[acc.parentCanonical]; ok {
+			parentTbl.ReferencingChildren = append(parentTbl.ReferencingChildren, ChildRef{
+				ChildTable:     acc.childCanonical,
+				ChildColumns:   append([]string(nil), acc.childCols...),
+				ParentColumns:  append([]string(nil), acc.parentCols...),
+				Kind:           ChildRefKindForeignKey,
+				DeleteRule:     acc.deleteRule,
+				ConstraintName: acc.name,
+				ChildTracked:   included[acc.childCanonical] != "",
+			})
+			catalog[acc.parentCanonical] = parentTbl
+		}
+	}
+
+	for canonical, tbl := range catalog {
+		if len(tbl.ForeignKeys) > 1 {
+			sort.Slice(tbl.ForeignKeys, func(i, j int) bool {
+				if tbl.ForeignKeys[i].ConstraintName != tbl.ForeignKeys[j].ConstraintName {
+					return tbl.ForeignKeys[i].ConstraintName < tbl.ForeignKeys[j].ConstraintName
+				}
+				return tbl.ForeignKeys[i].ReferencedTable < tbl.ForeignKeys[j].ReferencedTable
+			})
+		}
+		if len(tbl.ReferencingChildren) > 1 {
+			sort.Slice(tbl.ReferencingChildren, func(i, j int) bool {
+				if tbl.ReferencingChildren[i].Kind != tbl.ReferencingChildren[j].Kind {
+					return tbl.ReferencingChildren[i].Kind < tbl.ReferencingChildren[j].Kind
+				}
+				if tbl.ReferencingChildren[i].ChildTable != tbl.ReferencingChildren[j].ChildTable {
+					return tbl.ReferencingChildren[i].ChildTable < tbl.ReferencingChildren[j].ChildTable
+				}
+				return tbl.ReferencingChildren[i].ConstraintName < tbl.ReferencingChildren[j].ConstraintName
+			})
+		}
+		catalog[canonical] = tbl
 	}
 
 	return catalog, nil

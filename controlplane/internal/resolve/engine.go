@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -339,7 +340,10 @@ func ResolveFromCone(
 		histBatch = append(histBatch, hist)
 	}
 
-	// 4. Execute undo in batches, reading current rows INSIDE each ReadWriteTransaction.
+	// 4. Assign tentative phases from a single strong read-only snapshot, plan
+	// three-phase topologically ordered batches (REINSERT top-down, UPDATE/MERGE/
+	// NOOP/REVIEW middle, DELETE bottom-up), and execute each batch while
+	// re-reading current rows INSIDE each ReadWriteTransaction (I7, I8).
 	batchSize := opts.BatchSize
 	if batchSize <= 0 {
 		batchSize = DefaultBatchSize
@@ -348,29 +352,72 @@ func ResolveFromCone(
 	allPlans := make([]RowPlan, 0, len(histBatch))
 	var retconSteps []string
 
-	batchIndex := 0
-	for start := 0; start < len(histBatch); start += batchSize {
-		end := start + batchSize
-		if end > len(histBatch) {
-			end = len(histBatch)
-		}
-		chunk := histBatch[start:end]
-
-		plans, stepID, err := applyResolveBatch(ctx, client, incidentID, coneStepSet, chunk)
-		if err != nil {
-			return nil, err
-		}
-		allPlans = append(allPlans, plans...)
-		if stepID != "" {
-			retconSteps = append(retconSteps, stepID)
-		}
-
-		if opts.AfterBatchHook != nil {
-			if err := opts.AfterBatchHook(batchIndex); err != nil {
-				return nil, err
+	if len(histBatch) > 0 {
+		ro := client.ReadOnlyTransaction().WithTimestampBound(spanner.StrongRead())
+		topoItems := make([]TopoItem, len(histBatch))
+		for i, hist := range histBatch {
+			currentSnap, _, err := ReadRowSnapshot(ctx, ro, hist.Table, hist.PKKey)
+			if err != nil {
+				ro.Close()
+				return nil, fmt.Errorf("resolve read current (%s, %s): %w", hist.Target.TableName, hist.Target.RowKey, err)
+			}
+			cleanWriteAfter, err := hasCleanWriteAfterPoison(ctx, ro, hist.Target.TableName, hist.Target.RowKey, hist.Target.CommitTimes, coneStepSet)
+			if err != nil {
+				ro.Close()
+				return nil, fmt.Errorf("resolve check clean write (%s, %s): %w", hist.Target.TableName, hist.Target.RowKey, err)
+			}
+			tentative := PlanRow(RowHistory{
+				TableName:             hist.Target.TableName,
+				RowKey:                hist.Target.RowKey,
+				PKColumns:             hist.Table.PrimaryKeyNames(),
+				RetentionExpired:      hist.RetentionExpired,
+				CleanWriteAfterPoison: cleanWriteAfter,
+				Commits:               hist.Commits,
+				Current:               currentSnap,
+			})
+			var snap *RowSnapshot
+			switch tentative.Action {
+			case PlanReinsert:
+				if len(hist.Commits) > 0 {
+					snap = hist.Commits[0].Before
+				}
+			case PlanDelete:
+				snap = currentSnap
+			}
+			topoItems[i] = TopoItem{
+				Index:     i,
+				TableName: hist.Target.TableName,
+				RowKey:    hist.Target.RowKey,
+				Action:    tentative.Action,
+				Snapshot:  snap,
 			}
 		}
-		batchIndex++
+		ro.Close()
+
+		graph := BuildDependencyGraph(catalog)
+		batches := PlanTopologicalBatches(graph, topoItems, batchSize)
+
+		for batchIndex, batch := range batches {
+			chunk := make([]historicalRowData, len(batch))
+			for i, item := range batch {
+				chunk[i] = histBatch[item.Index]
+			}
+
+			plans, stepID, err := applyResolveBatch(ctx, client, catalog, graph, incidentID, coneStepSet, chunk)
+			if err != nil {
+				return nil, err
+			}
+			allPlans = append(allPlans, plans...)
+			if stepID != "" {
+				retconSteps = append(retconSteps, stepID)
+			}
+
+			if opts.AfterBatchHook != nil {
+				if err := opts.AfterBatchHook(batchIndex); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 
 	// 5. Finalize incident phase: REVIEW if any OPEN ReviewItems remain, else RESOLVED.
@@ -435,6 +482,8 @@ func ResolveFromCone(
 func applyResolveBatch(
 	ctx context.Context,
 	client *spanner.Client,
+	catalog map[string]store.Table,
+	graph *DependencyGraph,
 	incidentID string,
 	coneStepSet map[string]bool,
 	chunk []historicalRowData,
@@ -508,12 +557,91 @@ func applyResolveBatch(
 				currentSnap:   currentSnap,
 				currentStepID: currentStepID,
 			})
-			batchPlans = append(batchPlans, plan)
 		}
 
 		if len(entries) == 0 {
 			return nil
 		}
+
+		// 1b. Fixed-point referential-integrity safety check for all PlanDelete
+		// entries (must complete BEFORE buffering any PENDING_COMMIT_TIMESTAMP()
+		// mutations). Any parent delete with a live referencing child row not
+		// deleted in this same transaction is demoted to REFERENTIAL_CONFLICT
+		// review, propagating transitively upward within the batch (I6, I7).
+		deletingByTable := make(map[string]map[string]bool)
+		for _, e := range entries {
+			if e.plan.Action == PlanDelete {
+				tbl := e.hist.Target.TableName
+				if deletingByTable[tbl] == nil {
+					deletingByTable[tbl] = make(map[string]bool)
+				}
+				deletingByTable[tbl][e.hist.Target.RowKey] = true
+			}
+		}
+		probes := make([][]childRefProbe, len(entries))
+		for i, e := range entries {
+			if e.plan.Action != PlanDelete || len(e.hist.Table.ReferencingChildren) == 0 {
+				continue
+			}
+			entryProbes := make([]childRefProbe, 0, len(e.hist.Table.ReferencingChildren))
+			for _, ref := range e.hist.Table.ReferencingChildren {
+				pr, err := probeReferencingChildren(ctx, txn, catalog, e.currentSnap, ref, deletingByTable)
+				if err != nil {
+					return err
+				}
+				entryProbes = append(entryProbes, pr)
+				if pr.alwaysBlocked {
+					break
+				}
+			}
+			probes[i] = entryProbes
+		}
+		for {
+			changed := false
+			for i := range entries {
+				if entries[i].plan.Action != PlanDelete {
+					continue
+				}
+				if isProbeListBlocked(probes[i], deletingByTable) {
+					delete(deletingByTable[entries[i].hist.Target.TableName], entries[i].hist.Target.RowKey)
+					entries[i].plan.Action = PlanReview
+					entries[i].plan.ReviewReason = ReviewReferentialConflict
+					changed = true
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+
+		// 1c. Order planned entries for safe intra-transaction mutation ordering:
+		// REINSERT top-down, UPDATE/MERGE/NOOP/REVIEW middle, DELETE bottom-up.
+		topoItems := make([]TopoItem, len(entries))
+		for i, e := range entries {
+			var snap *RowSnapshot
+			switch e.plan.Action {
+			case PlanReinsert:
+				if len(e.hist.Commits) > 0 {
+					snap = e.hist.Commits[0].Before
+				}
+			case PlanDelete:
+				snap = e.currentSnap
+			}
+			topoItems[i] = TopoItem{
+				Index:     i,
+				TableName: e.hist.Target.TableName,
+				RowKey:    e.hist.Target.RowKey,
+				Action:    e.plan.Action,
+				Snapshot:  snap,
+			}
+		}
+		orderedItems := OrderPlannedEntries(graph, topoItems)
+		orderedEntries := make([]plannedEntry, len(orderedItems))
+		for i, it := range orderedItems {
+			orderedEntries[i] = entries[it.Index]
+			batchPlans = append(batchPlans, entries[it.Index].plan)
+		}
+		entries = orderedEntries
 
 		// 2. Build mutations atomically: RETCON step + RowWrites + business writes + QuarantinedRows / ReviewItems.
 		stepID := uuid.NewString()
@@ -620,6 +748,158 @@ type rowIdent struct {
 
 type rowQueryer interface {
 	Query(ctx context.Context, stmt spanner.Statement) *spanner.RowIterator
+}
+
+type childRefProbe struct {
+	alwaysBlocked bool
+	liveKeys      []rowIdent // complete matching tracked child rows when !alwaysBlocked
+}
+
+func isProbeListBlocked(probes []childRefProbe, deletingByTable map[string]map[string]bool) bool {
+	for _, pr := range probes {
+		if pr.alwaysBlocked {
+			return true
+		}
+		for _, lk := range pr.liveKeys {
+			if !deletingByTable[lk.table][lk.key] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// probeReferencingChildren queries ref.ChildTable for live rows referencing parentSnap.
+// When ref.ChildTracked is true and K rows of ref.ChildTable are scheduled for deletion
+// in this same transaction, it reads up to K+1 matching PKs so that:
+//   - any row outside deletingByTable[ref.ChildTable] immediately sets alwaysBlocked=true,
+//   - otherwise liveKeys contains the complete set of matching live rows (allowing
+//     in-memory fixed-point re-checks as parents are demoted without extra RPCs).
+//
+// Otherwise (untracked child table or K == 0), it runs a SELECT 1 ... LIMIT 1 probe.
+func probeReferencingChildren(
+	ctx context.Context,
+	q rowQueryer,
+	catalog map[string]store.Table,
+	parentSnap *RowSnapshot,
+	ref store.ChildRef,
+	deletingByTable map[string]map[string]bool,
+) (childRefProbe, error) {
+	if parentSnap == nil || len(ref.ChildColumns) == 0 || len(ref.ChildColumns) != len(ref.ParentColumns) {
+		return childRefProbe{}, nil
+	}
+	quotedChild, err := store.QuoteTableName(ref.ChildTable)
+	if err != nil {
+		return childRefProbe{}, fmt.Errorf("quote child table %q: %w", ref.ChildTable, err)
+	}
+
+	whereParts := make([]string, 0, len(ref.ChildColumns))
+	params := make(map[string]any, len(ref.ChildColumns)+1)
+	for i, cCol := range ref.ChildColumns {
+		pCol := ref.ParentColumns[i]
+		cv, ok := parentSnap.Columns[pCol]
+		if !ok || isNullColumnValue(cv) {
+			// SQL FK semantics: a NULL referenced key never matches any child row.
+			return childRefProbe{}, nil
+		}
+		qcCol, err := store.QuoteIdent(cCol)
+		if err != nil {
+			return childRefProbe{}, fmt.Errorf("quote child column %s.%s: %w", ref.ChildTable, cCol, err)
+		}
+		pname := fmt.Sprintf("p%d", i)
+		whereParts = append(whereParts, fmt.Sprintf("%s = @%s", qcCol, pname))
+		params[pname] = cv.Raw
+	}
+	whereClause := strings.Join(whereParts, " AND ")
+
+	deletingKeys := deletingByTable[ref.ChildTable]
+	if ref.ChildTracked && len(deletingKeys) > 0 {
+		if childTbl, ok := catalog[ref.ChildTable]; ok && len(childTbl.PrimaryKey) > 0 {
+			pkSelect := make([]string, len(childTbl.PrimaryKey))
+			for i, pk := range childTbl.PrimaryKey {
+				qpk, err := store.QuoteIdent(pk.Name)
+				if err != nil {
+					return childRefProbe{}, fmt.Errorf("quote child pk column %s.%s: %w", childTbl.Name, pk.Name, err)
+				}
+				pkSelect[i] = qpk
+			}
+			params["lim"] = int64(len(deletingKeys) + 1)
+			stmt := spanner.Statement{
+				SQL:    fmt.Sprintf("SELECT %s FROM %s WHERE %s LIMIT @lim", strings.Join(pkSelect, ", "), quotedChild, whereClause),
+				Params: params,
+			}
+			iter := q.Query(ctx, stmt)
+			defer iter.Stop()
+
+			var liveKeys []rowIdent
+			for {
+				row, err := iter.Next()
+				if err == iterator.Done {
+					return childRefProbe{liveKeys: liveKeys}, nil
+				}
+				if err != nil {
+					return childRefProbe{}, fmt.Errorf("probe referencing children %s: %w", childTbl.Name, err)
+				}
+				pkGCVs := make(map[string]spanner.GenericColumnValue, len(childTbl.PrimaryKey))
+				for i, pk := range childTbl.PrimaryKey {
+					var gcv spanner.GenericColumnValue
+					if err := row.Column(i, &gcv); err != nil {
+						return childRefProbe{}, fmt.Errorf("scan child pk %s.%s: %w", childTbl.Name, pk.Name, err)
+					}
+					pkGCVs[pk.Name] = gcv
+				}
+				rk, err := childTbl.RowKeyFromGenericValues(pkGCVs)
+				if err != nil {
+					return childRefProbe{}, fmt.Errorf("encode child row key %s: %w", childTbl.Name, err)
+				}
+				if !deletingKeys[rk] {
+					return childRefProbe{alwaysBlocked: true}, nil
+				}
+				liveKeys = append(liveKeys, rowIdent{table: childTbl.Name, key: rk})
+			}
+		}
+	}
+
+	stmt := spanner.Statement{
+		SQL:    fmt.Sprintf("SELECT 1 FROM %s WHERE %s LIMIT 1", quotedChild, whereClause),
+		Params: params,
+	}
+	iter := q.Query(ctx, stmt)
+	defer iter.Stop()
+	_, err = iter.Next()
+	if err == iterator.Done {
+		return childRefProbe{}, nil
+	}
+	if err != nil {
+		return childRefProbe{}, fmt.Errorf("probe referencing children %s: %w", ref.ChildTable, err)
+	}
+	return childRefProbe{alwaysBlocked: true}, nil
+}
+
+func hasBlockingChildForDelete(
+	ctx context.Context,
+	q rowQueryer,
+	catalog map[string]store.Table,
+	table store.Table,
+	rowKey string,
+	currentSnap *RowSnapshot,
+) (bool, error) {
+	if currentSnap == nil || len(table.ReferencingChildren) == 0 {
+		return false, nil
+	}
+	deletingByTable := map[string]map[string]bool{
+		table.Name: {rowKey: true},
+	}
+	for _, ref := range table.ReferencingChildren {
+		pr, err := probeReferencingChildren(ctx, q, catalog, currentSnap, ref, deletingByTable)
+		if err != nil {
+			return false, err
+		}
+		if isProbeListBlocked([]childRefProbe{pr}, deletingByTable) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // hasCleanWriteAfterPoison reports whether RowWrites records any write to

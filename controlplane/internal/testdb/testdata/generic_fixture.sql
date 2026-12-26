@@ -107,6 +107,98 @@ CREATE TABLE BinaryKeys (
   RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (KeyBytes);
 
+-- Referential-integrity & topological undo fixture tables (M6.3).
+-- Intentionally named A* < Z* so naive alphabetical deletion order fails.
+CREATE TABLE AParents (
+  ParentId STRING(64) NOT NULL,
+  Name STRING(128),
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (ParentId);
+
+CREATE TABLE ZChildrenNoAction (
+  ParentId STRING(64) NOT NULL,
+  ChildId STRING(64) NOT NULL,
+  Val STRING(128),
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (ParentId, ChildId), INTERLEAVE IN PARENT AParents ON DELETE NO ACTION;
+
+CREATE TABLE ZChildrenCascade (
+  ParentId STRING(64) NOT NULL,
+  ChildId STRING(64) NOT NULL,
+  Val STRING(128),
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (ParentId, ChildId), INTERLEAVE IN PARENT AParents ON DELETE CASCADE;
+
+CREATE TABLE ATargets (
+  TargetId STRING(64) NOT NULL,
+  Label STRING(128),
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (TargetId);
+
+CREATE TABLE ZFkRefs (
+  RefId STRING(64) NOT NULL,
+  TargetId STRING(64),
+  Note STRING(128),
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true),
+  CONSTRAINT FK_ZFkRefs_Target FOREIGN KEY (TargetId) REFERENCES ATargets(TargetId)
+) PRIMARY KEY (RefId);
+
+CREATE INDEX ZFkRefsByTarget ON ZFkRefs(TargetId);
+
+CREATE TABLE ZFkRefsCascade (
+  RefId STRING(64) NOT NULL,
+  TargetId STRING(64) NOT NULL,
+  Note STRING(128),
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true),
+  CONSTRAINT FK_ZFkRefsCascade_Target FOREIGN KEY (TargetId) REFERENCES ATargets(TargetId) ON DELETE CASCADE
+) PRIMARY KEY (RefId);
+
+CREATE INDEX ZFkRefsCascadeByTarget ON ZFkRefsCascade(TargetId);
+
+CREATE TABLE TreeNodes (
+  NodeId STRING(64) NOT NULL,
+  ParentNodeId STRING(64),
+  Label STRING(128),
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true),
+  CONSTRAINT FK_TreeNodes_Parent FOREIGN KEY (ParentNodeId) REFERENCES TreeNodes(NodeId)
+) PRIMARY KEY (NodeId);
+
+CREATE INDEX TreeNodesByParent ON TreeNodes(ParentNodeId);
+
+-- Untracked referencing child table (no RetconStepId) with ON DELETE CASCADE to
+-- verify the REFERENTIAL_CONFLICT guard scans all base tables, not only tracked ones.
+CREATE TABLE ZUntrackedChildren (
+  ChildId STRING(64) NOT NULL,
+  TargetId STRING(64) NOT NULL,
+  CONSTRAINT FK_ZUntracked_Target FOREIGN KEY (TargetId) REFERENCES ATargets(TargetId) ON DELETE CASCADE
+) PRIMARY KEY (ChildId);
+
+CREATE INDEX ZUntrackedChildrenByTarget ON ZUntrackedChildren(TargetId);
+
+CREATE TABLE app.ScopedParents (
+  ParentId STRING(64) NOT NULL,
+  Label STRING(128),
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (ParentId);
+
+CREATE TABLE app.ScopedChildren (
+  ParentId STRING(64) NOT NULL,
+  ChildId STRING(64) NOT NULL,
+  Label STRING(128),
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (ParentId, ChildId), INTERLEAVE IN PARENT app.ScopedParents ON DELETE NO ACTION;
+
 ALTER CHANGE STREAM RetconChanges
   SET FOR Entities, EntityLinks, Records, Embeddings, app.Assets, TypedItems, BinaryKeys,
+          AParents, ZChildrenNoAction, ZChildrenCascade, ATargets, ZFkRefs, ZFkRefsCascade,
+          TreeNodes, app.ScopedParents, app.ScopedChildren,
           retcon.Incidents, retcon.Actions, retcon.ReviewItems, retcon.QuarantinedRows;

@@ -96,6 +96,15 @@ func IsValidTableName(canonical string) bool {
 	return err == nil
 }
 
+// QuoteIdent validates a single unquoted GoogleSQL identifier (such as a column
+// name) and returns it wrapped in backticks.
+func QuoteIdent(name string) (string, error) {
+	if !validSQLIdentRe.MatchString(name) {
+		return "", fmt.Errorf("invalid SQL identifier %q", name)
+	}
+	return "`" + name + "`", nil
+}
+
 // QuoteTableName validates a canonical table name and backtick-quotes each
 // dot-separated segment individually (e.g. `Entities` or `app`.`Assets`).
 func QuoteTableName(canonical string) (string, error) {

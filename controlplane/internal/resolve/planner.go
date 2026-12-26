@@ -30,9 +30,10 @@ const (
 type ReviewReason string
 
 const (
-	ReviewOverlap          ReviewReason = "OVERLAP"
-	ReviewEditedInsert     ReviewReason = "EDITED_INSERT"
-	ReviewRetentionExpired ReviewReason = "RETENTION_EXPIRED"
+	ReviewOverlap             ReviewReason = "OVERLAP"
+	ReviewEditedInsert        ReviewReason = "EDITED_INSERT"
+	ReviewRetentionExpired    ReviewReason = "RETENTION_EXPIRED"
+	ReviewReferentialConflict ReviewReason = "REFERENTIAL_CONFLICT"
 )
 
 // ColumnValue holds a generic column value that can be compared deterministically,

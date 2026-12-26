@@ -292,6 +292,15 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 			if err != nil {
 				return fmt.Errorf("read current row (%s, %s): %w", req.TableName, req.RowKey, err)
 			}
+			if baseSnap == nil && currentSnap != nil {
+				blocked, err := hasBlockingChildForDelete(ctx, txn, catalog, table, req.RowKey, currentSnap)
+				if err != nil {
+					return err
+				}
+				if blocked {
+					return fmt.Errorf("%w: cannot delete %s(%s): live referencing child rows remain", ErrConflict, table.Name, req.RowKey)
+				}
+			}
 		} else {
 			curRow, err := txn.ReadRow(ctx, table.Name, pkKey, []string{store.ColRetconStepID})
 			if err != nil && spanner.ErrCode(err) != codes.NotFound {
