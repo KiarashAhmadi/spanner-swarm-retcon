@@ -19,7 +19,7 @@ How to work this backlog:
 - [m4-drift-audit.md](m4-drift-audit.md) — Change Stream drift detector, BigQuery archive, and archive recovery
 - [m5-replay-demo.md](m5-replay-demo.md) — Support swarm demo, five real-Spanner acceptance checks, and healing replay (forensic replay is deferred past MVP)
 
-### Pluggable Platform Roadmap (M6–M8 — pending)
+### Pluggable Platform Roadmap (M6 complete; M7–M8 pending)
 
 - [m6-universal-attach.md](m6-universal-attach.md) — Phase 1: Universal attach foundation (`retcon` namespace, multi-schema catalog, universal PKs, FK/interleave undo ordering, `retcon inspect`/`attach` CLI, optional zero-touch sidecar, core-banking multi-domain proof)
 - [m7-domain-policies-escrow.md](m7-domain-policies-escrow.md) — Phase 2: Per-table recovery policies (`APPEND_REVERSAL`, `DELTA_RECONCILE`, `REVIEW_ALWAYS`), legacy traffic coexistence, multi-sink escrow routing, and anomaly triggers

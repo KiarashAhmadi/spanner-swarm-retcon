@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Retcon implements live, zero-stop-the-world causal recovery for AI agent swarms on Cloud Spanner: every agent turn records lineage transactionally so a poisoned causal cone can be contained, undone, replayed, and audited without stopping healthy traffic.
-Status: MVP implemented (M0–M5 complete; deferred post-MVP tasks are M0.3, M2.4, M4.3, and M5.3); pluggable platform roadmap pending in M6–M8.
+Status: M0–M6 complete (deferred post-MVP tasks are M0.3, M2.4, M4.3, and M5.3); M7–M8 pending.
 
 ## Read First
 
@@ -21,7 +21,7 @@ Status: MVP implemented (M0–M5 complete; deferred post-MVP tasks are M0.3, M2.
 - `e2e/` — Cross-component integration and demo verification tests.
 - `infra/` — Cloud infrastructure provisioning (Spanner, BigQuery archive, deployment configs).
 - `docs/` — High-level design, invariants, binding contracts, Spanner notes, decisions, and open questions.
-- `tasks/` — Milestone task backlog (M0–M5 MVP complete; M6–M8 pluggable platform roadmap) with dependencies, owned files, and done criteria.
+- `tasks/` — Milestone task backlog (M0–M6 complete; M7–M8 pending) with dependencies, owned files, and done criteria.
 
 ## Commands
 

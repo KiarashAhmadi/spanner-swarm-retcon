@@ -35,7 +35,7 @@ Make Retcon plug cleanly into any existing (brownfield retail) or new (greenfiel
   - **Scope:** For strict regulated or legacy customer tables where `ALTER TABLE` is prohibited, support an opt-in sidecar table `retcon.RowHeads(TableName, RowKey, LastStepId, LastCommitTs)` updated atomically alongside `RowWrites`. Support per-table inline tracking columns or sidecar `RowHeads` transparently across SDK reads, commit gating, and resolution without weakening I1, I2, or I7.
   - **Done when:** Integration tests naming I1, I2, I6, and I7 pass against a business table with zero Retcon tracking columns added to its DDL.
 
-- [ ] **M6.6 Multi-domain proof: core-banking schema end-to-end verification**
+- [x] **M6.6 Multi-domain proof: core-banking schema end-to-end verification**
   - **Needs:** M6.4
   - **Files:** `e2e/`
   - **Scope:** Prove domain-agnostic pluggability by attaching Retcon to a second, unrelated domain schema—a mini core-banking database (e.g., `Accounts`, interleaved `AccountHolds`, `LedgerEntries` with `(AccountId, PostedAt TIMESTAMP, EntryId UUID)` composite PKs, foreign-key `Transfers`, and `NUMERIC` balances)—with zero domain-specific changes to `controlplane/`, `sdk/`, or `dashboard/`.
