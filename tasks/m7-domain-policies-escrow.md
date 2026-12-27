@@ -31,7 +31,7 @@ Adapt recovery, drift detection, and action dispatch to real retail and core-ban
     - Payload-aware dynamic hold rules (e.g., longer hold windows or approval gating above configured monetary thresholds) while preserving I9 and `ActionId` idempotency keys.
   - **Done when:** Unit and integration tests naming I9 verify distinct action types routing to separate sinks (including Pub/Sub and HTTP), dynamic hold calculation, and automatic compensation event delivery when quarantine lands after dispatch.
 
-- [ ] **M7.4 Pluggable anomaly and guardrail triggers**
+- [x] **M7.4 Pluggable anomaly and guardrail triggers**
   - **Needs:** M6.1, M2.3
   - **Files:** `schema/`, `controlplane/internal/api/`, `controlplane/internal/guard/`, `controlplane/cmd/guard/`, `docs/`
   - **Scope:** Provide a lightweight trigger adapter so external guardrails (Model Armor, fraud/anomaly detectors, or scheduled Spanner SQL invariant rules such as refund-velocity or ledger-balance checks) can automatically trigger `POST /v1/incidents` (auto-contain) or `POST /v1/preview` plus alert webhooks (Slack/PagerDuty).
