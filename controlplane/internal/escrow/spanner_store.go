@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -156,6 +157,22 @@ func (s *SpannerStore) ClaimAction(ctx context.Context, actionID string) (*Claim
 			PolicyHoldSec:   policyHoldSec.Int64,
 			PolicyHoldRules: parsedRules,
 		})
+		if decision == ClaimSkipApprovalRequired {
+			var muts []*spanner.Mutation
+			if !approvalStatus.Valid || strings.TrimSpace(approvalStatus.StringVal) == "" {
+				muts = append(muts, spanner.Update(
+					store.TableActions,
+					[]string{"ActionId", "ApprovalStatus"},
+					[]any{actionID, ApprovalStatusRequired},
+				))
+			}
+			muts = append(muts, spanner.Ack(
+				store.QueueAction,
+				spanner.Key{actionID},
+				spanner.WithIgnoreNotFound(true),
+			))
+			return txn.BufferWrite(muts)
+		}
 		if decision != ClaimProceed {
 			return nil
 		}
@@ -354,18 +371,36 @@ func (s *SpannerStore) LoadEscrowPolicies(ctx context.Context) (map[string]Escro
 }
 
 // ListPendingCompensations returns actions in COMPENSATION_REQUIRED whose
-// original side effect was dispatched (SentAt IS NOT NULL) and whose
-// compensation has not yet been recorded (CompensationSentAt IS NULL).
-func (s *SpannerStore) ListPendingCompensations(ctx context.Context) ([]CompensationAction, error) {
+// original side effect was dispatched (SentAt IS NOT NULL), whose compensation
+// has not yet been recorded (CompensationSentAt IS NULL), and which are either
+// unclaimed (CompensationStatus IS NULL) or stuck in SENDING beyond
+// stuckThreshold relative to Spanner CURRENT_TIMESTAMP() (D10, D23, I9).
+func (s *SpannerStore) ListPendingCompensations(ctx context.Context, stuckThreshold time.Duration) ([]CompensationAction, error) {
+	thresholdMicros := stuckThreshold.Microseconds()
+	if thresholdMicros < 0 {
+		thresholdMicros = 0
+	}
 	stmt := spanner.Statement{
 		SQL: `SELECT ActionId, StepId, ActionType, IncidentId, Payload, SentAt
 		      FROM retcon.Actions
 		      WHERE Status = @status
 		        AND SentAt IS NOT NULL
 		        AND CompensationSentAt IS NULL
+		        AND (
+		          CompensationStatus IS NULL
+		          OR (
+		            CompensationStatus = @comp_sending
+		            AND (
+		              CompensationSendingAt IS NULL
+		              OR CompensationSendingAt <= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @threshold_us MICROSECOND)
+		            )
+		          )
+		        )
 		      ORDER BY SentAt ASC`,
 		Params: map[string]any{
-			"status": store.ActionStatusCompensationRequired,
+			"status":       store.ActionStatusCompensationRequired,
+			"comp_sending": CompensationStatusSending,
+			"threshold_us": thresholdMicros,
 		},
 	}
 	iter := s.client.Single().WithTimestampBound(spanner.StrongRead()).Query(ctx, stmt)
@@ -404,9 +439,11 @@ func (s *SpannerStore) ListPendingCompensations(ctx context.Context) ([]Compensa
 	}
 }
 
-// ClaimCompensation verifies in a read-write transaction that actionID is still
-// eligible for compensation delivery (D23) and marks CompensationStatus='SENDING'.
-func (s *SpannerStore) ClaimCompensation(ctx context.Context, actionID string) (*CompensationAction, bool, error) {
+// ClaimCompensation verifies in a read-write transaction (measuring
+// stuckThreshold against Spanner CURRENT_TIMESTAMP()) that actionID is still
+// eligible for compensation delivery (D10, D23, I9) and atomically marks
+// CompensationStatus='SENDING' and CompensationSendingAt=PENDING_COMMIT_TIMESTAMP().
+func (s *SpannerStore) ClaimCompensation(ctx context.Context, actionID string, stuckThreshold time.Duration) (*CompensationAction, bool, error) {
 	var (
 		claimed *CompensationAction
 		ok      bool
@@ -416,33 +453,45 @@ func (s *SpannerStore) ClaimCompensation(ctx context.Context, actionID string) (
 		claimed = nil
 		ok = false
 
-		row, err := txn.ReadRow(
-			ctx,
-			store.TableActions,
-			spanner.Key{actionID},
-			[]string{
-				"StepId", "ActionType", "IncidentId", "Payload", "Status",
-				"SentAt", "CompensationStatus", "CompensationSentAt",
-			},
-		)
+		stmt := spanner.Statement{
+			SQL: `SELECT StepId, ActionType, IncidentId, Payload, Status,
+			             SentAt, CompensationStatus, CompensationSentAt,
+			             CompensationSendingAt, CURRENT_TIMESTAMP() AS NowTs
+			      FROM retcon.Actions
+			      WHERE ActionId = @action_id`,
+			Params: map[string]any{"action_id": actionID},
+		}
+		iter := txn.Query(ctx, stmt)
+		defer iter.Stop()
+
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return nil
+		}
 		if err != nil {
-			if spanner.ErrCode(err) == codes.NotFound {
-				return nil
-			}
 			return fmt.Errorf("read action %s for compensation: %w", actionID, err)
 		}
 
 		var (
-			stepID, actionType, status string
-			incidentID, compStatus     spanner.NullString
-			payload                    spanner.NullJSON
-			sentAt, compSentAt         spanner.NullTime
+			stepID, actionType, status            string
+			incidentID, compStatus                spanner.NullString
+			payload                               spanner.NullJSON
+			sentAt, compSentAt, compSendingAtNull spanner.NullTime
+			nowTs                                 time.Time
 		)
-		if err := row.Columns(&stepID, &actionType, &incidentID, &payload, &status, &sentAt, &compStatus, &compSentAt); err != nil {
+		if err := row.Columns(
+			&stepID, &actionType, &incidentID, &payload, &status,
+			&sentAt, &compStatus, &compSentAt,
+			&compSendingAtNull, &nowTs,
+		); err != nil {
 			return fmt.Errorf("scan action %s for compensation: %w", actionID, err)
 		}
 
-		if !CanClaimCompensation(status, sentAt.Valid, compStatus.StringVal, compSentAt.Valid) {
+		var compSendingAt time.Time
+		if compSendingAtNull.Valid {
+			compSendingAt = compSendingAtNull.Time
+		}
+		if !CanClaimCompensation(status, sentAt.Valid, compStatus.StringVal, compSentAt.Valid, compSendingAt, nowTs, stuckThreshold) {
 			return nil
 		}
 
@@ -454,8 +503,8 @@ func (s *SpannerStore) ClaimCompensation(ctx context.Context, actionID string) (
 		if err := txn.BufferWrite([]*spanner.Mutation{
 			spanner.Update(
 				store.TableActions,
-				[]string{"ActionId", "CompensationStatus"},
-				[]any{actionID, CompensationStatusSending},
+				[]string{"ActionId", "CompensationStatus", "CompensationSendingAt"},
+				[]any{actionID, CompensationStatusSending, spanner.CommitTimestamp},
 			),
 		}); err != nil {
 			return err

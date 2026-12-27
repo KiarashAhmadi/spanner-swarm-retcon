@@ -151,18 +151,40 @@ func IsStuckSending(status string, sendingAt, now time.Time, threshold time.Dura
 }
 
 // CanClaimCompensation reports whether an action is eligible to have its
-// compensation event sent by the dispatcher sweeper (D23).
-// Only actions in COMPENSATION_REQUIRED whose external side effect was actually
-// dispatched (SentAt set) and whose compensation has not yet completed
-// (CompensationSentAt unset and CompensationStatus != SENT) are eligible.
-func CanClaimCompensation(actionStatus string, sentAtSet bool, compStatus string, compSentAtSet bool) bool {
+// compensation event claimed and sent by the dispatcher sweeper (D10, D23, I9).
+// An action is claimable only when:
+//  1. Status is COMPENSATION_REQUIRED,
+//  2. SentAt is set (the original side effect was actually dispatched),
+//  3. CompensationSentAt is unset, and
+//  4. Either CompensationStatus is unset (NULL/empty), or CompensationStatus is
+//     SENDING and CompensationSendingAt is unset (zero) or at least threshold
+//     older than now.
+func CanClaimCompensation(
+	actionStatus string,
+	sentAtSet bool,
+	compStatus string,
+	compSentAtSet bool,
+	compSendingAt time.Time,
+	now time.Time,
+	threshold time.Duration,
+) bool {
 	if actionStatus != store.ActionStatusCompensationRequired {
 		return false
 	}
 	if !sentAtSet || compSentAtSet {
 		return false
 	}
-	return strings.ToUpper(strings.TrimSpace(compStatus)) != CompensationStatusSent
+	switch strings.ToUpper(strings.TrimSpace(compStatus)) {
+	case "":
+		return true
+	case CompensationStatusSending:
+		if compSendingAt.IsZero() || threshold <= 0 {
+			return true
+		}
+		return !now.Before(compSendingAt.Add(threshold))
+	default:
+		return false
+	}
 }
 
 // CompensationIdempotencyKey returns the stable idempotency key for a

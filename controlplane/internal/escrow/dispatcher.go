@@ -58,19 +58,23 @@ type Store interface {
 
 // CompensationStore is an optional Store extension implemented by SpannerStore
 // to drive automatic compensation delivery for quarantined-after-dispatch
-// actions (D23).
+// actions (D10, D23, I9).
 type CompensationStore interface {
 	// ListPendingCompensations returns actions in COMPENSATION_REQUIRED with
-	// SentAt set and CompensationSentAt unset.
-	ListPendingCompensations(ctx context.Context) ([]CompensationAction, error)
+	// SentAt set, CompensationSentAt unset, and either CompensationStatus NULL
+	// or CompensationStatus='SENDING' with CompensationSendingAt NULL or older
+	// than stuckThreshold relative to Spanner CURRENT_TIMESTAMP().
+	ListPendingCompensations(ctx context.Context, stuckThreshold time.Duration) ([]CompensationAction, error)
 
-	// ClaimCompensation verifies in a read-write transaction that the action is
-	// still in COMPENSATION_REQUIRED with SentAt set and CompensationSentAt unset,
-	// marks CompensationStatus='SENDING', and returns the action metadata.
-	ClaimCompensation(ctx context.Context, actionID string) (*CompensationAction, bool, error)
+	// ClaimCompensation verifies in a read-write transaction (measuring
+	// stuckThreshold against Spanner CURRENT_TIMESTAMP()) that the action is
+	// eligible for compensation, atomically sets CompensationStatus='SENDING'
+	// and CompensationSendingAt=PENDING_COMMIT_TIMESTAMP(), and returns the
+	// action metadata.
+	ClaimCompensation(ctx context.Context, actionID string, stuckThreshold time.Duration) (*CompensationAction, bool, error)
 
 	// MarkCompensationSent records CompensationStatus='SENT' and
-	// CompensationSentAt=PENDING_COMMIT_TIMESTAMP() after delivery succeeds.
+	// CompensationSentAt after delivery succeeds.
 	MarkCompensationSent(ctx context.Context, actionID string) error
 }
 
@@ -206,7 +210,7 @@ func (d *Dispatcher) SweepCompensations(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
-	candidates, err := compStore.ListPendingCompensations(ctx)
+	candidates, err := compStore.ListPendingCompensations(ctx, d.cfg.StuckThreshold)
 	if err != nil {
 		return 0, fmt.Errorf("list pending compensations: %w", err)
 	}
@@ -229,7 +233,7 @@ func (d *Dispatcher) SweepCompensations(ctx context.Context) (int, error) {
 			continue
 		}
 
-		claimed, ok, err := compStore.ClaimCompensation(ctx, candidate.ActionID)
+		claimed, ok, err := compStore.ClaimCompensation(ctx, candidate.ActionID, d.cfg.StuckThreshold)
 		if err != nil {
 			d.cfg.Logger.Printf("escrow compensation sweeper: claim %s failed: %v", candidate.ActionID, err)
 			if firstErr == nil {

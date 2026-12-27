@@ -189,20 +189,148 @@ func TestI9_EvaluateClaimGateWithApprovalAndHoldRules(t *testing.T) {
 }
 
 func TestI9_CanClaimCompensation(t *testing.T) {
-	if !CanClaimCompensation("COMPENSATION_REQUIRED", true, "", false) {
-		t.Fatal("expected COMPENSATION_REQUIRED + SentAt set to be claimable")
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	threshold := 30 * time.Second
+
+	tests := []struct {
+		name          string
+		actionStatus  string
+		sentAtSet     bool
+		compStatus    string
+		compSentAtSet bool
+		compSendingAt time.Time
+		threshold     time.Duration
+		want          bool
+	}{
+		{
+			name:          "COMPENSATION_REQUIRED with SentAt and NULL CompensationStatus is claimable",
+			actionStatus:  "COMPENSATION_REQUIRED",
+			sentAtSet:     true,
+			compStatus:    "",
+			compSentAtSet: false,
+			threshold:     threshold,
+			want:          true,
+		},
+		{
+			name:          "SENDING with NULL CompensationSendingAt is claimable (legacy row)",
+			actionStatus:  "COMPENSATION_REQUIRED",
+			sentAtSet:     true,
+			compStatus:    CompensationStatusSending,
+			compSentAtSet: false,
+			compSendingAt: time.Time{},
+			threshold:     threshold,
+			want:          true,
+		},
+		{
+			name:          "SENDING younger than stuck threshold is NOT claimable",
+			actionStatus:  "COMPENSATION_REQUIRED",
+			sentAtSet:     true,
+			compStatus:    CompensationStatusSending,
+			compSentAtSet: false,
+			compSendingAt: now.Add(-29 * time.Second),
+			threshold:     threshold,
+			want:          false,
+		},
+		{
+			name:          "SENDING at exact stuck threshold is claimable",
+			actionStatus:  "COMPENSATION_REQUIRED",
+			sentAtSet:     true,
+			compStatus:    CompensationStatusSending,
+			compSentAtSet: false,
+			compSendingAt: now.Add(-30 * time.Second),
+			threshold:     threshold,
+			want:          true,
+		},
+		{
+			name:          "SENDING older than stuck threshold is claimable",
+			actionStatus:  "COMPENSATION_REQUIRED",
+			sentAtSet:     true,
+			compStatus:    CompensationStatusSending,
+			compSentAtSet: false,
+			compSendingAt: now.Add(-2 * time.Minute),
+			threshold:     threshold,
+			want:          true,
+		},
+		{
+			name:          "action without SentAt is NOT claimable (D23)",
+			actionStatus:  "COMPENSATION_REQUIRED",
+			sentAtSet:     false,
+			compStatus:    "",
+			compSentAtSet: false,
+			threshold:     threshold,
+			want:          false,
+		},
+		{
+			name:          "already compensated action (CompensationSentAt set) is NOT claimable",
+			actionStatus:  "COMPENSATION_REQUIRED",
+			sentAtSet:     true,
+			compStatus:    CompensationStatusSent,
+			compSentAtSet: true,
+			threshold:     threshold,
+			want:          false,
+		},
+		{
+			name:          "CompensationSentAt set blocks claim even if CompensationStatus is empty",
+			actionStatus:  "COMPENSATION_REQUIRED",
+			sentAtSet:     true,
+			compStatus:    "",
+			compSentAtSet: true,
+			threshold:     threshold,
+			want:          false,
+		},
+		{
+			name:          "CompensationStatus SENT is NOT claimable even if CompensationSentAt unset",
+			actionStatus:  "COMPENSATION_REQUIRED",
+			sentAtSet:     true,
+			compStatus:    CompensationStatusSent,
+			compSentAtSet: false,
+			threshold:     threshold,
+			want:          false,
+		},
+		{
+			name:          "unknown CompensationStatus is NOT claimable",
+			actionStatus:  "COMPENSATION_REQUIRED",
+			sentAtSet:     true,
+			compStatus:    "UNKNOWN",
+			compSentAtSet: false,
+			threshold:     threshold,
+			want:          false,
+		},
+		{
+			name:          "SENT action is NOT claimable",
+			actionStatus:  "SENT",
+			sentAtSet:     true,
+			compStatus:    "",
+			compSentAtSet: false,
+			threshold:     threshold,
+			want:          false,
+		},
+		{
+			name:          "PENDING action is NOT claimable",
+			actionStatus:  "PENDING",
+			sentAtSet:     true,
+			compStatus:    "",
+			compSentAtSet: false,
+			threshold:     threshold,
+			want:          false,
+		},
 	}
-	if !CanClaimCompensation("COMPENSATION_REQUIRED", true, CompensationStatusSending, false) {
-		t.Fatal("expected stuck SENDING compensation without CompensationSentAt to be retryable")
-	}
-	if CanClaimCompensation("COMPENSATION_REQUIRED", false, "", false) {
-		t.Fatal("action without SentAt must not be compensated (D23)")
-	}
-	if CanClaimCompensation("COMPENSATION_REQUIRED", true, CompensationStatusSent, true) {
-		t.Fatal("already compensated action must not be re-claimed")
-	}
-	if CanClaimCompensation("SENT", true, "", false) {
-		t.Fatal("SENT action must not be compensated")
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := CanClaimCompensation(
+				tc.actionStatus,
+				tc.sentAtSet,
+				tc.compStatus,
+				tc.compSentAtSet,
+				tc.compSendingAt,
+				now,
+				tc.threshold,
+			)
+			if got != tc.want {
+				t.Fatalf("CanClaimCompensation(...) = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -518,15 +646,16 @@ func TestI9_RouterMultiSinkFallbackAndRefresh(t *testing.T) {
 }
 
 type fakeCompRow struct {
-	actionID           string
-	stepID             string
-	actionType         string
-	incidentID         string
-	payload            json.RawMessage
-	status             string
-	sentAt             time.Time
-	compensationStatus string
-	compensationSentAt time.Time
+	actionID              string
+	stepID                string
+	actionType            string
+	incidentID            string
+	payload               json.RawMessage
+	status                string
+	sentAt                time.Time
+	compensationStatus    string
+	compensationSendingAt time.Time
+	compensationSentAt    time.Time
 }
 
 type fakeCompStore struct {
@@ -534,12 +663,20 @@ type fakeCompStore struct {
 	compRows map[string]*fakeCompRow
 }
 
-func (s *fakeCompStore) ListPendingCompensations(_ context.Context) ([]CompensationAction, error) {
+func (s *fakeCompStore) ListPendingCompensations(_ context.Context, stuckThreshold time.Duration) ([]CompensationAction, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []CompensationAction
 	for _, r := range s.compRows {
-		if r.status == "COMPENSATION_REQUIRED" && !r.sentAt.IsZero() && r.compensationSentAt.IsZero() {
+		if CanClaimCompensation(
+			r.status,
+			!r.sentAt.IsZero(),
+			r.compensationStatus,
+			!r.compensationSentAt.IsZero(),
+			r.compensationSendingAt,
+			s.now,
+			stuckThreshold,
+		) {
 			out = append(out, CompensationAction{
 				ActionID:   r.actionID,
 				StepID:     r.stepID,
@@ -553,14 +690,23 @@ func (s *fakeCompStore) ListPendingCompensations(_ context.Context) ([]Compensat
 	return out, nil
 }
 
-func (s *fakeCompStore) ClaimCompensation(_ context.Context, actionID string) (*CompensationAction, bool, error) {
+func (s *fakeCompStore) ClaimCompensation(_ context.Context, actionID string, stuckThreshold time.Duration) (*CompensationAction, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.compRows[actionID]
-	if !ok || !CanClaimCompensation(r.status, !r.sentAt.IsZero(), r.compensationStatus, !r.compensationSentAt.IsZero()) {
+	if !ok || !CanClaimCompensation(
+		r.status,
+		!r.sentAt.IsZero(),
+		r.compensationStatus,
+		!r.compensationSentAt.IsZero(),
+		r.compensationSendingAt,
+		s.now,
+		stuckThreshold,
+	) {
 		return nil, false, nil
 	}
 	r.compensationStatus = CompensationStatusSending
+	r.compensationSendingAt = s.now
 	return &CompensationAction{
 		ActionID:   r.actionID,
 		StepID:     r.stepID,
@@ -660,17 +806,30 @@ func TestI9_DispatcherCompensationSweeperAndCrashRecovery(t *testing.T) {
 		t.Fatalf("NewDispatcher: %v", err)
 	}
 
-	// First sweep fails mid-delivery; CompensationStatus is SENDING, CompensationSentAt still zero.
+	// First sweep fails mid-delivery; CompensationStatus is SENDING with CompensationSendingAt set, CompensationSentAt still zero.
 	n, err := disp.SweepCompensations(context.Background())
 	if err == nil || n != 0 {
 		t.Fatalf("first SweepCompensations = (%d, %v), want (0, err)", n, err)
 	}
-	if st.compRows["act-eligible"].compensationStatus != CompensationStatusSending || !st.compRows["act-eligible"].compensationSentAt.IsZero() {
+	if st.compRows["act-eligible"].compensationStatus != CompensationStatusSending ||
+		st.compRows["act-eligible"].compensationSendingAt.IsZero() ||
+		!st.compRows["act-eligible"].compensationSentAt.IsZero() {
 		t.Fatalf("unexpected mid-crash state: %+v", st.compRows["act-eligible"])
 	}
 
-	// Second sweep (fresh dispatcher after restart) retries with identical Idempotency-Key and completes.
+	// Before StuckThreshold elapses, a concurrent/early sweep must NOT re-claim or re-send.
 	disp2, _ := NewDispatcher(st, sink, Config{})
+	st.now = now.Add(DefaultStuckThreshold - time.Second)
+	n, err = disp2.SweepCompensations(context.Background())
+	if err != nil || n != 0 {
+		t.Fatalf("early SweepCompensations before threshold = (%d, %v), want (0, nil)", n, err)
+	}
+	if len(sink.compCalls) != 1 {
+		t.Fatalf("expected 1 sink attempt before threshold, got %d", len(sink.compCalls))
+	}
+
+	// After StuckThreshold elapses, fresh dispatcher retries with identical Idempotency-Key and completes.
+	st.now = now.Add(DefaultStuckThreshold)
 	n, err = disp2.SweepCompensations(context.Background())
 	if err != nil || n != 1 {
 		t.Fatalf("second SweepCompensations = (%d, %v), want (1, nil)", n, err)

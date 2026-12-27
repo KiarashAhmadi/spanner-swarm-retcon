@@ -483,9 +483,9 @@ func TestBuildUpgradePlan_M6ToM7AndIdempotent(t *testing.T) {
 		t.Fatal("M6->M7 upgrade plan should not be a noop")
 	}
 
-	// Expect exactly 11 nullable ADD COLUMN + 5 CREATE TABLE = 16 statements.
-	if len(plan.DDL) != 16 {
-		t.Fatalf("expected 16 DDL statements (11 ADD COLUMN + 5 CREATE TABLE), got %d:\n%s",
+	// Expect exactly 12 nullable ADD COLUMN + 5 CREATE TABLE = 17 statements.
+	if len(plan.DDL) != 17 {
+		t.Fatalf("expected 17 DDL statements (12 ADD COLUMN + 5 CREATE TABLE), got %d:\n%s",
 			len(plan.DDL), strings.Join(plan.DDL, "\n"))
 	}
 	joined := strings.Join(plan.DDL, "\n")
@@ -500,6 +500,7 @@ func TestBuildUpgradePlan_M6ToM7AndIdempotent(t *testing.T) {
 		"ALTER TABLE retcon.Actions ADD COLUMN ApprovedAt TIMESTAMP",
 		"ALTER TABLE retcon.Actions ADD COLUMN CompensationStatus STRING(16)",
 		"ALTER TABLE retcon.Actions ADD COLUMN CompensationSentAt TIMESTAMP",
+		"ALTER TABLE retcon.Actions ADD COLUMN CompensationSendingAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)",
 		"ALTER TABLE retcon.DriftEvents ADD COLUMN TransactionTag STRING(64)",
 		"CREATE TABLE retcon.TablePolicies",
 		"CREATE TABLE retcon.DriftRules",

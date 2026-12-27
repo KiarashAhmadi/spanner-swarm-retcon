@@ -481,7 +481,7 @@ databases:
 				store.TableActions: {
 					"ActionId", "StepId", "ActionType", "Payload", "Status",
 					"HoldUntil", "SendingAt", "SentAt", "IncidentId", "CreatedAt",
-					"ApprovalStatus", "ApprovedBy", "ApprovedAt", "CompensationStatus", "CompensationSentAt",
+					"ApprovalStatus", "ApprovedBy", "ApprovedAt", "CompensationStatus", "CompensationSentAt", "CompensationSendingAt",
 				},
 				store.TableEscrowPolicies: {
 					"ActionType", "RiskTier", "HoldSeconds",

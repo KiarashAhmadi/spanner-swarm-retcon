@@ -105,7 +105,8 @@ CREATE TABLE retcon.Actions (
   ApprovedBy STRING(128),
   ApprovedAt TIMESTAMP,
   CompensationStatus STRING(16),
-  CompensationSentAt TIMESTAMP
+  CompensationSentAt TIMESTAMP,
+  CompensationSendingAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (ActionId);
 
 CREATE INDEX retcon.ActionsByStep ON retcon.Actions(StepId);

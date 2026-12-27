@@ -169,8 +169,12 @@ func TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildUpgradePlan(m6): %v", err)
 	}
-	if plan.IsNoop() || len(plan.DDL) != 16 {
-		t.Fatalf("expected 16 additive upgrade statements, got %d:\n%s", len(plan.DDL), strings.Join(plan.DDL, "\n"))
+	if plan.IsNoop() || len(plan.DDL) != 17 {
+		t.Fatalf("expected 17 additive upgrade statements, got %d:\n%s", len(plan.DDL), strings.Join(plan.DDL, "\n"))
+	}
+	joinedDDL := strings.Join(plan.DDL, "\n")
+	if !strings.Contains(joinedDDL, "ALTER TABLE retcon.Actions ADD COLUMN CompensationSendingAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)") {
+		t.Fatalf("upgrade plan missing nullable ADD COLUMN CompensationSendingAt:\n%s", joinedDDL)
 	}
 	for _, stmt := range plan.DDL {
 		up := strings.ToUpper(strings.TrimSpace(stmt))
