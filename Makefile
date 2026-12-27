@@ -66,9 +66,7 @@ check-dashboard: ## Verify dashboard Go proxy and React frontend (offline; requi
 		fi && \
 		npm run typecheck && \
 		npm run build && \
-		if node -e 'const s = require("./package.json").scripts || {}; process.exit(s.test && !s.test.includes("no test specified") ? 0 : 1)'; then \
-			npm test; \
-		fi
+		npm test
 
 check-terraform: ## Format-check and validate all Terraform modules, examples, and live roots (needs provider download access)
 	terraform fmt -check -recursive infra/terraform
@@ -88,34 +86,12 @@ check-integration: ## Run Go, Python, demo, and e2e integration tests in tempora
 	cd controlplane && \
 		go run ./internal/testdb/withdb --secondary --extra-ddl ../controlplane/internal/testdb/testdata/generic_fixture.sql -- bash -euo pipefail -c ' \
 			go test -v -p 1 -tags integration ./... && \
-			(cd ../sdk && \
-				if uv run python -c "import google.cloud.spanner" 2>/dev/null; then \
-					uv run python -m pytest -q -m integration; \
-				else \
-					uv run --with "google-cloud-spanner>=3.72.0" python -m pytest -q -m integration; \
-				fi) && \
-			if [ -f ../mcp/pyproject.toml ]; then \
-				(cd ../mcp && uv run pytest -q -m integration); \
-			fi && \
-			if [ -d ../e2e ]; then \
-				if [ -f ../e2e/go.mod ] && [ -n "$$(find ../e2e -name "*_test.go" -print -quit)" ]; then \
-					(cd ../e2e && go test -v -p 1 -tags integration ./...); \
-				fi; \
-				if [ -n "$$(find ../e2e -name "test_*.py" -print -quit)" ]; then \
-					if [ -f ../e2e/pyproject.toml ]; then \
-						(cd ../e2e && uv run pytest -q -m "integration and not demo and not deployed" --ignore=tests/test_multi_run_isolation.py); \
-					else \
-						(cd ../sdk && uv run pytest -q -m "integration and not demo and not deployed" --ignore=../e2e/tests/test_multi_run_isolation.py ../e2e); \
-					fi; \
-				fi; \
-			fi' && \
+			(cd ../sdk && uv run python -m pytest -q -m integration) && \
+			(cd ../mcp && uv run pytest -q -m integration) && \
+			(cd ../e2e && uv run pytest -q -m "integration and not demo and not deployed" --ignore=tests/test_multi_run_isolation.py)' && \
 		go run ./internal/testdb/withdb --extra-ddl ../demo/schema/support_swarm.sql -- bash -euo pipefail -c ' \
-			if [ -f ../demo/pyproject.toml ] && [ -n "$$(find ../demo/tests -name "test_*.py" -print -quit 2>/dev/null)" ]; then \
-				(cd ../demo && uv run pytest -q -m integration); \
-			fi && \
-			if [ -f ../e2e/tests/test_multi_run_isolation.py ]; then \
-				(cd ../e2e && uv run pytest -q tests/test_multi_run_isolation.py); \
-			fi'
+			(cd ../demo && uv run pytest -q -m integration) && \
+			(cd ../e2e && uv run pytest -q tests/test_multi_run_isolation.py)'
 
 check-demo: ## Run M5.2 five PoC acceptance checks (real Gemini + real Spanner) in a fresh temporary DB
 	cd controlplane && \
