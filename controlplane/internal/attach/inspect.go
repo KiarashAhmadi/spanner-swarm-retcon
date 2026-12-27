@@ -217,7 +217,7 @@ func InspectWithStream(ctx context.Context, project, instanceID, databaseID, str
 	switch dbMeta.GetDatabaseDialect() {
 	case databasepb.DatabaseDialect_POSTGRESQL:
 		report.Dialect = DialectPostgreSQL
-		report.Warnings = append(report.Warnings, "PostgreSQL-dialect Spanner databases are not supported yet (planned for M8.5)")
+		report.Warnings = append(report.Warnings, "PostgreSQL-dialect Spanner databases are not supported")
 		return report, nil
 	case databasepb.DatabaseDialect_GOOGLE_STANDARD_SQL, databasepb.DatabaseDialect_DATABASE_DIALECT_UNSPECIFIED:
 		report.Dialect = DialectGoogleSQL

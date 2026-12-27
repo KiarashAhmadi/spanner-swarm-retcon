@@ -135,7 +135,7 @@ func BuildAttachPlan(report *InspectReport, opts AttachOptions) (*AttachPlan, er
 		return nil, fmt.Errorf("attach: inspect report is required")
 	}
 	if strings.EqualFold(report.Dialect, DialectPostgreSQL) {
-		return nil, fmt.Errorf("attach: PostgreSQL-dialect Spanner database %q is not supported yet (planned for M8.5)", report.Database)
+		return nil, fmt.Errorf("attach: PostgreSQL-dialect Spanner database %q is not supported", report.Database)
 	}
 
 	dbID := strings.TrimSpace(opts.DatabaseID)

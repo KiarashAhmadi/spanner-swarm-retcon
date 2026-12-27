@@ -23,4 +23,4 @@ How to work this backlog:
 
 - [m6-universal-attach.md](m6-universal-attach.md) — Phase 1: Universal attach foundation (`retcon` namespace, multi-schema catalog, universal PKs, FK/interleave undo ordering, `retcon inspect`/`attach` CLI, optional zero-touch sidecar, core-banking multi-domain proof)
 - [m7-domain-policies-escrow.md](m7-domain-policies-escrow.md) — Phase 2: Per-table recovery policies (`APPEND_REVERSAL`, `DELTA_RECONCILE`, `REVIEW_ALWAYS`), legacy traffic coexistence, multi-sink escrow routing, and anomaly triggers
-- [m8-agent-ecosystem-enterprise.md](m8-agent-ecosystem-enterprise.md) — Phase 3: Retcon Spanner MCP server, `retcon.yaml` + Terraform module, multi-DB control plane/dashboard, PII masking & four-eyes approval, and multi-language / PostgreSQL dialect track
+- [m8-agent-ecosystem-enterprise.md](m8-agent-ecosystem-enterprise.md) — Phase 3: Retcon Spanner MCP server, `retcon.yaml` + Terraform module, and multi-DB control plane/dashboard
