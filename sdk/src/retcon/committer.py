@@ -14,7 +14,7 @@ from google.cloud.spanner_v1 import param_types
 from google.cloud.spanner_v1.data_types import JsonObject
 
 from retcon.catalog import Catalog, ColumnSchema
-from retcon.errors import HandoffConsumedError, QuarantinedError
+from retcon.errors import HandoffConsumedError, QuarantinedError, ReadOnlyTableError
 from retcon.rowkey import normalize_base64_bytes
 from retcon.types import (
     ACTION_PENDING,
@@ -28,6 +28,7 @@ from retcon.types import (
     OP_DELETE,
     OP_INSERT,
     OP_UPDATE,
+    POLICY_READ_ONLY_TRACKED,
     QUEUE_ACTION,
     QUEUE_HANDOFF,
     RETCON_COMMIT_TS_COL,
@@ -43,6 +44,7 @@ from retcon.types import (
     TABLE_ROW_WRITES,
     TABLE_STEP_INPUTS,
     TABLE_STEP_SCOPES,
+    TABLE_TABLE_POLICIES,
     TRACKING_MODE_SIDECAR,
     UNTRACKED_STEP_ID,
     CommitResult,
@@ -437,6 +439,28 @@ class TurnCommitter:
                     raise QuarantinedError(
                         f"Commit rejected: row ({bad_rows[0][0]}, {bad_rows[0][1]}) "
                         f"was quarantined at snapshot {snapshot_ts.isoformat()}"
+                    )
+
+            # Re-read recovery policies inside the commit transaction so writes to
+            # READ_ONLY_TRACKED tables are rejected even if cached catalog is stale.
+            if writes:
+                written_tables = sorted({w.table for w in writes})
+                read_only_hits = list(
+                    txn.execute_sql(
+                        f"SELECT TableName FROM {TABLE_TABLE_POLICIES} "
+                        "WHERE TableName IN UNNEST(@tables) AND Policy = @policy "
+                        "LIMIT 1",
+                        params={"tables": written_tables, "policy": POLICY_READ_ONLY_TRACKED},
+                        param_types={
+                            "tables": param_types.Array(param_types.STRING),
+                            "policy": param_types.STRING,
+                        },
+                    )
+                )
+                if read_only_hits:
+                    raise ReadOnlyTableError(
+                        f"Commit rejected: table {read_only_hits[0][0]!r} has policy "
+                        f"{POLICY_READ_ONLY_TRACKED}"
                     )
 
             # ------------------------------------------------------------------

@@ -10,6 +10,7 @@ from google.cloud.spanner_v1 import param_types
 from retcon.catalog import (
     _COLUMNS_SQL,
     _PK_SQL,
+    _TABLE_POLICIES_SQL,
     _TRACKED_TABLES_SQL,
     Catalog,
     ColumnSchema,
@@ -18,7 +19,13 @@ from retcon.catalog import (
     spanner_base_type,
     spanner_param_type,
 )
-from retcon.types import TRACKING_MODE_INLINE, TRACKING_MODE_SIDECAR
+from retcon.types import (
+    POLICY_APPEND_REVERSAL,
+    POLICY_MVCC_RESTORE,
+    POLICY_READ_ONLY_TRACKED,
+    TRACKING_MODE_INLINE,
+    TRACKING_MODE_SIDECAR,
+)
 
 
 def test_catalog_discovers_only_business_tables_and_skips_generated_cols() -> None:
@@ -166,6 +173,8 @@ def test_catalog_load_queries_base_tables_and_tracked_tables() -> None:
                 ]
             if "FROM retcon.TrackedTables" in sql:
                 return [("app.Assets", "SIDECAR")]
+            if "FROM retcon.TablePolicies" in sql:
+                return [("app.Assets", POLICY_READ_ONLY_TRACKED)]
             raise AssertionError(f"Unexpected SQL: {sql}")
 
     class _FakeDB:
@@ -179,15 +188,31 @@ def test_catalog_load_queries_base_tables_and_tracked_tables() -> None:
     db = _FakeDB()
     catalog = Catalog.load(db)
     assert db.multi_use_calls == [True]
-    assert executed == [_COLUMNS_SQL, _PK_SQL, _TRACKED_TABLES_SQL]
+    assert executed == [_COLUMNS_SQL, _PK_SQL, _TRACKED_TABLES_SQL, _TABLE_POLICIES_SQL]
     assert "t.TABLE_TYPE = 'BASE TABLE'" in _COLUMNS_SQL
     assert "c.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', 'retcon')" in _COLUMNS_SQL
     assert "t.TABLE_TYPE = 'BASE TABLE'" in _PK_SQL
     assert "ic.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', 'retcon')" in _PK_SQL
     assert "FROM retcon.TrackedTables" in _TRACKED_TABLES_SQL
+    assert "FROM retcon.TablePolicies" in _TABLE_POLICIES_SQL
     assert set(catalog.tables) == {"Entities", "app.Assets"}
     assert catalog.get_table("Entities").tracking_mode == TRACKING_MODE_INLINE
+    assert catalog.get_table("Entities").policy == POLICY_MVCC_RESTORE
     assert catalog.get_table("app.Assets").tracking_mode == TRACKING_MODE_SIDECAR
+    assert catalog.get_table("app.Assets").policy == POLICY_READ_ONLY_TRACKED
+
+
+def test_catalog_policy_validation() -> None:
+    col_rows = [
+        ("", "Entities", "EntityId", "STRING(64)", "NO", "NEVER"),
+        ("", "Entities", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+    ]
+    pk_rows = [("", "Entities", "EntityId", 1)]
+    cat = Catalog.from_rows(col_rows, pk_rows, policy_rows=[("Entities", POLICY_APPEND_REVERSAL)])
+    assert cat.get_table("Entities").policy == POLICY_APPEND_REVERSAL
+
+    with pytest.raises(ValueError, match="Invalid table policy"):
+        Catalog.from_rows(col_rows, pk_rows, policy_rows=[("Entities", "BOGUS_POLICY")])
 
 
 def test_spanner_type_mapping() -> None:

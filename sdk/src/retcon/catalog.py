@@ -10,11 +10,14 @@ from typing import Any
 from google.cloud.spanner_v1 import param_types
 
 from retcon.types import (
+    POLICY_MVCC_RESTORE,
     RETCON_STEP_ID_COL,
     SCHEMA_RETCON,
     SYSTEM_SCHEMAS,
+    TABLE_TABLE_POLICIES,
     TABLE_TRACKED_TABLES,
     TRACKING_MODE_INLINE,
+    VALID_POLICIES,
     VALID_TRACKING_MODES,
 )
 
@@ -47,6 +50,12 @@ ORDER BY ic.TABLE_SCHEMA, ic.TABLE_NAME, ic.ORDINAL_POSITION
 _TRACKED_TABLES_SQL = f"""
 SELECT TableName, TrackingMode
 FROM {TABLE_TRACKED_TABLES}
+ORDER BY TableName
+"""
+
+_TABLE_POLICIES_SQL = f"""
+SELECT TableName, Policy
+FROM {TABLE_TABLE_POLICIES}
 ORDER BY TableName
 """
 
@@ -126,6 +135,7 @@ class TableSchema:
     schema: str = ""
     raw_name: str = ""
     tracking_mode: str = TRACKING_MODE_INLINE
+    policy: str = POLICY_MVCC_RESTORE
 
     def __post_init__(self) -> None:
         if "." in self.name:
@@ -181,8 +191,9 @@ class Catalog:
         column_rows: Iterable[Sequence[Any]],
         pk_rows: Iterable[Sequence[Any]],
         tracked_rows: Iterable[Sequence[Any]] = (),
+        policy_rows: Iterable[Sequence[Any]] = (),
     ) -> Catalog:
-        """Build a Catalog from INFORMATION_SCHEMA and retcon.TrackedTables rows."""
+        """Build a Catalog from INFORMATION_SCHEMA, retcon.TrackedTables, and retcon.TablePolicies rows."""
         cols_by_table: dict[str, list[ColumnSchema]] = {}
         meta_by_table: dict[str, tuple[str, str]] = {}
         for row in column_rows:
@@ -222,6 +233,16 @@ class Catalog:
                 )
             tracked_modes[str(table_name)] = mode
 
+        policies: dict[str, str] = {}
+        for table_name, policy_val in policy_rows:
+            pol = str(policy_val).upper()
+            if pol not in VALID_POLICIES:
+                raise ValueError(
+                    f"Invalid table policy {policy_val!r} for table {table_name!r}; "
+                    f"expected one of {sorted(VALID_POLICIES)}"
+                )
+            policies[str(table_name)] = pol
+
         business_tables: dict[str, TableSchema] = {}
         for canonical, cols in cols_by_table.items():
             col_map = {c.name: c for c in cols}
@@ -241,14 +262,16 @@ class Catalog:
                 schema=schema_str,
                 raw_name=raw_name,
                 tracking_mode=tracking_mode,
+                policy=policies.get(canonical, POLICY_MVCC_RESTORE),
             )
         return cls(business_tables)
 
     @classmethod
     def load(cls, database: Any) -> Catalog:
-        """Query Cloud Spanner INFORMATION_SCHEMA and retcon.TrackedTables for business tables."""
+        """Query Cloud Spanner INFORMATION_SCHEMA, retcon.TrackedTables, and retcon.TablePolicies."""
         with database.snapshot(multi_use=True) as snap:
             column_rows = list(snap.execute_sql(_COLUMNS_SQL))
             pk_rows = list(snap.execute_sql(_PK_SQL))
             tracked_rows = list(snap.execute_sql(_TRACKED_TABLES_SQL))
-        return cls.from_rows(column_rows, pk_rows, tracked_rows)
+            policy_rows = list(snap.execute_sql(_TABLE_POLICIES_SQL))
+        return cls.from_rows(column_rows, pk_rows, tracked_rows, policy_rows)

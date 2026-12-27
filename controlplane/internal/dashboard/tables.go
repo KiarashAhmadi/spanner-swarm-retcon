@@ -34,6 +34,7 @@ func tableInfoFromStore(tbl store.Table) TableInfo {
 	return TableInfo{
 		Name:         tbl.Name,
 		TrackingMode: tbl.TrackingMode,
+		Policy:       tbl.EffectivePolicy(),
 		PrimaryKeys:  pks,
 		Columns:      cols,
 	}

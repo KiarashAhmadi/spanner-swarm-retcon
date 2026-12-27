@@ -15,7 +15,7 @@ from google.cloud.spanner_v1.data_types import JsonObject
 
 from retcon.catalog import Catalog, TableSchema
 from retcon.committer import TurnCommitter
-from retcon.errors import DuplicateWriteError, TransactionStateError
+from retcon.errors import DuplicateWriteError, ReadOnlyTableError, TransactionStateError
 from retcon.reader import SnapshotReader
 from retcon.rowkey import extract_table_key
 from retcon.types import (
@@ -25,6 +25,7 @@ from retcon.types import (
     OP_DELETE,
     OP_INSERT,
     OP_UPDATE,
+    POLICY_READ_ONLY_TRACKED,
     TABLE_AGENT_STEPS,
     TABLE_HANDOFFS,
     TRACKING_COLUMNS,
@@ -231,9 +232,17 @@ class Turn:
             )
         self._written_keys.add(pair)
 
+    def _ensure_writable(self, table_meta: TableSchema, op: str) -> None:
+        if table_meta.policy == POLICY_READ_ONLY_TRACKED:
+            raise ReadOnlyTableError(
+                f"Cannot {op.lower()} on table {table_meta.name!r}: "
+                f"table policy is {POLICY_READ_ONLY_TRACKED}"
+            )
+
     def insert(self, table: str, row: Mapping[str, Any]) -> None:
         self._ensure_open()
         table_meta = self._catalog.get_table(table)
+        self._ensure_writable(table_meta, OP_INSERT)
         row_key, key_values = extract_table_key(table_meta, row)
         cleaned = self._validate_row_columns(table_meta, row)
         self._register_write_key(table_meta.name, row_key)
@@ -250,6 +259,7 @@ class Turn:
     def update(self, table: str, row: Mapping[str, Any]) -> None:
         self._ensure_open()
         table_meta = self._catalog.get_table(table)
+        self._ensure_writable(table_meta, OP_UPDATE)
         row_key, key_values = extract_table_key(table_meta, row)
         cleaned = self._validate_row_columns(table_meta, row)
         self._register_write_key(table_meta.name, row_key)
@@ -266,6 +276,7 @@ class Turn:
     def delete(self, table: str, key: Any) -> None:
         self._ensure_open()
         table_meta = self._catalog.get_table(table)
+        self._ensure_writable(table_meta, OP_DELETE)
         row_key, key_values = extract_table_key(table_meta, key)
         self._register_write_key(table_meta.name, row_key)
         self._writes.append(

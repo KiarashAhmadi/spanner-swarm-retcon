@@ -2,7 +2,7 @@
 
 Adapt recovery, drift detection, and action dispatch to real retail and core-banking operational semantics: immutable ledgers, high-contention balance/inventory counters, coexistence with existing non-agent traffic, and per-action-type enterprise escrow routing.
 
-- [ ] **M7.1 Per-table recovery policies (`retcon.TablePolicies`)**
+- [x] **M7.1 Per-table recovery policies (`retcon.TablePolicies`)**
   - **Needs:** M6.4
   - **Files:** `schema/`, `controlplane/internal/store/`, `controlplane/internal/resolve/`, `controlplane/internal/api/`, `controlplane/internal/attach/`, `controlplane/cmd/retcon/`, `sdk/src/retcon/`, `docs/contracts.md`
   - **Scope:** Introduce a `retcon.TablePolicies` metadata table governing dry-run preview and resolve behavior per business table:

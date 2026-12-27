@@ -284,6 +284,7 @@ type TableColumn struct {
 type TableInfo struct {
 	Name         string        `json:"name"`
 	TrackingMode string        `json:"tracking_mode,omitempty"`
+	Policy       string        `json:"policy,omitempty"`
 	PrimaryKeys  []string      `json:"primary_keys"`
 	Columns      []TableColumn `json:"columns"`
 }

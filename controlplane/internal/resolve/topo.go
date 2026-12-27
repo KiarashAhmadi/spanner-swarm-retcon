@@ -248,10 +248,11 @@ func BuildDependencyGraph(catalog map[string]store.Table) *DependencyGraph {
 // TopoItem describes a single row scheduled by PlanTopologicalBatches or
 // OrderPlannedEntries.
 type TopoItem struct {
-	Index     int        // caller-assigned index into its original slice
-	TableName string     // canonical table name
-	RowKey    string     // canonical Retcon RowKey
-	Action    PlanAction // planned undo action
+	Index        int        // caller-assigned index into its original slice
+	TableName    string     // canonical table name
+	RowKey       string     // canonical Retcon RowKey
+	Action       PlanAction // planned undo action
+	IsolateBatch bool       // when true, run this item in its own single-row batch (REVERSE/RECONCILE)
 	// Snapshot supplies column values for self-referential FK ordering:
 	// the base snapshot (pre-delete) for REINSERT, or the current live snapshot
 	// for DELETE.
@@ -320,6 +321,11 @@ func PlanTopologicalBatches(graph *DependencyGraph, items []TopoItem, batchSize 
 			}
 
 			for _, it := range grp.items {
+				if it.IsolateBatch || it.Action == PlanReverse || it.Action == PlanReconcile {
+					flush()
+					batches = append(batches, []TopoItem{it})
+					continue
+				}
 				if len(cur) >= batchSize {
 					flush()
 				}

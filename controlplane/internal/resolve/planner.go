@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sort"
 	"time"
+
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
 // Tracking columns on every business table that are never counted in column diffs (contracts §2, §8).
@@ -18,12 +20,14 @@ const (
 type PlanAction string
 
 const (
-	PlanDelete   PlanAction = "DELETE"
-	PlanReinsert PlanAction = "REINSERT"
-	PlanRestore  PlanAction = "RESTORE"
-	PlanMerge    PlanAction = "MERGE"
-	PlanNoop     PlanAction = "NOOP"
-	PlanReview   PlanAction = "REVIEW"
+	PlanDelete    PlanAction = "DELETE"
+	PlanReinsert  PlanAction = "REINSERT"
+	PlanRestore   PlanAction = "RESTORE"
+	PlanMerge     PlanAction = "MERGE"
+	PlanReverse   PlanAction = "REVERSE"
+	PlanReconcile PlanAction = "RECONCILE"
+	PlanNoop      PlanAction = "NOOP"
+	PlanReview    PlanAction = "REVIEW"
 )
 
 // ReviewReason explains why a row is routed to human review.
@@ -34,6 +38,8 @@ const (
 	ReviewEditedInsert        ReviewReason = "EDITED_INSERT"
 	ReviewRetentionExpired    ReviewReason = "RETENTION_EXPIRED"
 	ReviewReferentialConflict ReviewReason = "REFERENTIAL_CONFLICT"
+	ReviewPolicyReview        ReviewReason = "POLICY_REVIEW"
+	ReviewConstraintViolation ReviewReason = "CONSTRAINT_VIOLATION"
 )
 
 // ColumnValue holds a generic column value that can be compared deterministically,
@@ -93,6 +99,7 @@ type RowHistory struct {
 	TableName        string
 	RowKey           string
 	PKColumns        []string
+	Policy           store.TablePolicy
 	IgnoredColumns   map[string]bool
 	RetentionExpired bool
 	// CleanWriteAfterPoison is true when RowWrites records a write to this row
@@ -105,10 +112,11 @@ type RowHistory struct {
 }
 
 // RowPlan is the pure planner's decision for a single affected row.
-// Shared between dry-run preview (M3.1, I12) and surgical resolve (M3.2–M3.3, I6, I7).
+// Shared between dry-run preview (M3.1, I12) and surgical resolve (M3.2–M3.3, M7.1, I6, I7).
 type RowPlan struct {
 	TableName       string         `json:"table"`
 	RowKey          string         `json:"row_key"`
+	Policy          string         `json:"policy,omitempty"`
 	Action          PlanAction     `json:"action"`
 	ReviewReason    ReviewReason   `json:"review_reason,omitempty"`
 	PoisonColumns   []string       `json:"poison_columns,omitempty"`
@@ -121,6 +129,7 @@ type RowPlan struct {
 	// RestoreValues holds the exact ColumnValues to write back:
 	// - For PlanReinsert: all non-ignored business columns from base.
 	// - For PlanRestore / PlanMerge: the non-PK poisonCols set to their base values.
+	// - For PlanReconcile: reconciled delta columns plus any non-PK non-delta poisonCols.
 	RestoreValues map[string]ColumnValue `json:"-"`
 }
 
@@ -148,19 +157,23 @@ type PlanSummary struct {
 	RowsToRestore       int `json:"rows_to_restore"`
 	RowsToMerge         int `json:"rows_to_merge"`
 	DeletesToReinsert   int `json:"deletes_to_reinsert"`
+	RowsToReverse       int `json:"rows_to_reverse"`
+	RowsToReconcile     int `json:"rows_to_reconcile"`
 	NoopRows            int `json:"noop_rows"`
 	ReviewsRequired     int `json:"reviews_required"`
 	ActionsToCancel     int `json:"actions_to_cancel"`
 	ActionsToCompensate int `json:"actions_to_compensate"`
 }
 
-// PlanRow computes the undo plan for a single row from its historical MVCC snapshots
-// and current state, implementing contracts §8 (D7, D9, I6, I7, I12).
+// PlanRow computes the undo plan for a single row from its historical MVCC snapshots,
+// current state, and per-table recovery policy (contracts §8, M7.1, D7, D9, D21, D22, I6, I7, I12).
 func PlanRow(h RowHistory) RowPlan {
 	ignored := buildIgnoredSet(h.IgnoredColumns)
+	policy := h.Policy.EffectivePolicy()
 	plan := RowPlan{
 		TableName: h.TableName,
 		RowKey:    h.RowKey,
+		Policy:    policy,
 	}
 
 	if h.RetentionExpired {
@@ -211,6 +224,236 @@ func PlanRow(h RowHistory) RowPlan {
 	plan.PoisonImage = snapshotToDisplay(lastPoison, ignored)
 	plan.CurrentImage = snapshotToDisplay(current, ignored)
 
+	switch policy {
+	case store.PolicyReadOnlyTracked:
+		// Any recorded write on a READ_ONLY_TRACKED table goes to POLICY_REVIEW;
+		// the resolver never writes to the table.
+		plan.Action = PlanReview
+		plan.ReviewReason = ReviewPolicyReview
+		if len(overlapSet) > 0 {
+			plan.ConflictColumns = sortedKeys(overlapSet)
+		}
+		return plan
+
+	case store.PolicyReviewAlways:
+		// No-op rows with nothing to undo close without a review item.
+		if isNoopSituation(base, lastPoison, current, commits, poisonSet) {
+			plan.Action = PlanNoop
+			if current != nil {
+				plan.AfterImage = snapshotToDisplay(current, ignored)
+			}
+			return plan
+		}
+		plan.Action = PlanReview
+		plan.ReviewReason = ReviewPolicyReview
+		if len(overlapSet) > 0 {
+			plan.ConflictColumns = sortedKeys(overlapSet)
+		}
+		return plan
+
+	case store.PolicyAppendReversal:
+		return planRowAppendReversal(plan, h, base, lastPoison, current, commits, poisonSet, healthySet, ignored)
+
+	case store.PolicyDeltaReconcile:
+		return planRowDeltaReconcile(plan, h, base, lastPoison, current, commits, poisonSet, healthySet, overlapSet, ignored)
+
+	default: // store.PolicyMVCCRestore
+		return planRowMVCC(plan, h, base, lastPoison, current, commits, poisonSet, healthySet, overlapSet, ignored)
+	}
+}
+
+func isNoopSituation(base, lastPoison, current *RowSnapshot, commits []CommitSnapshots, poisonSet map[string]bool) bool {
+	if base == nil {
+		return current == nil
+	}
+	if current == nil {
+		return lastPoison != nil || commits[len(commits)-1].Before == nil
+	}
+	return len(poisonSet) == 0
+}
+
+func planRowAppendReversal(
+	plan RowPlan,
+	h RowHistory,
+	base, lastPoison, current *RowSnapshot,
+	commits []CommitSnapshots,
+	poisonSet, healthySet, ignored map[string]bool,
+) RowPlan {
+	if base == nil {
+		if current == nil {
+			plan.Action = PlanNoop
+			return plan
+		}
+		if len(healthySet) > 0 || h.CleanWriteAfterPoison {
+			plan.Action = PlanReview
+			plan.ReviewReason = ReviewEditedInsert
+			plan.ConflictColumns = sortedKeys(healthySet)
+			return plan
+		}
+		// Poison inserted the row and it is present and unedited -> REVERSE.
+		// Business columns of the poisoned row remain unchanged (D22).
+		plan.Action = PlanReverse
+		plan.AfterImage = snapshotToDisplay(current, ignored)
+		return plan
+	}
+
+	// Poison updated or deleted an existing row: never mutated automatically.
+	if isNoopSituation(base, lastPoison, current, commits, poisonSet) {
+		plan.Action = PlanNoop
+		if current != nil {
+			plan.AfterImage = snapshotToDisplay(current, ignored)
+		}
+		return plan
+	}
+	plan.Action = PlanReview
+	plan.ReviewReason = ReviewPolicyReview
+	if overlap := intersectSets(poisonSet, healthySet); len(overlap) > 0 {
+		plan.ConflictColumns = sortedKeys(overlap)
+	}
+	return plan
+}
+
+func planRowDeltaReconcile(
+	plan RowPlan,
+	h RowHistory,
+	base, lastPoison, current *RowSnapshot,
+	commits []CommitSnapshots,
+	poisonSet, healthySet, overlapSet, ignored map[string]bool,
+) RowPlan {
+	if base == nil || current == nil {
+		return planRowMVCC(plan, h, base, lastPoison, current, commits, poisonSet, healthySet, overlapSet, ignored)
+	}
+	if len(poisonSet) == 0 {
+		plan.Action = PlanNoop
+		plan.AfterImage = snapshotToDisplay(current, ignored)
+		return plan
+	}
+
+	pkSet := make(map[string]bool, len(h.PKColumns))
+	for _, pk := range h.PKColumns {
+		pkSet[pk] = true
+	}
+
+	deltaSet := make(map[string]bool, len(h.Policy.DeltaColumns))
+	for _, col := range h.Policy.DeltaColumns {
+		if !ignored[col] && !pkSet[col] {
+			deltaSet[col] = true
+		}
+	}
+
+	poisonDelta := make(map[string]bool)
+	poisonOther := make(map[string]bool)
+	for col := range poisonSet {
+		if deltaSet[col] {
+			poisonDelta[col] = true
+		} else {
+			poisonOther[col] = true
+		}
+	}
+
+	// If poison did not touch any configured delta column, fall back to MVCC rules.
+	if len(poisonDelta) == 0 {
+		return planRowMVCC(plan, h, base, lastPoison, current, commits, poisonSet, healthySet, overlapSet, ignored)
+	}
+
+	// Other (non-delta) columns follow MVCC rules with delta columns left out of the overlap test.
+	otherOverlap := intersectSets(poisonOther, healthySet)
+	if len(otherOverlap) > 0 {
+		plan.Action = PlanReview
+		plan.ReviewReason = ReviewOverlap
+		plan.ConflictColumns = sortedKeys(otherOverlap)
+		return plan
+	}
+	if len(poisonOther) > 0 && len(healthySet) == 0 && h.CleanWriteAfterPoison {
+		plan.Action = PlanReview
+		plan.ReviewReason = ReviewOverlap
+		plan.ConflictColumns = sortedKeys(poisonOther)
+		return plan
+	}
+
+	restoreValues := make(map[string]ColumnValue, len(poisonDelta)+len(poisonOther))
+	afterCols := copyNonIgnored(current.Columns, ignored)
+
+	// Compute current - Σ(after_i - before_i) for each poisoned delta column.
+	var failedDeltaCols []string
+	for _, col := range sortedKeys(poisonDelta) {
+		curVal, ok := current.Columns[col]
+		if !ok || isNullColumnValue(curVal) {
+			failedDeltaCols = append(failedDeltaCols, col)
+			continue
+		}
+		pairs := make([]DeltaPair, 0, len(commits))
+		invalid := false
+		for _, c := range commits {
+			if c.Before == nil || c.After == nil {
+				invalid = true
+				break
+			}
+			bVal, bok := c.Before.Columns[col]
+			aVal, aok := c.After.Columns[col]
+			if !bok || !aok || isNullColumnValue(bVal) || isNullColumnValue(aVal) {
+				invalid = true
+				break
+			}
+			pairs = append(pairs, DeltaPair{Before: bVal, After: aVal})
+		}
+		if invalid {
+			failedDeltaCols = append(failedDeltaCols, col)
+			continue
+		}
+		reconciled, err := SubtractPoisonDeltas(curVal, pairs)
+		if err != nil {
+			failedDeltaCols = append(failedDeltaCols, col)
+			continue
+		}
+		restoreValues[col] = reconciled
+		afterCols[col] = reconciled
+	}
+
+	if len(failedDeltaCols) > 0 {
+		// Delta cannot be computed (e.g. NULL in a poisoned commit or row absent mid-poison).
+		plan.Action = PlanReview
+		hasOverlap := false
+		for _, col := range failedDeltaCols {
+			if healthySet[col] {
+				hasOverlap = true
+				break
+			}
+		}
+		if hasOverlap {
+			plan.ReviewReason = ReviewOverlap
+		} else {
+			plan.ReviewReason = ReviewPolicyReview
+		}
+		plan.ConflictColumns = failedDeltaCols
+		return plan
+	}
+
+	for col := range poisonOther {
+		if pkSet[col] {
+			continue
+		}
+		val, ok := base.Columns[col]
+		if !ok {
+			val = NewColumnValue(nil)
+		}
+		restoreValues[col] = val
+		afterCols[col] = val
+	}
+
+	plan.Action = PlanReconcile
+	plan.RestoreValues = restoreValues
+	plan.AfterImage = columnsToDisplay(afterCols)
+	return plan
+}
+
+func planRowMVCC(
+	plan RowPlan,
+	h RowHistory,
+	base, lastPoison, current *RowSnapshot,
+	commits []CommitSnapshots,
+	poisonSet, healthySet, overlapSet, ignored map[string]bool,
+) RowPlan {
 	// Rule group A: base absent (poison inserted the row).
 	if base == nil {
 		if current == nil {
@@ -343,6 +586,10 @@ func SummarizePlan(rows []RowPlan, actions []ActionPreview) PlanSummary {
 			s.RowsToMerge++
 		case PlanReinsert:
 			s.DeletesToReinsert++
+		case PlanReverse:
+			s.RowsToReverse++
+		case PlanReconcile:
+			s.RowsToReconcile++
 		case PlanNoop:
 			s.NoopRows++
 		case PlanReview:

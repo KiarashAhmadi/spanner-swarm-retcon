@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -138,10 +139,13 @@ func ListReviews(ctx context.Context, client *spanner.Client, incidentID string)
 	return items, nil
 }
 
-// ResolveReview resolves a single OPEN ReviewItem with either "keep_current" or "restore_base".
-// When "restore_base" is chosen, the exact MVCC pre-image at PoisonTs - 1µs is applied as a
-// RETCON step (D7) inside the same transaction that resolves the review and sets
-// QuarantinedRows.RestoredTs. If no OPEN review items remain, the incident moves to RESOLVED.
+// ResolveReview resolves a single OPEN ReviewItem with "keep_current", "restore_base",
+// or "apply_policy". When "restore_base" is chosen, the exact MVCC pre-image at
+// PoisonTs - 1µs is applied as a RETCON step (D7) inside the same transaction that
+// resolves the review and sets QuarantinedRows.RestoredTs (409 on APPEND_REVERSAL
+// and READ_ONLY_TRACKED tables). When "apply_policy" is chosen, the table's
+// APPEND_REVERSAL or DELTA_RECONCILE action is executed under human approval.
+// If no OPEN review items remain, the incident moves to RESOLVED.
 func ResolveReview(ctx context.Context, client *spanner.Client, incidentID string, req ResolveReviewRequest) (*ResolveReviewResult, error) {
 	if incidentID == "" {
 		return nil, fmt.Errorf("%w: incident_id is required", ErrInvalidInput)
@@ -149,17 +153,21 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 	if req.TableName == "" || req.RowKey == "" {
 		return nil, fmt.Errorf("%w: table and row_key are required", ErrInvalidInput)
 	}
-	if req.Choice != store.ReviewChoiceKeepCurrent && req.Choice != store.ReviewChoiceRestoreBase {
-		return nil, fmt.Errorf("%w: choice must be %q or %q", ErrInvalidInput, store.ReviewChoiceKeepCurrent, store.ReviewChoiceRestoreBase)
+	if req.Choice != store.ReviewChoiceKeepCurrent &&
+		req.Choice != store.ReviewChoiceRestoreBase &&
+		req.Choice != store.ReviewChoiceApplyPolicy {
+		return nil, fmt.Errorf("%w: choice must be %q, %q, or %q",
+			ErrInvalidInput, store.ReviewChoiceKeepCurrent, store.ReviewChoiceRestoreBase, store.ReviewChoiceApplyPolicy)
 	}
 	if req.ResolvedBy == "" {
 		return nil, fmt.Errorf("%w: resolved_by is required", ErrInvalidInput)
 	}
 
 	var (
-		table    store.Table
-		pkKey    spanner.Key
-		baseSnap *RowSnapshot
+		table     store.Table
+		pkKey     spanner.Key
+		baseSnap  *RowSnapshot
+		applyHist *historicalRowData
 	)
 
 	catalog, err := store.LoadCatalog(ctx, client)
@@ -176,9 +184,20 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 		return nil, fmt.Errorf("%w: invalid row_key %q for %s: %v", ErrInvalidInput, req.RowKey, req.TableName, err)
 	}
 
-	// For restore_base, fetch the immutable historical MVCC pre-image outside the write transaction.
-	if req.Choice == store.ReviewChoiceRestoreBase {
-		// Read ReviewItem reason and QuarantinedRows.PoisonTs to locate C1 - 1µs.
+	effPolicy := table.EffectivePolicy()
+	if req.Choice == store.ReviewChoiceRestoreBase &&
+		(effPolicy == store.PolicyAppendReversal || effPolicy == store.PolicyReadOnlyTracked) {
+		return nil, fmt.Errorf("%w: restore_base is not allowed for table %s with policy %s", ErrConflict, table.Name, effPolicy)
+	}
+	if req.Choice == store.ReviewChoiceApplyPolicy &&
+		effPolicy != store.PolicyAppendReversal && effPolicy != store.PolicyDeltaReconcile {
+		return nil, fmt.Errorf("%w: apply_policy is only supported for APPEND_REVERSAL and DELTA_RECONCILE tables (table %s has policy %s)", ErrInvalidChoice, table.Name, effPolicy)
+	}
+
+	// For restore_base or apply_policy on DELTA_RECONCILE, fetch immutable historical MVCC
+	// snapshots outside the write transaction.
+	if req.Choice == store.ReviewChoiceRestoreBase ||
+		(req.Choice == store.ReviewChoiceApplyPolicy && effPolicy == store.PolicyDeltaReconcile) {
 		ro := client.ReadOnlyTransaction()
 		reviewRow, err := ro.ReadRow(ctx, store.TableReviewItems, spanner.Key{incidentID, req.TableName, req.RowKey}, []string{"Reason", "Status", "Choice"})
 		if err != nil {
@@ -196,10 +215,11 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 		}
 		if status == store.ReviewStatusOpen && reason == store.ReviewReasonRetentionExpired {
 			ro.Close()
-			return nil, fmt.Errorf("%w: cannot restore_base when reason is %s", ErrInvalidChoice, reason)
+			return nil, fmt.Errorf("%w: cannot %s when reason is %s", ErrInvalidChoice, req.Choice, reason)
 		}
 
 		var poisonTs time.Time
+		var commitTimes []time.Time
 		if status == store.ReviewStatusOpen {
 			qRow, err := ro.ReadRow(ctx, store.TableQuarantinedRows, spanner.Key{req.TableName, req.RowKey, incidentID}, []string{"PoisonTs"})
 			if err != nil {
@@ -213,17 +233,42 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 				ro.Close()
 				return nil, fmt.Errorf("scan QuarantinedRows: %w", err)
 			}
+			if req.Choice == store.ReviewChoiceApplyPolicy {
+				commitTimes, err = loadIncidentRowCommitTimes(ctx, ro, incidentID, req.TableName, req.RowKey)
+				if err != nil {
+					ro.Close()
+					return nil, err
+				}
+				if len(commitTimes) == 0 {
+					commitTimes = []time.Time{poisonTs}
+				}
+			}
 		}
 		ro.Close()
 
 		if status == store.ReviewStatusOpen {
-			var expired bool
-			baseSnap, expired, err = ReadRowAtTimestamp(ctx, client, table, pkKey, poisonTs.Add(-time.Microsecond))
-			if err != nil {
-				return nil, fmt.Errorf("read MVCC pre-image for (%s, %s): %w", req.TableName, req.RowKey, err)
-			}
-			if expired {
-				return nil, fmt.Errorf("%w: historical pre-image for (%s, %s) expired past version retention", ErrInvalidChoice, req.TableName, req.RowKey)
+			if req.Choice == store.ReviewChoiceRestoreBase {
+				var expired bool
+				baseSnap, expired, err = ReadRowAtTimestamp(ctx, client, table, pkKey, poisonTs.Add(-time.Microsecond))
+				if err != nil {
+					return nil, fmt.Errorf("read MVCC pre-image for (%s, %s): %w", req.TableName, req.RowKey, err)
+				}
+				if expired {
+					return nil, fmt.Errorf("%w: historical pre-image for (%s, %s) expired past version retention", ErrInvalidChoice, req.TableName, req.RowKey)
+				}
+			} else {
+				h, err := fetchHistoricalRow(ctx, client, table, RowTarget{
+					TableName:   req.TableName,
+					RowKey:      req.RowKey,
+					CommitTimes: commitTimes,
+				})
+				if err != nil {
+					return nil, err
+				}
+				if h.RetentionExpired {
+					return nil, fmt.Errorf("%w: historical snapshots for (%s, %s) expired past version retention", ErrInvalidChoice, req.TableName, req.RowKey)
+				}
+				applyHist = &h
 			}
 		}
 	}
@@ -287,8 +332,12 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 		// or interleaved poison) so we can re-stamp only tracking columns without touching data.
 		var currentSnap *RowSnapshot
 		var needCleanStepRestamp bool
+		var txnNow time.Time
+		var actionHoldSeconds int64 = store.DefaultHoldSeconds
 		sidecar := table.IsSidecar()
-		if req.Choice == store.ReviewChoiceRestoreBase {
+
+		switch req.Choice {
+		case store.ReviewChoiceRestoreBase:
 			currentSnap, _, err = ReadRowSnapshot(ctx, txn, table, pkKey)
 			if err != nil {
 				return fmt.Errorf("read current row (%s, %s): %w", req.TableName, req.RowKey, err)
@@ -302,33 +351,60 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 					return fmt.Errorf("%w: cannot delete %s(%s): live referencing child rows remain", ErrConflict, table.Name, req.RowKey)
 				}
 			}
-		} else {
-			var curRow *spanner.Row
-			if sidecar {
-				curRow, err = txn.ReadRow(ctx, store.TableRowHeads, spanner.Key{table.Name, req.RowKey}, []string{"LastStepId"})
-			} else {
-				curRow, err = txn.ReadRow(ctx, table.Name, pkKey, []string{store.ColRetconStepID})
+
+		case store.ReviewChoiceApplyPolicy:
+			currentSnap, _, err = ReadRowSnapshot(ctx, txn, table, pkKey)
+			if err != nil {
+				return fmt.Errorf("read current row (%s, %s): %w", req.TableName, req.RowKey, err)
 			}
-			if err != nil && spanner.ErrCode(err) != codes.NotFound {
-				return fmt.Errorf("read current step id (%s, %s): %w", req.TableName, req.RowKey, err)
+			if currentSnap == nil {
+				return fmt.Errorf("%w: cannot apply_policy on absent row %s(%s)", ErrConflict, table.Name, req.RowKey)
 			}
-			if err == nil {
-				var curStepID spanner.NullString
-				if err := curRow.Columns(&curStepID); err != nil {
-					return fmt.Errorf("scan current step id (%s, %s): %w", req.TableName, req.RowKey, err)
+			if effPolicy == store.PolicyAppendReversal {
+				txnNow, err = readTxnCurrentTimestamp(ctx, txn)
+				if err != nil {
+					return err
 				}
-				if curStepID.Valid && curStepID.StringVal != "" {
-					stepRow, err := txn.ReadRow(ctx, store.TableAgentSteps, spanner.Key{curStepID.StringVal}, []string{"Status"})
-					if err != nil && spanner.ErrCode(err) != codes.NotFound {
-						return fmt.Errorf("read AgentSteps(%s): %w", curStepID.StringVal, err)
-					}
-					if err == nil {
-						var st string
-						if err := stepRow.Columns(&st); err != nil {
-							return fmt.Errorf("scan AgentSteps(%s): %w", curStepID.StringVal, err)
+				if cfg := table.Policy.ReversalConfig; cfg != nil && cfg.EffectiveMode() == store.ReversalModeAction {
+					at := strings.TrimSpace(cfg.ActionType)
+					if at != "" {
+						actionHoldSeconds, err = readEscrowHoldSeconds(ctx, txn, at)
+						if err != nil {
+							return err
 						}
-						if st == store.StepStatusQuarantined {
-							needCleanStepRestamp = true
+					}
+				}
+			}
+
+		default: // keep_current
+			if effPolicy != store.PolicyReadOnlyTracked || sidecar {
+				var curRow *spanner.Row
+				if sidecar {
+					curRow, err = txn.ReadRow(ctx, store.TableRowHeads, spanner.Key{table.Name, req.RowKey}, []string{"LastStepId"})
+				} else {
+					curRow, err = txn.ReadRow(ctx, table.Name, pkKey, []string{store.ColRetconStepID})
+				}
+				if err != nil && spanner.ErrCode(err) != codes.NotFound {
+					return fmt.Errorf("read current step id (%s, %s): %w", req.TableName, req.RowKey, err)
+				}
+				if err == nil {
+					var curStepID spanner.NullString
+					if err := curRow.Columns(&curStepID); err != nil {
+						return fmt.Errorf("scan current step id (%s, %s): %w", req.TableName, req.RowKey, err)
+					}
+					if curStepID.Valid && curStepID.StringVal != "" {
+						stepRow, err := txn.ReadRow(ctx, store.TableAgentSteps, spanner.Key{curStepID.StringVal}, []string{"Status"})
+						if err != nil && spanner.ErrCode(err) != codes.NotFound {
+							return fmt.Errorf("read AgentSteps(%s): %w", curStepID.StringVal, err)
+						}
+						if err == nil {
+							var st string
+							if err := stepRow.Columns(&st); err != nil {
+								return fmt.Errorf("scan AgentSteps(%s): %w", curStepID.StringVal, err)
+							}
+							if st == store.StepStatusQuarantined {
+								needCleanStepRestamp = true
+							}
 						}
 					}
 				}
@@ -348,7 +424,8 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 		// 2. Buffer all mutations atomically.
 		var muts []*spanner.Mutation
 
-		if req.Choice == store.ReviewChoiceRestoreBase {
+		switch req.Choice {
+		case store.ReviewChoiceRestoreBase:
 			stepID := uuid.NewString()
 			var writes []store.Write
 			var rowMut *spanner.Mutation
@@ -404,30 +481,87 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 				}
 				result.RetconStepID = stepID
 			}
-		} else if needCleanStepRestamp {
-			// Keep all business columns verbatim, but replace the quarantined writer step
-			// with a clean RETCON step so future SDK readers are not blocked by commit gate rule 1.
-			// For SIDECAR tables, update only retcon.RowHeads without mutating the customer table.
+
+		case store.ReviewChoiceApplyPolicy:
 			stepID := uuid.NewString()
-			if sidecar {
-				muts = append(muts, store.RetconStep(stepID, incidentID, nil)...)
-				muts = append(muts, store.RowHeadUpsert(table.Name, req.RowKey, stepID))
-			} else {
-				colMap := make(map[string]any, len(table.PrimaryKey)+2)
+			switch effPolicy {
+			case store.PolicyAppendReversal:
+				ignored := buildIgnoredSet(nil)
+				rev, err := buildReversalMutations(
+					incidentID, stepID, table, req.RowKey, pkKey,
+					currentSnap, snapshotToDisplay(currentSnap, ignored), txnNow, actionHoldSeconds,
+				)
+				if err != nil {
+					return fmt.Errorf("%w: %v", ErrConflict, err)
+				}
+				if len(rev.writes) > 0 || rev.needRetconStep {
+					muts = append(muts, store.RetconStep(stepID, incidentID, rev.writes)...)
+					muts = append(muts, rev.bizMuts...)
+					result.RetconStepID = stepID
+				}
+				muts = append(muts, rev.metaMuts...)
+
+			case store.PolicyDeltaReconcile:
+				if applyHist == nil || len(applyHist.Commits) == 0 || applyHist.Commits[0].Before == nil {
+					return fmt.Errorf("%w: cannot apply DELTA_RECONCILE without historical pre-images", ErrConflict)
+				}
+				reconcileVals, err := computeApprovedDeltaReconcile(table, applyHist.Commits, currentSnap)
+				if err != nil {
+					return fmt.Errorf("%w: %v", ErrConflict, err)
+				}
+				colMap := make(map[string]any, len(table.PrimaryKey)+len(reconcileVals)+2)
 				for i, pk := range table.PrimaryKey {
 					colMap[pk.Name] = pkKey[i]
 				}
-				colMap[store.ColRetconStepID] = stepID
-				colMap[store.ColRetconCommitTs] = spanner.CommitTimestamp
+				for col, cv := range reconcileVals {
+					colMap[col] = cv.Raw
+				}
 				writes := []store.Write{{
 					TableName: table.Name,
 					RowKey:    req.RowKey,
 					Op:        store.OpUpdate,
 				}}
+				var headMut *spanner.Mutation
+				if sidecar {
+					headMut = store.RowHeadUpsert(table.Name, req.RowKey, stepID)
+				} else {
+					colMap[store.ColRetconStepID] = stepID
+					colMap[store.ColRetconCommitTs] = spanner.CommitTimestamp
+				}
 				muts = append(muts, store.RetconStep(stepID, incidentID, writes)...)
 				muts = append(muts, spanner.UpdateMap(table.Name, colMap))
+				if headMut != nil {
+					muts = append(muts, headMut)
+				}
+				result.RetconStepID = stepID
 			}
-			result.RetconStepID = stepID
+
+		default: // keep_current
+			if needCleanStepRestamp {
+				// Keep all business columns verbatim, but replace the quarantined writer step
+				// with a clean RETCON step so future SDK readers are not blocked by commit gate rule 1.
+				// For SIDECAR tables, update only retcon.RowHeads without mutating the customer table.
+				stepID := uuid.NewString()
+				if sidecar {
+					muts = append(muts, store.RetconStep(stepID, incidentID, nil)...)
+					muts = append(muts, store.RowHeadUpsert(table.Name, req.RowKey, stepID))
+				} else {
+					colMap := make(map[string]any, len(table.PrimaryKey)+2)
+					for i, pk := range table.PrimaryKey {
+						colMap[pk.Name] = pkKey[i]
+					}
+					colMap[store.ColRetconStepID] = stepID
+					colMap[store.ColRetconCommitTs] = spanner.CommitTimestamp
+					writes := []store.Write{{
+						TableName: table.Name,
+						RowKey:    req.RowKey,
+						Op:        store.OpUpdate,
+					}}
+					muts = append(muts, store.RetconStep(stepID, incidentID, writes)...)
+					muts = append(muts, spanner.UpdateMap(table.Name, colMap))
+				}
+				result.RetconStepID = stepID
+			}
 		}
 
 		muts = append(muts, spanner.UpdateMap(store.TableReviewItems, map[string]any{
@@ -461,9 +595,99 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 		return txn.BufferWrite(muts)
 	})
 	if err != nil {
+		if IsCheckConstraintViolation(err) {
+			return nil, fmt.Errorf("%w: %v", ErrConflict, err)
+		}
 		return nil, err
 	}
 	return &result, nil
+}
+
+func loadIncidentRowCommitTimes(ctx context.Context, ro *spanner.ReadOnlyTransaction, incidentID, tableName, rowKey string) ([]time.Time, error) {
+	stmt := spanner.Statement{
+		SQL: `SELECT rw.CommitTs
+		      FROM retcon.RowWrites@{FORCE_INDEX=` + "`retcon.RowWritesByRow`" + `} rw
+		      JOIN retcon.AgentSteps s ON s.StepId = rw.StepId
+		      WHERE rw.TableName = @tableName
+		        AND rw.RowKey = @rowKey
+		        AND s.IncidentId = @incidentID
+		      ORDER BY rw.CommitTs ASC`,
+		Params: map[string]any{
+			"tableName":  tableName,
+			"rowKey":     rowKey,
+			"incidentID": incidentID,
+		},
+	}
+	iter := ro.Query(ctx, stmt)
+	defer iter.Stop()
+	var times []time.Time
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return dedupeAndSortTimes(times), nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("query incident row commit times: %w", err)
+		}
+		var ts time.Time
+		if err := row.Columns(&ts); err != nil {
+			return nil, fmt.Errorf("scan incident row commit time: %w", err)
+		}
+		times = append(times, ts)
+	}
+}
+
+func computeApprovedDeltaReconcile(table store.Table, commits []CommitSnapshots, currentSnap *RowSnapshot) (map[string]ColumnValue, error) {
+	ignored := buildIgnoredSet(nil)
+	pkSet := make(map[string]bool, len(table.PrimaryKey))
+	for _, pk := range table.PrimaryKey {
+		pkSet[pk.Name] = true
+	}
+	deltaSet := make(map[string]bool, len(table.Policy.DeltaColumns))
+	for _, col := range table.Policy.DeltaColumns {
+		if !ignored[col] && !pkSet[col] {
+			deltaSet[col] = true
+		}
+	}
+
+	poisonSet := make(map[string]bool)
+	for _, c := range commits {
+		for col := range diffSnapshots(c.Before, c.After, ignored) {
+			poisonSet[col] = true
+		}
+	}
+
+	out := make(map[string]ColumnValue)
+	for _, col := range sortedKeys(poisonSet) {
+		if !deltaSet[col] {
+			continue
+		}
+		curVal, ok := currentSnap.Columns[col]
+		if !ok || isNullColumnValue(curVal) {
+			return nil, fmt.Errorf("delta column %q is NULL in current row", col)
+		}
+		pairs := make([]DeltaPair, 0, len(commits))
+		for _, c := range commits {
+			if c.Before == nil || c.After == nil {
+				return nil, fmt.Errorf("delta column %q missing snapshot around poisoned commit", col)
+			}
+			bVal, bok := c.Before.Columns[col]
+			aVal, aok := c.After.Columns[col]
+			if !bok || !aok || isNullColumnValue(bVal) || isNullColumnValue(aVal) {
+				return nil, fmt.Errorf("delta column %q was NULL in poisoned commit", col)
+			}
+			pairs = append(pairs, DeltaPair{Before: bVal, After: aVal})
+		}
+		reconciled, err := SubtractPoisonDeltas(curVal, pairs)
+		if err != nil {
+			return nil, fmt.Errorf("reconcile column %q: %w", col, err)
+		}
+		out[col] = reconciled
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no poisoned delta columns found for table %s", table.Name)
+	}
+	return out, nil
 }
 
 func countOtherOpenReviews(ctx context.Context, txn *spanner.ReadWriteTransaction, incidentID, tableName, rowKey string) (int64, error) {

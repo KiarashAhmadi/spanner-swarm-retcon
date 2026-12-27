@@ -48,6 +48,7 @@ type Table struct {
 	Schema              string // empty for default schema
 	RawName             string // unqualified table name
 	TrackingMode        string // TrackingModeInline or TrackingModeSidecar
+	Policy              TablePolicy
 	Columns             []Column
 	PrimaryKey          []Column
 	ByName              map[string]Column
@@ -55,6 +56,11 @@ type Table struct {
 	OnDeleteAction      string       // "NO ACTION" or "CASCADE" if interleaved, else ""
 	ForeignKeys         []ForeignKey // outgoing foreign keys declared on this table
 	ReferencingChildren []ChildRef   // incoming interleave/FK references from child tables
+}
+
+// EffectivePolicy returns the table's configured recovery policy or MVCC_RESTORE by default.
+func (t Table) EffectivePolicy() string {
+	return t.Policy.EffectivePolicy()
 }
 
 // IsSidecar reports whether this table uses zero-touch sidecar tracking
@@ -236,6 +242,11 @@ func LoadCatalogWithTx(ctx context.Context, ro *spanner.ReadOnlyTransaction) (ma
 		return map[string]Table{}, nil
 	}
 
+	policies, err := LoadPoliciesWithTx(ctx, ro)
+	if err != nil {
+		return nil, err
+	}
+
 	pkStmt := spanner.Statement{
 		SQL: `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION
               FROM INFORMATION_SCHEMA.INDEX_COLUMNS
@@ -290,11 +301,17 @@ func LoadCatalogWithTx(ctx context.Context, ro *spanner.ReadOnlyTransaction) (ma
 			return pkCols[i].KeyOrdinal < pkCols[j].KeyOrdinal
 		})
 
+		tp, ok := policies[canonical]
+		if !ok {
+			tp = TablePolicy{TableName: canonical, Policy: PolicyMVCCRestore}
+		}
+
 		catalog[canonical] = Table{
 			Name:           canonical,
 			Schema:         schemaByTable[canonical],
 			RawName:        rawByTable[canonical],
 			TrackingMode:   mode,
+			Policy:         tp,
 			Columns:        cols,
 			PrimaryKey:     pkCols,
 			ByName:         byName,

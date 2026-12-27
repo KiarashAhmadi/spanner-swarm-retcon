@@ -91,6 +91,8 @@ const (
 	ReviewReasonEditedInsert        = "EDITED_INSERT"
 	ReviewReasonRetentionExpired    = "RETENTION_EXPIRED"
 	ReviewReasonReferentialConflict = "REFERENTIAL_CONFLICT"
+	ReviewReasonPolicyReview        = "POLICY_REVIEW"
+	ReviewReasonConstraintViolation = "CONSTRAINT_VIOLATION"
 )
 
 // ChildRef.Kind values describing parent-child referential relationships.
@@ -109,6 +111,15 @@ const (
 const (
 	ReviewChoiceKeepCurrent = "keep_current"
 	ReviewChoiceRestoreBase = "restore_base"
+	ReviewChoiceApplyPolicy = "apply_policy"
+)
+
+// ReversalConfig mode and key_columns directive values (APPEND_REVERSAL).
+const (
+	ReversalModeRow            = "ROW"
+	ReversalModeAction         = "ACTION"
+	ReversalKeyGenerateUUID    = "GENERATE_UUID"
+	ReversalKeyCommitTimestamp = "COMMIT_TIMESTAMP"
 )
 
 // StreamPartitions.State values.

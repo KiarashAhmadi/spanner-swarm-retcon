@@ -178,6 +178,7 @@ func PreviewFromCone(
 			TableName:             target.TableName,
 			RowKey:                target.RowKey,
 			PKColumns:             table.PrimaryKeyNames(),
+			Policy:                table.Policy,
 			RetentionExpired:      hist.RetentionExpired,
 			CleanWriteAfterPoison: cleanWriteAfter,
 			Commits:               hist.Commits,
@@ -370,6 +371,7 @@ func ResolveFromCone(
 				TableName:             hist.Target.TableName,
 				RowKey:                hist.Target.RowKey,
 				PKColumns:             hist.Table.PrimaryKeyNames(),
+				Policy:                hist.Table.Policy,
 				RetentionExpired:      hist.RetentionExpired,
 				CleanWriteAfterPoison: cleanWriteAfter,
 				Commits:               hist.Commits,
@@ -384,12 +386,18 @@ func ResolveFromCone(
 			case PlanDelete:
 				snap = currentSnap
 			}
+			effPolicy := hist.Table.EffectivePolicy()
+			isolate := tentative.Action == PlanReverse ||
+				tentative.Action == PlanReconcile ||
+				effPolicy == store.PolicyAppendReversal ||
+				effPolicy == store.PolicyDeltaReconcile
 			topoItems[i] = TopoItem{
-				Index:     i,
-				TableName: hist.Target.TableName,
-				RowKey:    hist.Target.RowKey,
-				Action:    tentative.Action,
-				Snapshot:  snap,
+				Index:        i,
+				TableName:    hist.Target.TableName,
+				RowKey:       hist.Target.RowKey,
+				Action:       tentative.Action,
+				IsolateBatch: isolate,
+				Snapshot:     snap,
 			}
 		}
 		ro.Close()
@@ -490,11 +498,15 @@ func applyResolveBatch(
 ) ([]RowPlan, string, error) {
 	var batchPlans []RowPlan
 	var batchStepID string
+	var lastSingleHist historicalRowData
+	var lastSinglePlan RowPlan
+	var hasLastSingle bool
 
 	_, err := client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		// Reset outputs on Spanner retry.
 		batchPlans = make([]RowPlan, 0, len(chunk))
 		batchStepID = ""
+		hasLastSingle = false
 
 		type plannedEntry struct {
 			hist          historicalRowData
@@ -546,6 +558,7 @@ func applyResolveBatch(
 				TableName:             hist.Target.TableName,
 				RowKey:                hist.Target.RowKey,
 				PKColumns:             hist.Table.PrimaryKeyNames(),
+				Policy:                hist.Table.Policy,
 				RetentionExpired:      hist.RetentionExpired,
 				CleanWriteAfterPoison: cleanWriteAfter,
 				Commits:               hist.Commits,
@@ -561,6 +574,43 @@ func applyResolveBatch(
 
 		if len(entries) == 0 {
 			return nil
+		}
+		if len(entries) == 1 {
+			lastSingleHist = entries[0].hist
+			lastSinglePlan = entries[0].plan
+			hasLastSingle = true
+		}
+
+		// 1a. Pre-read CURRENT_TIMESTAMP() and EscrowPolicies for any PlanReverse
+		// entry before buffering any PENDING_COMMIT_TIMESTAMP() mutations.
+		var txnNow time.Time
+		needNow := false
+		actionHoldByType := make(map[string]int64)
+		for _, e := range entries {
+			if e.plan.Action != PlanReverse {
+				continue
+			}
+			needNow = true
+			cfg := e.hist.Table.Policy.ReversalConfig
+			if cfg.EffectiveMode() == store.ReversalModeAction && cfg != nil {
+				at := strings.TrimSpace(cfg.ActionType)
+				if at != "" {
+					if _, seen := actionHoldByType[at]; !seen {
+						hs, err := readEscrowHoldSeconds(ctx, txn, at)
+						if err != nil {
+							return err
+						}
+						actionHoldByType[at] = hs
+					}
+				}
+			}
+		}
+		if needNow {
+			var err error
+			txnNow, err = readTxnCurrentTimestamp(ctx, txn)
+			if err != nil {
+				return err
+			}
 		}
 
 		// 1b. Fixed-point referential-integrity safety check for all PlanDelete
@@ -679,7 +729,7 @@ func applyResolveBatch(
 				bizMuts = append(bizMuts, spanner.InsertMap(tableName, colMap))
 				metaMuts = append(metaMuts, restoredMutation(tableName, rowKey, incidentID))
 
-			case PlanRestore, PlanMerge:
+			case PlanRestore, PlanMerge, PlanReconcile:
 				colMap := make(map[string]any, len(e.hist.Table.PrimaryKey)+len(e.plan.RestoreValues)+2)
 				for i, pk := range e.hist.Table.PrimaryKey {
 					colMap[pk.Name] = e.hist.PKKey[i]
@@ -700,6 +750,28 @@ func applyResolveBatch(
 					colMap[store.ColRetconCommitTs] = spanner.CommitTimestamp
 					writes = append(writes, store.Write{TableName: tableName, RowKey: rowKey, Op: store.OpUpdate})
 					bizMuts = append(bizMuts, spanner.UpdateMap(tableName, colMap))
+				}
+				metaMuts = append(metaMuts, restoredMutation(tableName, rowKey, incidentID))
+
+			case PlanReverse:
+				var holdSeconds int64 = store.DefaultHoldSeconds
+				if cfg := e.hist.Table.Policy.ReversalConfig; cfg != nil && cfg.EffectiveMode() == store.ReversalModeAction {
+					if hs, ok := actionHoldByType[strings.TrimSpace(cfg.ActionType)]; ok {
+						holdSeconds = hs
+					}
+				}
+				rev, err := buildReversalMutations(
+					incidentID, stepID, e.hist.Table, rowKey, e.hist.PKKey,
+					e.currentSnap, e.plan.CurrentImage, txnNow, holdSeconds,
+				)
+				if err != nil {
+					return err
+				}
+				writes = append(writes, rev.writes...)
+				bizMuts = append(bizMuts, rev.bizMuts...)
+				metaMuts = append(metaMuts, rev.metaMuts...)
+				if rev.needRetconStep {
+					needRetconStep = true
 				}
 				metaMuts = append(metaMuts, restoredMutation(tableName, rowKey, incidentID))
 
@@ -761,9 +833,82 @@ func applyResolveBatch(
 		return txn.BufferWrite(allMuts)
 	})
 	if err != nil {
+		if hasLastSingle && IsCheckConstraintViolation(err) {
+			revPlan, revErr := recordConstraintViolationReview(ctx, client, incidentID, lastSingleHist, lastSinglePlan)
+			if revErr != nil {
+				return nil, "", revErr
+			}
+			return []RowPlan{revPlan}, "", nil
+		}
 		return nil, "", err
 	}
 	return batchPlans, batchStepID, nil
+}
+
+// recordConstraintViolationReview opens a CONSTRAINT_VIOLATION review item in a
+// follow-up transaction after a REVERSE or RECONCILE commit violates a Spanner
+// CHECK constraint, leaving the row untouched and quarantined.
+func recordConstraintViolationReview(
+	ctx context.Context,
+	client *spanner.Client,
+	incidentID string,
+	hist historicalRowData,
+	origPlan RowPlan,
+) (RowPlan, error) {
+	reviewPlan := origPlan
+	reviewPlan.Action = PlanReview
+	reviewPlan.ReviewReason = ReviewConstraintViolation
+	if len(reviewPlan.ConflictColumns) == 0 {
+		reviewPlan.ConflictColumns = append([]string(nil), origPlan.PoisonColumns...)
+	}
+
+	_, err := client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		qRow, err := txn.ReadRow(ctx, store.TableQuarantinedRows, spanner.Key{hist.Target.TableName, hist.Target.RowKey, incidentID}, []string{"RestoredTs"})
+		if err != nil {
+			if spanner.ErrCode(err) == codes.NotFound {
+				return nil
+			}
+			return fmt.Errorf("read QuarantinedRows for constraint review: %w", err)
+		}
+		var restoredTs spanner.NullTime
+		if err := qRow.Columns(&restoredTs); err != nil {
+			return fmt.Errorf("scan QuarantinedRows for constraint review: %w", err)
+		}
+		if restoredTs.Valid {
+			return nil
+		}
+
+		_, err = txn.ReadRow(ctx, store.TableReviewItems, spanner.Key{incidentID, hist.Target.TableName, hist.Target.RowKey}, []string{"Status"})
+		if err == nil {
+			return nil
+		}
+		if spanner.ErrCode(err) != codes.NotFound {
+			return fmt.Errorf("read ReviewItems for constraint review: %w", err)
+		}
+
+		conflicts := reviewPlan.ConflictColumns
+		if conflicts == nil {
+			conflicts = []string{}
+		}
+		return txn.BufferWrite([]*spanner.Mutation{
+			spanner.InsertMap(store.TableReviewItems, map[string]any{
+				"IncidentId":      incidentID,
+				"TableName":       hist.Target.TableName,
+				"RowKey":          hist.Target.RowKey,
+				"Reason":          string(ReviewConstraintViolation),
+				"ConflictColumns": conflicts,
+				"BaseImage":       nullJSONMap(reviewPlan.BaseImage),
+				"PoisonImage":     nullJSONMap(reviewPlan.PoisonImage),
+				"CurrentImage":    nullJSONMap(reviewPlan.CurrentImage),
+				"Status":          store.ReviewStatusOpen,
+				"CreatedAt":       spanner.CommitTimestamp,
+			}),
+		})
+	})
+	if err != nil {
+		return RowPlan{}, err
+	}
+	return reviewPlan, nil
 }
 
 type rowIdent struct {

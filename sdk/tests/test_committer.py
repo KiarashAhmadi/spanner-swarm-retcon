@@ -16,12 +16,18 @@ from google.cloud import spanner
 
 from retcon.catalog import Catalog
 from retcon.client import Client, format_receive_duration
-from retcon.errors import DuplicateWriteError, HandoffConsumedError, QuarantinedError
+from retcon.errors import (
+    DuplicateWriteError,
+    HandoffConsumedError,
+    QuarantinedError,
+    ReadOnlyTableError,
+)
 from retcon.types import (
     DEFAULT_HOLD_SECONDS,
     HANDOFF_CANCELLED,
     HANDOFF_CONSUMED,
     HANDOFF_QUEUED,
+    POLICY_READ_ONLY_TRACKED,
     TRACKING_MODE_SIDECAR,
     Handoff,
     normalize_timestamp,
@@ -143,6 +149,7 @@ class _FakeSpannerDB:
         ] = []
         self.handoffs: dict[str, tuple[str, str]] = {}  # id -> (status, sender_step_id)
         self.escrow_policies: dict[str, int] = {}
+        self.table_policies: dict[str, str] = {}
         self.conversation_last: dict[tuple[str, str], tuple[str, int]] = {}
         self.receive_queue_rows: list[tuple[str, str]] = []
         self.handoff_details: dict[str, list[Any]] = {}
@@ -230,6 +237,12 @@ class _FakeSpannerDB:
                 status, sender = self.handoffs[hid]
                 return [[status, sender]]
             return []
+
+        if "FROM retcon.TablePolicies " in sql:
+            want_policy = params.get("policy")
+            return [
+                [t] for t in params.get("tables", []) if self.table_policies.get(t) == want_policy
+            ]
 
         if "retcon.QuarantinedRows" in sql:
             snap = params["snapshot_ts"]
@@ -711,3 +724,46 @@ def test_I1_I2_sidecar_commit_updates_rowheads_without_tracking_columns() -> Non
     mid_turn.update("SidecarItems", {"ItemId": "s1", "Value": 99})
     with pytest.raises(QuarantinedError):
         mid_turn.commit()
+
+
+def test_M7_1_I6_read_only_tracked_rejects_writes_and_rechecks_in_commit() -> None:
+    """M7.1 / I6: READ_ONLY_TRACKED tables reject insert/update/delete immediately via
+    cached catalog AND re-read retcon.TablePolicies inside the commit transaction."""
+    snap_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 0, tzinfo=datetime.UTC))
+    now_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 5, tzinfo=datetime.UTC))
+    commit_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 6, tzinfo=datetime.UTC))
+    db = _FakeSpannerDB(snap_ts, now_ts, commit_ts)
+
+    col_rows = [
+        ("", "Entities", "EntityId", "STRING(64)", "NO", "NEVER"),
+        ("", "Entities", "Label", "STRING(256)", "YES", "NEVER"),
+        ("", "Entities", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ("", "Entities", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+    ]
+    pk_rows = [("", "Entities", "EntityId", 1)]
+
+    # 1. Cached catalog with READ_ONLY_TRACKED rejects insert/update/delete immediately.
+    ro_catalog = Catalog.from_rows(
+        col_rows, pk_rows, policy_rows=[("Entities", POLICY_READ_ONLY_TRACKED)]
+    )
+    ro_client = Client("p", "i", "d", spanner_database=db, catalog=ro_catalog)
+    turn = ro_client.agent("ro-agent").turn()
+    with pytest.raises(ReadOnlyTableError):
+        turn.insert("Entities", {"EntityId": "e1", "Label": "nope"})
+    with pytest.raises(ReadOnlyTableError):
+        turn.update("Entities", {"EntityId": "e1", "Label": "nope"})
+    with pytest.raises(ReadOnlyTableError):
+        turn.delete("Entities", "e1")
+    assert len(db.txn_attempts) == 0
+
+    # 2. Stale catalog (MVCC_RESTORE) still fails inside commit transaction when DB policy
+    #    is READ_ONLY_TRACKED, buffering zero mutations.
+    stale_catalog = Catalog.from_rows(col_rows, pk_rows)
+    db.table_policies["Entities"] = POLICY_READ_ONLY_TRACKED
+    stale_client = Client("p", "i", "d", spanner_database=db, catalog=stale_catalog)
+    turn2 = stale_client.agent("stale-agent").turn()
+    turn2.insert("Entities", {"EntityId": "e2", "Label": "blocked-at-commit"})
+    with pytest.raises(ReadOnlyTableError):
+        turn2.commit()
+    assert len(db.txn_attempts) == 1
+    assert db.txn_attempts[0].ops == []

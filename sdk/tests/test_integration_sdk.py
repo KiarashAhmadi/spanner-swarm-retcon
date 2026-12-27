@@ -22,9 +22,11 @@ from google.cloud.spanner_v1.types import ExecuteSqlRequest
 
 import retcon
 from retcon import (
+    POLICY_READ_ONLY_TRACKED,
     Client,
     HandoffConsumedError,
     QuarantinedError,
+    ReadOnlyTableError,
     RowSource,
     TransactionStateError,
     UnboundedQueryError,
@@ -46,6 +48,7 @@ from retcon.types import (
     TABLE_ROW_WRITES,
     TABLE_STEP_INPUTS,
     TABLE_STEP_SCOPES,
+    TABLE_TABLE_POLICIES,
     TABLE_TRACKED_TABLES,
     TRACKING_MODE_INLINE,
     TRACKING_MODE_SIDECAR,
@@ -1290,3 +1293,73 @@ def test_I2_quarantined_rows_gate_query_plan_no_full_scan(retcon_client: Client)
                 if mode == ExecuteSqlRequest.QueryMode.PROFILE:
                     scanned = dict(scan.execution_stats.get("scanned_rows", {}))
                     assert scanned.get("total") == "0", f"Scanned unrelated rows: {scanned}"
+
+
+@pytest.mark.integration
+def test_M7_1_I6_read_only_tracked_sdk_write_rejection(retcon_client: Client) -> None:
+    """M7.1 / I6: READ_ONLY_TRACKED tables allow reads with lineage but reject insert/update/delete
+    both from cached catalog and via in-transaction retcon.TablePolicies re-check."""
+    db = retcon_client.database
+    asset_id = _uid("ro-asset")
+
+    # Seed one readable row in app.Assets before marking it READ_ONLY_TRACKED.
+    seed_turn = retcon_client.agent(_uid("seed-ro")).turn()
+    seed_turn.insert(
+        "app.Assets",
+        {"AssetId": asset_id, "OwnerEntityId": _uid("owner"), "Status": "ACTIVE", "Value": 10},
+    )
+    seed_turn.commit()
+
+    # Keep a stale client whose cached catalog still thinks app.Assets is MVCC_RESTORE.
+    stale_client = Client(
+        retcon_client.project,
+        retcon_client.instance_id,
+        retcon_client.database_id,
+        spanner_database=db,
+        catalog=retcon_client.catalog,
+    )
+
+    with db.batch() as batch:
+        batch.insert_or_update(
+            TABLE_TABLE_POLICIES,
+            columns=("TableName", "Policy", "UpdatedAt"),
+            values=[("app.Assets", POLICY_READ_ONLY_TRACKED, spanner.COMMIT_TIMESTAMP)],
+        )
+
+    try:
+        # 1. Refreshed catalog sees READ_ONLY_TRACKED: reads still work, writes raise immediately.
+        retcon_client.refresh_catalog()
+        assert retcon_client.catalog.get_table("app.Assets").policy == POLICY_READ_ONLY_TRACKED
+
+        ro_turn = retcon_client.agent(_uid("ro-reader")).turn()
+        got = ro_turn.get("app.Assets", asset_id)
+        assert got is not None and got["Value"] == 10
+
+        with pytest.raises(ReadOnlyTableError):
+            ro_turn.insert(
+                "app.Assets",
+                {"AssetId": _uid("ro-new"), "OwnerEntityId": "o", "Status": "X", "Value": 1},
+            )
+        with pytest.raises(ReadOnlyTableError):
+            ro_turn.update("app.Assets", {"AssetId": asset_id, "Value": 99})
+        with pytest.raises(ReadOnlyTableError):
+            ro_turn.delete("app.Assets", asset_id)
+
+        # Read-only turn still commits cleanly with read lineage.
+        ro_res = ro_turn.commit()
+        assert ro_res.step_id
+
+        # 2. Stale catalog stages a write, but committer re-reads TablePolicies inside txn and rejects!
+        stale_turn = stale_client.agent(_uid("stale-writer")).turn()
+        stale_turn.update("app.Assets", {"AssetId": asset_id, "Value": 777})
+        with pytest.raises(ReadOnlyTableError):
+            stale_turn.commit()
+
+        # Verify row value was never mutated.
+        check_turn = retcon_client.agent(_uid("verify-ro")).turn()
+        after = check_turn.get("app.Assets", asset_id)
+        assert after is not None and after["Value"] == 10
+    finally:
+        with db.batch() as batch:
+            batch.delete(TABLE_TABLE_POLICIES, spanner.KeySet(keys=[["app.Assets"]]))
+        retcon_client.refresh_catalog()
