@@ -11,6 +11,8 @@ Python agent SDK (`retcon`) for consistent single-snapshot reads, transactional 
 - **Multi-schema dynamic discovery:** Base tables outside `INFORMATION_SCHEMA`, `SPANNER_SYS`, and `retcon` are discovered automatically by merging `retcon.TrackedTables` with any remaining base tables carrying `RetconStepId` (`client.refresh_catalog()` reloads after DDL or tracking changes). Default-schema tables use their bare name (e.g. `Entities`); named-schema tables use `schema.table` (e.g. `app.Assets`).
 - **Universal primary-key types:** Single and composite primary keys support all 7 Cloud Spanner scalar PK types: `STRING`, `INT64`, `BOOL`, `UUID`, `DATE`, `TIMESTAMP`, and `BYTES` (canonicalized per [docs/contracts.md](../docs/contracts.md) §1 and [schema/rowkey_vectors.json](../schema/rowkey_vectors.json)). Following `google-cloud-spanner`'s wire convention, `BYTES` values are standard padded RFC 4648 base64-encoded `bytes` (e.g. `b"3q2+7w=="`, `b""`; ASCII base64 `str` is also accepted) — raw non-base64 bytes are rejected and values are never double-encoded.
 - **Zero-touch sidecar mode (`SIDECAR`):** Tables registered in `retcon.TrackedTables` with `TrackingMode = 'SIDECAR'` require zero tracking columns on the customer table. Writes atomically upsert or delete `(TableName, RowKey)` head pointers in `retcon.RowHeads` alongside the business mutation, and reads (`get`, `query`, `aggregate`, `vector_search`, and `sql`) batch-resolve `LastStepId` from `retcon.RowHeads` at the turn's exact `snapshot_ts` (missing rows default to `'untracked'`). For `turn.sql()` on a sidecar table, pass `RowSource(table="SidecarItems", key=["ItemId"], step=None)` (or omit `step` when `RetconStepId` is not selected); `INLINE` tables continue to require an explicit `step` column.
+- **Per-table policy enforcement (`READ_ONLY_TRACKED`, M7.1):** `Catalog.load()` loads policies from `retcon.TablePolicies` onto `TableSchema.policy` (defaulting to `MVCC_RESTORE`). Calling `turn.insert`, `turn.update`, or `turn.delete` on a `READ_ONLY_TRACKED` table raises `ReadOnlyTableError`, and `commit()` re-reads `retcon.TablePolicies` inside the commit transaction so stale catalogs cannot write to newly read-only tables.
+- **Dynamic escrow holds & approval gating (`I9`, M7.3):** At commit time, `turn.commit()` loads `retcon.EscrowPolicies` (including `HoldRules`), evaluates rules via `evaluate_hold_rules` matching [schema/hold_rule_vectors.json](../schema/hold_rule_vectors.json) (never shorter than `HoldSeconds`), and when a matching rule requires approval, inserts `retcon.Actions` with `ApprovalStatus = 'REQUIRED'` without sending a `retcon_ActionQueue` message until an operator approves it.
 
 ## Usage
 
@@ -69,8 +71,8 @@ for handoff in client.receive_handoffs(max_duration="5s", to_agent="worker-agent
 ## Public API Summary
 
 - **Client & turns:** `Client`, `Agent`, `Turn`, `CommitResult`, `Handoff`, `RowSource`
-- **Catalog & keys:** `Catalog`, `TableSchema`, `ColumnSchema`, `encode_row_key`, `parse_row_key`
-- **Errors:** `RetconError`, `QuarantinedError`, `UnboundedQueryError`, `HandoffConsumedError`, `DuplicateWriteError`, `TransactionStateError`
+- **Catalog, policies & keys:** `Catalog`, `TableSchema`, `ColumnSchema`, `POLICY_MVCC_RESTORE`, `POLICY_APPEND_REVERSAL`, `POLICY_DELTA_RECONCILE`, `POLICY_REVIEW_ALWAYS`, `POLICY_READ_ONLY_TRACKED`, `encode_row_key`, `parse_row_key`
+- **Errors:** `RetconError`, `QuarantinedError`, `ReadOnlyTableError`, `UnboundedQueryError`, `HandoffConsumedError`, `DuplicateWriteError`, `TransactionStateError`
 
 ## Development & Tests
 

@@ -4,7 +4,7 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
 
 - Core migrations live in `migrations/` (`0001_<name>.sql`, ...) and are applied in lexical order in a single create-database operation (optionally alongside workload DDL passed via `migrate.CreateDatabaseWithExtraDDL` / `withdb --extra-ddl`).
 - Statements are `;`-separated with `--` line comments; `${DATABASE}` is substituted with the target database ID by the migration loader.
-- Golden row-key encoding vectors live in [rowkey_vectors.json](rowkey_vectors.json) and are verified by both Go and Python unit tests.
+- Shared golden test vectors live in [rowkey_vectors.json](rowkey_vectors.json) (7 PK types) and [hold_rule_vectors.json](hold_rule_vectors.json) (dynamic escrow `HoldRules` evaluation) and are verified by both Go and Python unit tests.
 - Any migration added or changed here must update this README and affected Go and Python code in the same commit.
 
 ## Row Key Encoding (`rowkey_vectors.json`)
@@ -52,7 +52,7 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
   - `retcon.IncidentsByStep` (`UNIQUE` on `(FlaggedStepId)`): Ensures flagging the same step twice is idempotent.
 - **`retcon.QuarantinedRows`**: Active/historical poison intervals `[PoisonTs, RestoredTs)` per `(TableName, RowKey, IncidentId)`.
   - `retcon.QuarantinedRowsByIncident` (`(IncidentId)`): Lists rows quarantined by an incident.
-- **`retcon.ReviewItems`**: Human review queue for overlapping edits (`OVERLAP`), healthy edits on poisoned inserts (`EDITED_INSERT`), expired MVCC retention (`RETENTION_EXPIRED`), or blocked parent deletes with live referencing child rows (`REFERENTIAL_CONFLICT`, D19) with 3-way images (`BaseImage`, `PoisonImage`, `CurrentImage`), `Status` (`OPEN`, `RESOLVED`), and `Choice` (`keep_current`, `restore_base`).
+- **`retcon.ReviewItems`**: Human review queue for overlapping edits (`OVERLAP`), healthy edits on poisoned inserts (`EDITED_INSERT`), expired MVCC retention (`RETENTION_EXPIRED`), blocked parent deletes with live referencing child rows (`REFERENTIAL_CONFLICT`, D19), policy-mandated review (`POLICY_REVIEW`), or `CHECK` constraint failures during policy apply (`CONSTRAINT_VIOLATION`) with 3-way images (`BaseImage`, `PoisonImage`, `CurrentImage`), `Status` (`OPEN`, `RESOLVED`), and `Choice` (`keep_current`, `restore_base`, `apply_policy`).
 - **`retcon.DriftEvents`**: Rogue writes detected by the change-stream drift detector without a matching `retcon.RowWrites` record (`TableName`, `RowKey`, `CommitTs`, `ModType`, `ServerTransactionId`, `DetectedAt`, `TransactionTag`).
 - **`retcon.StreamPartitions`**: Change-stream reader partition checkpointing (`StreamName`, `PartitionToken`, `ParentTokens`, `StartTs`, `Watermark`, `State` in `CREATED`, `RUNNING`, `FINISHED`).
 - **`retcon.TrackedTables`**: Opt-in tracking registry (`TableName`, `TrackingMode` in `INLINE` | `SIDECAR`, `AttachedAt`). Merged during catalog discovery with any remaining non-`retcon` base table carrying `RetconStepId` (treated as `INLINE`).

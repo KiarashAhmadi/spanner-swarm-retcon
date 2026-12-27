@@ -8,6 +8,8 @@ Standalone operator dashboard for Retcon: a Go HTTP server/reverse proxy in `das
 - **No `go:embed`**: static assets are served from `RETCON_STATIC_DIR` so the Go module builds and tests independently of `dashboard/web/dist`.
 - **Fail-closed IAP authentication**: in production (behind Cloud Run `--iap`), every `/api/*` request must present a valid `X-Goog-IAP-JWT-Assertion` ES256 JWT signed by Google IAP (`https://www.gstatic.com/iap/verify/public_key-jwk`) with `iss = https://cloud.google.com/iap`, matching `RETCON_IAP_AUDIENCE`, and a non-empty `email` claim.
 - **Server-side identity stamping**: the proxy never trusts browser-supplied actor fields. On both unprefixed (`/api/...`) and database-prefixed (`/api/db/{db}/...`) routes, it overwrites `flagged_by` on `POST .../incidents`, `resolved_by` on `POST .../incidents/{id}/reviews`, and `decided_by` on `POST .../actions/{id}/approval` with the verified operator email (removing any case-folding duplicate keys), preserving unknown JSON fields.
+- **Machine-to-machine trigger restriction**: `/v1/triggers` is strictly machine-to-machine (for `guard` and external detectors). The dashboard proxy refuses every request whose rewritten upstream path targets `/v1/triggers` or `/v1/db/{db}/triggers` (including trailing-slash, double-slash, percent-encoded, and mixed-case variants, for any HTTP method) with HTTP `403` and a JSON error without contacting the coordinator.
+- **Multi-database & governance UI (`dashboard/web/`)**: includes a shell database selector persisted in URL/localStorage (`GET /api/databases`, prefixing requests to `/api/db/{db}/...`), a read-only **Policies & Alerts** view, and **Approve / Reject** buttons for approval-gated escrowed actions.
 - **Credential isolation**: incoming `Authorization`, `X-Serverless-Authorization`, `Proxy-Authorization`, `Cookie`, and all `X-Goog-*` headers are stripped (case-insensitively) before proxying so Cloud Run's signature-stripped IAP `X-Serverless-Authorization` header and caller credentials are never forwarded to the coordinator. When OIDC mode is enabled, the proxy attaches an auto-refreshed Google OIDC ID token with `aud = RETCON_COORDINATOR_URL` (and also deletes `X-Serverless-Authorization` on the outbound request).
 
 ## Routes
@@ -21,7 +23,8 @@ Standalone operator dashboard for Retcon: a Go HTTP server/reverse proxy in `das
 | `POST /api/incidents`, `POST /api/db/{db}/incidents` | Stamps `flagged_by` with verified email and proxies to coordinator `POST /v1[/db/{db}]/incidents`. |
 | `POST /api/incidents/{id}/reviews`, `POST /api/db/{db}/incidents/{id}/reviews` | Stamps `resolved_by` with verified email and proxies to coordinator `POST /v1[/db/{db}]/incidents/{id}/reviews`. |
 | `POST /api/actions/{id}/approval`, `POST /api/db/{db}/actions/{id}/approval` | Stamps `decided_by` with verified email and proxies to coordinator `POST /v1[/db/{db}]/actions/{id}/approval`. |
-| `/api/*`, `/api/db/{db}/*` | Proxies to coordinator `/v1/*` and `/v1/db/{db}/*` preserving method, query string, `Content-Type`, body (up to 2 MiB), streaming, and status code. |
+| `/api/triggers`, `/api/db/{db}/triggers` (any method) | Refused with `403 Forbidden` JSON error without contacting the coordinator (machine-to-machine only). |
+| `/api/*`, `/api/db/{db}/*` | Proxies all other routes to coordinator `/v1/*` and `/v1/db/{db}/*` preserving method, query string, `Content-Type`, body (up to 2 MiB), streaming, and status code. |
 | `/*` (`GET`/`HEAD`) | Serves static files from `RETCON_STATIC_DIR` (`immutable` cache for `/assets/*`, `no-cache` for `index.html`) with SPA fallback to `index.html`. |
 
 All responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `X-Frame-Options: DENY`.

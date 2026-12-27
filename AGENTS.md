@@ -1,34 +1,36 @@
 # AGENTS.md
 
 Retcon implements live, zero-stop-the-world causal recovery for AI agent swarms on Cloud Spanner: every agent turn records lineage transactionally so a poisoned causal cone can be contained, undone, replayed, and audited without stopping healthy traffic.
-Status: M0–M6 complete (deferred post-MVP tasks are M0.3, M2.4, M4.3, and M5.3); M7–M8 pending.
+Status: M0–M8 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 withdrawn and M4.3 dropped by D28).
 
 ## Read First
 
 1. [docs/design.md](docs/design.md) — high-level design (source of truth).
 2. [docs/invariants.md](docs/invariants.md) — system invariants (I1–I12) that every change must preserve.
-3. [docs/contracts.md](docs/contracts.md) — binding schema, row-key, Go package, HTTP API, Python SDK, and operational contracts.
+3. [docs/contracts.md](docs/contracts.md) — binding schema, row-key, Go package, HTTP API, Python SDK, MCP server, and operational contracts.
 4. [tasks/README.md](tasks/README.md) and your assigned milestone file in `tasks/`.
 5. Before any Spanner schema, query, queue, or change-stream work: [docs/spanner-notes.md](docs/spanner-notes.md).
 
 ## Repository Layout
 
-- `controlplane/` — Go control plane: coordinator, escrow dispatcher, drift detector, and internal packages.
-- `dashboard/` — Standalone operator dashboard: Go IAP-verifying reverse proxy and React/Vite/TypeScript SPA (`dashboard/web/`).
-- `sdk/` — Python agent SDK (`retcon-sdk`) for snapshot reads, lineage capture, and gated commits.
-- `schema/` — Cloud Spanner DDL migrations; the sole contract shared between Go and Python.
+- `controlplane/` — Go control plane: multi-database `coordinator`, multi-sink escrow `dispatcher`, coexistence-aware drift `detector`, SQL rule `guard`, onboarding/declarative `retcon` CLI (`inspect`, `attach`, `detach`, `upgrade`, `views`, `apply`, `registry`), `migrate` CLI, and internal packages.
+- `dashboard/` — Standalone operator dashboard: Go IAP-verifying reverse proxy (with multi-DB routing, server-side identity stamping, and 403 trigger restriction) and React/Vite/TypeScript SPA (`dashboard/web/`).
+- `sdk/` — Python agent SDK (`retcon-sdk`) for single-snapshot reads, lineage capture, dynamic escrow hold rules, read-only policy checks, and quarantine-gated commits.
+- `mcp/` — Python MCP server (`retcon-mcp`, D25) exposing Retcon-tracked Spanner tables over stdio and streamable HTTP (`/mcp` and `GET /health`).
+- `schema/` — Cloud Spanner DDL migrations (`0001_retcon_core.sql`) and shared golden vectors (`rowkey_vectors.json`, `hold_rule_vectors.json`); the sole contract shared between Go and Python.
 - `demo/` — E-commerce support swarm proof-of-concept workload.
-- `e2e/` — Cross-component integration and demo verification tests.
-- `infra/` — Cloud infrastructure provisioning (Spanner, deployment configs).
-- `docs/` — High-level design, invariants, binding contracts, Spanner notes, decisions, and open questions.
-- `tasks/` — Milestone task backlog (M0–M6 complete; M7–M8 pending) with dependencies, owned files, and done criteria.
+- `e2e/` — Cross-component integration, brownfield core-banking, MCP recovery, PoC demo, and deployed smoke tests (plus `e2e/smoke_sink/`).
+- `infra/` — Reusable Terraform modules (`infra/terraform/`), `retcon.example.yaml`, Spanner setup scripts, and Terraform deploy/teardown wrappers.
+- `docs/` — High-level design, invariants, binding contracts, guardrails guide, Spanner notes, decisions, and open questions.
+- `tasks/` — Milestone task backlog (M0–M8 complete; deferred items noted per file) with dependencies, owned files, and done criteria.
 
 ## Commands
 
-- `make check` — run formatting, linting, build, and offline unit tests for Go (`controlplane/`, including `go vet -tags integration ./...`, and `dashboard/`), Python across `sdk/`, `demo/`, and `e2e/`, and the dashboard frontend in `dashboard/web/` (requires `node_modules`). Run before every commit.
-- `make check-integration` — creates one temporary Cloud Spanner database via `controlplane/internal/testdb/withdb`, applies `schema/migrations/`, runs Go (`-p 1 -tags integration`), `sdk/`, `demo/`, and `e2e/` integration tests against the real instance configured by `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE`, and drops the database on exit.
+- `make check` — run formatting, linting, build, and offline unit tests for Go (`controlplane/`, including `go vet -tags integration ./...`, and `dashboard/`), Python across `sdk/`, `demo/`, `mcp/`, and `e2e/`, and the dashboard frontend in `dashboard/web/` (requires `node_modules`). Run before every commit.
+- `make check-terraform` — run `terraform fmt -check -recursive infra/terraform`, `terraform init -backend=false`, and `terraform validate` across both modules, both examples, and both live roots (requires provider download access).
+- `make check-integration` — creates temporary Cloud Spanner databases via `controlplane/internal/testdb/withdb --secondary`, applies `schema/migrations/`, runs Go (`-p 1 -tags integration`), `sdk/`, `mcp/`, `demo/`, and `e2e/` integration tests against the real instance configured by `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE`, and drops all temporary databases on exit.
 - `make check-demo` — runs the M5.2 five PoC acceptance checks with real Vertex AI Gemini and real Cloud Spanner inside a temporary database via `withdb`.
-- `make smoke-deployed` — runs the end-to-end deployed smoke test against a live Cloud Run coordinator, worker pools, and Spanner database (`RETCON_DATABASE`) without starting local binaries or creating/dropping databases.
+- `make smoke-deployed` — runs the deployed smoke tests (`test_deployed_smoke.py` and `test_deployed_m7_m8.py`) against live Cloud Run services, worker pools, guard job, MCP server, and Spanner databases without starting local binaries or creating/dropping databases.
 
 ## Rules
 

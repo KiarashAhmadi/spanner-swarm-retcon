@@ -13,6 +13,14 @@ All tools are generated dynamically from `INFORMATION_SCHEMA`, `retcon.TrackedTa
 
 Named-schema tables map `.` to `__` in tool names (for example `app.Assets` becomes `get_app__Assets`).
 
+## Structured Tool Errors
+
+Tool failures return `CallToolResult(is_error=True)` with JSON payload `{"error", "retryable", "stop", "message"}`:
+
+- `QUARANTINED` (`retryable: false`, `stop: true`) — returned when an early read check or `commit_turn` hits a quarantined step, row, or cancelled handoff (`I2`); the active turn is released so the agent stops rather than retries.
+- `READ_ONLY_TABLE` — returned if a stale tool cache attempts to write to a `READ_ONLY_TRACKED` table and is rejected by `retcon-sdk`'s `ReadOnlyTableError`.
+- `UNBOUNDED_QUERY` — returned when `aggregate_<table>` is invoked without a non-empty `where` filter (`I11`).
+
 ## Running
 
 Required environment variables (or equivalent CLI flags):
