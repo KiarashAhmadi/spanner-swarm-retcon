@@ -212,7 +212,6 @@ type TokenSourceFactory func(ctx context.Context, targetPrincipal string, scopes
 type openOptions struct {
 	clientOpener       ClientOpener
 	tokenSourceFactory TokenSourceFactory
-	extraClientOpts    []option.ClientOption
 }
 
 // OpenOption configures Registry opening (primarily for testing).
@@ -230,14 +229,6 @@ func WithClientOpener(fn ClientOpener) OpenOption {
 func WithTokenSourceFactory(fn TokenSourceFactory) OpenOption {
 	return func(o *openOptions) {
 		o.tokenSourceFactory = fn
-	}
-}
-
-// WithClientOptions appends extra Google API client options passed when opening
-// each Spanner client.
-func WithClientOptions(opts ...option.ClientOption) OpenOption {
-	return func(o *openOptions) {
-		o.extraClientOpts = append(o.extraClientOpts, opts...)
 	}
 }
 
@@ -276,7 +267,7 @@ func Open(ctx context.Context, entries []Entry, opts ...OpenOption) (*Registry, 
 	}
 
 	for _, entry := range entries {
-		clientOpts := append([]option.ClientOption(nil), cfg.extraClientOpts...)
+		var clientOpts []option.ClientOption
 		if entry.ServiceAccount != "" {
 			ts, err := cfg.tokenSourceFactory(ctx, entry.ServiceAccount, []string{spanner.Scope})
 			if err != nil {

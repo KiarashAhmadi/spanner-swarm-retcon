@@ -127,7 +127,7 @@ func (f *fakeBackend) applyBatchLocked(incidentID string, batch BatchPlan) {
 	}
 }
 
-func (f *fakeBackend) FlagStep(_ context.Context, req FlagRequest, newIncidentID string) (*Incident, error) {
+func (f *fakeBackend) FlagStep(_ context.Context, req FlagRequest) (*Incident, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -139,10 +139,8 @@ func (f *fakeBackend) FlagStep(_ context.Context, req FlagRequest, newIncidentID
 		return &inc, nil
 	}
 
-	if newIncidentID == "" {
-		f.nextID++
-		newIncidentID = fmt.Sprintf("inc-%d", f.nextID)
-	}
+	f.nextID++
+	newIncidentID := fmt.Sprintf("inc-%d", f.nextID)
 	inc := Incident{
 		IncidentID:    newIncidentID,
 		FlaggedStepID: req.StepID,

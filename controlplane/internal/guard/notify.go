@@ -90,14 +90,6 @@ type SecretResolver interface {
 	AccessSecret(ctx context.Context, name string) (string, error)
 }
 
-// SecretResolverFunc adapts a function to SecretResolver.
-type SecretResolverFunc func(ctx context.Context, name string) (string, error)
-
-// AccessSecret calls f(ctx, name).
-func (f SecretResolverFunc) AccessSecret(ctx context.Context, name string) (string, error) {
-	return f(ctx, name)
-}
-
 type cachedSecret struct {
 	value     string
 	expiresAt time.Time
@@ -235,24 +227,6 @@ type NotifierOption func(*Notifier)
 func WithSecretResolver(sr SecretResolver) NotifierOption {
 	return func(n *Notifier) {
 		n.secrets = sr
-	}
-}
-
-// WithNotifierHTTPClient sets the HTTP client used for outbound webhooks.
-func WithNotifierHTTPClient(c *http.Client) NotifierOption {
-	return func(n *Notifier) {
-		if c != nil {
-			n.httpClient = c
-		}
-	}
-}
-
-// WithPagerDutyURL overrides the PagerDuty Events v2 endpoint (for unit tests).
-func WithPagerDutyURL(u string) NotifierOption {
-	return func(n *Notifier) {
-		if strings.TrimSpace(u) != "" {
-			n.pagerDutyBaseURL = strings.TrimSpace(u)
-		}
 	}
 }
 

@@ -67,7 +67,6 @@ type Option func(*options)
 type options struct {
 	batchSize      int
 	afterBatchHook AfterBatchHook
-	idGenerator    func() string
 }
 
 // WithBatchSize overrides the maximum number of steps quarantined per batch
@@ -85,12 +84,5 @@ func WithBatchSize(n int) Option {
 func WithAfterBatchHook(fn AfterBatchHook) Option {
 	return func(o *options) {
 		o.afterBatchHook = fn
-	}
-}
-
-// withIDGenerator overrides UUID generation in offline unit tests.
-func withIDGenerator(fn func() string) Option {
-	return func(o *options) {
-		o.idGenerator = fn
 	}
 }

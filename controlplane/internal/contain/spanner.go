@@ -24,10 +24,8 @@ type spannerBackend struct {
 	client *spanner.Client
 }
 
-func (s *spannerBackend) FlagStep(ctx context.Context, req FlagRequest, newIncidentID string) (*Incident, error) {
-	if newIncidentID == "" {
-		newIncidentID = uuid.NewString()
-	}
+func (s *spannerBackend) FlagStep(ctx context.Context, req FlagRequest) (*Incident, error) {
+	newIncidentID := uuid.NewString()
 
 	var result Incident
 	var createdNew bool

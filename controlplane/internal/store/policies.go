@@ -63,13 +63,6 @@ func IsValidPolicy(policy string) bool {
 	}
 }
 
-// LoadPolicies loads all rows from retcon.TablePolicies in a single-use read.
-func LoadPolicies(ctx context.Context, client *spanner.Client) (map[string]TablePolicy, error) {
-	ro := client.ReadOnlyTransaction()
-	defer ro.Close()
-	return LoadPoliciesWithTx(ctx, ro)
-}
-
 // LoadPoliciesWithTx loads all rows from retcon.TablePolicies using an existing
 // ReadOnlyTransaction so previews and catalog reads share one snapshot.
 func LoadPoliciesWithTx(ctx context.Context, ro *spanner.ReadOnlyTransaction) (map[string]TablePolicy, error) {

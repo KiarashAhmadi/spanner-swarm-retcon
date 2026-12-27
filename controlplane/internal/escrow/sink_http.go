@@ -50,14 +50,6 @@ type SecretFetcher interface {
 	FetchSecret(ctx context.Context, resourceName string) (string, error)
 }
 
-// SecretFetcherFunc adapts a function to SecretFetcher.
-type SecretFetcherFunc func(ctx context.Context, resourceName string) (string, error)
-
-// FetchSecret calls f(ctx, resourceName).
-func (f SecretFetcherFunc) FetchSecret(ctx context.Context, resourceName string) (string, error) {
-	return f(ctx, resourceName)
-}
-
 // HTTPSinkOptions supplies optional runtime dependencies for NewHTTPSinkWithConfig.
 type HTTPSinkOptions struct {
 	Client         *http.Client

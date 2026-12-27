@@ -59,15 +59,6 @@ func WithTriggerNotifier(n *Notifier) TriggerOption {
 	}
 }
 
-// WithPreviewFunc overrides the dry-run preview function (for unit tests).
-func WithPreviewFunc(fn PreviewFunc) TriggerOption {
-	return func(s *TriggerService) {
-		if fn != nil {
-			s.previewFn = fn
-		}
-	}
-}
-
 // NewTriggerService creates a Spanner-backed TriggerService for the coordinator API.
 func NewTriggerService(client *spanner.Client, containment ContainmentRunner, opts ...TriggerOption) *TriggerService {
 	var st TriggerStore

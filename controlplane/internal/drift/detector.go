@@ -166,7 +166,6 @@ type Detector struct {
 	now             func() time.Time
 	mu              sync.Mutex
 	driftDetected   int64
-	alertsRecorded  int64
 }
 
 // NewDetector creates a Detector.
@@ -311,14 +310,6 @@ func (d *Detector) Stats() (driftEvents int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.driftDetected
-}
-
-// AlertsRecorded returns the count of new alerts recorded during this
-// Detector's lifetime.
-func (d *Detector) AlertsRecorded() int64 {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.alertsRecorded
 }
 
 // Run starts (or resumes) all non-FINISHED partitions for the configured change
@@ -645,9 +636,6 @@ func (d *Detector) handleDataChange(ctx context.Context, dcr DataChangeRecord) e
 				return fmt.Errorf("record alert (%s, %s): %w", dcr.TableName, rowKey, err)
 			}
 			if created {
-				d.mu.Lock()
-				d.alertsRecorded++
-				d.mu.Unlock()
 				if d.cfg.AlertNotifier != nil {
 					if err := d.cfg.AlertNotifier.NotifyAlert(ctx, alert); err != nil {
 						d.cfg.Logger.Printf("drift detector: alert webhook notification failed for %s: %v", alert.AlertID, err)

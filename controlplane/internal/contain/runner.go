@@ -14,7 +14,7 @@ type backend interface {
 	// FlagStep creates or fetches the incident for req.StepID and atomically
 	// quarantines the flagged step alone (including its rows, actions, handoffs,
 	// and queue messages per I4).
-	FlagStep(ctx context.Context, req FlagRequest, newIncidentID string) (*Incident, error)
+	FlagStep(ctx context.Context, req FlagRequest) (*Incident, error)
 
 	// LoadIncident reads an Incidents row by ID.
 	LoadIncident(ctx context.Context, incidentID string) (*Incident, error)
@@ -73,12 +73,7 @@ func (r *Runner) FlagAndContain(ctx context.Context, req FlagRequest) (*Incident
 		return nil, fmt.Errorf("contain: flagged_by is required")
 	}
 
-	newID := ""
-	if r.opts.idGenerator != nil {
-		newID = r.opts.idGenerator()
-	}
-
-	inc, err := r.backend.FlagStep(ctx, req, newID)
+	inc, err := r.backend.FlagStep(ctx, req)
 	if err != nil {
 		return nil, err
 	}
