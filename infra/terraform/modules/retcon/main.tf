@@ -18,7 +18,7 @@ locals {
 
   db_service_account_ids = {
     for k, v in var.databases : k => (
-      coalesce(v.service_account_id, "") != ""
+      v.service_account_id != null && v.service_account_id != ""
       ? v.service_account_id
       : trim(substr("${var.name_prefix}-db-${lower(replace(k, "_", "-"))}", 0, 30), "-")
     )

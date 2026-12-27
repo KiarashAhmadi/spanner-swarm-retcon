@@ -216,6 +216,8 @@ resource "google_cloud_run_v2_service" "smoke_sink" {
       }
     }
   }
+
+  depends_on = [module.retcon]
 }
 
 resource "google_cloud_run_v2_service_iam_member" "smoke_sink_db_invokers" {
