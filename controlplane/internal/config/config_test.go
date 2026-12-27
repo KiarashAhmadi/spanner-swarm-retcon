@@ -1,0 +1,531 @@
+package config
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/attach"
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
+)
+
+func mapEnv(m map[string]string) func(string) string {
+	return func(k string) string { return m[k] }
+}
+
+func TestParse_ValidManifestEnvInterpolationAndDefaults(t *testing.T) {
+	yamlSrc := `
+# Comment with ${UNSET_COMMENT_VAR} must be ignored.
+apiVersion: retcon.dev/v1
+databases:
+  - id: banking-ledger
+    project: ${RETCON_SPANNER_PROJECT}
+    instance: ${RETCON_SPANNER_INSTANCE}
+    database: banking-ledger
+    service_account: ${RETCON_SA:-}
+    tables:
+      - {name: Accounts, tracking: inline, policy: MVCC_RESTORE}
+      - {name: AccountBalances, policy: delta_reconcile, delta_columns: [Balance], clean_view: true}
+      - name: ledger.LedgerEntries
+        tracking: sidecar
+        policy: APPEND_REVERSAL
+        reversal:
+          mode: row
+          negate_columns: [Delta]
+          key_columns: {EntryId: generate_uuid, PostedAt: commit_timestamp}
+          set_columns: {Memo: REVERSAL}
+          reference_column: ReversesEntryId
+          incident_column: RetconIncidentId
+      - {name: ledger.ComplianceTags, tracking: sidecar, policy: READ_ONLY_TRACKED}
+    escrow:
+      routes:
+        - action_type: refund.issue
+          hold_seconds: 900
+          sink: {type: pubsub, topic: retcon-actions}
+          compensation_sink: {type: pubsub, topic: retcon-compensations}
+          hold_rules:
+            - {path: amount, op: ">=", value: 1000, hold_seconds: 86400, require_approval: true}
+        - action_type: webhook.notify
+          risk_tier: low
+          hold_seconds: 30
+          sink: {type: http, url: "https://example.invalid/hook", auth: oidc}
+        - action_type: workflow.run
+          sink: {type: workflows, workflow: retcon-action-sink, region: europe-west1}
+    drift:
+      trusted_tags:
+        - {tag: erp-sync, tables: ["*"]}
+        - {tag: "batch-*", tables: [Accounts, ledger.LedgerEntries]}
+      rules:
+        - {table: Accounts, tag: rogue-job, disposition: drift}
+    guards:
+      - name: refund-velocity
+        sql: "SELECT StepId FROM retcon.AgentSteps WHERE Status = 'CLEAN'"
+        interval: 60s
+        mode: contain
+        alert_channels: [pagerduty, slack]
+`
+	env := mapEnv(map[string]string{
+		"RETCON_SPANNER_PROJECT":  "test-project",
+		"RETCON_SPANNER_INSTANCE": "test-instance",
+	})
+
+	cfg, err := Parse([]byte(yamlSrc), env)
+	if err != nil {
+		t.Fatalf("Parse valid manifest: %v", err)
+	}
+	if len(cfg.Databases) != 1 {
+		t.Fatalf("databases len = %d, want 1", len(cfg.Databases))
+	}
+	db := cfg.Databases[0]
+	if db.Project != "test-project" || db.Instance != "test-instance" || db.ServiceAccount != "" {
+		t.Fatalf("unexpected interpolated fields: %+v", db)
+	}
+	if db.Stream != store.DefaultChangeStream || db.Retention != attach.DefaultAttachRetention || db.HiddenColumns != "auto" {
+		t.Fatalf("unexpected defaults: stream=%q retention=%q hidden=%q", db.Stream, db.Retention, db.HiddenColumns)
+	}
+	if db.Tables[1].Tracking != store.TrackingModeInline || db.Tables[1].Policy != PolicyDeltaReconcile || !db.Tables[1].CleanView {
+		t.Fatalf("unexpected table[1]: %+v", db.Tables[1])
+	}
+	if db.Tables[2].Reversal.Mode != ReversalModeRow || db.Tables[2].Reversal.KeyColumns["EntryId"] != KeyGenUUID {
+		t.Fatalf("unexpected reversal normalization: %+v", db.Tables[2].Reversal)
+	}
+	if db.Escrow.Routes[0].RiskTier != store.RiskTierMedium {
+		t.Fatalf("expected default RiskTier MEDIUM, got %q", db.Escrow.Routes[0].RiskTier)
+	}
+	if db.Escrow.Routes[2].Sink.Type != SinkTypeWorkflow || db.Escrow.Routes[2].Sink.Location != "europe-west1" {
+		t.Fatalf("unexpected workflow sink normalization: %+v", db.Escrow.Routes[2].Sink)
+	}
+	if db.Guards[0].IntervalSeconds != 60 || db.Guards[0].Mode != GuardModeContain || db.Guards[0].Enabled == nil || !*db.Guards[0].Enabled {
+		t.Fatalf("unexpected guard normalization: %+v", db.Guards[0])
+	}
+}
+
+func TestParse_RejectsUnknownKeysDuplicateKeysAndInvalidConfigs(t *testing.T) {
+	baseEnv := mapEnv(map[string]string{
+		"RETCON_SPANNER_PROJECT":  "p",
+		"RETCON_SPANNER_INSTANCE": "i",
+	})
+
+	cases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name:    "unknown top-level key",
+			yaml:    "apiVersion: retcon.dev/v1\nextra: true\ndatabases:\n  - {id: a, project: p, instance: i, database: db1}\n",
+			wantErr: "field extra not found",
+		},
+		{
+			name:    "unknown nested table key",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables:\n      - {name: T, bogus: 1}\n",
+			wantErr: "field bogus not found",
+		},
+		{
+			name:    "duplicate key",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    project: p2\n    instance: i\n    database: db1\n",
+			wantErr: "duplicate key",
+		},
+		{
+			name:    "unresolved env var",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: ${MISSING_PROJ}\n    instance: i\n    database: db1\n",
+			wantErr: "unresolved environment variable",
+		},
+		{
+			name:    "unresolved env var in flow mapping",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - {id: a, project: \"${MISSING_PROJ}\", instance: i, database: db1}\n",
+			wantErr: "unresolved environment variable",
+		},
+		{
+			name:    "wrong apiVersion",
+			yaml:    "apiVersion: retcon.dev/v2\ndatabases:\n  - {id: a, project: p, instance: i, database: db1}\n",
+			wantErr: "unsupported apiVersion",
+		},
+		{
+			name:    "empty databases",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases: []\n",
+			wantErr: "at least one entry",
+		},
+		{
+			name:    "duplicate database id",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - {id: a, project: p, instance: i, database: db1}\n  - {id: a, project: p, instance: i, database: db2}\n",
+			wantErr: "duplicate database id",
+		},
+		{
+			name:    "delta_reconcile missing delta_columns",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables:\n      - {name: Accounts, policy: DELTA_RECONCILE}\n",
+			wantErr: "delta_columns is required",
+		},
+		{
+			name:    "append_reversal missing reversal",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables:\n      - {name: Ledger, policy: APPEND_REVERSAL}\n",
+			wantErr: "reversal is required",
+		},
+		{
+			name:    "mvcc_restore forbids delta_columns",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables:\n      - {name: Accounts, policy: MVCC_RESTORE, delta_columns: [Balance]}\n",
+			wantErr: "delta_columns is not allowed",
+		},
+		{
+			name:    "retcon internal table forbidden",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables:\n      - {name: retcon.AgentSteps}\n",
+			wantErr: "cannot manage internal table",
+		},
+		{
+			name:    "escrow negative hold_seconds",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    escrow:\n      routes:\n        - {action_type: pay, hold_seconds: -1}\n",
+			wantErr: "hold_seconds must be >= 0",
+		},
+		{
+			name:    "escrow http auth=secret missing secret",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    escrow:\n      routes:\n        - {action_type: pay, sink: {type: http, url: 'https://example.invalid/x', auth: secret}}\n",
+			wantErr: "requires secret",
+		},
+		{
+			name:    "drift wildcard in middle of tag",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    drift:\n      trusted_tags:\n        - {tag: 'a*b', tables: ['*']}\n",
+			wantErr: "trailing prefix wildcard",
+		},
+		{
+			name:    "guard fractional second interval",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    guards:\n      - {name: g1, sql: 'SELECT 1 AS StepId', interval: 500ms, mode: contain}\n",
+			wantErr: "positive whole number of seconds",
+		},
+		{
+			name:    "multi-document YAML rejected",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - {id: a, project: p, instance: i, database: db1}\n---\napiVersion: retcon.dev/v1\n",
+			wantErr: "multiple YAML documents",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.yaml), baseEnv)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestExampleManifestAndRegistryJSON(t *testing.T) {
+	examplePath := filepath.Join("..", "..", "..", "infra", "retcon.example.yaml")
+	env := mapEnv(map[string]string{
+		"RETCON_SPANNER_PROJECT":  "demo-proj",
+		"RETCON_SPANNER_INSTANCE": "demo-inst",
+	})
+	cfg, err := LoadFile(examplePath, env)
+	if err != nil {
+		t.Fatalf("LoadFile(%s): %v", examplePath, err)
+	}
+	if len(cfg.Databases) != 2 {
+		t.Fatalf("expected 2 databases in example manifest, got %d", len(cfg.Databases))
+	}
+	if cfg.Databases[0].ID != "support-swarm" || cfg.Databases[1].ID != "banking-ledger" {
+		t.Fatalf("unexpected database IDs: %s, %s", cfg.Databases[0].ID, cfg.Databases[1].ID)
+	}
+
+	raw, err := FormatRegistryJSON(cfg)
+	if err != nil {
+		t.Fatalf("FormatRegistryJSON: %v", err)
+	}
+	var entries []RegistryEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatalf("unmarshal registry json: %v", err)
+	}
+	want := []RegistryEntry{
+		{ID: "support-swarm", Project: "demo-proj", Instance: "demo-inst", Database: "support-swarm"},
+		{ID: "banking-ledger", Project: "demo-proj", Instance: "demo-inst", Database: "banking-ledger"},
+	}
+	if !reflect.DeepEqual(entries, want) {
+		t.Fatalf("registry entries = %+v, want %+v", entries, want)
+	}
+}
+
+func TestI6_I9_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *testing.T) {
+	desired := NewMetadataState()
+	desired.TrackedTables["Accounts"] = TrackedTableRow{TableName: "Accounts", TrackingMode: store.TrackingModeInline}
+	desired.TablePolicies["Accounts"] = TablePolicyRow{
+		TableName:    "Accounts",
+		Policy:       PolicyDeltaReconcile,
+		DeltaColumns: []string{"Balance"},
+	}
+	desired.TablePolicies["Ledger"] = TablePolicyRow{
+		TableName:      "Ledger",
+		Policy:         PolicyAppendReversal,
+		ReversalConfig: `{"mode":"ROW","negate_columns":["Delta"]}`,
+	}
+	desired.EscrowPolicies["refund.issue"] = EscrowPolicyRow{
+		ActionType:             "refund.issue",
+		RiskTier:               store.RiskTierHigh,
+		HoldSeconds:            900,
+		SinkType:               SinkTypePubSub,
+		SinkConfig:             `{"topic":"retcon-actions"}`,
+		CompensationSinkType:   SinkTypePubSub,
+		CompensationSinkConfig: `{"topic":"retcon-compensations"}`,
+		HoldRules:              `[{"hold_seconds":86400,"op":">=","path":"amount","require_approval":true,"value":1000}]`,
+	}
+	desired.DriftRules[DriftRuleKey{TableName: "*", TransactionTag: "erp-sync"}] = DriftRuleRow{
+		TableName: "*", TransactionTag: "erp-sync", Disposition: DriftDispositionTrusted,
+	}
+	desired.GuardRules["g1"] = GuardRuleRow{
+		RuleName: "g1", Query: "SELECT StepId FROM retcon.AgentSteps", IntervalSeconds: 60, Mode: GuardModeContain, Enabled: true,
+	}
+
+	// Current state has:
+	// - Ledger with differently-ordered JSON keys/spaces (must produce ZERO diff!)
+	// - refund.issue without compensation sink yet (must be a change + NewlyCompensatedActionTypes!)
+	// - extra unmanaged rows in every table (must be untouched when prune=false, removed when prune=true!)
+	current := NewMetadataState()
+	current.TrackedTables["Accounts"] = TrackedTableRow{TableName: "Accounts", TrackingMode: store.TrackingModeInline}
+	current.TrackedTables["ExtraTable"] = TrackedTableRow{TableName: "ExtraTable", TrackingMode: store.TrackingModeSidecar}
+	current.TablePolicies["Ledger"] = TablePolicyRow{
+		TableName:      "Ledger",
+		Policy:         PolicyAppendReversal,
+		ReversalConfig: `{ "negate_columns" : ["Delta"], "mode" : "ROW" }`,
+	}
+	current.TablePolicies["ExtraTable"] = TablePolicyRow{TableName: "ExtraTable", Policy: PolicyReviewAlways}
+	current.EscrowPolicies["refund.issue"] = EscrowPolicyRow{
+		ActionType:  "refund.issue",
+		RiskTier:    store.RiskTierHigh,
+		HoldSeconds: 900,
+		SinkType:    SinkTypePubSub,
+		SinkConfig:  `{"topic": "retcon-actions"}`,
+		HoldRules:   `[{"value": 1000.0, "path": "amount", "op": ">=", "hold_seconds": 86400, "require_approval": true}]`,
+	}
+	current.EscrowPolicies["legacy.action"] = EscrowPolicyRow{ActionType: "legacy.action", RiskTier: store.RiskTierLow, HoldSeconds: 60}
+	current.DriftRules[DriftRuleKey{TableName: "*", TransactionTag: "old-tag"}] = DriftRuleRow{
+		TableName: "*", TransactionTag: "old-tag", Disposition: DriftDispositionTrusted,
+	}
+	current.GuardRules["g1"] = GuardRuleRow{
+		RuleName: "g1", Query: "SELECT StepId FROM retcon.AgentSteps", IntervalSeconds: 120, Mode: GuardModeContain, Enabled: true,
+	}
+	current.GuardRules["old-guard"] = GuardRuleRow{
+		RuleName: "old-guard", Query: "SELECT 1", IntervalSeconds: 60, Mode: GuardModePreview, Enabled: true,
+	}
+
+	// 1. Without --prune: unmanaged rows are left alone (I6).
+	diffNoPrune := DiffMetadata(current, desired, false)
+	if len(diffNoPrune.TrackedDeletes) != 0 || len(diffNoPrune.PolicyDeletes) != 0 ||
+		len(diffNoPrune.EscrowDeletes) != 0 || len(diffNoPrune.DriftDeletes) != 0 || len(diffNoPrune.GuardDeletes) != 0 {
+		t.Fatalf("prune=false must not delete unmanaged rows: %+v", diffNoPrune)
+	}
+	// Ledger JSON was semantically equal -> only Accounts should be in PolicyUpserts.
+	if len(diffNoPrune.PolicyUpserts) != 1 || diffNoPrune.PolicyUpserts[0].TableName != "Accounts" {
+		t.Fatalf("expected only Accounts policy upsert (Ledger JSON should match), got %+v", diffNoPrune.PolicyUpserts)
+	}
+	// refund.issue added compensation sink -> NewlyCompensatedActionTypes must include it (I9).
+	if !reflect.DeepEqual(diffNoPrune.NewlyCompensatedActionTypes, []string{"refund.issue"}) {
+		t.Fatalf("NewlyCompensatedActionTypes = %v, want [refund.issue]", diffNoPrune.NewlyCompensatedActionTypes)
+	}
+	// g1 existed with different interval -> GuardUpdates (not GuardInserts, so LastRunAt is preserved).
+	if len(diffNoPrune.GuardInserts) != 0 || len(diffNoPrune.GuardUpdates) != 1 || diffNoPrune.GuardUpdates[0].RuleName != "g1" {
+		t.Fatalf("expected g1 in GuardUpdates, got inserts=%+v updates=%+v", diffNoPrune.GuardInserts, diffNoPrune.GuardUpdates)
+	}
+
+	// 2. With --prune: unmanaged rows are marked removed.
+	diffPrune := DiffMetadata(current, desired, true)
+	if !reflect.DeepEqual(diffPrune.TrackedDeletes, []string{"ExtraTable"}) ||
+		!reflect.DeepEqual(diffPrune.PolicyDeletes, []string{"ExtraTable"}) ||
+		!reflect.DeepEqual(diffPrune.EscrowDeletes, []string{"legacy.action"}) ||
+		len(diffPrune.DriftDeletes) != 1 ||
+		!reflect.DeepEqual(diffPrune.GuardDeletes, []string{"old-guard"}) {
+		t.Fatalf("prune=true expected deletes across all 5 tables: %+v", diffPrune)
+	}
+
+	// 3. Matching state produces an empty diff (I12 idempotency).
+	emptyDiff := DiffMetadata(desired, desired, true)
+	if !emptyDiff.IsEmpty() {
+		t.Fatalf("identical state should produce empty diff, got %+v", emptyDiff.Changes)
+	}
+}
+
+func TestI6_I12_BuildApplyPlan_MixedInlineSidecarCleanViewAndIdempotency(t *testing.T) {
+	yamlSrc := `
+apiVersion: retcon.dev/v1
+databases:
+  - id: banking-ledger
+    project: proj
+    instance: inst
+    database: banking-ledger
+    tables:
+      - {name: Accounts, tracking: inline, policy: DELTA_RECONCILE, delta_columns: [Balance], clean_view: true}
+      - name: ledger.LedgerEntries
+        tracking: sidecar
+        policy: APPEND_REVERSAL
+        reversal: {mode: ROW, negate_columns: [Delta], key_columns: {EntryId: GENERATE_UUID}}
+`
+	cfg, err := Parse([]byte(yamlSrc), mapEnv(nil))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	db := &cfg.Databases[0]
+
+	// Unattached brownfield database report.
+	report := &attach.InspectReport{
+		Project:          "proj",
+		Instance:         "inst",
+		Database:         "banking-ledger",
+		Edition:          attach.EditionEnterprise,
+		QueuesSupported:  true,
+		GraphSupported:   true,
+		Dialect:          attach.DialectGoogleSQL,
+		VersionRetention: "1h",
+		Tables: []attach.TableReport{
+			{
+				Name:         "Accounts",
+				RawName:      "Accounts",
+				PrimaryKeys:  []attach.PKColumnInfo{{Name: "AccountId", SpannerType: "UUID", BaseType: "UUID", Supported: true}},
+				TrackingMode: attach.TrackingModeNone,
+			},
+			{
+				Name:         "ledger.LedgerEntries",
+				Schema:       "ledger",
+				RawName:      "LedgerEntries",
+				PrimaryKeys:  []attach.PKColumnInfo{{Name: "EntryId", SpannerType: "UUID", BaseType: "UUID", Supported: true}},
+				TrackingMode: attach.TrackingModeNone,
+			},
+		},
+		Retcon: attach.RetconStatus{StreamName: store.DefaultChangeStream},
+	}
+
+	initSnap := &DatabaseSnapshot{
+		Metadata: NewMetadataState(),
+		Views:    map[string]string{},
+		TableColumns: map[string][]string{
+			"Accounts":             {"AccountId", "HolderName", "Balance"},
+			"ledger.LedgerEntries": {"EntryId", "Delta"},
+		},
+	}
+	plan, err := BuildApplyPlan(report, initSnap, db, false)
+	if err != nil {
+		t.Fatalf("BuildApplyPlan: %v", err)
+	}
+	if plan.IsNoop() {
+		t.Fatal("expected non-empty plan for unattached DB")
+	}
+	if len(plan.DDLBatches) != 2 {
+		t.Fatalf("expected 2 DDL batches (base + clean view), got %d", len(plan.DDLBatches))
+	}
+
+	// Verify Accounts gets HIDDEN tracking columns, ledger.LedgerEntries does NOT (SIDECAR),
+	// single CREATE CHANGE STREAM covers both tables, and Accounts_Clean view is planned.
+	joined := strings.Join(plan.DDL, "\n")
+	if !strings.Contains(joined, "ALTER TABLE `Accounts` ADD COLUMN RetconStepId STRING(36) HIDDEN") {
+		t.Errorf("missing inline column DDL for Accounts:\n%s", joined)
+	}
+	if strings.Contains(joined, "ALTER TABLE `ledger`.`LedgerEntries` ADD COLUMN") {
+		t.Errorf("SIDECAR table must not receive ALTER TABLE ADD COLUMN:\n%s", joined)
+	}
+	if strings.Count(joined, "CREATE CHANGE STREAM ") != 1 {
+		t.Errorf("expected exactly 1 CREATE CHANGE STREAM statement, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "Accounts") || !strings.Contains(joined, "ledger.LedgerEntries") {
+		t.Errorf("change stream must watch both inline and sidecar tables:\n%s", joined)
+	}
+	if !strings.Contains(joined, "CREATE OR REPLACE VIEW `Accounts_Clean` SQL SECURITY INVOKER AS SELECT t.`AccountId`, t.`HolderName`, t.`Balance` FROM `Accounts`") {
+		t.Errorf("missing Accounts_Clean view DDL:\n%s", joined)
+	}
+
+	// Simulate post-apply state: second dry-run must be a complete no-op (I12).
+	_, viewBody, _, err := buildCleanViewSQL(report.Tables[0], initSnap.TableColumns["Accounts"])
+	if err != nil {
+		t.Fatalf("buildCleanViewSQL: %v", err)
+	}
+	afterReport := &attach.InspectReport{
+		Project:          "proj",
+		Instance:         "inst",
+		Database:         "banking-ledger",
+		Edition:          attach.EditionEnterprise,
+		QueuesSupported:  true,
+		GraphSupported:   true,
+		Dialect:          attach.DialectGoogleSQL,
+		VersionRetention: "7d",
+		Tables: []attach.TableReport{
+			{
+				Name:            "Accounts",
+				RawName:         "Accounts",
+				PrimaryKeys:     report.Tables[0].PrimaryKeys,
+				TrackingMode:    store.TrackingModeInline,
+				InTrackedTables: true,
+				HasStepIDCol:    true,
+				HasCommitTsCol:  true,
+				ColumnsHidden:   true,
+			},
+			{
+				Name:            "ledger.LedgerEntries",
+				Schema:          "ledger",
+				RawName:         "LedgerEntries",
+				PrimaryKeys:     report.Tables[1].PrimaryKeys,
+				TrackingMode:    store.TrackingModeSidecar,
+				InTrackedTables: true,
+			},
+		},
+		Retcon: attach.RetconStatus{
+			SchemaExists: true,
+			ExistingTables: []string{
+				store.TableActions, store.TableAgentSteps, store.TableAlerts,
+				store.TableDriftEvents, store.TableDriftRules,
+				store.TableEscrowPolicies, store.TableGuardRules, store.TableGuardTriggers,
+				store.TableHandoffs, store.TableIncidents,
+				store.TableQuarantinedRows, store.TableReviewItems, store.TableRowHeads,
+				store.TableRowWrites, store.TableStepInputs, store.TableStepScopes,
+				store.TableStreamPartitions, store.TableTablePolicies, store.TableTrackedTables,
+			},
+			ExistingColumns: map[string][]string{
+				store.TableActions: {
+					"ActionId", "StepId", "ActionType", "Payload", "Status",
+					"HoldUntil", "SendingAt", "SentAt", "IncidentId", "CreatedAt",
+					"ApprovalStatus", "ApprovedBy", "ApprovedAt", "CompensationStatus", "CompensationSentAt",
+				},
+				store.TableEscrowPolicies: {
+					"ActionType", "RiskTier", "HoldSeconds",
+					"SinkType", "SinkConfig", "CompensationSinkType", "CompensationSinkConfig", "HoldRules",
+				},
+				store.TableDriftEvents: {
+					"TableName", "RowKey", "CommitTs", "ModType", "ServerTransactionId", "TransactionTag", "DetectedAt",
+				},
+			},
+			ExistingIndexes: []string{
+				store.IndexActionsByStatus, store.IndexActionsByStep,
+				store.IndexAgentStepsByConversation, store.IndexAgentStepsByIncident,
+				store.IndexHandoffsByConsumer, store.IndexHandoffsByReplayOf,
+				store.IndexHandoffsByStep, store.IndexIncidentsByStep,
+				store.IndexQuarantinedRowsByIncident, store.IndexRowWritesByRow,
+				store.IndexStepInputsByRow, store.IndexStepInputsByStep,
+			},
+			ExistingQueues: []string{store.QueueAction, store.QueueHandoff},
+			GraphExists:    true,
+			StreamName:     store.DefaultChangeStream,
+			StreamExists:   true,
+			WatchedTables: []string{
+				"Accounts", "ledger.LedgerEntries",
+				store.TableActions, store.TableIncidents, store.TableQuarantinedRows, store.TableReviewItems,
+			},
+		},
+	}
+	desiredMeta, err := DesiredMetadata(db)
+	if err != nil {
+		t.Fatalf("DesiredMetadata: %v", err)
+	}
+	afterSnap := &DatabaseSnapshot{
+		Metadata:     desiredMeta,
+		Views:        map[string]string{"Accounts_Clean": viewBody},
+		TableColumns: initSnap.TableColumns,
+	}
+	secondPlan, err := BuildApplyPlan(afterReport, afterSnap, db, false)
+	if err != nil {
+		t.Fatalf("second BuildApplyPlan: %v", err)
+	}
+	if !secondPlan.IsNoop() {
+		t.Fatalf("expected second dry-run to be no-op, got:\n%s", FormatApplyPlan(secondPlan))
+	}
+	if out := FormatApplyPlan(secondPlan); !strings.Contains(out, "no changes required") {
+		t.Fatalf("expected 'no changes required' in output, got %q", out)
+	}
+}

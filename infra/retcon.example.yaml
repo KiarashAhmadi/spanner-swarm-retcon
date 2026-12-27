@@ -1,0 +1,142 @@
+# Example declarative Retcon manifest for the two demo databases.
+# Copy this file to retcon.yaml (git-ignored) and set RETCON_SPANNER_PROJECT
+# and RETCON_SPANNER_INSTANCE in your environment before running:
+#   retcon apply -f retcon.yaml --dry-run
+#   retcon apply -f retcon.yaml --apply
+#   retcon registry -f retcon.yaml
+
+apiVersion: retcon.dev/v1
+databases:
+  - id: support-swarm
+    project: ${RETCON_SPANNER_PROJECT}
+    instance: ${RETCON_SPANNER_INSTANCE}
+    database: support-swarm
+    # Optional per-database service account for coordinator IAM isolation (M8.3):
+    # service_account: retcon-runtime-support-swarm@${RETCON_SPANNER_PROJECT}.iam.gserviceaccount.com
+    retention: 7d
+    tables:
+      - name: Customers
+        tracking: inline
+        policy: MVCC_RESTORE
+      - name: CustomerLinks
+        tracking: inline
+        policy: MVCC_RESTORE
+      - name: Tickets
+        tracking: inline
+        policy: MVCC_RESTORE
+      - name: Orders
+        tracking: inline
+        policy: MVCC_RESTORE
+      - name: Refunds
+        tracking: inline
+        policy: MVCC_RESTORE
+      - name: AgentMemory
+        tracking: inline
+        policy: MVCC_RESTORE
+    escrow:
+      routes:
+        - action_type: refund.issue
+          risk_tier: HIGH
+          hold_seconds: 900
+          sink:
+            type: pubsub
+            topic: retcon-actions
+          compensation_sink:
+            type: pubsub
+            topic: retcon-compensations
+          hold_rules:
+            - path: amount_cents
+              op: ">="
+              value: 100000
+              hold_seconds: 86400
+              require_approval: true
+        - action_type: email.send
+          risk_tier: LOW
+          hold_seconds: 60
+          sink:
+            type: http
+            url: ${RETCON_SMOKE_SINK_URL:-https://example.invalid/actions}
+            auth: oidc
+    drift:
+      trusted_tags:
+        - tag: legacy-sync
+          tables: ["*"]
+    guards:
+      - name: refund-velocity
+        sql: >-
+          SELECT rw.StepId
+          FROM retcon.RowWrites AS rw
+          JOIN retcon.AgentSteps AS s ON s.StepId = rw.StepId
+          WHERE rw.TableName = 'Refunds'
+            AND s.Status = 'CLEAN'
+            AND rw.CommitTs >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 5 MINUTE)
+          GROUP BY rw.StepId
+          HAVING COUNT(*) > 5
+        interval: 60s
+        mode: preview
+
+  - id: banking-ledger
+    project: ${RETCON_SPANNER_PROJECT}
+    instance: ${RETCON_SPANNER_INSTANCE}
+    database: banking-ledger
+    # service_account: retcon-runtime-banking-ledger@${RETCON_SPANNER_PROJECT}.iam.gserviceaccount.com
+    retention: 7d
+    tables:
+      - name: Accounts
+        tracking: inline
+        policy: DELTA_RECONCILE
+        delta_columns: [Balance]
+        clean_view: true
+      - name: AccountHolds
+        tracking: inline
+        policy: MVCC_RESTORE
+      - name: Transfers
+        tracking: inline
+        policy: REVIEW_ALWAYS
+      - name: ledger.LedgerEntries
+        tracking: sidecar
+        policy: APPEND_REVERSAL
+        reversal:
+          mode: ROW
+          negate_columns: [Delta]
+          key_columns:
+            EntryId: GENERATE_UUID
+            PostedAt: COMMIT_TIMESTAMP
+          set_columns:
+            Memo: REVERSAL
+      - name: ledger.ComplianceTags
+        tracking: sidecar
+        policy: READ_ONLY_TRACKED
+    escrow:
+      routes:
+        - action_type: wire.transfer
+          risk_tier: HIGH
+          hold_seconds: 900
+          sink:
+            type: pubsub
+            topic: retcon-actions
+          compensation_sink:
+            type: pubsub
+            topic: retcon-compensations
+          hold_rules:
+            - path: amount
+              op: ">="
+              value: 1000
+              hold_seconds: 86400
+              require_approval: true
+    drift:
+      trusted_tags:
+        - tag: core-batch
+          tables: ["*"]
+    guards:
+      - name: negative-balance-guard
+        sql: >-
+          SELECT rw.StepId
+          FROM retcon.RowWrites AS rw
+          JOIN retcon.AgentSteps AS s ON s.StepId = rw.StepId
+          JOIN Accounts AS a ON TO_JSON_STRING([CAST(a.AccountId AS STRING)]) = rw.RowKey
+          WHERE rw.TableName = 'Accounts'
+            AND s.Status = 'CLEAN'
+            AND a.Balance < 0
+        interval: 60s
+        mode: contain
