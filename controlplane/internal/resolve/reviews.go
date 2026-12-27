@@ -3,6 +3,7 @@ package resolve
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"google.golang.org/api/iterator"
 	"google.golang.org/grpc/codes"
 
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/lineage"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
@@ -164,10 +166,11 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 	}
 
 	var (
-		table     store.Table
-		pkKey     spanner.Key
-		baseSnap  *RowSnapshot
-		applyHist *historicalRowData
+		table       store.Table
+		pkKey       spanner.Key
+		baseSnap    *RowSnapshot
+		applyHist   *historicalRowData
+		coneStepSet map[string]bool
 	)
 
 	catalog, err := store.LoadCatalog(ctx, client)
@@ -198,7 +201,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 	// snapshots outside the write transaction.
 	if req.Choice == store.ReviewChoiceRestoreBase ||
 		(req.Choice == store.ReviewChoiceApplyPolicy && effPolicy == store.PolicyDeltaReconcile) {
-		ro := client.ReadOnlyTransaction()
+		ro := client.ReadOnlyTransaction().WithTimestampBound(spanner.StrongRead())
 		reviewRow, err := ro.ReadRow(ctx, store.TableReviewItems, spanner.Key{incidentID, req.TableName, req.RowKey}, []string{"Reason", "Status", "Choice"})
 		if err != nil {
 			ro.Close()
@@ -234,14 +237,54 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 				return nil, fmt.Errorf("scan QuarantinedRows: %w", err)
 			}
 			if req.Choice == store.ReviewChoiceApplyPolicy {
-				commitTimes, err = loadIncidentRowCommitTimes(ctx, ro, incidentID, req.TableName, req.RowKey)
+				incRow, err := ro.ReadRow(ctx, store.TableIncidents, spanner.Key{incidentID}, []string{"FlaggedStepId"})
 				if err != nil {
 					ro.Close()
-					return nil, err
+					if spanner.ErrCode(err) == codes.NotFound {
+						return nil, fmt.Errorf("%w: incident %s", ErrNotFound, incidentID)
+					}
+					return nil, fmt.Errorf("read incident %s: %w", incidentID, err)
+				}
+				var flaggedStepID string
+				if err := incRow.Columns(&flaggedStepID); err != nil {
+					ro.Close()
+					return nil, fmt.Errorf("scan incident %s: %w", incidentID, err)
+				}
+
+				cone, err := lineage.BlastRadius(ctx, ro, flaggedStepID, incidentID)
+				if err != nil && !errors.Is(err, lineage.ErrStepNotFound) {
+					ro.Close()
+					return nil, fmt.Errorf("blast radius for incident %s: %w", incidentID, err)
+				}
+				coneStepSet = make(map[string]bool)
+				if cone != nil {
+					for _, sid := range cone.StepIDs() {
+						coneStepSet[sid] = true
+					}
+					for _, r := range cone.Rows {
+						if r.TableName == req.TableName && r.RowKey == req.RowKey {
+							commitTimes = append(commitTimes, r.CommitTimes...)
+						}
+					}
+				}
+				if len(coneStepSet) == 0 {
+					coneStepSet, err = loadIncidentStepIDs(ctx, ro, incidentID)
+					if err != nil {
+						ro.Close()
+						return nil, err
+					}
+				}
+				if len(commitTimes) == 0 {
+					commitTimes, err = loadIncidentRowCommitTimes(ctx, ro, incidentID, req.TableName, req.RowKey)
+					if err != nil {
+						ro.Close()
+						return nil, err
+					}
 				}
 				if len(commitTimes) == 0 {
 					commitTimes = []time.Time{poisonTs}
 				}
+				commitTimes = dedupeAndSortTimes(commitTimes)
 			}
 		}
 		ro.Close()
@@ -322,8 +365,10 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 			return fmt.Errorf("%w: review item already resolved with choice %q", ErrConflict, existingChoice.StringVal)
 		}
 
-		if req.Choice == store.ReviewChoiceRestoreBase && reason == store.ReviewReasonRetentionExpired {
-			return fmt.Errorf("%w: cannot restore_base when reason is %s", ErrInvalidChoice, reason)
+		if (req.Choice == store.ReviewChoiceRestoreBase ||
+			(req.Choice == store.ReviewChoiceApplyPolicy && effPolicy == store.PolicyDeltaReconcile)) &&
+			reason == store.ReviewReasonRetentionExpired {
+			return fmt.Errorf("%w: cannot %s when reason is %s", ErrInvalidChoice, req.Choice, reason)
 		}
 
 		// Read current business row inside the write transaction.
@@ -333,7 +378,8 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 		var currentSnap *RowSnapshot
 		var needCleanStepRestamp bool
 		var txnNow time.Time
-		var actionHoldSeconds int64 = store.DefaultHoldSeconds
+		actionHoldPolicy := escrowHoldPolicy{holdSeconds: store.DefaultHoldSeconds}
+		var deltaPlan *RowPlan
 		sidecar := table.IsSidecar()
 
 		switch req.Choice {
@@ -357,10 +403,11 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 			if err != nil {
 				return fmt.Errorf("read current row (%s, %s): %w", req.TableName, req.RowKey, err)
 			}
-			if currentSnap == nil {
-				return fmt.Errorf("%w: cannot apply_policy on absent row %s(%s)", ErrConflict, table.Name, req.RowKey)
-			}
-			if effPolicy == store.PolicyAppendReversal {
+			switch effPolicy {
+			case store.PolicyAppendReversal:
+				if currentSnap == nil {
+					return fmt.Errorf("%w: cannot apply_policy on absent row %s(%s)", ErrConflict, table.Name, req.RowKey)
+				}
 				txnNow, err = readTxnCurrentTimestamp(ctx, txn)
 				if err != nil {
 					return err
@@ -368,12 +415,45 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 				if cfg := table.Policy.ReversalConfig; cfg != nil && cfg.EffectiveMode() == store.ReversalModeAction {
 					at := strings.TrimSpace(cfg.ActionType)
 					if at != "" {
-						actionHoldSeconds, err = readEscrowHoldSeconds(ctx, txn, at)
+						actionHoldPolicy, err = readEscrowHoldPolicy(ctx, txn, at)
 						if err != nil {
 							return err
 						}
 					}
 				}
+
+			case store.PolicyDeltaReconcile:
+				if applyHist == nil || len(applyHist.Commits) == 0 {
+					return fmt.Errorf("%w: cannot apply DELTA_RECONCILE for %s(%s) without historical snapshots; operator must choose keep_current or restore_base",
+						ErrConflict, table.Name, req.RowKey)
+				}
+				cleanWriteAfter, err := hasCleanWriteAfterPoison(ctx, txn, req.TableName, req.RowKey, applyHist.Target.CommitTimes, coneStepSet)
+				if err != nil {
+					return fmt.Errorf("check clean write (%s, %s): %w", req.TableName, req.RowKey, err)
+				}
+				p := PlanRow(RowHistory{
+					TableName:             req.TableName,
+					RowKey:                req.RowKey,
+					PKColumns:             table.PrimaryKeyNames(),
+					Policy:                table.Policy,
+					RetentionExpired:      applyHist.RetentionExpired,
+					CleanWriteAfterPoison: cleanWriteAfter,
+					Commits:               applyHist.Commits,
+					Current:               currentSnap,
+				})
+				if p.Action == PlanReview {
+					detail := string(p.ReviewReason)
+					if len(p.ConflictColumns) > 0 {
+						detail = fmt.Sprintf("%s on %s", p.ReviewReason, strings.Join(p.ConflictColumns, ", "))
+					}
+					return fmt.Errorf("%w: DELTA_RECONCILE cannot reconcile %s(%s) (%s); operator must choose keep_current or restore_base",
+						ErrConflict, table.Name, req.RowKey, detail)
+				}
+				if p.Action != PlanReconcile {
+					return fmt.Errorf("%w: DELTA_RECONCILE planned %s for %s(%s) instead of RECONCILE; operator must choose keep_current or restore_base",
+						ErrConflict, p.Action, table.Name, req.RowKey)
+				}
+				deltaPlan = &p
 			}
 
 		default: // keep_current
@@ -489,7 +569,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 				ignored := buildIgnoredSet(nil)
 				rev, err := buildReversalMutations(
 					incidentID, stepID, table, req.RowKey, pkKey,
-					currentSnap, snapshotToDisplay(currentSnap, ignored), txnNow, actionHoldSeconds,
+					currentSnap, snapshotToDisplay(currentSnap, ignored), txnNow, actionHoldPolicy,
 				)
 				if err != nil {
 					return fmt.Errorf("%w: %v", ErrConflict, err)
@@ -502,18 +582,11 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 				muts = append(muts, rev.metaMuts...)
 
 			case store.PolicyDeltaReconcile:
-				if applyHist == nil || len(applyHist.Commits) == 0 || applyHist.Commits[0].Before == nil {
-					return fmt.Errorf("%w: cannot apply DELTA_RECONCILE without historical pre-images", ErrConflict)
-				}
-				reconcileVals, err := computeApprovedDeltaReconcile(table, applyHist.Commits, currentSnap)
-				if err != nil {
-					return fmt.Errorf("%w: %v", ErrConflict, err)
-				}
-				colMap := make(map[string]any, len(table.PrimaryKey)+len(reconcileVals)+2)
+				colMap := make(map[string]any, len(table.PrimaryKey)+len(deltaPlan.RestoreValues)+2)
 				for i, pk := range table.PrimaryKey {
 					colMap[pk.Name] = pkKey[i]
 				}
-				for col, cv := range reconcileVals {
+				for col, cv := range deltaPlan.RestoreValues {
 					colMap[col] = cv.Raw
 				}
 				writes := []store.Write{{
@@ -637,57 +710,30 @@ func loadIncidentRowCommitTimes(ctx context.Context, ro *spanner.ReadOnlyTransac
 	}
 }
 
-func computeApprovedDeltaReconcile(table store.Table, commits []CommitSnapshots, currentSnap *RowSnapshot) (map[string]ColumnValue, error) {
-	ignored := buildIgnoredSet(nil)
-	pkSet := make(map[string]bool, len(table.PrimaryKey))
-	for _, pk := range table.PrimaryKey {
-		pkSet[pk.Name] = true
+func loadIncidentStepIDs(ctx context.Context, ro *spanner.ReadOnlyTransaction, incidentID string) (map[string]bool, error) {
+	stmt := spanner.Statement{
+		SQL: `SELECT StepId
+		      FROM retcon.AgentSteps@{FORCE_INDEX=` + "`retcon.AgentStepsByIncident`" + `}
+		      WHERE IncidentId IS NOT NULL AND IncidentId = @incidentID`,
+		Params: map[string]any{"incidentID": incidentID},
 	}
-	deltaSet := make(map[string]bool, len(table.Policy.DeltaColumns))
-	for _, col := range table.Policy.DeltaColumns {
-		if !ignored[col] && !pkSet[col] {
-			deltaSet[col] = true
+	iter := ro.Query(ctx, stmt)
+	defer iter.Stop()
+	out := make(map[string]bool)
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return out, nil
 		}
-	}
-
-	poisonSet := make(map[string]bool)
-	for _, c := range commits {
-		for col := range diffSnapshots(c.Before, c.After, ignored) {
-			poisonSet[col] = true
-		}
-	}
-
-	out := make(map[string]ColumnValue)
-	for _, col := range sortedKeys(poisonSet) {
-		if !deltaSet[col] {
-			continue
-		}
-		curVal, ok := currentSnap.Columns[col]
-		if !ok || isNullColumnValue(curVal) {
-			return nil, fmt.Errorf("delta column %q is NULL in current row", col)
-		}
-		pairs := make([]DeltaPair, 0, len(commits))
-		for _, c := range commits {
-			if c.Before == nil || c.After == nil {
-				return nil, fmt.Errorf("delta column %q missing snapshot around poisoned commit", col)
-			}
-			bVal, bok := c.Before.Columns[col]
-			aVal, aok := c.After.Columns[col]
-			if !bok || !aok || isNullColumnValue(bVal) || isNullColumnValue(aVal) {
-				return nil, fmt.Errorf("delta column %q was NULL in poisoned commit", col)
-			}
-			pairs = append(pairs, DeltaPair{Before: bVal, After: aVal})
-		}
-		reconciled, err := SubtractPoisonDeltas(curVal, pairs)
 		if err != nil {
-			return nil, fmt.Errorf("reconcile column %q: %w", col, err)
+			return nil, fmt.Errorf("query incident step ids: %w", err)
 		}
-		out[col] = reconciled
+		var sid string
+		if err := row.Columns(&sid); err != nil {
+			return nil, fmt.Errorf("scan incident step id: %w", err)
+		}
+		out[sid] = true
 	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("no poisoned delta columns found for table %s", table.Name)
-	}
-	return out, nil
 }
 
 func countOtherOpenReviews(ctx context.Context, txn *spanner.ReadWriteTransaction, incidentID, tableName, rowKey string) (int64, error) {

@@ -3,6 +3,7 @@
 package resolve_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -681,5 +682,559 @@ func TestM7_1_I6_I7_I8_I12_PerTablePolicies(t *testing.T) {
 	edIter.Stop()
 	if err != nil || edRow.Columns(&edRevAmt) != nil || edRevAmt.Cmp(rat("-40")) != 0 {
 		t.Fatalf("apply_policy reversal row mismatch: amt=%s err=%v", edRevAmt.FloatString(2), err)
+	}
+}
+
+// TestI7_DeltaReconcileApplyPolicy_RestoresNonDeltaAndRejectsOverlap reproduces
+// audit finding F2 (and adds the DELTA_RECONCILE apply_policy coverage from F7
+// item 3) on real Cloud Spanner:
+//   - Case A: poison updates Balance (delta) and Status (non-delta), healthy
+//     withdrawal triggers CHECK violation -> CONSTRAINT_VIOLATION review.
+//     Calling apply_policy before deposit still hits CHECK (409, review stays
+//     OPEN). After a healthy deposit, apply_policy re-plans via PlanRow and
+//     restores BOTH Balance and Status atomically with RETCON step, RowWrites,
+//     and RestoredTs.
+//   - Case B: after the same CONSTRAINT_VIOLATION review, a healthy edit also
+//     modifies Status (overlapping poisoned non-delta column). Calling
+//     apply_policy returns 409 Conflict instructing the operator to choose
+//     keep_current or restore_base, leaving business data, review, quarantine,
+//     and incident completely unchanged (I7).
+func TestI7_DeltaReconcileApplyPolicy_RestoresNonDeltaAndRejectsOverlap(t *testing.T) {
+	project := strings.TrimSpace(os.Getenv("RETCON_SPANNER_PROJECT"))
+	instance := strings.TrimSpace(os.Getenv("RETCON_SPANNER_INSTANCE"))
+	if project == "" || instance == "" {
+		t.Fatal("RETCON_SPANNER_PROJECT and RETCON_SPANNER_INSTANCE must be set for integration tests")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	dbID := randomPolicyDBID(t)
+	t.Cleanup(func() {
+		dropCtx, dropCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer dropCancel()
+		if err := migrate.DropDatabase(dropCtx, project, instance, dbID); err != nil {
+			t.Logf("warning: drop database %s: %v", dbID, err)
+		}
+	})
+
+	stmts := migrate.EmbeddedCoreStatements(dbID)
+	stmts = append(stmts,
+		`CREATE TABLE Accounts (
+			AccountId STRING(36) NOT NULL,
+			Balance NUMERIC NOT NULL,
+			Status STRING(32) NOT NULL,
+			RetconStepId STRING(36),
+			RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true),
+			CONSTRAINT BalanceNonNeg CHECK (Balance >= 0)
+		) PRIMARY KEY (AccountId)`,
+	)
+	if err := migrate.CreateDatabaseRaw(ctx, project, instance, dbID, stmts); err != nil {
+		t.Fatalf("CreateDatabaseRaw(%s): %v", dbID, err)
+	}
+
+	dbPath := fmt.Sprintf("projects/%s/instances/%s/databases/%s", project, instance, dbID)
+	client, err := spanner.NewClient(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("spanner.NewClient: %v", err)
+	}
+	defer client.Close()
+
+	if _, err := client.Apply(ctx, []*spanner.Mutation{
+		spanner.Insert(store.TableTablePolicies,
+			[]string{"TableName", "Policy", "DeltaColumns", "ReversalConfig", "UpdatedAt"},
+			[]any{"Accounts", store.PolicyDeltaReconcile, []string{"Balance"}, spanner.NullJSON{}, spanner.CommitTimestamp}),
+	}); err != nil {
+		t.Fatalf("seed TablePolicies: %v", err)
+	}
+
+	rat := func(s string) *big.Rat {
+		r, ok := new(big.Rat).SetString(s)
+		if !ok {
+			t.Fatalf("bad rat %q", s)
+		}
+		return r
+	}
+
+	runner := contain.NewRunner(client)
+	srv := api.NewServer(client)
+
+	postReview := func(incidentID, rowKey, choice string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{
+			"table":       "Accounts",
+			"row_key":     rowKey,
+			"choice":      choice,
+			"resolved_by": "op@example.com",
+		})
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/incidents/"+incidentID+"/reviews", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// --- Case A: F2 exact scenario (delta + non-delta poisoned, CHECK -> deposit -> apply_policy) ---
+	commitRawStep(t, ctx, client, "seed", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
+		return []*spanner.Mutation{
+			spanner.InsertMap("Accounts", map[string]any{
+				"AccountId": "acc-f2", "Balance": rat("100"), "Status": "OPEN",
+				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
+			}),
+		}, []store.Write{
+			{TableName: "Accounts", RowKey: `["acc-f2"]`, Op: store.OpInsert},
+		}
+	})
+
+	// Poison updates Balance 100 -> 200 AND Status "OPEN" -> "FROZEN".
+	poisonStepA, _ := commitRawStep(t, ctx, client, "poison-a", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
+		return []*spanner.Mutation{
+			spanner.UpdateMap("Accounts", map[string]any{
+				"AccountId": "acc-f2", "Balance": rat("200"), "Status": "FROZEN",
+				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
+			}),
+		}, []store.Write{
+			{TableName: "Accounts", RowKey: `["acc-f2"]`, Op: store.OpUpdate},
+		}
+	})
+
+	// Healthy withdrawal updates Balance 200 -> 50 (Status untouched).
+	commitRawStep(t, ctx, client, "healthy-withdraw-a", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
+		return []*spanner.Mutation{
+			spanner.UpdateMap("Accounts", map[string]any{
+				"AccountId": "acc-f2", "Balance": rat("50"),
+				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
+			}),
+		}, []store.Write{
+			{TableName: "Accounts", RowKey: `["acc-f2"]`, Op: store.OpUpdate},
+		}
+	})
+
+	incA, err := runner.FlagAndContain(ctx, contain.FlagRequest{
+		StepID:    poisonStepA,
+		Reason:    "F2 delta reconcile apply_policy test",
+		FlaggedBy: "test@example.com",
+	})
+	if err != nil {
+		t.Fatalf("FlagAndContain(A): %v", err)
+	}
+	resA, err := resolve.Resolve(ctx, client, incA.IncidentID)
+	if err != nil {
+		t.Fatalf("Resolve(A): %v", err)
+	}
+	if resA.Phase != store.IncidentPhaseReview || resA.OpenReviews != 1 {
+		t.Fatalf("Resolve(A) = (%s, open=%d), want (REVIEW, 1)", resA.Phase, resA.OpenReviews)
+	}
+
+	// Before deposit: reconciled Balance = 50 - 100 = -50 violates CHECK -> 409 and review stays OPEN.
+	recChk := postReview(incA.IncidentID, `["acc-f2"]`, store.ReviewChoiceApplyPolicy)
+	if recChk.Code != http.StatusConflict {
+		t.Fatalf("apply_policy before deposit status = %d, want 409: %s", recChk.Code, recChk.Body.String())
+	}
+	reviewsA, err := resolve.ListReviews(ctx, client, incA.IncidentID)
+	if err != nil || len(reviewsA) != 1 || reviewsA[0].Status != store.ReviewStatusOpen || reviewsA[0].Reason != store.ReviewReasonConstraintViolation {
+		t.Fatalf("review after CHECK violation = (%+v, %v), want single OPEN CONSTRAINT_VIOLATION", reviewsA, err)
+	}
+
+	// Healthy deposit arrives: Balance 50 -> 150 (Status still untouched).
+	commitRawStep(t, ctx, client, "healthy-deposit-a", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
+		return []*spanner.Mutation{
+			spanner.UpdateMap("Accounts", map[string]any{
+				"AccountId": "acc-f2", "Balance": rat("150"),
+				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
+			}),
+		}, []store.Write{
+			{TableName: "Accounts", RowKey: `["acc-f2"]`, Op: store.OpUpdate},
+		}
+	})
+
+	// Operator calls apply_policy: must restore BOTH Balance=50 AND Status="OPEN",
+	// with RETCON step, RowWrites, and RestoredTs committed atomically.
+	recOK := postReview(incA.IncidentID, `["acc-f2"]`, store.ReviewChoiceApplyPolicy)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("apply_policy after deposit status = %d, want 200: %s", recOK.Code, recOK.Body.String())
+	}
+	var rrA resolve.ResolveReviewResult
+	if err := json.Unmarshal(recOK.Body.Bytes(), &rrA); err != nil {
+		t.Fatalf("decode apply_policy response: %v", err)
+	}
+	if rrA.IncidentPhase != store.IncidentPhaseResolved || rrA.RetconStepID == "" {
+		t.Fatalf("apply_policy result = %+v, want RESOLVED with RetconStepID", rrA)
+	}
+
+	var gotBalA big.Rat
+	var gotStatusA, gotStepA string
+	row, err := client.Single().ReadRow(ctx, "Accounts", spanner.Key{"acc-f2"}, []string{"Balance", "Status", store.ColRetconStepID})
+	if err != nil || row.Columns(&gotBalA, &gotStatusA, &gotStepA) != nil {
+		t.Fatalf("read Accounts(acc-f2): %v", err)
+	}
+	if gotBalA.Cmp(rat("50")) != 0 {
+		t.Fatalf("Accounts(acc-f2).Balance = %s, want 50", gotBalA.FloatString(2))
+	}
+	if gotStatusA != "OPEN" {
+		t.Fatalf("Accounts(acc-f2).Status = %q, want %q (poisoned non-delta column must be restored)", gotStatusA, "OPEN")
+	}
+	if gotStepA != rrA.RetconStepID {
+		t.Fatalf("Accounts(acc-f2).RetconStepId = %q, want %q", gotStepA, rrA.RetconStepID)
+	}
+	// Verify RETCON step, RowWrites, and QuarantinedRows.RestoredTs.
+	var stepKind string
+	row, err = client.Single().ReadRow(ctx, store.TableAgentSteps, spanner.Key{rrA.RetconStepID}, []string{"Kind"})
+	if err != nil || row.Columns(&stepKind) != nil || stepKind != store.StepKindRetcon {
+		t.Fatalf("AgentSteps(%s).Kind = %q err=%v, want RETCON", rrA.RetconStepID, stepKind, err)
+	}
+	var rwOp string
+	row, err = client.Single().ReadRow(ctx, store.TableRowWrites, spanner.Key{rrA.RetconStepID, "Accounts", `["acc-f2"]`}, []string{"Op"})
+	if err != nil || row.Columns(&rwOp) != nil || rwOp != store.OpUpdate {
+		t.Fatalf("RowWrites(%s, Accounts, acc-f2) = %q err=%v, want UPDATE", rrA.RetconStepID, rwOp, err)
+	}
+	var restoredTsA spanner.NullTime
+	row, err = client.Single().ReadRow(ctx, store.TableQuarantinedRows, spanner.Key{"Accounts", `["acc-f2"]`, incA.IncidentID}, []string{"RestoredTs"})
+	if err != nil || row.Columns(&restoredTsA) != nil || !restoredTsA.Valid {
+		t.Fatalf("QuarantinedRows(acc-f2).RestoredTs valid=%v err=%v, want true", restoredTsA.Valid, err)
+	}
+
+	// --- Case B: Healthy edit overlaps poisoned non-delta column -> apply_policy returns 409, changes nothing (I7) ---
+	commitRawStep(t, ctx, client, "seed-b", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
+		return []*spanner.Mutation{
+			spanner.InsertMap("Accounts", map[string]any{
+				"AccountId": "acc-f2-ov", "Balance": rat("100"), "Status": "OPEN",
+				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
+			}),
+		}, []store.Write{
+			{TableName: "Accounts", RowKey: `["acc-f2-ov"]`, Op: store.OpInsert},
+		}
+	})
+	poisonStepB, _ := commitRawStep(t, ctx, client, "poison-b", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
+		return []*spanner.Mutation{
+			spanner.UpdateMap("Accounts", map[string]any{
+				"AccountId": "acc-f2-ov", "Balance": rat("200"), "Status": "FROZEN",
+				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
+			}),
+		}, []store.Write{
+			{TableName: "Accounts", RowKey: `["acc-f2-ov"]`, Op: store.OpUpdate},
+		}
+	})
+	commitRawStep(t, ctx, client, "healthy-withdraw-b", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
+		return []*spanner.Mutation{
+			spanner.UpdateMap("Accounts", map[string]any{
+				"AccountId": "acc-f2-ov", "Balance": rat("50"),
+				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
+			}),
+		}, []store.Write{
+			{TableName: "Accounts", RowKey: `["acc-f2-ov"]`, Op: store.OpUpdate},
+		}
+	})
+
+	incB, err := runner.FlagAndContain(ctx, contain.FlagRequest{
+		StepID:    poisonStepB,
+		Reason:    "F2 delta reconcile overlap test",
+		FlaggedBy: "test@example.com",
+	})
+	if err != nil {
+		t.Fatalf("FlagAndContain(B): %v", err)
+	}
+	resB, err := resolve.Resolve(ctx, client, incB.IncidentID)
+	if err != nil || resB.Phase != store.IncidentPhaseReview {
+		t.Fatalf("Resolve(B) = (%+v, %v), want REVIEW", resB, err)
+	}
+
+	// Healthy step deposits Balance 50 -> 150 AND edits Status "FROZEN" -> "LOCKED_BY_FRAUD".
+	healthyStepB, _ := commitRawStep(t, ctx, client, "healthy-overlap-b", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
+		return []*spanner.Mutation{
+			spanner.UpdateMap("Accounts", map[string]any{
+				"AccountId": "acc-f2-ov", "Balance": rat("150"), "Status": "LOCKED_BY_FRAUD",
+				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
+			}),
+		}, []store.Write{
+			{TableName: "Accounts", RowKey: `["acc-f2-ov"]`, Op: store.OpUpdate},
+		}
+	})
+
+	recOv := postReview(incB.IncidentID, `["acc-f2-ov"]`, store.ReviewChoiceApplyPolicy)
+	if recOv.Code != http.StatusConflict {
+		t.Fatalf("apply_policy on non-delta overlap status = %d, want 409: %s", recOv.Code, recOv.Body.String())
+	}
+	bodyLower := strings.ToLower(recOv.Body.String())
+	if !strings.Contains(bodyLower, "keep_current") || !strings.Contains(bodyLower, "restore_base") {
+		t.Fatalf("409 body should tell operator to choose keep_current or restore_base, got: %s", recOv.Body.String())
+	}
+
+	// Verify nothing changed in Spanner (I7).
+	var gotBalB big.Rat
+	var gotStatusB, gotStepB string
+	row, err = client.Single().ReadRow(ctx, "Accounts", spanner.Key{"acc-f2-ov"}, []string{"Balance", "Status", store.ColRetconStepID})
+	if err != nil || row.Columns(&gotBalB, &gotStatusB, &gotStepB) != nil {
+		t.Fatalf("read Accounts(acc-f2-ov): %v", err)
+	}
+	if gotBalB.Cmp(rat("150")) != 0 || gotStatusB != "LOCKED_BY_FRAUD" || gotStepB != healthyStepB {
+		t.Fatalf("Accounts(acc-f2-ov) mutated on 409: bal=%s status=%q step=%q", gotBalB.FloatString(2), gotStatusB, gotStepB)
+	}
+	reviewsB, err := resolve.ListReviews(ctx, client, incB.IncidentID)
+	if err != nil || len(reviewsB) != 1 || reviewsB[0].Status != store.ReviewStatusOpen || reviewsB[0].Choice != "" {
+		t.Fatalf("review mutated on 409: %+v err=%v", reviewsB, err)
+	}
+	var restoredTsB spanner.NullTime
+	row, err = client.Single().ReadRow(ctx, store.TableQuarantinedRows, spanner.Key{"Accounts", `["acc-f2-ov"]`, incB.IncidentID}, []string{"RestoredTs"})
+	if err != nil || row.Columns(&restoredTsB) != nil || restoredTsB.Valid {
+		t.Fatalf("QuarantinedRows(acc-f2-ov).RestoredTs valid=%v err=%v, want NULL", restoredTsB.Valid, err)
+	}
+	var incBPhase string
+	row, err = client.Single().ReadRow(ctx, store.TableIncidents, spanner.Key{incB.IncidentID}, []string{"Phase"})
+	if err != nil || row.Columns(&incBPhase) != nil || incBPhase != store.IncidentPhaseReview {
+		t.Fatalf("Incident(B).Phase = %q err=%v, want REVIEW", incBPhase, err)
+	}
+}
+
+// TestI9_ReversalModeAction_HoldRulesAndApproval_RealSpanner reproduces audit
+// finding F4 (resolve half) on real Cloud Spanner: APPEND_REVERSAL with
+// mode="ACTION" evaluates HoldRules via escrow.ParseHoldRules / EvaluateHoldRules
+// during both Resolve and ResolveReview(apply_policy). HoldUntil reflects the
+// evaluated hold, and when approval is required the action is inserted with
+// ApprovalStatus='REQUIRED' and is NOT sent to retcon_ActionQueue until
+// approved (I9).
+func TestI9_ReversalModeAction_HoldRulesAndApproval_RealSpanner(t *testing.T) {
+	project := strings.TrimSpace(os.Getenv("RETCON_SPANNER_PROJECT"))
+	instance := strings.TrimSpace(os.Getenv("RETCON_SPANNER_INSTANCE"))
+	if project == "" || instance == "" {
+		t.Fatal("RETCON_SPANNER_PROJECT and RETCON_SPANNER_INSTANCE must be set for integration tests")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	dbID := randomPolicyDBID(t)
+	t.Cleanup(func() {
+		dropCtx, dropCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer dropCancel()
+		if err := migrate.DropDatabase(dropCtx, project, instance, dbID); err != nil {
+			t.Logf("warning: drop database %s: %v", dbID, err)
+		}
+	})
+
+	stmts := migrate.EmbeddedCoreStatements(dbID)
+	stmts = append(stmts,
+		`CREATE TABLE ExternalLedger (
+			EntryId STRING(36) NOT NULL,
+			Amount INT64 NOT NULL,
+			Memo STRING(64),
+			RetconStepId STRING(36),
+			RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+		) PRIMARY KEY (EntryId)`,
+	)
+	if err := migrate.CreateDatabaseRaw(ctx, project, instance, dbID, stmts); err != nil {
+		t.Fatalf("CreateDatabaseRaw(%s): %v", dbID, err)
+	}
+
+	dbPath := fmt.Sprintf("projects/%s/instances/%s/databases/%s", project, instance, dbID)
+	client, err := spanner.NewClient(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("spanner.NewClient: %v", err)
+	}
+	defer client.Close()
+
+	holdRules := []map[string]any{
+		{
+			"path":             "original_row.Amount",
+			"op":               ">=",
+			"value":            1000,
+			"hold_seconds":     3600,
+			"require_approval": true,
+		},
+		{
+			"path":             "original_row.Amount",
+			"op":               ">=",
+			"value":            500,
+			"hold_seconds":     300,
+			"require_approval": false,
+		},
+	}
+	actionRevCfg := map[string]any{
+		"mode":        "ACTION",
+		"action_type": "ledger.reverse.gated",
+	}
+
+	if _, err := client.Apply(ctx, []*spanner.Mutation{
+		spanner.Insert(store.TableEscrowPolicies,
+			[]string{"ActionType", "RiskTier", "HoldSeconds", "HoldRules"},
+			[]any{"ledger.reverse.gated", store.RiskTierHigh, int64(60), spanner.NullJSON{Value: holdRules, Valid: true}}),
+		spanner.Insert(store.TableTablePolicies,
+			[]string{"TableName", "Policy", "DeltaColumns", "ReversalConfig", "UpdatedAt"},
+			[]any{"ExternalLedger", store.PolicyAppendReversal, nil, spanner.NullJSON{Value: actionRevCfg, Valid: true}, spanner.CommitTimestamp}),
+	}); err != nil {
+		t.Fatalf("seed policies: %v", err)
+	}
+
+	// Helper to inspect the reversal action created for a given ExternalLedger EntryId.
+	type actionState struct {
+		ActionID       string
+		Status         string
+		ApprovalStatus string
+		HoldUntil      time.Time
+		CreatedAt      time.Time
+		QueueCount     int64
+	}
+	lookupActionByEntry := func(entryID string) actionState {
+		t.Helper()
+		iter := client.Single().Query(ctx, spanner.Statement{
+			SQL: `SELECT ActionId, Status, ApprovalStatus, HoldUntil, CreatedAt
+			      FROM retcon.Actions
+			      WHERE ActionType = 'ledger.reverse.gated'
+			        AND JSON_VALUE(Payload, '$.original_row.EntryId') = @entryID`,
+			Params: map[string]any{"entryID": entryID},
+		})
+		defer iter.Stop()
+		row, err := iter.Next()
+		if err != nil {
+			t.Fatalf("lookup action for entry %s: %v", entryID, err)
+		}
+		var st actionState
+		var appr spanner.NullString
+		if err := row.Columns(&st.ActionID, &st.Status, &appr, &st.HoldUntil, &st.CreatedAt); err != nil {
+			t.Fatalf("scan action for entry %s: %v", entryID, err)
+		}
+		if appr.Valid {
+			st.ApprovalStatus = appr.StringVal
+		}
+
+		qIter := client.Single().Query(ctx, spanner.Statement{
+			SQL:    `SELECT COUNT(*) FROM retcon_ActionQueue WHERE ActionId = @id`,
+			Params: map[string]any{"id": st.ActionID},
+		})
+		qRow, err := qIter.Next()
+		qIter.Stop()
+		if err != nil || qRow.Columns(&st.QueueCount) != nil {
+			t.Fatalf("count retcon_ActionQueue(%s): %v", st.ActionID, err)
+		}
+		return st
+	}
+
+	runner := contain.NewRunner(client)
+	srv := api.NewServer(client)
+
+	// 1. Poison inserts high-value (2500 -> approval REQUIRED, hold 3600s) and
+	//    medium-value (750 -> no approval, hold 300s) rows, resolved automatically.
+	poisonStep1, _ := commitRawStep(t, ctx, client, "poison-ext-1", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
+		return []*spanner.Mutation{
+			spanner.InsertMap("ExternalLedger", map[string]any{
+				"EntryId": "el-high", "Amount": int64(2500), "Memo": "big",
+				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
+			}),
+			spanner.InsertMap("ExternalLedger", map[string]any{
+				"EntryId": "el-med", "Amount": int64(750), "Memo": "mid",
+				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
+			}),
+		}, []store.Write{
+			{TableName: "ExternalLedger", RowKey: `["el-high"]`, Op: store.OpInsert},
+			{TableName: "ExternalLedger", RowKey: `["el-med"]`, Op: store.OpInsert},
+		}
+	})
+
+	inc1, err := runner.FlagAndContain(ctx, contain.FlagRequest{
+		StepID:    poisonStep1,
+		Reason:    "F4 reversal mode ACTION hold rules test",
+		FlaggedBy: "test@example.com",
+	})
+	if err != nil {
+		t.Fatalf("FlagAndContain(1): %v", err)
+	}
+	res1, err := resolve.Resolve(ctx, client, inc1.IncidentID)
+	if err != nil || res1.Phase != store.IncidentPhaseResolved {
+		t.Fatalf("Resolve(1) = (%+v, %v), want RESOLVED", res1, err)
+	}
+
+	highAct := lookupActionByEntry("el-high")
+	if highAct.Status != store.ActionStatusPending || highAct.ApprovalStatus != "REQUIRED" {
+		t.Fatalf("el-high action = (%s, approval=%q), want (PENDING, REQUIRED)", highAct.Status, highAct.ApprovalStatus)
+	}
+	if highAct.QueueCount != 0 {
+		t.Fatalf("el-high approval-required action must NOT be queued in retcon_ActionQueue (I9), got %d messages", highAct.QueueCount)
+	}
+	if holdDur := highAct.HoldUntil.Sub(highAct.CreatedAt); holdDur < 3590*time.Second || holdDur > 3610*time.Second {
+		t.Fatalf("el-high HoldUntil - CreatedAt = %v, want ~3600s", holdDur)
+	}
+
+	// Verify GET /v1/actions?approval_status=REQUIRED surfaces el-high and POST /v1/actions/{id}/approval works.
+	{
+		recList := httptest.NewRecorder()
+		srv.ServeHTTP(recList, httptest.NewRequest(http.MethodGet, "/v1/actions?approval_status=REQUIRED", nil))
+		if recList.Code != http.StatusOK || !strings.Contains(recList.Body.String(), highAct.ActionID) {
+			t.Fatalf("GET /v1/actions?approval_status=REQUIRED = %d %s, want %s", recList.Code, recList.Body.String(), highAct.ActionID)
+		}
+
+		approveBody := bytes.NewBufferString(`{"decision":"approve","decided_by":"approver@example.com"}`)
+		recApprove := httptest.NewRecorder()
+		reqApprove := httptest.NewRequest(http.MethodPost, "/v1/actions/"+highAct.ActionID+"/approval", approveBody)
+		reqApprove.Header.Set("Content-Type", "application/json")
+		srv.ServeHTTP(recApprove, reqApprove)
+		if recApprove.Code != http.StatusOK {
+			t.Fatalf("POST /v1/actions/%s/approval = %d: %s", highAct.ActionID, recApprove.Code, recApprove.Body.String())
+		}
+
+		afterApprove := lookupActionByEntry("el-high")
+		if afterApprove.ApprovalStatus != "APPROVED" || afterApprove.QueueCount != 1 {
+			t.Fatalf("el-high after approval = (approval=%q, queue=%d), want (APPROVED, 1)", afterApprove.ApprovalStatus, afterApprove.QueueCount)
+		}
+	}
+
+	medAct := lookupActionByEntry("el-med")
+	if medAct.Status != store.ActionStatusPending || medAct.ApprovalStatus != "" {
+		t.Fatalf("el-med action = (%s, approval=%q), want (PENDING, empty)", medAct.Status, medAct.ApprovalStatus)
+	}
+	if medAct.QueueCount != 1 {
+		t.Fatalf("el-med non-approval action should be queued once, got %d", medAct.QueueCount)
+	}
+	if holdDur := medAct.HoldUntil.Sub(medAct.CreatedAt); holdDur < 290*time.Second || holdDur > 310*time.Second {
+		t.Fatalf("el-med HoldUntil - CreatedAt = %v, want ~300s", holdDur)
+	}
+
+	// 2. Also verify ResolveReview(choice="apply_policy") on an edited ExternalLedger insert.
+	poisonStep2, _ := commitRawStep(t, ctx, client, "poison-ext-2", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
+		return []*spanner.Mutation{
+			spanner.InsertMap("ExternalLedger", map[string]any{
+				"EntryId": "el-review-high", "Amount": int64(5000), "Memo": "orig",
+				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
+			}),
+		}, []store.Write{
+			{TableName: "ExternalLedger", RowKey: `["el-review-high"]`, Op: store.OpInsert},
+		}
+	})
+	commitRawStep(t, ctx, client, "healthy-edit-ext", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
+		return []*spanner.Mutation{
+			spanner.UpdateMap("ExternalLedger", map[string]any{
+				"EntryId": "el-review-high", "Memo": "edited",
+				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
+			}),
+		}, []store.Write{
+			{TableName: "ExternalLedger", RowKey: `["el-review-high"]`, Op: store.OpUpdate},
+		}
+	})
+	inc2, err := runner.FlagAndContain(ctx, contain.FlagRequest{
+		StepID:    poisonStep2,
+		Reason:    "F4 review apply_policy reversal mode ACTION test",
+		FlaggedBy: "test@example.com",
+	})
+	if err != nil {
+		t.Fatalf("FlagAndContain(2): %v", err)
+	}
+	res2, err := resolve.Resolve(ctx, client, inc2.IncidentID)
+	if err != nil || res2.Phase != store.IncidentPhaseReview {
+		t.Fatalf("Resolve(2) = (%+v, %v), want REVIEW", res2, err)
+	}
+	rr2, err := resolve.ResolveReview(ctx, client, inc2.IncidentID, resolve.ResolveReviewRequest{
+		TableName:  "ExternalLedger",
+		RowKey:     `["el-review-high"]`,
+		Choice:     store.ReviewChoiceApplyPolicy,
+		ResolvedBy: "op@example.com",
+	})
+	if err != nil || rr2.IncidentPhase != store.IncidentPhaseResolved {
+		t.Fatalf("ResolveReview(apply_policy) = (%+v, %v), want RESOLVED", rr2, err)
+	}
+	revHighAct := lookupActionByEntry("el-review-high")
+	if revHighAct.Status != store.ActionStatusPending || revHighAct.ApprovalStatus != "REQUIRED" || revHighAct.QueueCount != 0 {
+		t.Fatalf("el-review-high action = (%s, approval=%q, queue=%d), want (PENDING, REQUIRED, 0)",
+			revHighAct.Status, revHighAct.ApprovalStatus, revHighAct.QueueCount)
+	}
+	if holdDur := revHighAct.HoldUntil.Sub(revHighAct.CreatedAt); holdDur < 3590*time.Second || holdDur > 3610*time.Second {
+		t.Fatalf("el-review-high HoldUntil - CreatedAt = %v, want ~3600s", holdDur)
 	}
 }

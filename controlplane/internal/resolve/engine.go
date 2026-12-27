@@ -585,22 +585,22 @@ func applyResolveBatch(
 		// entry before buffering any PENDING_COMMIT_TIMESTAMP() mutations.
 		var txnNow time.Time
 		needNow := false
-		actionHoldByType := make(map[string]int64)
+		actionHoldByType := make(map[string]escrowHoldPolicy)
 		for _, e := range entries {
 			if e.plan.Action != PlanReverse {
 				continue
 			}
 			needNow = true
 			cfg := e.hist.Table.Policy.ReversalConfig
-			if cfg.EffectiveMode() == store.ReversalModeAction && cfg != nil {
+			if cfg != nil && cfg.EffectiveMode() == store.ReversalModeAction {
 				at := strings.TrimSpace(cfg.ActionType)
 				if at != "" {
 					if _, seen := actionHoldByType[at]; !seen {
-						hs, err := readEscrowHoldSeconds(ctx, txn, at)
+						hp, err := readEscrowHoldPolicy(ctx, txn, at)
 						if err != nil {
 							return err
 						}
-						actionHoldByType[at] = hs
+						actionHoldByType[at] = hp
 					}
 				}
 			}
@@ -754,15 +754,15 @@ func applyResolveBatch(
 				metaMuts = append(metaMuts, restoredMutation(tableName, rowKey, incidentID))
 
 			case PlanReverse:
-				var holdSeconds int64 = store.DefaultHoldSeconds
+				holdPolicy := escrowHoldPolicy{holdSeconds: store.DefaultHoldSeconds}
 				if cfg := e.hist.Table.Policy.ReversalConfig; cfg != nil && cfg.EffectiveMode() == store.ReversalModeAction {
-					if hs, ok := actionHoldByType[strings.TrimSpace(cfg.ActionType)]; ok {
-						holdSeconds = hs
+					if hp, ok := actionHoldByType[strings.TrimSpace(cfg.ActionType)]; ok {
+						holdPolicy = hp
 					}
 				}
 				rev, err := buildReversalMutations(
 					incidentID, stepID, e.hist.Table, rowKey, e.hist.PKKey,
-					e.currentSnap, e.plan.CurrentImage, txnNow, holdSeconds,
+					e.currentSnap, e.plan.CurrentImage, txnNow, holdPolicy,
 				)
 				if err != nil {
 					return err

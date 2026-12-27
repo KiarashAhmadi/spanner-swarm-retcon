@@ -1,6 +1,7 @@
 package resolve
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"reflect"
@@ -13,6 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/escrow"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
@@ -434,4 +436,142 @@ func TestM7_1_I6_I7_I12_PlanRow_AllPolicies(t *testing.T) {
 			t.Fatalf("unexpected isolated batch order: %+v", batches)
 		}
 	})
+}
+
+// TestI9_ReversalModeAction_HoldRulesAndApproval verifies offline that
+// APPEND_REVERSAL mode="ACTION" evaluates HoldRules via escrow.EvaluateHoldRules:
+// HoldUntil uses the evaluated hold, and when approval is required the action is
+// inserted with ApprovalStatus='REQUIRED' and no retcon_ActionQueue Send
+// mutation is emitted (F4, I9).
+func TestI9_ReversalModeAction_HoldRulesAndApproval(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	tbl := store.Table{
+		Name: "ExternalLedger",
+		PrimaryKey: []store.Column{
+			{Name: "EntryId", BaseType: "STRING", IsPrimaryKey: true},
+		},
+		Policy: store.TablePolicy{
+			TableName: "ExternalLedger",
+			Policy:    store.PolicyAppendReversal,
+			ReversalConfig: &store.ReversalConfig{
+				Mode:       store.ReversalModeAction,
+				ActionType: "ledger.reverse",
+			},
+		},
+	}
+
+	rules, err := escrow.ParseHoldRules(json.RawMessage(`[
+		{"path":"original_row.Amount","op":">=","value":1000,"hold_seconds":3600,"require_approval":true},
+		{"path":"original_row.Amount","op":">=","value":500,"hold_seconds":300,"require_approval":false}
+	]`))
+	if err != nil {
+		t.Fatalf("ParseHoldRules: %v", err)
+	}
+	hp := escrowHoldPolicy{holdSeconds: 60, holdRules: rules}
+
+	t.Run("approval_required_sets_REQUIRED_and_omits_queue_send", func(t *testing.T) {
+		snap := snapOf(map[string]ColumnValue{
+			"EntryId": NewColumnValue("e1"),
+			"Amount":  NewInt64ColumnValue(2500),
+		})
+		display := snapshotToDisplay(snap, buildIgnoredSet(nil))
+		spec, err := planReversalAction("inc-1", tbl, `["e1"]`, display, now, hp)
+		if err != nil {
+			t.Fatalf("planReversalAction: %v", err)
+		}
+		if !spec.requireApproval {
+			t.Fatal("expected requireApproval=true for Amount=2500")
+		}
+		if want := now.Add(3600 * time.Second); !spec.holdUntil.Equal(want) {
+			t.Fatalf("holdUntil = %v, want %v", spec.holdUntil, want)
+		}
+
+		rev, err := buildReversalMutations("inc-1", "step-1", tbl, `["e1"]`, spanner.Key{"e1"}, snap, display, now, hp)
+		if err != nil {
+			t.Fatalf("buildReversalMutations: %v", err)
+		}
+		if len(rev.metaMuts) != 1 {
+			t.Fatalf("expected exactly 1 meta mutation (Actions insert only, no QueueAction Send), got %d", len(rev.metaMuts))
+		}
+		raw := fmt.Sprintf("%+v", rev.metaMuts[0])
+		if !containsAll(raw, []string{store.TableActions, "ApprovalStatus", escrow.ApprovalStatusRequired}) {
+			t.Fatalf("expected Actions insert with ApprovalStatus=REQUIRED, got: %s", raw)
+		}
+	})
+
+	t.Run("extended_hold_without_approval_queues_with_evaluated_hold", func(t *testing.T) {
+		snap := snapOf(map[string]ColumnValue{
+			"EntryId": NewColumnValue("e2"),
+			"Amount":  NewInt64ColumnValue(750),
+		})
+		display := snapshotToDisplay(snap, buildIgnoredSet(nil))
+		spec, err := planReversalAction("inc-1", tbl, `["e2"]`, display, now, hp)
+		if err != nil {
+			t.Fatalf("planReversalAction: %v", err)
+		}
+		if spec.requireApproval {
+			t.Fatal("expected requireApproval=false for Amount=750")
+		}
+		if want := now.Add(300 * time.Second); !spec.holdUntil.Equal(want) {
+			t.Fatalf("holdUntil = %v, want %v", spec.holdUntil, want)
+		}
+
+		rev, err := buildReversalMutations("inc-1", "step-2", tbl, `["e2"]`, spanner.Key{"e2"}, snap, display, now, hp)
+		if err != nil {
+			t.Fatalf("buildReversalMutations: %v", err)
+		}
+		if len(rev.metaMuts) != 2 {
+			t.Fatalf("expected 2 meta mutations (Actions insert + QueueAction Send), got %d", len(rev.metaMuts))
+		}
+		actRaw := fmt.Sprintf("%+v", rev.metaMuts[0])
+		if containsAll(actRaw, []string{escrow.ApprovalStatusRequired}) {
+			t.Fatalf("did not expect ApprovalStatus=REQUIRED for non-approval action: %s", actRaw)
+		}
+		qRaw := fmt.Sprintf("%+v", rev.metaMuts[1])
+		if !containsAll(qRaw, []string{store.QueueAction}) {
+			t.Fatalf("expected retcon_ActionQueue Send mutation, got: %s", qRaw)
+		}
+	})
+
+	t.Run("no_rule_match_uses_base_hold_and_queues", func(t *testing.T) {
+		snap := snapOf(map[string]ColumnValue{
+			"EntryId": NewColumnValue("e3"),
+			"Amount":  NewInt64ColumnValue(100),
+		})
+		display := snapshotToDisplay(snap, buildIgnoredSet(nil))
+		spec, err := planReversalAction("inc-1", tbl, `["e3"]`, display, now, hp)
+		if err != nil {
+			t.Fatalf("planReversalAction: %v", err)
+		}
+		if spec.requireApproval {
+			t.Fatal("expected requireApproval=false for Amount=100")
+		}
+		if want := now.Add(60 * time.Second); !spec.holdUntil.Equal(want) {
+			t.Fatalf("holdUntil = %v, want %v", spec.holdUntil, want)
+		}
+
+		rev, err := buildReversalMutations("inc-1", "step-3", tbl, `["e3"]`, spanner.Key{"e3"}, snap, display, now, hp)
+		if err != nil {
+			t.Fatalf("buildReversalMutations: %v", err)
+		}
+		if len(rev.metaMuts) != 2 {
+			t.Fatalf("expected 2 meta mutations (Actions insert + QueueAction Send), got %d", len(rev.metaMuts))
+		}
+	})
+}
+
+func containsAll(haystack string, needles []string) bool {
+	for _, n := range needles {
+		found := false
+		for i := 0; i+len(n) <= len(haystack); i++ {
+			if haystack[i:i+len(n)] == n {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
