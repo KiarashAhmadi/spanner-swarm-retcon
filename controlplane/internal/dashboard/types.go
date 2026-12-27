@@ -68,6 +68,7 @@ type Overview struct {
 	ActionsByStatus       map[string]int64  `json:"actions_by_status"`
 	ActiveQuarantinedRows int64             `json:"active_quarantined_rows"`
 	TotalDriftEvents      int64             `json:"total_drift_events"`
+	OpenAlerts            int64             `json:"open_alerts"`
 	TotalSteps            int64             `json:"total_steps"`
 	QuarantinedSteps      int64             `json:"quarantined_steps"`
 	CompensationActions   []ActionSummary   `json:"compensation_actions"`
@@ -109,6 +110,7 @@ type DriftEvent struct {
 	CommitTs            time.Time `json:"commit_ts"`
 	ModType             string    `json:"mod_type"`
 	ServerTransactionID string    `json:"server_transaction_id,omitempty"`
+	TransactionTag      string    `json:"transaction_tag,omitempty"`
 	DetectedAt          time.Time `json:"detected_at"`
 }
 

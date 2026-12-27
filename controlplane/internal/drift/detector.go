@@ -31,6 +31,23 @@ type CatalogProvider interface {
 	LoadBusinessPKs(ctx context.Context) (map[string][]PKColumn, error)
 }
 
+// RuleProvider loads drift classification rules from retcon.DriftRules.
+type RuleProvider interface {
+	LoadDriftRules(ctx context.Context) ([]DriftRule, error)
+}
+
+// QuarantineChecker looks up whether a row was inside an active quarantine
+// interval [PoisonTs, RestoredTs) at commitTs.
+type QuarantineChecker interface {
+	FindQuarantiningIncident(ctx context.Context, tableName, rowKey string, commitTs time.Time) (incidentID string, quarantined bool, err error)
+}
+
+// AlertRecorder idempotently persists and updates alerts in retcon.Alerts.
+type AlertRecorder interface {
+	RecordAlert(ctx context.Context, alert Alert) (created bool, err error)
+	MarkAlertNotified(ctx context.Context, alertID string, notifiedAt time.Time) error
+}
+
 // Partition mirrors one row in StreamPartitions.
 type Partition struct {
 	StreamName     string
@@ -48,6 +65,7 @@ type DriftEvent struct {
 	CommitTs            time.Time
 	ModType             string
 	ServerTransactionID string
+	TransactionTag      string
 }
 
 // ChangeRecord is one logical record emitted by READ_<ChangeStream>.
@@ -95,6 +113,12 @@ type DetectorConfig struct {
 	CatalogProvider        CatalogProvider
 	CatalogRefreshInterval time.Duration
 	CatalogMissCooldown    time.Duration
+	RuleProvider           RuleProvider
+	InitialDriftRules      []DriftRule
+	QuarantineChecker      QuarantineChecker
+	AlertRecorder          AlertRecorder
+	QuarantineNotifier     QuarantineNotifier
+	AlertNotifier          AlertNotifier
 }
 
 func (c DetectorConfig) withDefaults() DetectorConfig {
@@ -123,20 +147,26 @@ func (c DetectorConfig) withDefaults() DetectorConfig {
 }
 
 // Detector consumes a Spanner Change Stream, checkpoints partition progress in
-// StreamPartitions, and reconciles business-table mutations against RowWrites
-// to emit DriftEvents (M4.1).
+// StreamPartitions, reconciles business-table mutations against RowWrites and
+// DriftRules to emit DriftEvents and Alerts (M4.1, M7.2), and optionally
+// publishes quarantine notifications and alert webhooks.
 type Detector struct {
 	partitions      PartitionStore
 	reader          StreamReader
 	lineage         LineageChecker
+	quarantine      QuarantineChecker
+	alerts          AlertRecorder
 	catalogMu       sync.RWMutex
 	businessPKs     map[string][]PKColumn // tableName -> primary key columns in ordinal order
-	refreshMu       sync.Mutex            // serializes catalog refreshes and guards lastMissRefresh
+	rulesMu         sync.RWMutex
+	driftRules      []DriftRule
+	refreshMu       sync.Mutex // serializes catalog refreshes and guards lastMissRefresh
 	lastMissRefresh time.Time
 	cfg             DetectorConfig
 	now             func() time.Time
 	mu              sync.Mutex
 	driftDetected   int64
+	alertsRecorded  int64
 }
 
 // NewDetector creates a Detector.
@@ -156,12 +186,35 @@ func NewDetector(
 	if lineage == nil {
 		return nil, fmt.Errorf("lineage checker is required")
 	}
+	cfg = cfg.withDefaults()
+	qc := cfg.QuarantineChecker
+	if qc == nil {
+		if impl, ok := lineage.(QuarantineChecker); ok {
+			qc = impl
+		}
+	}
+	ar := cfg.AlertRecorder
+	if ar == nil {
+		if impl, ok := lineage.(AlertRecorder); ok {
+			ar = impl
+		}
+	}
+	rp := cfg.RuleProvider
+	if rp == nil {
+		if impl, ok := lineage.(RuleProvider); ok {
+			rp = impl
+		}
+	}
+	cfg.RuleProvider = rp
 	return &Detector{
 		partitions:  partitions,
 		reader:      reader,
 		lineage:     lineage,
+		quarantine:  qc,
+		alerts:      ar,
 		businessPKs: copyBusinessPKs(businessPKs),
-		cfg:         cfg.withDefaults(),
+		driftRules:  append([]DriftRule(nil), cfg.InitialDriftRules...),
+		cfg:         cfg,
 		now:         time.Now,
 	}, nil
 }
@@ -227,6 +280,31 @@ func (d *Detector) refreshOnMiss(ctx context.Context, tableName string) ([]PKCol
 	return d.lookupBusinessPKs(tableName)
 }
 
+// RefreshRules reloads drift classification rules from DetectorConfig.RuleProvider
+// and atomically swaps the in-memory cache. When no RuleProvider is configured,
+// RefreshRules is a no-op returning nil.
+func (d *Detector) RefreshRules(ctx context.Context) error {
+	if d.cfg.RuleProvider == nil {
+		return nil
+	}
+	rules, err := d.cfg.RuleProvider.LoadDriftRules(ctx)
+	if err != nil {
+		return err
+	}
+	cp := append([]DriftRule(nil), rules...)
+	d.rulesMu.Lock()
+	d.driftRules = cp
+	d.rulesMu.Unlock()
+	return nil
+}
+
+func (d *Detector) currentRules() []DriftRule {
+	d.rulesMu.RLock()
+	rules := d.driftRules
+	d.rulesMu.RUnlock()
+	return rules
+}
+
 // Stats returns the count of drift events recorded during this Detector's
 // lifetime.
 func (d *Detector) Stats() (driftEvents int64) {
@@ -235,12 +313,26 @@ func (d *Detector) Stats() (driftEvents int64) {
 	return d.driftDetected
 }
 
+// AlertsRecorded returns the count of new alerts recorded during this
+// Detector's lifetime.
+func (d *Detector) AlertsRecorded() int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.alertsRecorded
+}
+
 // Run starts (or resumes) all non-FINISHED partitions for the configured change
 // stream and processes records until ctx is canceled (continuous mode) or all
 // active partitions reach EndTimestamp (bounded mode).
 func (d *Detector) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	if d.cfg.RuleProvider != nil {
+		if err := d.RefreshRules(runCtx); err != nil {
+			return fmt.Errorf("load drift rules: %w", err)
+		}
+	}
 
 	active, err := d.partitions.LoadActivePartitions(runCtx, d.cfg.StreamName)
 	if err != nil {
@@ -308,7 +400,7 @@ func (d *Detector) Run(ctx context.Context) error {
 		cancelTicker context.CancelFunc
 		tickerDone   chan struct{}
 	)
-	if d.cfg.CatalogProvider != nil && d.cfg.CatalogRefreshInterval > 0 {
+	if (d.cfg.CatalogProvider != nil || d.cfg.RuleProvider != nil) && d.cfg.CatalogRefreshInterval > 0 {
 		var tickerCtx context.Context
 		tickerCtx, cancelTicker = context.WithCancel(runCtx)
 		defer cancelTicker()
@@ -322,8 +414,15 @@ func (d *Detector) Run(ctx context.Context) error {
 				case <-tickerCtx.Done():
 					return
 				case <-ticker.C:
-					if err := d.RefreshCatalog(tickerCtx); err != nil && !errors.Is(err, context.Canceled) {
-						d.cfg.Logger.Printf("drift detector: periodic catalog refresh failed: %v", err)
+					if d.cfg.CatalogProvider != nil {
+						if err := d.RefreshCatalog(tickerCtx); err != nil && !errors.Is(err, context.Canceled) {
+							d.cfg.Logger.Printf("drift detector: periodic catalog refresh failed: %v", err)
+						}
+					}
+					if d.cfg.RuleProvider != nil {
+						if err := d.RefreshRules(tickerCtx); err != nil && !errors.Is(err, context.Canceled) {
+							d.cfg.Logger.Printf("drift detector: periodic drift-rules refresh failed: %v", err)
+						}
 					}
 				}
 			}
@@ -451,6 +550,19 @@ func (d *Detector) runPartition(ctx context.Context, p Partition, spawn func(Par
 }
 
 func (d *Detector) handleDataChange(ctx context.Context, dcr DataChangeRecord) error {
+	if dcr.TableName == store.TableQuarantinedRows && d.cfg.QuarantineNotifier != nil {
+		events, err := ParseQuarantineEvents(dcr)
+		if err != nil {
+			return fmt.Errorf("parse quarantine events: %w", err)
+		}
+		for _, ev := range events {
+			if err := d.cfg.QuarantineNotifier.NotifyQuarantine(ctx, ev); err != nil {
+				return fmt.Errorf("notify quarantine event (%s, %s, %s): %w", ev.Table, ev.RowKey, ev.State, err)
+			}
+		}
+		return nil
+	}
+
 	pkCols, isBusiness := d.lookupBusinessPKs(dcr.TableName)
 	if !isBusiness {
 		pkCols, isBusiness = d.refreshOnMiss(ctx, dcr.TableName)
@@ -465,22 +577,42 @@ func (d *Detector) handleDataChange(ctx context.Context, dcr DataChangeRecord) e
 		return nil
 	}
 
+	rules := d.currentRules()
+	commitTs := dcr.CommitTimestamp.UTC()
+
 	for _, mod := range dcr.Mods {
 		rowKey, err := ReconstructRowKey(pkCols, mod.Keys)
 		if err != nil {
 			return fmt.Errorf("reconstruct row key for %s: %w", dcr.TableName, err)
 		}
-		tracked, err := d.lineage.HasRowWrite(ctx, dcr.TableName, rowKey, dcr.CommitTimestamp)
+		tracked, err := d.lineage.HasRowWrite(ctx, dcr.TableName, rowKey, commitTs)
 		if err != nil {
-			return fmt.Errorf("check RowWrites (%s, %s, %s): %w", dcr.TableName, rowKey, dcr.CommitTimestamp, err)
+			return fmt.Errorf("check RowWrites (%s, %s, %s): %w", dcr.TableName, rowKey, commitTs, err)
 		}
-		if !tracked {
+		if tracked {
+			continue
+		}
+
+		var (
+			incidentID  string
+			quarantined bool
+		)
+		if d.quarantine != nil {
+			incidentID, quarantined, err = d.quarantine.FindQuarantiningIncident(ctx, dcr.TableName, rowKey, commitTs)
+			if err != nil {
+				return fmt.Errorf("check QuarantinedRows (%s, %s, %s): %w", dcr.TableName, rowKey, commitTs, err)
+			}
+		}
+
+		cls := ClassifyExternalWrite(rules, dcr.TableName, dcr.TransactionTag, quarantined)
+		if cls.RecordDrift {
 			ev := DriftEvent{
 				TableName:           dcr.TableName,
 				RowKey:              rowKey,
-				CommitTs:            dcr.CommitTimestamp.UTC(),
+				CommitTs:            commitTs,
 				ModType:             dcr.ModType,
 				ServerTransactionID: dcr.ServerTransactionID,
+				TransactionTag:      dcr.TransactionTag,
 			}
 			if err := d.lineage.RecordDriftEvent(ctx, ev); err != nil {
 				return fmt.Errorf("record drift event (%s, %s): %w", dcr.TableName, rowKey, err)
@@ -488,6 +620,42 @@ func (d *Detector) handleDataChange(ctx context.Context, dcr DataChangeRecord) e
 			d.mu.Lock()
 			d.driftDetected++
 			d.mu.Unlock()
+		}
+
+		if cls.RecordAlert && d.alerts != nil {
+			tsCopy := commitTs
+			alert := Alert{
+				AlertID:        DeterministicAlertID(store.AlertKindQuarantinedRowMutated, dcr.TableName, rowKey, commitTs, incidentID),
+				Kind:           store.AlertKindQuarantinedRowMutated,
+				Severity:       store.AlertSeverityHigh,
+				TableName:      dcr.TableName,
+				RowKey:         rowKey,
+				CommitTs:       &tsCopy,
+				IncidentID:     incidentID,
+				TransactionTag: dcr.TransactionTag,
+				Source:         "detector",
+				Detail: map[string]any{
+					"mod_type":              dcr.ModType,
+					"server_transaction_id": dcr.ServerTransactionID,
+					"trusted_tag":           cls.Trusted,
+				},
+			}
+			created, err := d.alerts.RecordAlert(ctx, alert)
+			if err != nil {
+				return fmt.Errorf("record alert (%s, %s): %w", dcr.TableName, rowKey, err)
+			}
+			if created {
+				d.mu.Lock()
+				d.alertsRecorded++
+				d.mu.Unlock()
+				if d.cfg.AlertNotifier != nil {
+					if err := d.cfg.AlertNotifier.NotifyAlert(ctx, alert); err != nil {
+						d.cfg.Logger.Printf("drift detector: alert webhook notification failed for %s: %v", alert.AlertID, err)
+					} else if err := d.alerts.MarkAlertNotified(ctx, alert.AlertID, d.now().UTC()); err != nil {
+						d.cfg.Logger.Printf("drift detector: mark alert %s notified failed: %v", alert.AlertID, err)
+					}
+				}
+			}
 		}
 	}
 	return nil

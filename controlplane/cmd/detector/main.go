@@ -1,4 +1,5 @@
-// Command detector runs the Retcon Change Stream drift detector (M4.1).
+// Command detector runs the Retcon Change Stream drift detector, legacy-traffic
+// classifier, quarantine notifier, and alert forwarder (M4.1, M7.2).
 package main
 
 import (
@@ -27,9 +28,14 @@ func main() {
 }
 
 func run() error {
+	defaultNotifyTopic := strings.TrimSpace(os.Getenv("RETCON_NOTIFY_TOPIC"))
+	defaultAlertWebhook := strings.TrimSpace(os.Getenv("RETCON_ALERT_WEBHOOK"))
+
 	streamName := flag.String("stream", drift.DefaultStreamName, "Spanner change stream name")
 	heartbeatMs := flag.Int64("heartbeat-ms", drift.DefaultHeartbeatMillis, "change stream heartbeat interval in milliseconds")
 	startTSRaw := flag.String("start-ts", "", "optional RFC3339 start timestamp when initializing root partition (defaults to Spanner CURRENT_TIMESTAMP)")
+	notifyTopic := flag.String("notify-topic", defaultNotifyTopic, "optional Pub/Sub topic ID (or projects/<p>/topics/<t>) for retcon.QuarantinedRows events")
+	alertWebhook := flag.String("alert-webhook", defaultAlertWebhook, "optional HTTP(S) webhook URL for new retcon.Alerts notifications")
 	flag.Parse()
 
 	project, instance, database, err := spannerConfigFromEnv()
@@ -65,12 +71,37 @@ func run() error {
 		return err
 	}
 
+	var quarantineNotifier drift.QuarantineNotifier
+	if topic := strings.TrimSpace(*notifyTopic); topic != "" {
+		psNotifier, err := drift.NewPubSubQuarantineNotifier(ctx, project, topic)
+		if err != nil {
+			return fmt.Errorf("init quarantine pubsub notifier: %w", err)
+		}
+		quarantineNotifier = psNotifier
+		logger.Printf("quarantine notifications enabled (topic=%s)", psNotifier.TopicPath())
+	}
+
+	var alertNotifier drift.AlertNotifier
+	if wh := strings.TrimSpace(*alertWebhook); wh != "" {
+		whNotifier, err := drift.NewWebhookAlertNotifier(wh, nil)
+		if err != nil {
+			return fmt.Errorf("init alert webhook notifier: %w", err)
+		}
+		alertNotifier = whNotifier
+		logger.Printf("alert webhook notifications enabled")
+	}
+
 	det, err := drift.NewDetector(st, st, st, businessPKs, drift.DetectorConfig{
-		StreamName:      *streamName,
-		StartTimestamp:  startTs,
-		HeartbeatMillis: *heartbeatMs,
-		Logger:          logger,
-		CatalogProvider: drift.NewSpannerCatalogProvider(client),
+		StreamName:         *streamName,
+		StartTimestamp:     startTs,
+		HeartbeatMillis:    *heartbeatMs,
+		Logger:             logger,
+		CatalogProvider:    drift.NewSpannerCatalogProvider(client),
+		RuleProvider:       st,
+		QuarantineChecker:  st,
+		AlertRecorder:      st,
+		QuarantineNotifier: quarantineNotifier,
+		AlertNotifier:      alertNotifier,
 	})
 	if err != nil {
 		return err

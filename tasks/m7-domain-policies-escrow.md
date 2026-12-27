@@ -13,7 +13,7 @@ Adapt recovery, drift detection, and action dispatch to real retail and core-ban
     - `READ_ONLY_TRACKED`: included in read lineage and blast radius, while SDK writes to the table are rejected.
   - **Done when:** Unit and real-Spanner integration tests naming I6, I7, and I12 verify every policy mode, including immutable ledger reversal without row deletion and concurrent-deposit balance reconciliation via `DELTA_RECONCILE`.
 
-- [ ] **M7.2 Legacy non-agent traffic coexistence and drift classification**
+- [x] **M7.2 Legacy non-agent traffic coexistence and drift classification**
   - **Needs:** M6.1, M4.1
   - **Files:** `schema/`, `controlplane/internal/drift/`, `controlplane/cmd/detector/`, `controlplane/internal/dashboard/`, `controlplane/internal/attach/`, `controlplane/internal/api/`, `docs/contracts.md`
   - **Scope:** Prevent existing non-agent services (checkout APIs, ERP syncs, POS, human back-office apps) from flooding `DriftEvents`:

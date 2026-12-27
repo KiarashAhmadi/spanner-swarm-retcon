@@ -74,6 +74,7 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 		openReviews           int64
 		activeQuarantinedRows int64
 		totalDriftEvents      int64
+		openAlerts            int64
 		totalSteps            int64
 		quarantinedSteps      int64
 		compActions           = []ActionSummary{}
@@ -170,6 +171,19 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 	})
 
 	run(func() error {
+		n, e := querySingleCount(ctx, ro, spanner.Statement{
+			SQL: "SELECT COUNT(*) FROM retcon.Alerts",
+		})
+		if e != nil {
+			return fmt.Errorf("overview open_alerts: %w", e)
+		}
+		mu.Lock()
+		openAlerts = n
+		mu.Unlock()
+		return nil
+	})
+
+	run(func() error {
 		counts, e := queryGroupCounts(ctx, ro, spanner.Statement{
 			SQL: "SELECT Status, COUNT(*) FROM retcon.AgentSteps GROUP BY Status",
 		})
@@ -214,7 +228,7 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 
 	run(func() error {
 		stmt := spanner.Statement{
-			SQL: `SELECT TableName, RowKey, CommitTs, ModType, ServerTransactionId, DetectedAt
+			SQL: `SELECT TableName, RowKey, CommitTs, ModType, ServerTransactionId, TransactionTag, DetectedAt
 			      FROM retcon.DriftEvents
 			      ORDER BY DetectedAt DESC, CommitTs DESC, TableName ASC, RowKey ASC
 			      LIMIT @limit`,
@@ -236,14 +250,18 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 			var (
 				d     DriftEvent
 				txnID spanner.NullString
+				txTag spanner.NullString
 			)
-			if e := row.Columns(&d.Table, &d.RowKey, &d.CommitTs, &d.ModType, &txnID, &d.DetectedAt); e != nil {
+			if e := row.Columns(&d.Table, &d.RowKey, &d.CommitTs, &d.ModType, &txnID, &txTag, &d.DetectedAt); e != nil {
 				return fmt.Errorf("overview scan drift event: %w", e)
 			}
 			d.CommitTs = d.CommitTs.UTC()
 			d.DetectedAt = d.DetectedAt.UTC()
 			if txnID.Valid {
 				d.ServerTransactionID = txnID.StringVal
+			}
+			if txTag.Valid {
+				d.TransactionTag = txTag.StringVal
 			}
 			got = append(got, d)
 		}
@@ -306,6 +324,7 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 		ActionsByStatus:       actionsByStatus,
 		ActiveQuarantinedRows: activeQuarantinedRows,
 		TotalDriftEvents:      totalDriftEvents,
+		OpenAlerts:            openAlerts,
 		TotalSteps:            totalSteps,
 		QuarantinedSteps:      quarantinedSteps,
 		CompensationActions:   compActions,

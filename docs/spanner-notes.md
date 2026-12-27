@@ -154,6 +154,14 @@ Checked on the real regional Cloud Spanner Enterprise instance (`200` processing
   - `mods[].keys`: `UUID` = lowercase hyphenated JSON string (`"550e8400-e29b-41d4-a716-446655440000"`); `TIMESTAMP` = UTC RFC3339Nano JSON string with `Z` and **all** trailing fractional zeros trimmed (no dot for whole seconds: `"2026-12-26T12:00:00Z"`, `"2026-12-26T12:00:00.12Z"`, `"2026-12-26T12:00:00.12345678Z"`, `"2026-12-26T12:00:00.123456789Z"`); `DATE` = `"YYYY-MM-DD"`; `BYTES` = standard padded RFC 4648 base64 JSON string (`"/w=="`, `"AAE="`, `"AQID"`, `"3q2+7w=="`, `""` for empty); `BOOL` = **JSON boolean** (`true`/`false`, not string); `INT64` = **JSON string** (`"9007199254740993"`, `"-42"`, `"0"`); `STRING` = JSON string.
   - `mods[].new_values` (`NUMERIC`): JSON string (`"123456789.012345678"`, `"0"`, `"-0.05"`) or JSON `null`.
 
+### M7.2 Pre-Flight (Change Stream `transaction_tag` & `_Clean` Views)
+
+Checked on the real regional Cloud Spanner Enterprise instance (`200` processing units, `europe-west1`) via throwaway `withdb` temporary databases:
+
+- **Transaction tags in Change Streams:** `transaction_tag` set from both Go (`ReadWriteTransactionWithOptions(..., spanner.TransactionOptions{TransactionTag: "erp-sync-go"})`) and Python (`database.run_in_transaction(..., transaction_tag="erp-sync-py")`) arrives verbatim in `data_change_record.transaction_tag` when reading `READ_RetconChanges(...)` from Go.
+- **`CREATE OR REPLACE VIEW ... SQL SECURITY INVOKER` strict name resolution:** Cloud Spanner rejects `SELECT t.*` (dot-star) inside a view definition (`InvalidArgument: Dot-star is not allowed in strict name resolution mode`). Listing explicit non-hidden business columns (`SELECT t.<col1>, ...`, excluding `RetconStepId` and `RetconCommitTs`) works cleanly on default-schema tables, named-schema tables (`app.Assets`), and tables with `HIDDEN` tracking columns.
+- **Quarantine filter over all 7 PK types:** `WHERE NOT EXISTS (SELECT 1 FROM retcon.QuarantinedRows AS q WHERE q.TableName = '<canonical>' AND q.RestoredTs IS NULL AND <pkExpr> = JSON_VALUE(PARSE_JSON(q.RowKey), '$[i]'))` compiles and accurately hides quarantined rows and restores visibility when `RestoredTs` is populated across `UUID` (`LOWER(CAST(t.c AS STRING))`), `TIMESTAMP` (`FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E*SZ', t.c, 'UTC')`, both whole-second and fractional), `DATE` (`CAST(t.c AS STRING)`), `BYTES` (`TO_BASE64(t.c)`, both non-UTF8 and empty), `BOOL` (`CASE WHEN t.c THEN 'true' ELSE 'false' END`), `INT64` (`CAST(t.c AS STRING)`), and `STRING` (`t.c`).
+
 ## From the public docs
 
 - Queues, Spanner Graph, and vector indexes all need Enterprise or Enterprise Plus edition.

@@ -50,8 +50,8 @@ func (p *spannerCatalogProvider) LoadBusinessPKs(ctx context.Context) (map[strin
 	return BusinessPKsFromCatalog(catalog), nil
 }
 
-// SpannerStore implements PartitionStore, StreamReader, and LineageChecker
-// backed by Cloud Spanner.
+// SpannerStore implements PartitionStore, StreamReader, LineageChecker,
+// RuleProvider, QuarantineChecker, and AlertRecorder backed by Cloud Spanner.
 type SpannerStore struct {
 	client *spanner.Client
 }
@@ -466,20 +466,154 @@ func (s *SpannerStore) HasRowWrite(ctx context.Context, tableName, rowKey string
 	return true, nil
 }
 
-// RecordDriftEvent idempotently inserts/updates a DriftEvents row.
+// RecordDriftEvent idempotently inserts/updates a DriftEvents row, including
+// TransactionTag when present.
 func (s *SpannerStore) RecordDriftEvent(ctx context.Context, ev DriftEvent) error {
+	txTag := spanner.NullString{StringVal: ev.TransactionTag, Valid: ev.TransactionTag != ""}
 	mut := spanner.InsertOrUpdate(
 		store.TableDriftEvents,
-		[]string{"TableName", "RowKey", "CommitTs", "ModType", "ServerTransactionId", "DetectedAt"},
+		[]string{"TableName", "RowKey", "CommitTs", "ModType", "ServerTransactionId", "TransactionTag", "DetectedAt"},
 		[]any{
 			ev.TableName,
 			ev.RowKey,
 			ev.CommitTs.UTC(),
 			ev.ModType,
 			ev.ServerTransactionID,
+			txTag,
 			spanner.CommitTimestamp,
 		},
 	)
+	_, err := s.client.Apply(ctx, []*spanner.Mutation{mut})
+	return err
+}
+
+// LoadDriftRules loads all classification rules from retcon.DriftRules.
+func (s *SpannerStore) LoadDriftRules(ctx context.Context) ([]DriftRule, error) {
+	stmt := spanner.Statement{
+		SQL: `SELECT TableName, TransactionTag, Disposition
+		      FROM retcon.DriftRules
+		      ORDER BY TableName ASC, TransactionTag ASC`,
+	}
+	iter := s.client.Single().WithTimestampBound(spanner.StrongRead()).Query(ctx, stmt)
+	defer iter.Stop()
+
+	var rules []DriftRule
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return rules, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("query retcon.DriftRules: %w", err)
+		}
+		var r DriftRule
+		if err := row.Columns(&r.TableName, &r.TransactionTag, &r.Disposition); err != nil {
+			return nil, fmt.Errorf("scan retcon.DriftRules: %w", err)
+		}
+		rules = append(rules, r)
+	}
+}
+
+// FindQuarantiningIncident reports whether (tableName, rowKey) was inside an
+// active quarantine interval [PoisonTs, RestoredTs) at commitTs.
+func (s *SpannerStore) FindQuarantiningIncident(ctx context.Context, tableName, rowKey string, commitTs time.Time) (string, bool, error) {
+	stmt := spanner.Statement{
+		SQL: `SELECT IncidentId
+		      FROM retcon.QuarantinedRows
+		      WHERE TableName = @table_name
+		        AND RowKey = @row_key
+		        AND PoisonTs <= @commit_ts
+		        AND (RestoredTs IS NULL OR @commit_ts < RestoredTs)
+		      ORDER BY PoisonTs ASC, IncidentId ASC
+		      LIMIT 1`,
+		Params: map[string]any{
+			"table_name": tableName,
+			"row_key":    rowKey,
+			"commit_ts":  commitTs.UTC(),
+		},
+	}
+	iter := s.client.Single().WithTimestampBound(spanner.StrongRead()).Query(ctx, stmt)
+	defer iter.Stop()
+	row, err := iter.Next()
+	if err == iterator.Done {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("lookup QuarantinedRows(%s, %s, %s): %w", tableName, rowKey, commitTs, err)
+	}
+	var incidentID string
+	if err := row.Columns(&incidentID); err != nil {
+		return "", false, fmt.Errorf("scan QuarantinedRows IncidentId: %w", err)
+	}
+	return incidentID, true, nil
+}
+
+// RecordAlert idempotently inserts alert into retcon.Alerts using alert.AlertID.
+// Returns created=true if a new row was inserted, or created=false if it already existed.
+func (s *SpannerStore) RecordAlert(ctx context.Context, alert Alert) (bool, error) {
+	if alert.AlertID == "" {
+		return false, fmt.Errorf("alert_id is required")
+	}
+	created := false
+	_, err := s.client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		created = false
+		_, err := txn.ReadRow(ctx, store.TableAlerts, spanner.Key{alert.AlertID}, []string{"AlertId"})
+		if err == nil {
+			return nil
+		}
+		if spanner.ErrCode(err) != codes.NotFound {
+			return fmt.Errorf("read retcon.Alerts(%s): %w", alert.AlertID, err)
+		}
+
+		cols := map[string]any{
+			"AlertId":   alert.AlertID,
+			"Kind":      alert.Kind,
+			"Severity":  alert.Severity,
+			"CreatedAt": spanner.CommitTimestamp,
+		}
+		if alert.TableName != "" {
+			cols["TableName"] = alert.TableName
+		}
+		if alert.RowKey != "" {
+			cols["RowKey"] = alert.RowKey
+		}
+		if alert.CommitTs != nil && !alert.CommitTs.IsZero() {
+			cols["CommitTs"] = alert.CommitTs.UTC()
+		}
+		if alert.IncidentID != "" {
+			cols["IncidentId"] = alert.IncidentID
+		}
+		if alert.StepID != "" {
+			cols["StepId"] = alert.StepID
+		}
+		if alert.TransactionTag != "" {
+			cols["TransactionTag"] = alert.TransactionTag
+		}
+		if alert.Source != "" {
+			cols["Source"] = alert.Source
+		}
+		if alert.Detail != nil {
+			cols["Detail"] = spanner.NullJSON{Value: alert.Detail, Valid: true}
+		}
+		if alert.NotifiedAt != nil && !alert.NotifiedAt.IsZero() {
+			cols["NotifiedAt"] = alert.NotifiedAt.UTC()
+		}
+
+		if err := txn.BufferWrite([]*spanner.Mutation{spanner.InsertMap(store.TableAlerts, cols)}); err != nil {
+			return err
+		}
+		created = true
+		return nil
+	})
+	return created, err
+}
+
+// MarkAlertNotified records the timestamp when an alert notification succeeded.
+func (s *SpannerStore) MarkAlertNotified(ctx context.Context, alertID string, notifiedAt time.Time) error {
+	mut := spanner.UpdateMap(store.TableAlerts, map[string]any{
+		"AlertId":    alertID,
+		"NotifiedAt": notifiedAt.UTC(),
+	})
 	_, err := s.client.Apply(ctx, []*spanner.Mutation{mut})
 	return err
 }
