@@ -217,6 +217,18 @@ export function FlagModal() {
                   {formatNumber(preview.summary.inserts_to_delete + preview.summary.deletes_to_reinsert)}
                 </div>
               </div>
+              {((preview.summary.rows_to_reverse ?? 0) > 0 ||
+                (preview.summary.rows_to_reconcile ?? 0) > 0) && (
+                <div className="tonal-card" style={{ padding: 12 }}>
+                  <div className="kpi-label">Reverse / reconcile</div>
+                  <div className="kpi-value" style={{ fontSize: 22 }}>
+                    {formatNumber(
+                      (preview.summary.rows_to_reverse ?? 0) +
+                        (preview.summary.rows_to_reconcile ?? 0),
+                    )}
+                  </div>
+                </div>
+              )}
               <div className="tonal-card" style={{ padding: 12 }}>
                 <div className="kpi-label">Reviews required</div>
                 <div className="kpi-value" style={{ fontSize: 22, color: preview.summary.reviews_required > 0 ? 'var(--md-warning)' : undefined }}>

@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api } from '../api/client';
 import { tableNameOf } from '../api/types';
@@ -11,9 +12,14 @@ import {
   shortId,
   tableRowUrl,
 } from '../utils/format';
+import {
+  ActionApprovalDialog,
+  type PendingActionApproval,
+} from '../components/ActionApprovalDialog';
 import { Icon } from '../components/Icon';
 import {
   actionStatusTone,
+  approvalStatusTone,
   Badge,
   ErrorBanner,
   handoffStatusTone,
@@ -24,11 +30,12 @@ import {
 
 export function StepDetailView() {
   const { id = '' } = useParams();
-  const { pollMs, refreshSeq, openFlagModal } = useApp();
+  const { activeDb, pollMs, refreshSeq, triggerRefresh, openFlagModal } = useApp();
+  const [pendingApproval, setPendingApproval] = useState<PendingActionApproval | null>(null);
 
   const { data, loading, error, reload } = useAsync(
     (sig) => api.getStep(id, sig),
-    [id],
+    [activeDb, id],
     { enabled: Boolean(id), pollMs, refreshKey: refreshSeq },
   );
 
@@ -312,7 +319,14 @@ export function StepDetailView() {
                     <div key={a.action_id} className="tonal-card" style={{ padding: 14 }}>
                       <div className="stack-row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
                         <span className="mono" style={{ fontWeight: 500 }}>{a.action_type}</span>
-                        <Badge tone={actionStatusTone(a.status)}>{a.status}</Badge>
+                        <div className="stack-row">
+                          <Badge tone={actionStatusTone(a.status)}>{a.status}</Badge>
+                          {a.approval_status && (
+                            <Badge tone={approvalStatusTone(a.approval_status)}>
+                              {a.approval_status}
+                            </Badge>
+                          )}
+                        </div>
                       </div>
                       <div className="meta-grid" style={{ gap: 8, marginBottom: 8 }}>
                         <div>
@@ -323,7 +337,33 @@ export function StepDetailView() {
                           <div className="meta-item-label">Hold until</div>
                           <span className="mono" style={{ fontSize: 12 }}>{formatTimestamp(a.hold_until)}</span>
                         </div>
+                        {a.approved_by && (
+                          <div>
+                            <div className="meta-item-label">Decided by</div>
+                            <span style={{ fontSize: 12.5 }}>{a.approved_by}</span>
+                          </div>
+                        )}
                       </div>
+                      {a.approval_status === 'REQUIRED' && a.status === 'PENDING' && (
+                        <div className="stack-row" style={{ marginBottom: 8 }}>
+                          <button
+                            type="button"
+                            className="btn btn--sm btn--filled"
+                            onClick={() => setPendingApproval({ action: a, decision: 'approve' })}
+                          >
+                            <Icon name="check" size="sm" />
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--sm btn--danger-tonal"
+                            onClick={() => setPendingApproval({ action: a, decision: 'reject' })}
+                          >
+                            <Icon name="close" size="sm" />
+                            Reject
+                          </button>
+                        </div>
+                      )}
                       {a.payload !== undefined && (
                         <pre className="code-block" style={{ maxHeight: 120 }}>{formatPrettyJson(a.payload)}</pre>
                       )}
@@ -333,6 +373,12 @@ export function StepDetailView() {
               )}
             </div>
           </div>
+
+          <ActionApprovalDialog
+            pending={pendingApproval}
+            onClose={() => setPendingApproval(null)}
+            onCompleted={() => triggerRefresh()}
+          />
         </>
       )}
     </div>

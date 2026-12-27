@@ -10,7 +10,7 @@ import { FlagModal } from './FlagModal';
 import { Icon } from './Icon';
 import { Badge } from './Primitives';
 
-type NavKey = 'overview' | 'incidents' | 'lineage' | 'steps' | 'tables';
+type NavKey = 'overview' | 'incidents' | 'lineage' | 'steps' | 'tables' | 'governance';
 
 const NAV_ITEMS: Array<{ key: NavKey; label: string; icon: string; path: string }> = [
   { key: 'overview', label: 'Overview', icon: 'dashboard', path: '/' },
@@ -18,6 +18,7 @@ const NAV_ITEMS: Array<{ key: NavKey; label: string; icon: string; path: string 
   { key: 'lineage', label: 'Lineage', icon: 'account_tree', path: '/lineage' },
   { key: 'steps', label: 'Steps', icon: 'history', path: '/steps' },
   { key: 'tables', label: 'Tables', icon: 'table_chart', path: '/tables' },
+  { key: 'governance', label: 'Policies', icon: 'policy', path: '/governance' },
 ];
 
 const POLL_OPTIONS: Array<{ value: PollIntervalMs; label: string }> = [
@@ -32,23 +33,48 @@ function activeNavKey(pathname: string): NavKey {
   if (pathname.startsWith('/lineage')) return 'lineage';
   if (pathname.startsWith('/steps')) return 'steps';
   if (pathname.startsWith('/tables')) return 'tables';
+  if (
+    pathname.startsWith('/governance') ||
+    pathname.startsWith('/policies') ||
+    pathname.startsWith('/alerts') ||
+    pathname.startsWith('/actions')
+  ) {
+    return 'governance';
+  }
   return 'overview';
 }
 
 export function Shell({ children }: { children: React.ReactNode }) {
   const { pathname } = useLocation();
   const navigate = useNavigate();
-  const { theme, toggleTheme, sweeping, me, healthy, pollMs, setPollMs, triggerRefresh, openFlagModal } = useApp();
+  const {
+    theme,
+    toggleTheme,
+    sweeping,
+    me,
+    healthy,
+    databases,
+    activeDb,
+    selectDatabase,
+    pollMs,
+    setPollMs,
+    triggerRefresh,
+    openFlagModal,
+  } = useApp();
 
   const currentNav = activeNavKey(pathname);
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [pollOpen, setPollOpen] = useState(false);
+  const [dbOpen, setDbOpen] = useState(false);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const pollBtnRef = useRef<HTMLButtonElement | null>(null);
+  const dbBtnRef = useRef<HTMLButtonElement | null>(null);
+  const mobileDbBtnRef = useRef<HTMLButtonElement | null>(null);
   const [searchRect, setSearchRect] = useState<DOMRect | null>(null);
   const [pollRect, setPollRect] = useState<DOMRect | null>(null);
+  const [dbRect, setDbRect] = useState<DOMRect | null>(null);
 
   // Global / and Cmd+K shortcut for quick-flag / search pill
   useEffect(() => {
@@ -68,6 +94,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
       } else if (e.key === 'Escape') {
         setSearchOpen(false);
         setPollOpen(false);
+        setDbOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -88,7 +115,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
   // Close popovers on outside click
   useEffect(() => {
-    if (!searchOpen && !pollOpen) return;
+    if (!searchOpen && !pollOpen && !dbOpen) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (searchOpen && searchWrapRef.current && !searchWrapRef.current.contains(target)) {
@@ -99,15 +126,32 @@ export function Shell({ children }: { children: React.ReactNode }) {
         const pop = document.getElementById('poll-menu-popover');
         if (!pop || !pop.contains(target)) setPollOpen(false);
       }
+      if (
+        dbOpen &&
+        (!dbBtnRef.current || !dbBtnRef.current.contains(target)) &&
+        (!mobileDbBtnRef.current || !mobileDbBtnRef.current.contains(target))
+      ) {
+        const pop = document.getElementById('db-selector-popover');
+        if (!pop || !pop.contains(target)) setDbOpen(false);
+      }
     };
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
-  }, [searchOpen, pollOpen]);
+  }, [searchOpen, pollOpen, dbOpen]);
+
+  const toggleDbMenu = (btn: HTMLButtonElement | null) => {
+    if (dbOpen) {
+      setDbOpen(false);
+      return;
+    }
+    if (btn) setDbRect(btn.getBoundingClientRect());
+    setDbOpen(true);
+  };
 
   const trimmed = query.trim();
   const isFlush = pathname === '/lineage' || pathname.startsWith('/lens-check');
 
-  const runQuickAction = (action: 'flag' | 'lineage' | 'step' | 'incident' | 'table') => {
+  const runQuickAction = (action: 'flag' | 'lineage' | 'step' | 'incident' | 'table' | 'approvals' | 'alerts') => {
     setSearchOpen(false);
     setQuery('');
     if (action === 'flag') openFlagModal(trimmed);
@@ -115,6 +159,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
     else if (action === 'step') navigate(trimmed ? `/steps/${encodeURIComponent(trimmed)}` : '/steps');
     else if (action === 'incident') navigate(trimmed ? `/incidents/${encodeURIComponent(trimmed)}` : '/incidents');
     else if (action === 'table') navigate(trimmed ? `/tables?table=${encodeURIComponent(trimmed)}` : '/tables');
+    else if (action === 'approvals') navigate('/actions');
+    else if (action === 'alerts') navigate('/alerts');
   };
 
   return (
@@ -132,6 +178,26 @@ export function Shell({ children }: { children: React.ReactNode }) {
               </span>
               <span className="brand-name">Retcon</span>
             </Link>
+
+            {databases.length > 0 && (
+              <GlassSurface material="bar" radius="pill" data-testid="db-selector-pill" className="db-selector-pill">
+                <button
+                  ref={dbBtnRef}
+                  type="button"
+                  className="db-selector-btn"
+                  onClick={() => toggleDbMenu(dbBtnRef.current)}
+                  aria-haspopup="menu"
+                  aria-expanded={dbOpen}
+                  aria-label="Select Spanner database"
+                  title={activeDb ? `Database: ${activeDb}` : 'Select database'}
+                  data-testid="db-selector-btn"
+                >
+                  <Icon name="database" size="sm" />
+                  <span className="db-selector-label mono">{activeDb ?? databases[0]?.id ?? ''}</span>
+                  <Icon name={dbOpen ? 'expand_less' : 'expand_more'} size="sm" />
+                </button>
+              </GlassSurface>
+            )}
 
             <TravellingLensTabs
               ariaLabel="Console views"
@@ -260,6 +326,21 @@ export function Shell({ children }: { children: React.ReactNode }) {
               <span>Retcon</span>
             </Link>
             <div className="stack-row" style={{ gap: 2 }}>
+              {databases.length > 0 && (
+                <button
+                  ref={mobileDbBtnRef}
+                  type="button"
+                  className="btn btn--sm btn--subtle mono"
+                  style={{ padding: '0 8px', fontSize: 12, maxWidth: 130 }}
+                  onClick={() => toggleDbMenu(mobileDbBtnRef.current)}
+                  aria-haspopup="menu"
+                  aria-expanded={dbOpen}
+                  aria-label="Select Spanner database"
+                >
+                  <Icon name="database" size="sm" />
+                  <span className="db-selector-label">{activeDb ?? databases[0]?.id ?? ''}</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn--icon btn--sm btn--subtle"
@@ -319,6 +400,55 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </GlassSurface>
         </nav>
       </div>
+
+      {/* Database selector popover (Overlay glass portal) */}
+      {dbOpen &&
+        dbRect &&
+        createPortal(
+          <GlassSurface
+            id="db-selector-popover"
+            material="overlay"
+            radius={16}
+            isOverlayPortal
+            role="menu"
+            aria-label="Registered databases"
+            data-testid="db-selector-menu"
+            className="popover-menu"
+            style={{
+              top: dbRect.bottom + 8,
+              left: Math.max(12, Math.min(dbRect.left, window.innerWidth - 240)),
+              minWidth: 220,
+            }}
+          >
+            {databases.map((db) => {
+              const selected = db.id === activeDb;
+              return (
+                <button
+                  key={db.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={selected}
+                  data-testid={`db-option-${db.id}`}
+                  className={`popover-menu-item ${selected ? 'selected' : ''}`}
+                  onClick={() => {
+                    selectDatabase(db.id);
+                    setDbOpen(false);
+                  }}
+                >
+                  <span className="stack-row" style={{ gap: 8, minWidth: 0 }}>
+                    <Icon name="database" size="sm" />
+                    <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {db.id}
+                    </span>
+                    {db.default && <Badge tone="neutral">default</Badge>}
+                  </span>
+                  {selected && <Icon name="check" size="sm" />}
+                </button>
+              );
+            })}
+          </GlassSurface>,
+          document.body,
+        )}
 
       {/* Search popover portal (Overlay glass floats above header) */}
       {searchOpen &&
@@ -383,6 +513,22 @@ export function Shell({ children }: { children: React.ReactNode }) {
             >
               <Icon name="table_chart" size="sm" />
               <span>{trimmed ? `Open table ${trimmed}` : 'Browse business tables'}</span>
+            </button>
+            <button
+              type="button"
+              className="search-popover-item"
+              onClick={() => runQuickAction('approvals')}
+            >
+              <Icon name="verified_user" size="sm" />
+              <span>Review gated action approvals</span>
+            </button>
+            <button
+              type="button"
+              className="search-popover-item"
+              onClick={() => runQuickAction('alerts')}
+            >
+              <Icon name="notifications_active" size="sm" />
+              <span>Inspect policies & alerts</span>
             </button>
           </GlassSurface>,
           document.body,

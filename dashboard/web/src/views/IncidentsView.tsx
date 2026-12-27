@@ -20,19 +20,20 @@ const LIMIT = 50;
 export function IncidentsView() {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
-  const { pollMs, refreshSeq, openFlagModal } = useApp();
+  const { activeDb, pollMs, refreshSeq, openFlagModal } = useApp();
 
   const phase = params.get('phase') ?? '';
   const offset = Math.max(0, Number(params.get('offset') ?? '0') || 0);
 
   const { data, loading, error, reload } = useAsync(
     (sig) => api.listIncidents({ phase: phase || undefined, limit: LIMIT, offset }, sig),
-    [phase, offset],
+    [activeDb, phase, offset],
     { pollMs, refreshKey: refreshSeq },
   );
 
   const setPhase = (next: string) => {
     const sp = new URLSearchParams();
+    if (activeDb) sp.set('db', activeDb);
     if (next) sp.set('phase', next);
     setParams(sp);
   };

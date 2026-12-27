@@ -14,10 +14,15 @@ import {
   shortId,
   tableRowUrl,
 } from '../utils/format';
+import {
+  ActionApprovalDialog,
+  type PendingActionApproval,
+} from '../components/ActionApprovalDialog';
 import { ConfirmDialog } from '../components/Dialog';
 import { Icon } from '../components/Icon';
 import {
   actionStatusTone,
+  approvalStatusTone,
   Badge,
   EmptyState,
   ErrorBanner,
@@ -31,17 +36,28 @@ const PHASES = ['FLAGGED', 'CONTAINING', 'CONTAINED', 'RESOLVING', 'REVIEW', 'RE
 const ACTION_STATUSES = ['PENDING', 'SENDING', 'SENT', 'CANCELLED', 'COMPENSATION_REQUIRED'] as const;
 
 export function OverviewView() {
-  const { pollMs, refreshSeq, triggerRefresh, openFlagModal } = useApp();
+  const { activeDb, pollMs, refreshSeq, triggerRefresh, openFlagModal } = useApp();
   const { push } = useToast();
-  const { data, loading, error, reload } = useAsync((sig) => api.getOverview(sig), [], {
+  const { data, loading, error, reload } = useAsync((sig) => api.getOverview(sig), [activeDb], {
     pollMs,
     refreshKey: refreshSeq,
   });
+  const pendingActionsState = useAsync(
+    (sig) => api.listActions({ approval_status: 'REQUIRED', limit: 25 }, sig),
+    [activeDb],
+    { pollMs, refreshKey: refreshSeq },
+  );
 
+  const [approvalsExpanded, setApprovalsExpanded] = useState(true);
+  const [pendingApproval, setPendingApproval] = useState<PendingActionApproval | null>(null);
   const [compExpanded, setCompExpanded] = useState(false);
   const [driftExpanded, setDriftExpanded] = useState(false);
   const [resumeOpen, setResumeOpen] = useState(false);
   const [resuming, setResuming] = useState(false);
+
+  const pendingApprovals = (pendingActionsState.data?.actions ?? []).filter(
+    (a) => a.approval_status === 'REQUIRED' && a.status === 'PENDING',
+  );
 
   const activeIncidents = data
     ? (data.incidents_by_phase.FLAGGED ?? 0) +
@@ -85,7 +101,9 @@ export function OverviewView() {
           <div className="hero-stage-eyebrow">
             <Icon name="verified_user" size="sm" filled />
             <span>
-              Live causal recovery{data ? ` · snapshot ${formatRelative(data.as_of)}` : ''}
+              Live causal recovery
+              {activeDb ? ` · ${activeDb}` : ''}
+              {data ? ` · snapshot ${formatRelative(data.as_of)}` : ''}
             </span>
           </div>
           <h1 className="hero-stage-title">Spanner swarm recovery console</h1>
@@ -136,6 +154,89 @@ export function OverviewView() {
       </section>
 
       {error && <ErrorBanner message={error} onRetry={reload} />}
+
+      {/* Expandable panel for gated actions awaiting human approval */}
+      {pendingApprovals.length > 0 && (
+        <div className="alert-panel alert-panel--warning" data-testid="overview-approvals-alert">
+          <button
+            type="button"
+            className="alert-panel-trigger"
+            aria-expanded={approvalsExpanded}
+            onClick={() => setApprovalsExpanded((v) => !v)}
+          >
+            <span className="stack-row">
+              <Icon name="verified_user" filled />
+              <span>
+                {formatNumber(pendingApprovals.length)} gated action{pendingApprovals.length === 1 ? '' : 's'} awaiting approval
+              </span>
+              <Badge tone="warning">APPROVAL REQUIRED</Badge>
+            </span>
+            <Icon name={approvalsExpanded ? 'expand_less' : 'expand_more'} />
+          </button>
+          {approvalsExpanded && (
+            <div className="alert-panel-body">
+              <div className="table-wrap" style={{ marginTop: 12 }}>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Action</th>
+                      <th>Type</th>
+                      <th>Step</th>
+                      <th>Approval</th>
+                      <th>Hold until</th>
+                      <th>Decision</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pendingApprovals.map((a) => (
+                      <tr key={a.action_id}>
+                        <td><IdChip id={a.action_id} /></td>
+                        <td className="mono">{a.action_type}</td>
+                        <td>
+                          <IdChip id={a.step_id} to={`/steps/${encodeURIComponent(a.step_id)}`} />
+                        </td>
+                        <td>
+                          <Badge tone={approvalStatusTone(a.approval_status ?? 'REQUIRED')}>
+                            {a.approval_status ?? 'REQUIRED'}
+                          </Badge>
+                        </td>
+                        <td className="mono muted" title={formatTimestamp(a.hold_until)}>
+                          {formatTimestamp(a.hold_until)}
+                        </td>
+                        <td>
+                          <div className="stack-row">
+                            <button
+                              type="button"
+                              className="btn btn--sm btn--filled"
+                              onClick={() => setPendingApproval({ action: a, decision: 'approve' })}
+                            >
+                              <Icon name="check" size="sm" />
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn--sm btn--danger-tonal"
+                              onClick={() => setPendingApproval({ action: a, decision: 'reject' })}
+                            >
+                              <Icon name="close" size="sm" />
+                              Reject
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div style={{ marginTop: 10, textAlign: 'right' }}>
+                <Link to="/actions" className="btn btn--sm btn--text">
+                  View all escrow actions
+                </Link>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Compact inline expandable alert panels for compensation actions and drift events */}
       {data && (compCount > 0 || data.compensation_actions.length > 0) && (
@@ -228,6 +329,7 @@ export function OverviewView() {
                       <th>Table</th>
                       <th>Row key</th>
                       <th>Mod</th>
+                      <th>Transaction tag</th>
                       <th>Commit time</th>
                       <th>Detected</th>
                     </tr>
@@ -244,6 +346,13 @@ export function OverviewView() {
                             <Link to={tableRowUrl(tbl, d.row_key)}>{formatRowKey(d.row_key)}</Link>
                           </td>
                           <td><Badge tone="warning">{d.mod_type}</Badge></td>
+                          <td className="mono">
+                            {d.transaction_tag ? (
+                              <Badge tone="secondary">{d.transaction_tag}</Badge>
+                            ) : (
+                              <span className="muted">—</span>
+                            )}
+                          </td>
                           <td className="mono" title={formatTimestamp(d.commit_ts)}>
                             {formatRelative(d.commit_ts)}
                           </td>
@@ -317,6 +426,21 @@ export function OverviewView() {
           <div className="kpi-sub">
             {data ? `of ${formatNumber(data.total_steps)} total steps` : 'Loading…'}
           </div>
+        </Link>
+
+        <Link to="/alerts" className="tonal-card" style={{ textDecoration: 'none', color: 'inherit' }}>
+          <div className="kpi-label">
+            <span>Open alerts</span>
+            <Icon name="notifications_active" size="sm" />
+          </div>
+          <div
+            className="kpi-value"
+            data-testid="kpi-open-alerts"
+            style={{ color: data && (data.open_alerts ?? 0) > 0 ? 'var(--md-error)' : undefined }}
+          >
+            {loading && !data ? '—' : formatNumber(data?.open_alerts ?? 0)}
+          </div>
+          <div className="kpi-sub">Guard & quarantine alerts</div>
         </Link>
 
         <div className="tonal-card">
@@ -438,7 +562,17 @@ export function OverviewView() {
         confirmLabel="Resume incomplete"
         busy={resuming}
         testId="resume-confirm-dialog"
-        description="Calls POST /api/resume to idempotently continue every incident currently in FLAGGED, CONTAINING, or RESOLVING."
+        description={
+          activeDb
+            ? `Calls POST /api/db/${activeDb}/resume to idempotently continue every incident currently in FLAGGED, CONTAINING, or RESOLVING in ${activeDb}.`
+            : 'Calls POST /api/resume to idempotently continue every incident currently in FLAGGED, CONTAINING, or RESOLVING.'
+        }
+      />
+
+      <ActionApprovalDialog
+        pending={pendingApproval}
+        onClose={() => setPendingApproval(null)}
+        onCompleted={() => triggerRefresh()}
       />
     </div>
   );

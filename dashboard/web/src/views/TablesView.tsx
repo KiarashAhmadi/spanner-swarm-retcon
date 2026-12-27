@@ -18,6 +18,7 @@ import {
   ErrorBanner,
   IdChip,
   PaginationBar,
+  policyTone,
   SkeletonRows,
   stepStatusTone,
 } from '../components/Primitives';
@@ -26,13 +27,15 @@ const LIMIT = 50;
 
 export function TablesView() {
   const [params, setParams] = useSearchParams();
-  const { pollMs, refreshSeq, openFlagModal } = useApp();
+  const { activeDb, pollMs, refreshSeq, openFlagModal } = useApp();
 
-  const tablesState = useAsync((sig) => api.listTables(sig), [], { refreshKey: refreshSeq });
+  const tablesState = useAsync((sig) => api.listTables(sig), [activeDb], { refreshKey: refreshSeq });
   const tables = tablesState.data?.tables ?? [];
 
   const tableParam = params.get('table') ?? '';
-  const selectedTable = tableParam && tables.some((t) => t.name === tableParam) ? tableParam : tables[0]?.name ?? '';
+  const selectedTableObj =
+    (tableParam ? tables.find((t) => t.name === tableParam) : undefined) ?? tables[0];
+  const selectedTable = selectedTableObj?.name ?? '';
   const pk = params.get('pk') ?? '';
   const stepId = params.get('step_id') ?? '';
   const quarantinedOnly = params.get('quarantined') === 'true';
@@ -52,13 +55,13 @@ export function TablesView() {
         },
         sig,
       ),
-    [selectedTable, pk, stepId, quarantinedOnly, offset],
+    [activeDb, selectedTable, pk, stepId, quarantinedOnly, offset],
     { enabled: Boolean(selectedTable), pollMs, refreshKey: refreshSeq },
   );
 
   const historyState = useAsync(
     (sig) => api.getRowHistory(selectedTable, inspectedRowKey, sig),
-    [selectedTable, inspectedRowKey],
+    [activeDb, selectedTable, inspectedRowKey],
     { enabled: Boolean(selectedTable && inspectedRowKey), refreshKey: refreshSeq },
   );
 
@@ -66,7 +69,7 @@ export function TablesView() {
 
   useEffect(() => {
     setDiffs({});
-  }, [selectedTable, inspectedRowKey]);
+  }, [activeDb, selectedTable, inspectedRowKey]);
 
   const loadDiff = async (commitTs: string) => {
     if (!selectedTable || !inspectedRowKey) return;
@@ -132,6 +135,17 @@ export function TablesView() {
         )}
       </div>
 
+      {selectedTableObj && (selectedTableObj.policy || selectedTableObj.tracking_mode) && (
+        <div className="stack-row" style={{ marginBottom: 12 }}>
+          {selectedTableObj.tracking_mode && (
+            <Badge tone="neutral">tracking: {selectedTableObj.tracking_mode}</Badge>
+          )}
+          {selectedTableObj.policy && (
+            <Badge tone={policyTone(selectedTableObj.policy)}>policy: {selectedTableObj.policy}</Badge>
+          )}
+        </div>
+      )}
+
       {selectedTable && (
         <>
           <div className="filter-bar">
@@ -165,6 +179,7 @@ export function TablesView() {
                 className="btn btn--text btn--sm"
                 onClick={() => {
                   const sp = new URLSearchParams();
+                  if (activeDb) sp.set('db', activeDb);
                   sp.set('table', selectedTable);
                   setParams(sp);
                 }}

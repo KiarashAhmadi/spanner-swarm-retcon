@@ -1,4 +1,9 @@
 import type {
+  ActionRecord,
+  ActionsListResponse,
+  AlertsListResponse,
+  ApprovalDecision,
+  DatabasesListResponse,
   HealthResponse,
   Incident,
   IncidentsListResponse,
@@ -6,6 +11,7 @@ import type {
   LineageResponse,
   MeResponse,
   OverviewResponse,
+  PoliciesListResponse,
   PreviewResult,
   ReplayResult,
   ResolveResult,
@@ -31,6 +37,30 @@ export class ApiError extends Error {
     this.status = status;
     this.body = body;
   }
+}
+
+let activeDatabaseId: string | null = null;
+
+export function setActiveDatabase(db: string | null): void {
+  const trimmed = db?.trim() ?? '';
+  activeDatabaseId = trimmed.length > 0 ? trimmed : null;
+}
+
+export function getActiveDatabase(): string | null {
+  return activeDatabaseId;
+}
+
+/**
+ * Builds a dashboard proxy API path, prefixing database-scoped routes with
+ * `/api/db/{id}` when a database is selected and keeping `/api/...` otherwise.
+ */
+export function apiPath(subpath: string, db: string | null | undefined = activeDatabaseId): string {
+  const normalized = subpath.startsWith('/') ? subpath : `/${subpath}`;
+  const trimmed = db?.trim() ?? '';
+  if (trimmed.length > 0) {
+    return `/api/db/${encodeURIComponent(trimmed)}${normalized}`;
+  }
+  return `/api${normalized}`;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -75,95 +105,124 @@ function qs(params: Record<string, string | number | boolean | undefined | null>
   return s ? `?${s}` : '';
 }
 
-export const api = {
-  getMe: (signal?: AbortSignal) => request<MeResponse>('/api/me', { signal }),
-  getHealth: (signal?: AbortSignal) => request<HealthResponse>('/api/health', { signal }),
-  getOverview: (signal?: AbortSignal) => request<OverviewResponse>('/api/overview', { signal }),
+export function createApiClient(dbOverride?: string | null) {
+  const dbPath = (subpath: string) =>
+    apiPath(subpath, dbOverride !== undefined ? dbOverride : activeDatabaseId);
 
-  listIncidents: (
-    params: { phase?: string; limit?: number; offset?: number } = {},
-    signal?: AbortSignal,
-  ) => request<IncidentsListResponse>(`/api/incidents${qs(params)}`, { signal }),
+  return {
+    // Global (non-database-scoped) endpoints
+    getMe: (signal?: AbortSignal) => request<MeResponse>('/api/me', { signal }),
+    getHealth: (signal?: AbortSignal) => request<HealthResponse>('/api/health', { signal }),
+    listDatabases: (signal?: AbortSignal) => request<DatabasesListResponse>('/api/databases', { signal }),
 
-  getIncident: (id: string, signal?: AbortSignal) =>
-    request<Incident>(`/api/incidents/${encodeURIComponent(id)}`, { signal }),
+    // Database-scoped endpoints
+    getOverview: (signal?: AbortSignal) => request<OverviewResponse>(dbPath('/overview'), { signal }),
 
-  createIncident: (body: { step_id: string; reason: string }) =>
-    request<Incident>('/api/incidents', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
+    listIncidents: (
+      params: { phase?: string; limit?: number; offset?: number } = {},
+      signal?: AbortSignal,
+    ) => request<IncidentsListResponse>(dbPath(`/incidents${qs(params)}`), { signal }),
 
-  previewStep: (step_id: string) =>
-    request<PreviewResult>('/api/preview', {
-      method: 'POST',
-      body: JSON.stringify({ step_id }),
-    }),
+    getIncident: (id: string, signal?: AbortSignal) =>
+      request<Incident>(dbPath(`/incidents/${encodeURIComponent(id)}`), { signal }),
 
-  resolveIncident: (id: string) =>
-    request<ResolveResult>(`/api/incidents/${encodeURIComponent(id)}/resolve`, {
-      method: 'POST',
-    }),
+    createIncident: (body: { step_id: string; reason: string }) =>
+      request<Incident>(dbPath('/incidents'), {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
 
-  listReviews: (id: string, signal?: AbortSignal) =>
-    request<ReviewsListResponse>(`/api/incidents/${encodeURIComponent(id)}/reviews`, { signal }),
+    previewStep: (step_id: string) =>
+      request<PreviewResult>(dbPath('/preview'), {
+        method: 'POST',
+        body: JSON.stringify({ step_id }),
+      }),
 
-  resolveReview: (id: string, body: { table: string; row_key: string; choice: ReviewChoice }) =>
-    request<ResolveReviewResult>(`/api/incidents/${encodeURIComponent(id)}/reviews`, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
+    resolveIncident: (id: string) =>
+      request<ResolveResult>(dbPath(`/incidents/${encodeURIComponent(id)}/resolve`), {
+        method: 'POST',
+      }),
 
-  replayIncident: (id: string, body: { include_root: boolean }) =>
-    request<ReplayResult>(`/api/incidents/${encodeURIComponent(id)}/replay`, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
+    listReviews: (id: string, signal?: AbortSignal) =>
+      request<ReviewsListResponse>(dbPath(`/incidents/${encodeURIComponent(id)}/reviews`), { signal }),
 
-  resumeAll: () =>
-    request<ResumeResult>('/api/resume', {
-      method: 'POST',
-    }),
+    resolveReview: (id: string, body: { table: string; row_key: string; choice: ReviewChoice }) =>
+      request<ResolveReviewResult>(dbPath(`/incidents/${encodeURIComponent(id)}/reviews`), {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
 
-  listSteps: (
-    params: {
-      agent_id?: string;
-      run_id?: string;
-      kind?: string;
-      status?: string;
-      incident_id?: string;
-      limit?: number;
-      offset?: number;
-    } = {},
-    signal?: AbortSignal,
-  ) => request<StepsListResponse>(`/api/steps${qs(params)}`, { signal }),
+    replayIncident: (id: string, body: { include_root: boolean }) =>
+      request<ReplayResult>(dbPath(`/incidents/${encodeURIComponent(id)}/replay`), {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
 
-  getStep: (id: string, signal?: AbortSignal) =>
-    request<StepDetailResponse>(`/api/steps/${encodeURIComponent(id)}`, { signal }),
+    resumeAll: () =>
+      request<ResumeResult>(dbPath('/resume'), {
+        method: 'POST',
+      }),
 
-  getLineage: (
-    stepId: string,
-    params: { direction?: LineageDirection; max_depth?: number; max_nodes?: number } = {},
-    signal?: AbortSignal,
-  ) => request<LineageResponse>(`/api/lineage/${encodeURIComponent(stepId)}${qs(params)}`, { signal }),
+    listSteps: (
+      params: {
+        agent_id?: string;
+        run_id?: string;
+        kind?: string;
+        status?: string;
+        incident_id?: string;
+        limit?: number;
+        offset?: number;
+      } = {},
+      signal?: AbortSignal,
+    ) => request<StepsListResponse>(dbPath(`/steps${qs(params)}`), { signal }),
 
-  listTables: (signal?: AbortSignal) => request<TablesListResponse>('/api/tables', { signal }),
+    getStep: (id: string, signal?: AbortSignal) =>
+      request<StepDetailResponse>(dbPath(`/steps/${encodeURIComponent(id)}`), { signal }),
 
-  listTableRows: (
-    table: string,
-    params: { pk?: string; step_id?: string; quarantined?: boolean | ''; limit?: number; offset?: number } = {},
-    signal?: AbortSignal,
-  ) => request<TableRowsResponse>(`/api/tables/${encodeURIComponent(table)}/rows${qs(params)}`, { signal }),
+    getLineage: (
+      stepId: string,
+      params: { direction?: LineageDirection; max_depth?: number; max_nodes?: number } = {},
+      signal?: AbortSignal,
+    ) => request<LineageResponse>(dbPath(`/lineage/${encodeURIComponent(stepId)}${qs(params)}`), { signal }),
 
-  getRowHistory: (table: string, rowKey: string, signal?: AbortSignal) =>
-    request<RowHistoryResponse>(
-      `/api/tables/${encodeURIComponent(table)}/history${qs({ row_key: rowKey })}`,
-      { signal },
-    ),
+    listTables: (signal?: AbortSignal) => request<TablesListResponse>(dbPath('/tables'), { signal }),
 
-  getRowDiff: (table: string, rowKey: string, commitTs: string, signal?: AbortSignal) =>
-    request<RowDiffResponse>(
-      `/api/tables/${encodeURIComponent(table)}/diff${qs({ row_key: rowKey, commit_ts: commitTs })}`,
-      { signal },
-    ),
-};
+    listTableRows: (
+      table: string,
+      params: { pk?: string; step_id?: string; quarantined?: boolean | ''; limit?: number; offset?: number } = {},
+      signal?: AbortSignal,
+    ) => request<TableRowsResponse>(dbPath(`/tables/${encodeURIComponent(table)}/rows${qs(params)}`), { signal }),
+
+    getRowHistory: (table: string, rowKey: string, signal?: AbortSignal) =>
+      request<RowHistoryResponse>(
+        dbPath(`/tables/${encodeURIComponent(table)}/history${qs({ row_key: rowKey })}`),
+        { signal },
+      ),
+
+    getRowDiff: (table: string, rowKey: string, commitTs: string, signal?: AbortSignal) =>
+      request<RowDiffResponse>(
+        dbPath(`/tables/${encodeURIComponent(table)}/diff${qs({ row_key: rowKey, commit_ts: commitTs })}`),
+        { signal },
+      ),
+
+    listPolicies: (signal?: AbortSignal) => request<PoliciesListResponse>(dbPath('/policies'), { signal }),
+
+    listAlerts: (
+      params: { kind?: string; limit?: number; offset?: number } = {},
+      signal?: AbortSignal,
+    ) => request<AlertsListResponse>(dbPath(`/alerts${qs(params)}`), { signal }),
+
+    listActions: (
+      params: { approval_status?: string; status?: string; limit?: number; offset?: number } = {},
+      signal?: AbortSignal,
+    ) => request<ActionsListResponse>(dbPath(`/actions${qs(params)}`), { signal }),
+
+    decideActionApproval: (id: string, body: { decision: ApprovalDecision }) =>
+      request<ActionRecord>(dbPath(`/actions/${encodeURIComponent(id)}/approval`), {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+  };
+}
+
+export const api = createApiClient();

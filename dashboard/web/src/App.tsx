@@ -10,6 +10,7 @@ import { LineageView } from './views/LineageView';
 import { StepsView } from './views/StepsView';
 import { StepDetailView } from './views/StepDetailView';
 import { TablesView } from './views/TablesView';
+import { GovernanceView } from './views/GovernanceView';
 import { LensCheckView } from './views/LensCheckView';
 
 function AppRoutes() {
@@ -26,6 +27,10 @@ function AppRoutes() {
       <Route path="/steps" element={<StepsView />} />
       <Route path="/steps/:id" element={<StepDetailView />} />
       <Route path="/tables" element={<TablesView />} />
+      <Route path="/governance" element={<GovernanceView />} />
+      <Route path="/policies" element={<GovernanceView />} />
+      <Route path="/alerts" element={<GovernanceView />} />
+      <Route path="/actions" element={<GovernanceView />} />
       <Route path="/lens-check" element={<LensCheckView />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

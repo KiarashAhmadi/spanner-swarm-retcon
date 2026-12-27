@@ -35,8 +35,46 @@
 .top-row-left {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
   min-width: 0;
+}
+
+/* Database selector pill (Bar glass) */
+.db-selector-pill {
+  height: 40px;
+  flex-shrink: 0;
+}
+
+.db-selector-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 10px 0 12px;
+  border: none;
+  border-radius: 9999px;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  max-width: 190px;
+}
+
+.db-selector-btn:hover {
+  background: color-mix(in srgb, var(--md-on-surface) 7%, transparent);
+}
+
+.db-selector-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.detail-toggle {
+  padding: 0 6px;
+  height: 26px;
+  font-size: 12px;
+  align-self: flex-start;
 }
 
 .brand-link {
@@ -91,13 +129,13 @@
 /* Global search / quick-flag pill (Bar glass) */
 .search-pill-wrap {
   position: relative;
-  width: 220px;
-  max-width: 28vw;
+  width: 190px;
+  max-width: 24vw;
   transition: width var(--dur-spatial-default) var(--ease-spatial);
 }
 
 .search-pill-wrap.expanded {
-  width: 300px;
+  width: 270px;
 }
 
 .search-pill {
@@ -305,7 +343,7 @@
   }
   .mobile-dock > .lg-content {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(6, 1fr);
     align-items: center;
   }
   .mobile-dock-item {

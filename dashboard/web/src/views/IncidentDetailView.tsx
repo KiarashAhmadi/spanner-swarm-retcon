@@ -50,7 +50,7 @@ function collectColumns(item: ReviewItem): string[] {
 
 export function IncidentDetailView() {
   const { id = '' } = useParams();
-  const { pollMs, refreshSeq, triggerRefresh } = useApp();
+  const { activeDb, pollMs, refreshSeq, triggerRefresh } = useApp();
   const { push } = useToast();
 
   // Automatic 2s polling while viewing an incident in FLAGGED/CONTAINING/RESOLVING (paused when hidden).
@@ -62,13 +62,13 @@ export function IncidentDetailView() {
       setLivePoll(isLiveIncidentPhase(res.phase));
       return res;
     },
-    [id],
+    [activeDb, id],
     { enabled: Boolean(id), pollMs: livePoll ? 2000 : pollMs, refreshKey: refreshSeq },
   );
 
   const revState = useAsync(
     (sig) => api.listReviews(id, sig),
-    [id],
+    [activeDb, id],
     { enabled: Boolean(id), pollMs: livePoll ? 2000 : pollMs, refreshKey: refreshSeq },
   );
 
@@ -438,6 +438,17 @@ export function IncidentDetailView() {
                             >
                               Keep current
                             </button>
+                            {(item.reason === 'POLICY_REVIEW' || item.reason === 'CONSTRAINT_VIOLATION') && (
+                              <button
+                                type="button"
+                                className="btn btn--sm btn--tonal"
+                                title="Execute the table's configured reversal or delta-reconcile policy under human approval"
+                                onClick={() => setPendingDecision({ item, choice: 'apply_policy' })}
+                                data-testid="review-apply-policy-btn"
+                              >
+                                Apply policy
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="btn btn--sm btn--danger"
@@ -568,6 +579,16 @@ export function IncidentDetailView() {
                     {resolvePreview.summary.inserts_to_delete + resolvePreview.summary.deletes_to_reinsert}
                   </div>
                 </div>
+                {((resolvePreview.summary.rows_to_reverse ?? 0) > 0 ||
+                  (resolvePreview.summary.rows_to_reconcile ?? 0) > 0) && (
+                  <div>
+                    <div className="meta-item-label">Reverse / reconcile</div>
+                    <div className="meta-item-value mono">
+                      {(resolvePreview.summary.rows_to_reverse ?? 0) +
+                        (resolvePreview.summary.rows_to_reconcile ?? 0)}
+                    </div>
+                  </div>
+                )}
                 <div>
                   <div className="meta-item-label">No-op rows</div>
                   <div className="meta-item-value mono">{resolvePreview.summary.noop_rows}</div>
@@ -588,9 +609,17 @@ export function IncidentDetailView() {
             title={
               pendingDecision?.choice === 'restore_base'
                 ? 'Restore base image?'
-                : 'Keep current row?'
+                : pendingDecision?.choice === 'apply_policy'
+                  ? 'Apply table recovery policy?'
+                  : 'Keep current row?'
             }
-            confirmLabel={pendingDecision?.choice === 'restore_base' ? 'Restore base' : 'Keep current'}
+            confirmLabel={
+              pendingDecision?.choice === 'restore_base'
+                ? 'Restore base'
+                : pendingDecision?.choice === 'apply_policy'
+                  ? 'Apply policy'
+                  : 'Keep current'
+            }
             destructive={pendingDecision?.choice === 'restore_base'}
             busy={deciding}
             testId="review-decision-dialog"
@@ -598,7 +627,9 @@ export function IncidentDetailView() {
               pendingDecision
                 ? pendingDecision.choice === 'restore_base'
                   ? `Writes the pre-poison MVCC image back to ${pendingDecision.item.table} (${formatRowKey(pendingDecision.item.row_key)}) as a RETCON step and clears its quarantine.`
-                  : `Keeps all current business columns on ${pendingDecision.item.table} (${formatRowKey(pendingDecision.item.row_key)}) and clears its quarantine (re-stamping RetconStepId if needed).`
+                  : pendingDecision.choice === 'apply_policy'
+                    ? `Executes the configured domain recovery policy (reversal or delta reconcile) for ${pendingDecision.item.table} (${formatRowKey(pendingDecision.item.row_key)}) as a RETCON step and clears its quarantine.`
+                    : `Keeps all current business columns on ${pendingDecision.item.table} (${formatRowKey(pendingDecision.item.row_key)}) and clears its quarantine (re-stamping RetconStepId if needed).`
                 : ''
             }
           />

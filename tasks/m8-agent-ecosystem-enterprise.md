@@ -14,7 +14,7 @@ Enable any MCP-compatible agent framework to plug into Retcon, package declarati
   - **Scope:** Define a declarative `retcon.yaml` configuration schema (target Spanner databases, managed tables, undo policies, escrow sink routes, trusted legacy tags) applied via `retcon apply`, paired with a reusable Terraform module deploying versioned container images for the coordinator, IAP dashboard, dispatcher, and detector with VPC-SC / Private Service Connect support.
   - **Done when:** `terraform validate` passes, `retcon apply --dry-run` diffs declarative config cleanly against Spanner metadata tables, [infra/README.md](../infra/README.md) documents customer onboarding end-to-end, and the module applies cleanly to the project and a second plan is empty.
 
-- [ ] **M8.3 Multi-database control plane and dashboard switcher**
+- [x] **M8.3 Multi-database control plane and dashboard switcher**
   - **Needs:** M6.1, M8.2
   - **Files:** `controlplane/internal/registry/`, `controlplane/cmd/coordinator/`, `controlplane/internal/api/`, `controlplane/internal/dashboard/`, `controlplane/internal/testdb/withdb/`, `dashboard/`, `infra/`
   - **Scope:** Allow a single coordinator and operator dashboard deployment to manage multiple registered customer Spanner databases (e.g., `retail-orders`, `banking-ledger`, across `dev`/`staging`/`prod`) via a database registry and UI database selector, isolating Spanner client pools and IAM boundaries per database.

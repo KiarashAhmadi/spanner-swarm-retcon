@@ -69,7 +69,53 @@ export function planActionTone(action: string): Tone {
     case 'RESTORE':
     case 'MERGE':
     case 'REINSERT':
+    case 'REVERSE':
       return 'primary';
+    case 'RECONCILE':
+      return 'secondary';
+    default:
+      return 'neutral';
+  }
+}
+
+export function policyTone(policy: string): Tone {
+  switch (policy) {
+    case 'APPEND_REVERSAL':
+      return 'primary';
+    case 'DELTA_RECONCILE':
+      return 'secondary';
+    case 'REVIEW_ALWAYS':
+      return 'warning';
+    case 'READ_ONLY_TRACKED':
+      return 'error';
+    case 'MVCC_RESTORE':
+    default:
+      return 'neutral';
+  }
+}
+
+export function severityTone(severity: string): Tone {
+  switch (severity.toUpperCase()) {
+    case 'CRITICAL':
+    case 'HIGH':
+      return 'error';
+    case 'MEDIUM':
+      return 'warning';
+    case 'LOW':
+      return 'secondary';
+    default:
+      return 'neutral';
+  }
+}
+
+export function approvalStatusTone(status: string): Tone {
+  switch (status.toUpperCase()) {
+    case 'REQUIRED':
+      return 'warning';
+    case 'APPROVED':
+      return 'success';
+    case 'REJECTED':
+      return 'error';
     default:
       return 'neutral';
   }

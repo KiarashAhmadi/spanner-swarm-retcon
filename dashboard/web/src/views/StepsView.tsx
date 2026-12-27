@@ -19,7 +19,7 @@ const LIMIT = 50;
 export function StepsView() {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
-  const { pollMs, refreshSeq, openFlagModal } = useApp();
+  const { activeDb, pollMs, refreshSeq, openFlagModal } = useApp();
 
   const agentId = params.get('agent_id') ?? '';
   const runId = params.get('run_id') ?? '';
@@ -42,7 +42,7 @@ export function StepsView() {
         },
         sig,
       ),
-    [agentId, runId, kind, status, incidentId, offset],
+    [activeDb, agentId, runId, kind, status, incidentId, offset],
     { pollMs, refreshKey: refreshSeq },
   );
 
@@ -112,7 +112,15 @@ export function StepsView() {
           onChange={(e) => updateParam('incident_id', e.target.value)}
         />
         {hasFilters && (
-          <button type="button" className="btn btn--text btn--sm" onClick={() => setParams(new URLSearchParams())}>
+          <button
+            type="button"
+            className="btn btn--text btn--sm"
+            onClick={() => {
+              const sp = new URLSearchParams();
+              if (activeDb) sp.set('db', activeDb);
+              setParams(sp);
+            }}
+          >
             Clear filters
           </button>
         )}

@@ -464,14 +464,15 @@ Read-only dashboard inspection endpoints (D15; Spanner-only via lock-free strong
 - `GET /v1/tables/{table}/history?row_key=...` — returns `{table, row_key, quarantine_intervals: [{incident_id, poison_ts, restored_ts}], writes: [{step_id, agent_id, kind, status, incident_id, op, commit_ts}]}` ordered by `CommitTs DESC` (``retcon.RowWrites@{FORCE_INDEX=`retcon.RowWritesByRow`}``).
 - `GET /v1/tables/{table}/diff?row_key=...&commit_ts=...` — returns `{table, row_key, commit_ts, retention_expired, before, after, changed_columns}` using single-use MVCC reads at `commit_ts - 1µs` and `commit_ts` (absent row -> `null`; expired version retention -> HTTP `200` with `retention_expired: true`; diffs compare exact full column values before summarizing vectors; tracking columns excluded from `changed_columns`).
 
-Dashboard proxy contract (`dashboard/`, D14; listens on `PORT`, default `8081`, Cloud Run sets `8080`):
+Dashboard proxy contract (`dashboard/`, D14, D24; listens on `PORT`, default `8081`, Cloud Run sets `8080`):
 - `GET /health` — returns `200 {"status":"ok"}` (bypasses IAP JWT verification for probes).
 - `GET /api/me` — returns `200 {"email":"<verified>","auth_mode":"iap"|"dev"}` (`401` if unauthenticated).
 - `GET /api/health` — proxies to coordinator `GET /health`.
-- All other `/api/*` — reverse-proxies to coordinator `/v1/*` (stripping incoming `Authorization`, `X-Serverless-Authorization`, `Proxy-Authorization`, `Cookie`, and all `X-Goog-*` headers, and attaching a Google OIDC ID token in `oidc`/`auto` mode).
+- `GET /api/databases` — proxies to coordinator `GET /v1/databases`.
+- `/api/db/{db}/*` and all other `/api/*` — reverse-proxy to coordinator `/v1/db/{db}/*` and `/v1/*` respectively (stripping incoming `Authorization`, `X-Serverless-Authorization`, `Proxy-Authorization`, `Cookie`, and all `X-Goog-*` headers, and attaching a Google OIDC ID token in `oidc`/`auto` mode).
 - Non-`/api/`, non-`/health` `GET`/`HEAD` paths serve static files from `RETCON_STATIC_DIR` with SPA fallback to `index.html`.
 - Fails closed at startup unless `RETCON_IAP_AUDIENCE` is configured (`/projects/<PROJECT_NUMBER>/locations/<REGION>/services/retcon-dashboard`) or `RETCON_IAP_DISABLED=true` with an empty audience (local dev only). When IAP is enabled, every `/api/*` request must carry a valid `X-Goog-IAP-JWT-Assertion` header (ES256 JWK, `iss == "https://cloud.google.com/iap"`, matching `aud`).
-- Server-side identity stamping (D16): overwrites `flagged_by` on `POST /api/incidents` and `resolved_by` on `POST /api/incidents/{id}/reviews` with the verified operator email before forwarding (removing case-folding duplicate keys; client-supplied values are never trusted).
+- Server-side identity stamping (D16): on both unprefixed (`/api/...`) and database-prefixed (`/api/db/{db}/...`) routes, overwrites `flagged_by` on `POST .../incidents`, `resolved_by` on `POST .../incidents/{id}/reviews`, and `decided_by` on `POST .../actions/{id}/approval` with the verified operator email before forwarding (removing case-folding duplicate keys; client-supplied values are never trusted).
 
 ## 12. Python SDK (`retcon`)
 

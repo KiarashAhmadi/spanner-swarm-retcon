@@ -20,12 +20,27 @@ export type EdgeKind = 'READ' | 'TURN' | 'HANDOFF' | 'ROW_CARRY';
 export type ScopeKind = 'GET' | 'QUERY' | 'AGGREGATE' | 'VECTOR' | 'SQL';
 export type HandoffStatus = 'QUEUED' | 'CONSUMED' | 'CANCELLED';
 export type ActionStatus = 'PENDING' | 'SENDING' | 'SENT' | 'CANCELLED' | 'COMPENSATION_REQUIRED';
-export type PlanAction = 'DELETE' | 'REINSERT' | 'RESTORE' | 'MERGE' | 'NOOP' | 'REVIEW';
-export type ReviewReason = 'OVERLAP' | 'EDITED_INSERT' | 'RETENTION_EXPIRED' | 'REFERENTIAL_CONFLICT';
+export type ApprovalStatus = 'REQUIRED' | 'APPROVED' | 'REJECTED';
+export type ApprovalDecision = 'approve' | 'reject';
+export type TablePolicyKind =
+  | 'MVCC_RESTORE'
+  | 'APPEND_REVERSAL'
+  | 'DELTA_RECONCILE'
+  | 'REVIEW_ALWAYS'
+  | 'READ_ONLY_TRACKED';
+export type PlanAction = 'DELETE' | 'REINSERT' | 'RESTORE' | 'MERGE' | 'REVERSE' | 'RECONCILE' | 'NOOP' | 'REVIEW';
+export type ReviewReason =
+  | 'OVERLAP'
+  | 'EDITED_INSERT'
+  | 'RETENTION_EXPIRED'
+  | 'REFERENTIAL_CONFLICT'
+  | 'POLICY_REVIEW'
+  | 'CONSTRAINT_VIOLATION';
 export type ReviewStatus = 'OPEN' | 'RESOLVED';
-export type ReviewChoice = 'keep_current' | 'restore_base';
+export type ReviewChoice = 'keep_current' | 'restore_base' | 'apply_policy';
 export type StreamState = 'CREATED' | 'RUNNING' | 'FINISHED';
 export type LineageDirection = 'both' | 'forward' | 'upstream';
+export type AlertSeverity = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL' | string;
 
 export interface VectorSummary {
   __retcon_vector__: true;
@@ -52,17 +67,70 @@ export interface HealthResponse {
   status: string;
 }
 
+export interface DatabaseEntry {
+  id: string;
+  default: boolean;
+}
+
+export interface DatabasesListResponse {
+  databases: DatabaseEntry[];
+}
+
 export interface ActionRecord {
   action_id: string;
   step_id: string;
   action_type: string;
   payload?: unknown;
   status: ActionStatus;
+  approval_status?: ApprovalStatus | string | null;
+  approved_by?: string | null;
+  approved_at?: string | null;
+  compensation_status?: string | null;
+  compensation_sent_at?: string | null;
   hold_until?: string;
   sending_at?: string | null;
   sent_at?: string | null;
   incident_id?: string | null;
   created_at?: string;
+}
+
+export interface ActionsListResponse {
+  actions: ActionRecord[];
+  has_more: boolean;
+  next_offset: number;
+}
+
+export interface TablePolicy {
+  table: string;
+  policy: TablePolicyKind | string;
+  delta_columns?: string[] | null;
+  reversal_config?: Record<string, unknown> | null;
+}
+
+export interface PoliciesListResponse {
+  policies: TablePolicy[];
+}
+
+export interface AlertRecord {
+  alert_id: string;
+  kind: string;
+  severity: AlertSeverity;
+  table?: string | null;
+  row_key?: string | null;
+  commit_ts?: string | null;
+  incident_id?: string | null;
+  step_id?: string | null;
+  transaction_tag?: string | null;
+  source?: string | null;
+  detail?: unknown;
+  notified_at?: string | null;
+  created_at: string;
+}
+
+export interface AlertsListResponse {
+  alerts: AlertRecord[];
+  has_more: boolean;
+  next_offset: number;
 }
 
 export interface HandoffRecord {
@@ -83,6 +151,7 @@ export interface DriftEvent {
   row_key: string;
   commit_ts: string;
   mod_type: string;
+  transaction_tag?: string | null;
   server_transaction_id?: string | null;
   detected_at: string;
 }
@@ -100,6 +169,7 @@ export interface OverviewResponse {
   as_of: string;
   incidents_by_phase: Record<string, number>;
   open_reviews: number;
+  open_alerts?: number;
   actions_by_status: Record<string, number>;
   active_quarantined_rows: number;
   total_drift_events: number;
@@ -135,11 +205,13 @@ export interface ResumeResult {
   contained: string[];
   resolved: string[];
   errors?: Record<string, string>;
+  databases?: Record<string, ResumeResult>;
 }
 
 export interface RowPlan {
   table: string;
   row_key: string;
+  policy?: TablePolicyKind | string;
   action: PlanAction;
   review_reason?: ReviewReason;
   poison_columns?: string[];
@@ -171,6 +243,8 @@ export interface PlanSummary {
   inserts_to_delete: number;
   rows_to_restore: number;
   rows_to_merge: number;
+  rows_to_reverse?: number;
+  rows_to_reconcile?: number;
   deletes_to_reinsert: number;
   noop_rows: number;
   reviews_required: number;
@@ -358,6 +432,7 @@ export interface TableColumn {
 export interface TableSchema {
   name: string;
   tracking_mode?: 'INLINE' | 'SIDECAR';
+  policy?: TablePolicyKind | string;
   primary_keys: string[];
   columns: TableColumn[];
 }

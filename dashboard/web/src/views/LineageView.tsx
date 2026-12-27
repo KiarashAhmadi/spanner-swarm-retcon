@@ -283,7 +283,7 @@ function buildLayout(
 
 function LineageInner() {
   const [params, setParams] = useSearchParams();
-  const { theme, refreshSeq, openFlagModal } = useApp();
+  const { activeDb, theme, refreshSeq, openFlagModal } = useApp();
   const rf = useReactFlow();
 
   const stepParam = params.get('step') ?? '';
@@ -304,16 +304,20 @@ function LineageInner() {
     setInputStep(stepParam);
   }, [stepParam]);
 
+  useEffect(() => {
+    setSelected(null);
+  }, [activeDb]);
+
   const { data, loading, error, reload } = useAsync(
     (sig) => api.getLineage(stepParam, { direction, max_depth: maxDepth, max_nodes: 200 }, sig),
-    [stepParam, direction, maxDepth],
+    [activeDb, stepParam, direction, maxDepth],
     { enabled: Boolean(stepParam.trim()), refreshKey: refreshSeq },
   );
 
   // Recent steps quick picker when no step is entered yet
   const recentSteps = useAsync(
     (sig) => api.listSteps({ limit: 8 }, sig),
-    [],
+    [activeDb],
     { enabled: !stepParam.trim(), refreshKey: refreshSeq },
   );
 

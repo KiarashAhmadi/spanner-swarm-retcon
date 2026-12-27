@@ -7,7 +7,7 @@ Standalone operator dashboard for Retcon: a Go HTTP server/reverse proxy in `das
 - **No direct Spanner access**: the dashboard only talks to the coordinator over HTTP using a dedicated least-privilege service account (`roles/run.invoker` on the coordinator).
 - **No `go:embed`**: static assets are served from `RETCON_STATIC_DIR` so the Go module builds and tests independently of `dashboard/web/dist`.
 - **Fail-closed IAP authentication**: in production (behind Cloud Run `--iap`), every `/api/*` request must present a valid `X-Goog-IAP-JWT-Assertion` ES256 JWT signed by Google IAP (`https://www.gstatic.com/iap/verify/public_key-jwk`) with `iss = https://cloud.google.com/iap`, matching `RETCON_IAP_AUDIENCE`, and a non-empty `email` claim.
-- **Server-side identity stamping**: the proxy never trusts browser-supplied actor fields. It overwrites `flagged_by` on `POST /api/incidents` and `resolved_by` on `POST /api/incidents/{id}/reviews` with the verified operator email (removing any case-folding duplicate keys), preserving unknown JSON fields.
+- **Server-side identity stamping**: the proxy never trusts browser-supplied actor fields. On both unprefixed (`/api/...`) and database-prefixed (`/api/db/{db}/...`) routes, it overwrites `flagged_by` on `POST .../incidents`, `resolved_by` on `POST .../incidents/{id}/reviews`, and `decided_by` on `POST .../actions/{id}/approval` with the verified operator email (removing any case-folding duplicate keys), preserving unknown JSON fields.
 - **Credential isolation**: incoming `Authorization`, `X-Serverless-Authorization`, `Proxy-Authorization`, `Cookie`, and all `X-Goog-*` headers are stripped (case-insensitively) before proxying so Cloud Run's signature-stripped IAP `X-Serverless-Authorization` header and caller credentials are never forwarded to the coordinator. When OIDC mode is enabled, the proxy attaches an auto-refreshed Google OIDC ID token with `aud = RETCON_COORDINATOR_URL` (and also deletes `X-Serverless-Authorization` on the outbound request).
 
 ## Routes
@@ -17,9 +17,11 @@ Standalone operator dashboard for Retcon: a Go HTTP server/reverse proxy in `das
 | `GET /health` | Returns `200 {"status":"ok"}` for Cloud Run startup/liveness probes (bypasses IAP JWT check). |
 | `GET /api/me` | Returns `200 {"email":"<verified>","auth_mode":"iap"\|"dev"}` (`401` if unauthenticated). |
 | `GET /api/health` | Proxies to coordinator `GET /health`. |
-| `POST /api/incidents` | Stamps `flagged_by` with verified email and proxies to coordinator `POST /v1/incidents`. |
-| `POST /api/incidents/{id}/reviews` | Stamps `resolved_by` with verified email and proxies to coordinator `POST /v1/incidents/{id}/reviews`. |
-| `/api/*` | Proxies to coordinator `/v1/*` preserving method, query string, `Content-Type`, body (up to 2 MiB), streaming, and status code. |
+| `GET /api/databases` | Proxies to coordinator `GET /v1/databases`. |
+| `POST /api/incidents`, `POST /api/db/{db}/incidents` | Stamps `flagged_by` with verified email and proxies to coordinator `POST /v1[/db/{db}]/incidents`. |
+| `POST /api/incidents/{id}/reviews`, `POST /api/db/{db}/incidents/{id}/reviews` | Stamps `resolved_by` with verified email and proxies to coordinator `POST /v1[/db/{db}]/incidents/{id}/reviews`. |
+| `POST /api/actions/{id}/approval`, `POST /api/db/{db}/actions/{id}/approval` | Stamps `decided_by` with verified email and proxies to coordinator `POST /v1[/db/{db}]/actions/{id}/approval`. |
+| `/api/*`, `/api/db/{db}/*` | Proxies to coordinator `/v1/*` and `/v1/db/{db}/*` preserving method, query string, `Content-Type`, body (up to 2 MiB), streaming, and status code. |
 | `/*` (`GET`/`HEAD`) | Serves static files from `RETCON_STATIC_DIR` (`immutable` cache for `/assets/*`, `no-cache` for `index.html`) with SPA fallback to `index.html`. |
 
 All responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `X-Frame-Options: DENY`.

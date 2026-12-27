@@ -579,7 +579,10 @@ func TestProxyRoutingAuthStrippingAndOIDC(t *testing.T) {
 	}
 
 	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			return
+		}
 		lastMu.Lock()
 		last = captured{
 			method:      r.Method,
@@ -1290,4 +1293,253 @@ func TestUpstreamUnreachableReturns502(t *testing.T) {
 		t.Errorf("error = %q, want coordinator unreachable", payload["error"])
 	}
 	assertSecurityHeaders(t, rec.Header())
+}
+
+// TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping verifies that multi-database
+// routes (/api/databases, /api/db/{db}/*) preserve database isolation on upstream
+// forwarding (I6, I12) and enforce server-side identity stamping for flagged_by,
+// resolved_by, and action approval decided_by (I9) on both prefixed and unprefixed paths.
+func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
+	var (
+		hits       atomic.Int32
+		gotMu      sync.Mutex
+		gotMethod  string
+		gotPath    string
+		gotEscaped string
+		gotQuery   string
+		gotBody    []byte
+	)
+	readGot := func() (string, string, string, string, []byte) {
+		gotMu.Lock()
+		defer gotMu.Unlock()
+		return gotMethod, gotPath, gotEscaped, gotQuery, append([]byte(nil), gotBody...)
+	}
+
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotMu.Lock()
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotEscaped = r.URL.EscapedPath()
+		gotQuery = r.URL.RawQuery
+		gotBody = b
+		gotMu.Unlock()
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer coord.Close()
+
+	srv, err := NewServer(Config{
+		CoordinatorURL:  mustURL(t, coord.URL),
+		StaticDir:       newStaticDir(t),
+		AuthMode:        AuthModeIAP,
+		IAPAudience:     "aud",
+		CoordinatorAuth: CoordinatorAuthNone,
+	}, ServerDeps{
+		IAPValidator: IAPValidatorFunc(func(_ context.Context, jwt string) (string, error) {
+			if jwt == "valid" {
+				return "accounts.google.com:operator@example.com", nil
+			}
+			return "", errors.New("invalid")
+		}),
+		Logger: discardLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("GET /api/databases and prefixed read-only routes preserve db path and query", func(t *testing.T) {
+		cases := []struct {
+			in      string
+			wantOut string
+			wantQ   string
+		}{
+			{"/api/databases", "/v1/databases", ""},
+			{"/api/db/banking-ledger/overview", "/v1/db/banking-ledger/overview", ""},
+			{"/api/db/banking-ledger/policies", "/v1/db/banking-ledger/policies", ""},
+			{"/api/db/banking-ledger/alerts?kind=GUARD_BREACH&limit=25&offset=0", "/v1/db/banking-ledger/alerts", "kind=GUARD_BREACH&limit=25&offset=0"},
+			{"/api/db/banking-ledger/actions?approval_status=REQUIRED&limit=50", "/v1/db/banking-ledger/actions", "approval_status=REQUIRED&limit=50"},
+			{"/api/db/support-swarm/tables", "/v1/db/support-swarm/tables", ""},
+		}
+		for _, tc := range cases {
+			req := httptest.NewRequest(http.MethodGet, tc.in, nil)
+			req.Header.Set(iapJWTHeader, "valid")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d %s", tc.in, rec.Code, rec.Body.String())
+			}
+			m, p, _, q, _ := readGot()
+			if m != http.MethodGet || p != tc.wantOut || q != tc.wantQ {
+				t.Errorf("GET %s -> upstream %s %s?%s, want GET %s?%s", tc.in, m, p, q, tc.wantOut, tc.wantQ)
+			}
+		}
+	})
+
+	t.Run("stamps flagged_by, resolved_by, and decided_by on unprefixed and prefixed routes", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			inPath  string
+			wantEsc string
+			field   string
+			dupKey  string
+			body    string
+		}{
+			{
+				name:    "unprefixed action approval",
+				inPath:  "/api/actions/act-1/approval",
+				wantEsc: "/v1/actions/act-1/approval",
+				field:   "decided_by",
+				dupKey:  "DECIDED_BY",
+				body:    `{"decision":"approve","decided_by":"spoof@evil","DECIDED_BY":"spoof2@evil"}`,
+			},
+			{
+				name:    "unprefixed action approval trailing slash",
+				inPath:  "/api/actions/act-1/approval/",
+				wantEsc: "/v1/actions/act-1/approval/",
+				field:   "decided_by",
+				dupKey:  "Decided_By",
+				body:    `{"decision":"reject","Decided_By":"spoof@evil"}`,
+			},
+			{
+				name:    "prefixed incidents flag",
+				inPath:  "/api/db/banking-ledger/incidents",
+				wantEsc: "/v1/db/banking-ledger/incidents",
+				field:   "flagged_by",
+				dupKey:  "FLAGGED_BY",
+				body:    `{"step_id":"s-1","reason":"bad","flagged_by":"spoof@evil","FLAGGED_BY":"spoof2@evil"}`,
+			},
+			{
+				name:    "prefixed incidents flag trailing slash",
+				inPath:  "/api/db/banking-ledger/incidents/",
+				wantEsc: "/v1/db/banking-ledger/incidents/",
+				field:   "flagged_by",
+				dupKey:  "Flagged_By",
+				body:    `{"step_id":"s-1","reason":"bad","Flagged_By":"spoof@evil"}`,
+			},
+			{
+				name:    "prefixed review resolution",
+				inPath:  "/api/db/banking-ledger/incidents/inc-42/reviews",
+				wantEsc: "/v1/db/banking-ledger/incidents/inc-42/reviews",
+				field:   "resolved_by",
+				dupKey:  "Resolved_By",
+				body:    `{"table":"LedgerEntries","row_key":"[\"e1\"]","choice":"apply_policy","resolved_by":"spoof@evil","Resolved_By":"spoof2@evil"}`,
+			},
+			{
+				name:    "prefixed review resolution trailing slash",
+				inPath:  "/api/db/banking-ledger/incidents/inc-42/reviews/",
+				wantEsc: "/v1/db/banking-ledger/incidents/inc-42/reviews/",
+				field:   "resolved_by",
+				dupKey:  "RESOLVED_BY",
+				body:    `{"table":"LedgerEntries","row_key":"[\"e1\"]","choice":"keep_current","RESOLVED_BY":"spoof@evil"}`,
+			},
+			{
+				name:    "prefixed action approval",
+				inPath:  "/api/db/banking-ledger/actions/act-99/approval",
+				wantEsc: "/v1/db/banking-ledger/actions/act-99/approval",
+				field:   "decided_by",
+				dupKey:  "DECIDED_BY",
+				body:    `{"decision":"approve","decided_by":"spoof@evil","DECIDED_BY":"spoof2@evil"}`,
+			},
+			{
+				name:    "prefixed action approval trailing slash",
+				inPath:  "/api/db/banking-ledger/actions/act-99/approval/",
+				wantEsc: "/v1/db/banking-ledger/actions/act-99/approval/",
+				field:   "decided_by",
+				dupKey:  "Decided_By",
+				body:    `{"decision":"reject","Decided_By":"spoof@evil"}`,
+			},
+			{
+				name:    "encoded db and action id preserve RawPath and stamp",
+				inPath:  "/%61pi/db/bank%2Fprod/actions/act%2F7/approval",
+				wantEsc: "/v1/db/bank%2Fprod/actions/act%2F7/approval",
+				field:   "decided_by",
+				dupKey:  "DECIDED_BY",
+				body:    `{"decision":"approve","DECIDED_BY":"spoof@evil"}`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, tc.inPath, strings.NewReader(tc.body))
+				req.Header.Set(iapJWTHeader, "valid")
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("POST %s status = %d %s", tc.inPath, rec.Code, rec.Body.String())
+				}
+				m, _, esc, _, b := readGot()
+				if m != http.MethodPost || esc != tc.wantEsc {
+					t.Fatalf("upstream = %s %s, want POST %s", m, esc, tc.wantEsc)
+				}
+				var parsed map[string]any
+				if err := json.Unmarshal(b, &parsed); err != nil {
+					t.Fatalf("decode forwarded body: %v", err)
+				}
+				if parsed[tc.field] != "operator@example.com" {
+					t.Errorf("%s = %v, want operator@example.com", tc.field, parsed[tc.field])
+				}
+				if _, exists := parsed[tc.dupKey]; exists {
+					t.Errorf("expected duplicate %s removed: %v", tc.dupKey, parsed)
+				}
+			})
+		}
+	})
+
+	t.Run("non-canonical prefixed paths do not bypass stamping", func(t *testing.T) {
+		before := hits.Load()
+		for _, p := range []string{
+			"/api/db//incidents",
+			"/api//db/banking-ledger/incidents",
+			"/api/db/banking-ledger//incidents",
+			"/api/db/banking-ledger/actions//act-1/approval",
+			"/api/actions//act-1/approval",
+		} {
+			req := httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{"decision":"approve","decided_by":"evil"}`))
+			req.Header.Set(iapJWTHeader, "valid")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if hits.Load() != before {
+				t.Fatalf("non-canonical path %s reached upstream without canonical redirect (status=%d)", p, rec.Code)
+			}
+		}
+	})
+
+	t.Run("unauthenticated and invalid JSON on prefixed approval route fail before forwarding", func(t *testing.T) {
+		before := hits.Load()
+		req := httptest.NewRequest(http.MethodPost, "/api/db/banking-ledger/actions/act-1/approval", strings.NewReader(`{bad`))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("unauthenticated status = %d, want 401", rec.Code)
+		}
+
+		req = httptest.NewRequest(http.MethodPost, "/api/db/banking-ledger/actions/act-1/approval", strings.NewReader(`[]`))
+		req.Header.Set(iapJWTHeader, "valid")
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("invalid JSON status = %d, want 400", rec.Code)
+		}
+
+		if hits.Load() != before {
+			t.Errorf("upstream hit %d times on rejected requests", hits.Load()-before)
+		}
+	})
+
+	t.Run("prefixed preview and resolve routes proxy without stamping", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/db/banking-ledger/preview", strings.NewReader(`{"step_id":"s-1"}`))
+		req.Header.Set(iapJWTHeader, "valid")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST preview status = %d %s", rec.Code, rec.Body.String())
+		}
+		_, p, _, _, b := readGot()
+		if p != "/v1/db/banking-ledger/preview" || string(b) != `{"step_id":"s-1"}` {
+			t.Errorf("preview upstream = %q body=%q", p, string(b))
+		}
+	})
 }
