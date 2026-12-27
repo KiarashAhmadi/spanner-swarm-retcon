@@ -16,7 +16,7 @@ How to work this backlog:
 - [m1-sdk-lineage.md](m1-sdk-lineage.md) — Python SDK read/commit/turn-linking and Go blast-radius graph query
 - [m2-containment.md](m2-containment.md) — Live quarantine sweep, commit-gate race test, and crash-safe coordinator
 - [m3-resolution-escrow.md](m3-resolution-escrow.md) — Dry-run preview, MVCC undo, 3-way merge/review, and escrow dispatcher
-- [m4-drift-audit.md](m4-drift-audit.md) — Change Stream drift detector, BigQuery archive, and archive recovery
+- [m4-drift-audit.md](m4-drift-audit.md) — Change Stream drift detector (M4.2 BigQuery archive withdrawn and M4.3 archive recovery dropped by D28)
 - [m5-replay-demo.md](m5-replay-demo.md) — Support swarm demo, five real-Spanner acceptance checks, and healing replay (forensic replay is deferred past MVP)
 
 ### Pluggable Platform Roadmap (M6 complete; M7–M8 pending)
