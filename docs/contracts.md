@@ -320,7 +320,7 @@ CREATE CHANGE STREAM RetconChanges
 
 ### Demo & Test Fixture Schemas (Outside `schema/`)
 
-- **`demo/schema/support_swarm.sql`** (moved from `schema/migrations/0002_support_swarm.sql`): E-commerce demo business tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory` with `ARRAY<FLOAT32>(vector_length=>768)` exact KNN via `COSINE_DISTANCE`), `CustomerId` indexes, `SupportGraph`, and `ALTER CHANGE STREAM RetconChanges SET FOR Customers, CustomerLinks, Tickets, Orders, Refunds, AgentMemory, retcon.Incidents, retcon.Actions, retcon.ReviewItems, retcon.QuarantinedRows;`. Never watch `retcon.StreamPartitions` or `retcon.DriftEvents` (prevents a self-feeding loop).
+- **`demo/schema/support_swarm.sql`**: E-commerce demo business tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory` with `ARRAY<FLOAT32>(vector_length=>768)` exact KNN via `COSINE_DISTANCE`), `CustomerId` indexes, `SupportGraph`, and `ALTER CHANGE STREAM RetconChanges SET FOR Customers, CustomerLinks, Tickets, Orders, Refunds, AgentMemory, retcon.Incidents, retcon.Actions, retcon.ReviewItems, retcon.QuarantinedRows;`. Never watch `retcon.StreamPartitions` or `retcon.DriftEvents` (prevents a self-feeding loop).
 - **`controlplane/internal/testdb/testdata/generic_fixture.sql`**: Neutral domain-agnostic fixture used by non-demo Go, Python SDK, and core E2E integration tests (`Entities`, `EntityLinks`, `Records`, `Embeddings`, `EntityGraph`, customer named schema `app.Assets`, untracked collision-proof default-schema `Actions`, untracked `UntrackedNotes`, and `ALTER CHANGE STREAM RetconChanges SET FOR ...`).
 
 ## 4. Contamination Semantics

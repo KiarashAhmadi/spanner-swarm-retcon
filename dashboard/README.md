@@ -88,4 +88,4 @@ go test -v ./...
 docker build -t retcon-dashboard:local ./dashboard
 ```
 
-Cloud Build uses `dashboard/cloudbuild.yaml` with `_IMAGE` and `_IMAGE_LATEST` substitutions and `CLOUD_LOGGING_ONLY` logging (invoked by `infra/deploy.sh`).
+Cloud Build uses `dashboard/cloudbuild.yaml` with `_IMAGE` and `_IMAGE_LATEST` substitutions and `CLOUD_LOGGING_ONLY` logging (invoked by `infra/build-images.sh`, which `infra/deploy.sh` runs).

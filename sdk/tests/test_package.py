@@ -1,4 +1,4 @@
-"""Smoke test verifying the placeholder retcon package is importable."""
+"""Smoke test verifying the retcon package and its core modules are importable."""
 
 import retcon
 import retcon.committer
