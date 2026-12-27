@@ -113,6 +113,91 @@ func TestM7_2_ClassifyExternalWrite_Table(t *testing.T) {
 	}
 }
 
+// TestI6_ClassifyExternalWrite_WildcardNeverTrustsUntagged verifies (F6) that an
+// empty transaction tag matches no TRUSTED rule — including a bare "*" wildcard —
+// so untagged external writes are always recorded as drift rather than suppressed (I6).
+func TestI6_ClassifyExternalWrite_WildcardNeverTrustsUntagged(t *testing.T) {
+	cases := []struct {
+		name        string
+		rules       []DriftRule
+		table       string
+		tag         string
+		quarantined bool
+		want        Classification
+	}{
+		{
+			name: "bare wildcard on all tables never trusts untagged write on healthy row",
+			rules: []DriftRule{
+				{TableName: "*", TransactionTag: "*", Disposition: store.DriftDispositionTrusted},
+			},
+			table:       "Orders",
+			tag:         "",
+			quarantined: false,
+			want:        Classification{Trusted: false, RecordDrift: true, RecordAlert: false},
+		},
+		{
+			name: "bare wildcard on all tables never trusts untagged write on quarantined row",
+			rules: []DriftRule{
+				{TableName: "*", TransactionTag: "*", Disposition: store.DriftDispositionTrusted},
+			},
+			table:       "Orders",
+			tag:         "",
+			quarantined: true,
+			want:        Classification{Trusted: false, RecordDrift: true, RecordAlert: true},
+		},
+		{
+			name: "bare wildcard on specific table never trusts untagged write",
+			rules: []DriftRule{
+				{TableName: "Entities", TransactionTag: "*", Disposition: store.DriftDispositionTrusted},
+			},
+			table:       "Entities",
+			tag:         "",
+			quarantined: false,
+			want:        Classification{Trusted: false, RecordDrift: true, RecordAlert: false},
+		},
+		{
+			name: "bare wildcard still trusts non-empty tagged write on healthy row",
+			rules: []DriftRule{
+				{TableName: "*", TransactionTag: "*", Disposition: store.DriftDispositionTrusted},
+			},
+			table:       "Orders",
+			tag:         "erp-sync",
+			quarantined: false,
+			want:        Classification{Trusted: true, RecordDrift: false, RecordAlert: false},
+		},
+		{
+			name: "bare wildcard still alerts on non-empty tagged write to quarantined row",
+			rules: []DriftRule{
+				{TableName: "*", TransactionTag: "*", Disposition: store.DriftDispositionTrusted},
+			},
+			table:       "Orders",
+			tag:         "erp-sync",
+			quarantined: true,
+			want:        Classification{Trusted: true, RecordDrift: false, RecordAlert: true},
+		},
+		{
+			name: "exact DRIFT rule still overrides bare wildcard TRUSTED for tagged write",
+			rules: []DriftRule{
+				{TableName: "*", TransactionTag: "*", Disposition: store.DriftDispositionTrusted},
+				{TableName: "*", TransactionTag: "blocked-job", Disposition: store.DriftDispositionDrift},
+			},
+			table:       "Orders",
+			tag:         "blocked-job",
+			quarantined: false,
+			want:        Classification{Trusted: false, RecordDrift: true, RecordAlert: false},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassifyExternalWrite(tc.rules, tc.table, tc.tag, tc.quarantined)
+			if got != tc.want {
+				t.Fatalf("ClassifyExternalWrite(%q, %q, q=%v) = %+v, want %+v", tc.table, tc.tag, tc.quarantined, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestM7_2_DeterministicAlertID_And_ParseQuarantineEvents(t *testing.T) {
 	tUTC := time.Date(2026, 12, 27, 1, 0, 0, 123456000, time.UTC)
 	tPlus2 := tUTC.In(time.FixedZone("UTC+2", 2*3600))

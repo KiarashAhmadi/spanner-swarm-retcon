@@ -174,7 +174,7 @@ func (f *fakeContainmentRunner) GetIncident(_ context.Context, incidentID string
 	return inc, nil
 }
 
-func TestM7_4_I4_I6_I12_TriggerService_LocatorsModesAndIdempotency(t *testing.T) {
+func TestM7_4_I12_TriggerService_LocatorsModesAndIdempotency(t *testing.T) {
 	st := newFakeTriggerStore()
 	st.byConv["agent-a|run-1|0"] = "step-conv-0"
 	st.byRow[`Orders|["o1"]`] = "step-row-1"

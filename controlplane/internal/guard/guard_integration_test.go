@@ -22,7 +22,7 @@ import (
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/testdb"
 )
 
-func TestM7_4_I4_I5_I6_I8_I12_GuardRulesAndExternalTriggers_RealSpanner(t *testing.T) {
+func TestM7_4_I4_I6_I12_GuardRulesAndExternalTriggers_RealSpanner(t *testing.T) {
 	ctx := context.Background()
 	client := testdb.Client(t)
 
@@ -210,7 +210,7 @@ func TestM7_4_I4_I5_I6_I8_I12_GuardRulesAndExternalTriggers_RealSpanner(t *testi
 		t.Fatalf("expected deduplicated run 2 with 0 new triggers/alerts, got %+v", sum2)
 	}
 
-	// Verify Scenario A containment state (I4, I5, I6).
+	// Verify Scenario A containment state (I4, I6).
 	if got := readStepStatus(t, client, s0.StepID); got != store.StepStatusQuarantined {
 		t.Fatalf("s0 status = %q, want QUARANTINED", got)
 	}

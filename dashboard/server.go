@@ -18,8 +18,11 @@ import (
 )
 
 const (
-	maxProxyBodyBytes int64 = 2 << 20 // 2 MiB
+	maxProxyBodyBytes        int64 = 2 << 20 // 2 MiB
+	triggersForbiddenMessage       = "triggers endpoint is not reachable through the dashboard"
 )
+
+var errTriggersForbidden = errors.New(triggersForbiddenMessage)
 
 type emailContextKey struct{}
 
@@ -101,7 +104,18 @@ func NewServer(cfg Config, deps ServerDeps) (http.Handler, error) {
 	// SPA static files and fallback routing.
 	mux.HandleFunc("/", s.handleSPA)
 
-	return securityHeadersMiddleware(mux), nil
+	// Intercept trigger paths before ServeMux canonicalization so non-canonical
+	// variants (e.g. double slashes or dot-segment traversal) return 403 JSON
+	// rather than a 301/307 redirect, while still requiring auth first.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isForbiddenTriggerRequest(r) {
+			s.requireAuth(http.HandlerFunc(s.handleForbiddenTrigger)).ServeHTTP(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+
+	return securityHeadersMiddleware(handler), nil
 }
 
 type server struct {
@@ -134,8 +148,14 @@ func newCoordinatorProxy(targetURL *url.URL, transport http.RoundTripper, logger
 	basePath := strings.TrimRight(target.Path, "/")
 	baseRawPath := strings.TrimRight(target.RawPath, "/")
 
+	guardedTransport := &triggerDenyRoundTripper{
+		base:        transport,
+		basePath:    basePath,
+		baseRawPath: baseRawPath,
+	}
+
 	return &httputil.ReverseProxy{
-		Transport:     transport,
+		Transport:     guardedTransport,
 		FlushInterval: -1,
 		ErrorLog:      logger,
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -179,6 +199,10 @@ func newCoordinatorProxy(targetURL *url.URL, transport http.RoundTripper, logger
 			if errors.Is(err, context.Canceled) {
 				return
 			}
+			if errors.Is(err, errTriggersForbidden) {
+				writeError(w, http.StatusForbidden, triggersForbiddenMessage)
+				return
+			}
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
 				writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
@@ -188,6 +212,119 @@ func newCoordinatorProxy(targetURL *url.URL, transport http.RoundTripper, logger
 			writeError(w, http.StatusBadGateway, "coordinator unreachable")
 		},
 	}
+}
+
+// triggerDenyRoundTripper enforces the triggers deny-list on the final rewritten
+// upstream URL inside the reverse proxy before any OIDC token fetch or network call.
+type triggerDenyRoundTripper struct {
+	base        http.RoundTripper
+	basePath    string
+	baseRawPath string
+}
+
+func (rt *triggerDenyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	relPath := req.URL.Path
+	if rt.basePath != "" {
+		relPath = strings.TrimPrefix(relPath, rt.basePath)
+	}
+	relRawPath := req.URL.RawPath
+	if relRawPath != "" {
+		bp := rt.baseRawPath
+		if bp == "" {
+			bp = rt.basePath
+		}
+		if bp != "" {
+			relRawPath = strings.TrimPrefix(relRawPath, bp)
+		}
+	}
+	if isTriggersUpstreamPath(relPath, relRawPath) {
+		return nil, errTriggersForbidden
+	}
+	return rt.base.RoundTrip(req)
+}
+
+func isForbiddenTriggerRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	mappedPath, mappedRawPath := rewriteAPIPath(r.URL.Path, r.URL.RawPath)
+	if isTriggersUpstreamPath(mappedPath, mappedRawPath) {
+		return true
+	}
+	cleanIn := path.Clean("/" + r.URL.Path)
+	trimmedRaw := ""
+	if r.URL.RawPath != "" {
+		trimmedRaw = "/" + strings.TrimLeft(r.URL.RawPath, "/")
+	}
+	if cleanIn != r.URL.Path || trimmedRaw != r.URL.RawPath {
+		cleanMapped, cleanMappedRaw := rewriteAPIPath(cleanIn, trimmedRaw)
+		if isTriggersUpstreamPath(cleanMapped, cleanMappedRaw) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTriggersUpstreamPath reports whether the rewritten coordinator upstream path
+// targets /v1/triggers or /v1/db/{db}/triggers (or any subpath beneath them),
+// accounting for trailing slashes, repeated slashes, dot-segment traversal,
+// percent-encoding (including %2F inside {db}), and mixed-case "db" / "triggers".
+func isTriggersUpstreamPath(upstreamPath, upstreamRawPath string) bool {
+	if isTriggersSegments(splitCleanSegments(upstreamPath, false)) {
+		return true
+	}
+	if upstreamRawPath != "" {
+		if isTriggersSegments(splitCleanSegments(upstreamRawPath, true)) {
+			return true
+		}
+		if unescaped, err := url.PathUnescape(upstreamRawPath); err == nil {
+			if isTriggersSegments(splitCleanSegments(unescaped, false)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func splitCleanSegments(p string, unescape bool) []string {
+	parts := strings.Split(p, "/")
+	segs := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		seg := part
+		if unescape {
+			if decoded, err := url.PathUnescape(part); err == nil {
+				seg = decoded
+			}
+		}
+		if seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segs) > 0 {
+				segs = segs[:len(segs)-1]
+			}
+			continue
+		}
+		segs = append(segs, seg)
+	}
+	return segs
+}
+
+func isTriggersSegments(segs []string) bool {
+	if len(segs) >= 2 && strings.EqualFold(segs[0], "v1") && strings.EqualFold(segs[1], "triggers") {
+		return true
+	}
+	if len(segs) >= 4 &&
+		strings.EqualFold(segs[0], "v1") &&
+		strings.EqualFold(segs[1], "db") &&
+		segs[2] != "" &&
+		strings.EqualFold(segs[3], "triggers") {
+		return true
+	}
+	return false
 }
 
 func stripProxyAuthHeaders(h http.Header) {
@@ -283,8 +420,16 @@ func (s *server) handleMe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *server) handleForbiddenTrigger(w http.ResponseWriter, _ *http.Request) {
+	writeError(w, http.StatusForbidden, triggersForbiddenMessage)
+}
+
 func (s *server) proxyWithBodyLimit() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isForbiddenTriggerRequest(r) {
+			writeError(w, http.StatusForbidden, triggersForbiddenMessage)
+			return
+		}
 		if r.ContentLength > maxProxyBodyBytes {
 			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return

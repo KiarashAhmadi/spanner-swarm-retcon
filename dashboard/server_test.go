@@ -1543,3 +1543,253 @@ func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 		}
 	})
 }
+
+// TestI6_I12_ProxyRefusesTriggersEndpoint verifies (F1) that the dashboard proxy
+// refuses every request whose final rewritten upstream path targets the
+// machine-to-machine triggers endpoint (/v1/triggers or /v1/db/{db}/triggers)
+// for any HTTP method with 403 JSON without ever reaching the coordinator (I6, I12).
+func TestI6_I12_ProxyRefusesTriggersEndpoint(t *testing.T) {
+	var (
+		upstreamHits atomic.Int32
+		oidcCalls    atomic.Int32
+		lastPathMu   sync.Mutex
+		lastPath     string
+	)
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		lastPathMu.Lock()
+		lastPath = r.URL.Path
+		lastPathMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer coord.Close()
+
+	srv, err := NewServer(Config{
+		CoordinatorURL:  mustURL(t, coord.URL),
+		StaticDir:       newStaticDir(t),
+		AuthMode:        AuthModeIAP,
+		IAPAudience:     "aud",
+		CoordinatorAuth: CoordinatorAuthOIDC,
+	}, ServerDeps{
+		IAPValidator: IAPValidatorFunc(func(_ context.Context, jwt string) (string, error) {
+			if jwt == "valid" {
+				return "accounts.google.com:operator@example.com", nil
+			}
+			return "", errors.New("invalid")
+		}),
+		TokenProvider: TokenProviderFunc(func(context.Context) (string, error) {
+			oidcCalls.Add(1)
+			return "oidc-token", nil
+		}),
+		Logger: discardLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertForbiddenJSON := func(t *testing.T, method, target string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s %s: status = %d, want 403 (body=%q)", method, target, rec.Code, rec.Body.String())
+			return
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+			t.Errorf("%s %s: Content-Type = %q, want application/json", method, target, ct)
+		}
+		var payload map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Errorf("%s %s: body is not valid JSON error (%v): %q", method, target, err, rec.Body.String())
+			return
+		}
+		if strings.TrimSpace(payload["error"]) == "" {
+			t.Errorf("%s %s: expected non-empty error field in JSON body: %v", method, target, payload)
+		}
+	}
+
+	t.Run("all HTTP methods refused on plain unprefixed and prefixed paths", func(t *testing.T) {
+		methods := []string{
+			http.MethodGet,
+			http.MethodPost,
+			http.MethodPut,
+			http.MethodPatch,
+			http.MethodDelete,
+			http.MethodHead,
+			http.MethodOptions,
+		}
+		paths := []string{
+			"/api/triggers",
+			"/api/db/banking-ledger/triggers",
+		}
+		for _, p := range paths {
+			for _, method := range methods {
+				var body io.Reader
+				if method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch {
+					body = strings.NewReader(`{"source":"forged","mode":"contain","step_id":"s-1"}`)
+				}
+				req := httptest.NewRequest(method, p, body)
+				req.Header.Set(iapJWTHeader, "valid")
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				assertForbiddenJSON(t, method, p, rec)
+				assertSecurityHeaders(t, rec.Header())
+			}
+		}
+		if got := upstreamHits.Load(); got != 0 {
+			t.Fatalf("upstream received %d requests, want 0", got)
+		}
+		if got := oidcCalls.Load(); got != 0 {
+			t.Fatalf("OIDC token provider called %d times for denied requests, want 0", got)
+		}
+	})
+
+	t.Run("trailing-slash double-slash percent-encoded mixed-case-db and traversal variants refused", func(t *testing.T) {
+		variants := []string{
+			// Plain and query string
+			"/api/triggers?source=spoof",
+			"/api/db/banking-ledger/triggers?source=spoof",
+			// Trailing slashes
+			"/api/triggers/",
+			"/api/triggers///",
+			"/api/db/banking-ledger/triggers/",
+			"/api/db/banking-ledger/triggers//",
+			// Double slashes
+			"/api//triggers",
+			"//api/triggers",
+			"/api//db/banking-ledger/triggers",
+			"/api/db//banking-ledger/triggers",
+			"/api/db/banking-ledger//triggers",
+			"/api//db//banking-ledger//triggers/",
+			// Percent-encoded
+			"/api/%74riggers",
+			"/%61pi/triggers",
+			"/%61pi/db/banking-ledger/triggers",
+			"/api/%64b/banking-ledger/triggers",
+			"/api/%64%62/banking-ledger/%74riggers",
+			"/api/db/banking-ledger/%74riggers",
+			"/api/db/banking-ledger/%74riggers/",
+			"/api/db/bank%2Fprod/triggers",
+			"/api/db/bank%2Fprod/triggers/",
+			"/api/db/bank%2Fprod/%74riggers",
+			"/api/db/banking-ledger/triggers%2F",
+			// Mixed-case db and triggers
+			"/api/DB/banking-ledger/triggers",
+			"/api/Db/banking-ledger/triggers",
+			"/api/dB/banking-ledger/triggers",
+			"/api/DB/banking-ledger/triggers/",
+			"/api/DB/banking-ledger//triggers",
+			"/api/Db/bank%2Fprod/%74riggers",
+			"/api/Triggers",
+			"/api/db/banking-ledger/TRIGGERS",
+			// Dot-segment traversal and subpaths
+			"/api/foo/../triggers",
+			"/api/db/banking-ledger/foo/../triggers",
+			"/api/foo/%2e%2e/triggers",
+			"/api/triggers/extra",
+			"/api/db/banking-ledger/triggers/extra",
+			// Database literally named "triggers" targeting triggers endpoint
+			"/api/db/triggers/triggers",
+		}
+		for _, target := range variants {
+			for _, method := range []string{http.MethodPost, http.MethodGet} {
+				var body io.Reader
+				if method == http.MethodPost {
+					body = strings.NewReader(`{"source":"forged","mode":"contain","step_id":"s-1"}`)
+				}
+				req := httptest.NewRequest(method, target, body)
+				req.Header.Set(iapJWTHeader, "valid")
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				assertForbiddenJSON(t, method, target, rec)
+			}
+		}
+		if got := upstreamHits.Load(); got != 0 {
+			t.Fatalf("upstream received %d requests across variants, want 0", got)
+		}
+		if got := oidcCalls.Load(); got != 0 {
+			t.Fatalf("OIDC token provider called %d times across variants, want 0", got)
+		}
+	})
+
+	t.Run("enforced directly inside proxy handler on rewritten upstream path with base path", func(t *testing.T) {
+		proxy := newCoordinatorProxy(
+			mustURL(t, coord.URL+"/coord-prefix"),
+			&oidcRoundTripper{
+				base: defaultProxyTransport(),
+				tokens: TokenProviderFunc(func(context.Context) (string, error) {
+					oidcCalls.Add(1)
+					return "should-not-be-fetched", nil
+				}),
+			},
+			discardLogger(),
+		)
+		directTargets := []string{
+			"/api/triggers",
+			"/api/triggers/",
+			"/api//triggers",
+			"/api/db/banking-ledger/triggers",
+			"/api/db/banking-ledger/triggers/",
+			"/api/db/banking-ledger//triggers",
+			"/api/DB/banking-ledger/%74riggers",
+			"/api/db/bank%2Fprod/triggers",
+		}
+		for _, target := range directTargets {
+			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"source":"forged","mode":"contain","step_id":"s-1"}`))
+			rec := httptest.NewRecorder()
+			proxy.ServeHTTP(rec, req)
+			assertForbiddenJSON(t, http.MethodPost, target, rec)
+		}
+		if got := upstreamHits.Load(); got != 0 {
+			t.Fatalf("direct proxy forwarded %d requests, want 0", got)
+		}
+		if got := oidcCalls.Load(); got != 0 {
+			t.Fatalf("direct proxy fetched OIDC token %d times, want 0", got)
+		}
+	})
+
+	t.Run("unauthenticated requests to triggers still return 401 without reaching upstream", func(t *testing.T) {
+		for _, target := range []string{
+			"/api/triggers",
+			"/api//triggers",
+			"/api/db/banking-ledger/triggers",
+			"/api/DB/banking-ledger/triggers",
+		} {
+			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"source":"forged"}`))
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Errorf("unauthenticated POST %s = %d, want 401", target, rec.Code)
+			}
+		}
+		if got := upstreamHits.Load(); got != 0 {
+			t.Fatalf("unauthenticated trigger requests reached upstream %d times", got)
+		}
+	})
+
+	t.Run("non-trigger routes naming triggers as table or db id still proxy normally", func(t *testing.T) {
+		allowed := []struct {
+			in      string
+			wantOut string
+		}{
+			{"/api/tables/triggers/rows", "/v1/tables/triggers/rows"},
+			{"/api/db/banking-ledger/tables/triggers/rows", "/v1/db/banking-ledger/tables/triggers/rows"},
+			{"/api/db/triggers/overview", "/v1/db/triggers/overview"},
+		}
+		for _, tc := range allowed {
+			req := httptest.NewRequest(http.MethodGet, tc.in, nil)
+			req.Header.Set(iapJWTHeader, "valid")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s = %d %s, want 200", tc.in, rec.Code, rec.Body.String())
+			}
+			lastPathMu.Lock()
+			got := lastPath
+			lastPathMu.Unlock()
+			if got != tc.wantOut {
+				t.Errorf("GET %s upstream path = %q, want %q", tc.in, got, tc.wantOut)
+			}
+		}
+	})
+}

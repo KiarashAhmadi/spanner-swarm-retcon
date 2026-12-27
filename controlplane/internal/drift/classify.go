@@ -68,6 +68,7 @@ const (
 //  3. Longer prefix beats shorter prefix.
 //  4. If rules tie, DRIFT wins over TRUSTED (fail-safe).
 //  5. If no rule matches, disposition defaults to DRIFT.
+//  6. Untagged writes (txTag == "") never match any TRUSTED rule, including a bare "*".
 func ClassifyExternalWrite(rules []DriftRule, tableName, txTag string, quarantined bool) Classification {
 	trusted := matchTrustedRule(rules, tableName, txTag)
 	return Classification{
@@ -78,6 +79,10 @@ func ClassifyExternalWrite(rules []DriftRule, tableName, txTag string, quarantin
 }
 
 func matchTrustedRule(rules []DriftRule, tableName, txTag string) bool {
+	if txTag == "" {
+		return false
+	}
+
 	bestFound := false
 	bestTableSpec := -1 // 2 = exact table, 1 = "*"
 	bestExactTag := false
@@ -104,7 +109,7 @@ func matchTrustedRule(rules []DriftRule, tableName, txTag string) bool {
 			}
 			prefixLen = len(prefix)
 		} else {
-			if txTag == "" || r.TransactionTag != txTag {
+			if r.TransactionTag != txTag {
 				continue
 			}
 			exactTag = true
