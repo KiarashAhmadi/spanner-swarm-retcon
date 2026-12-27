@@ -8,7 +8,7 @@ help: ## Show available targets
 	@echo "Retcon workflow targets:"
 	@echo "  make check              Run Go, Python, and dashboard formatting, lint, build, and tests (offline)"
 	@echo "  make check-go           Run gofmt, go vet (incl. integration tag), go build, and go test in controlplane/"
-	@echo "  make check-python       Run ruff check, ruff format --check, and offline pytest in sdk/, demo/, and e2e/"
+	@echo "  make check-python       Run ruff check, ruff format --check, and offline pytest in sdk/, demo/, mcp/, and e2e/"
 	@echo "  make check-dashboard    Run gofmt/vet/build/test in dashboard/ and typecheck/build/test in dashboard/web/"
 	@echo "  make check-terraform    Run terraform fmt -check, init -backend=false, and validate across infra/terraform/"
 	@echo "  make check-integration  Run Go, Python, demo, and e2e integration tests on a real Spanner instance"
@@ -30,12 +30,16 @@ check-go: ## Verify Go formatting, vet, build, and unit tests
 		go build ./... && \
 		go test ./...
 
-check-python: ## Verify Python lint, formatting, and offline tests across sdk/, demo/, and e2e/
+check-python: ## Verify Python lint, formatting, and offline tests across sdk/, demo/, mcp/, and e2e/
 	cd sdk && \
 		uv run ruff check . && \
 		uv run ruff format --check . && \
 		uv run pytest -q -m "not integration"
 	cd demo && \
+		uv run ruff check . && \
+		uv run ruff format --check . && \
+		uv run pytest -q -m "not integration"
+	cd mcp && \
 		uv run ruff check . && \
 		uv run ruff format --check . && \
 		uv run pytest -q -m "not integration"
@@ -90,6 +94,9 @@ check-integration: ## Run Go, Python, demo, and e2e integration tests in tempora
 				else \
 					uv run --with "google-cloud-spanner>=3.72.0" python -m pytest -q -m integration; \
 				fi) && \
+			if [ -f ../mcp/pyproject.toml ]; then \
+				(cd ../mcp && uv run pytest -q -m integration); \
+			fi && \
 			if [ -d ../e2e ]; then \
 				if [ -f ../e2e/go.mod ] && [ -n "$$(find ../e2e -name "*_test.go" -print -quit)" ]; then \
 					(cd ../e2e && go test -v -p 1 -tags integration ./...); \

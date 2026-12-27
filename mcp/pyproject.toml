@@ -1,0 +1,42 @@
+[project]
+name = "retcon-mcp"
+version = "0.1.0"
+description = "Model Context Protocol (MCP) server exposing Retcon-tracked Cloud Spanner tables with transactional lineage and quarantine gating."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "retcon-sdk",
+  "mcp>=2.0.0",
+  "starlette>=0.40.0",
+  "uvicorn>=0.30.0",
+]
+
+[project.scripts]
+retcon-mcp = "retcon_mcp.__main__:main"
+
+[dependency-groups]
+dev = [
+  "anyio>=4.0.0",
+  "httpx>=0.27.0",
+  "pytest",
+  "ruff",
+]
+
+[tool.uv.sources]
+retcon-sdk = { path = "../sdk", editable = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/retcon_mcp"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "integration: tests that run against a real Cloud Spanner instance",
+]

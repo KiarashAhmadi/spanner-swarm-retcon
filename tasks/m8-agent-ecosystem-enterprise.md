@@ -2,7 +2,7 @@
 
 Enable any MCP-compatible agent framework to plug into Retcon, package declarative deployment for customer GCP environments, and manage multiple attached Spanner databases from a single control plane and dashboard.
 
-- [ ] **M8.1 Retcon Spanner MCP server**
+- [x] **M8.1 Retcon Spanner MCP server**
   - **Needs:** M6.4, M7.1
   - **Files:** `mcp/`, `sdk/`, `e2e/`, `Makefile`, `docs/contracts.md`
   - **Scope:** Expose the Retcon SDK as a standard Model Context Protocol (MCP) server pointed at any attached Spanner database. Auto-generate typed read, query, filtered aggregate, vector search, write, handoff, and escrowed action tools from `INFORMATION_SCHEMA` and `retcon.TablePolicies`, enforcing single-snapshot reads, I1/I2 commit gating, I3 think-outside-txn, I10 ID-only lineage, and I11 aggregate limits for any MCP-compatible agent framework (ADK, LangGraph, CrewAI, or non-Python agents).

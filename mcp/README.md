@@ -1,0 +1,45 @@
+# Retcon Spanner MCP Server (`retcon-mcp`)
+
+Model Context Protocol (MCP) server exposing any Retcon-attached Cloud Spanner database to MCP-compatible agent frameworks (ADK, LangGraph, CrewAI, or non-Python agents) on top of `retcon-sdk` (D25).
+
+## Tools
+
+All tools are generated dynamically from `INFORMATION_SCHEMA`, `retcon.TrackedTables`, `retcon.TablePolicies`, and `retcon.EscrowPolicies`. No raw SQL tool is exposed.
+
+- **Turn lifecycle:** `begin_turn`, `commit_turn`, `abort_turn`
+- **Reads (per table):** `get_<table>`, `query_<table>`, `aggregate_<table>` (requires a non-empty `where` filter, I11), `vector_search_<table>` (tables with a vector column)
+- **Writes (per writable table):** `insert_<table>`, `update_<table>`, `delete_<table>` (omitted for `READ_ONLY_TRACKED` tables)
+- **Handoffs & escrowed actions:** `send_handoff`, `receive_handoffs`, `request_action` (`action_type` enum from `retcon.EscrowPolicies`; returns effective hold seconds and whether approval is required)
+
+Named-schema tables map `.` to `__` in tool names (for example `app.Assets` becomes `get_app__Assets`).
+
+## Running
+
+Required environment variables (or equivalent CLI flags):
+
+- `RETCON_SPANNER_PROJECT`
+- `RETCON_SPANNER_INSTANCE`
+- `RETCON_DATABASE`
+
+```bash
+# Streamable HTTP (serves /mcp and GET /health on 0.0.0.0:${PORT:-8080})
+cd mcp && uv run retcon-mcp --transport http
+
+# Stdio transport (local agent frameworks)
+cd mcp && uv run retcon-mcp --transport stdio
+```
+
+Docker build (build context is the repository root):
+
+```bash
+docker build -f mcp/Dockerfile -t retcon-mcp .
+```
+
+## Development & Tests
+
+```bash
+cd mcp
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest -q -m "not integration"
+```

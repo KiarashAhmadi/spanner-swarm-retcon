@@ -531,3 +531,23 @@ client.receive_handoffs(max_duration="5s", *, to_agent=None) -> Iterator[Handoff
 - `make check-integration` runs two temporary-database passes sequentially: (1) Go `controlplane/`, Python `sdk/`, and core `e2e/` tests against two temporary databases (`withdb --secondary --extra-ddl ../controlplane/internal/testdb/testdata/generic_fixture.sql`); (2) `demo/` integration tests and `e2e/tests/test_multi_run_isolation.py` against `demo/schema/support_swarm.sql`. `make check-demo` uses `--extra-ddl ../demo/schema/support_swarm.sql`.
 - Go integration tests run with `-p 1`. Because tests share one database, every test uses fresh UUIDs and asserts only on its own IDs.
 - Test names/docstrings explicitly name the invariant IDs they verify (e.g. `TestI4_...`).
+
+## 14. Retcon Spanner MCP Server (`retcon-mcp`, D25)
+
+Python MCP server package (`mcp/`, depending on `retcon-sdk` and the official `mcp` SDK) serving stdio (`--transport stdio`) and streamable HTTP (`--transport http`, mounted at `/mcp` plus `GET /health` returning `200 {"status":"ok"}` on `0.0.0.0:${PORT:-8080}`). Requires `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE` explicitly.
+
+- **Turn lifecycle (state held in process, D25):**
+  - `begin_turn({agent_id, run_id?, handoff_id?, kind?})` -> `{turn_id, agent_id, run_id, turn_seq, prev_step_id}`
+  - `commit_turn({turn_id})` -> `{turn_id, step_id, commit_ts, run_id, turn_seq}`
+  - `abort_turn({turn_id})` -> `{turn_id, aborted: true}`
+- **Per-table tools** generated dynamically from `INFORMATION_SCHEMA`, `retcon.TrackedTables`, and `retcon.TablePolicies` (named-schema tables map `.` to `__`, e.g. `app.Assets` -> `app__Assets`; no raw SQL tool is ever exposed):
+  - `get_<S>({turn_id, key: {<pk>: ...}})` -> `{found, row}`
+  - `query_<S>({turn_id, where?: {...}, order_by?, limit?})` -> `{rows, count}`
+  - `aggregate_<S>({turn_id, op, column?, where: {...}})` -> `{op, column, value}` (non-empty `where` required in JSON Schema with `minProperties: 1` and re-enforced by the SDK, I11)
+  - `vector_search_<S>({turn_id, column?, vector, k?, where?})` -> `{rows, count}` (generated only for tables with `ARRAY<FLOAT32>` or `ARRAY<FLOAT64>` columns)
+  - `insert_<S>({turn_id, row})`, `update_<S>({turn_id, row})`, `delete_<S>({turn_id, key})` -> `{staged: true, op, table}` (omitted for `READ_ONLY_TRACKED` tables; SDK write rejection still enforces read-only tables on stale caches)
+- **Handoffs & escrowed actions:**
+  - `send_handoff({turn_id, to_agent, payload})` -> `{handoff_id, to_agent}`
+  - `receive_handoffs({to_agent?, max_duration?, limit?})` -> `{handoffs, count}`
+  - `request_action({turn_id, action_type, payload})` -> `{action_id, action_type, hold_seconds, approval_required, risk_tier}` (`action_type` carries an `enum` of configured `retcon.EscrowPolicies` types when non-empty)
+- **Structured errors:** Tool failures return `CallToolResult(is_error=True)` with JSON payload `{error, retryable, stop, message}`. `QuarantinedError` maps to `{"error": "QUARANTINED", "retryable": false, "stop": true, "message": "..."}` and releases the turn so the agent stops rather than retries.
