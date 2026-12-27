@@ -134,7 +134,7 @@ databases:
           SELECT rw.StepId
           FROM retcon.RowWrites AS rw
           JOIN retcon.AgentSteps AS s ON s.StepId = rw.StepId
-          JOIN Accounts AS a ON TO_JSON_STRING([CAST(a.AccountId AS STRING)]) = rw.RowKey
+          JOIN Accounts AS a ON LOWER(CAST(a.AccountId AS STRING)) = JSON_VALUE(PARSE_JSON(rw.RowKey), '$[0]')
           WHERE rw.TableName = 'Accounts'
             AND s.Status = 'CLEAN'
             AND a.Balance < 0

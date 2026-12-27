@@ -162,6 +162,10 @@ Checked on the real regional Cloud Spanner Enterprise instance (`200` processing
 - **`CREATE OR REPLACE VIEW ... SQL SECURITY INVOKER` strict name resolution:** Cloud Spanner rejects `SELECT t.*` (dot-star) inside a view definition (`InvalidArgument: Dot-star is not allowed in strict name resolution mode`). Listing explicit non-hidden business columns (`SELECT t.<col1>, ...`, excluding `RetconStepId` and `RetconCommitTs`) works cleanly on default-schema tables, named-schema tables (`app.Assets`), and tables with `HIDDEN` tracking columns.
 - **Quarantine filter over all 7 PK types:** `WHERE NOT EXISTS (SELECT 1 FROM retcon.QuarantinedRows AS q WHERE q.TableName = '<canonical>' AND q.RestoredTs IS NULL AND <pkExpr> = JSON_VALUE(PARSE_JSON(q.RowKey), '$[i]'))` compiles and accurately hides quarantined rows and restores visibility when `RestoredTs` is populated across `UUID` (`LOWER(CAST(t.c AS STRING))`), `TIMESTAMP` (`FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E*SZ', t.c, 'UTC')`, both whole-second and fractional), `DATE` (`CAST(t.c AS STRING)`), `BYTES` (`TO_BASE64(t.c)`, both non-UTF8 and empty), `BOOL` (`CASE WHEN t.c THEN 'true' ELSE 'false' END`), `INT64` (`CAST(t.c AS STRING)`), and `STRING` (`t.c`).
 
+### M7.4 Deployed Rollout (Guard Rule SQL)
+
+- **`TO_JSON_STRING` on `ARRAY<STRING>` is rejected:** A guard rule that joined a business table to lineage with `TO_JSON_STRING([CAST(a.AccountId AS STRING)]) = rw.RowKey` failed at execution with `Unimplemented: Unsupported function: TO_JSON_STRING is not supported on values of type ARRAY<STRING>`. Compare a key column with the canonical `RowKey` through `LOWER(CAST(a.AccountId AS STRING)) = JSON_VALUE(PARSE_JSON(rw.RowKey), '$[0]')` instead (the same expression the `_Clean` views use). Checked through the deployed guard Cloud Run job and `gcloud spanner databases execute-sql` on a real instance.
+
 ## From the public docs
 
 - Queues, Spanner Graph, and vector indexes all need Enterprise or Enterprise Plus edition.
