@@ -1,5 +1,4 @@
-// Command detector runs the Retcon Change Stream drift detector and optional
-// BigQuery long-term audit archiver (M4.1–M4.2).
+// Command detector runs the Retcon Change Stream drift detector (M4.1).
 package main
 
 import (
@@ -14,7 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	"cloud.google.com/go/bigquery"
 	"cloud.google.com/go/spanner"
 
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/drift"
@@ -29,14 +27,8 @@ func main() {
 }
 
 func run() error {
-	defaultDataset := strings.TrimSpace(os.Getenv("RETCON_BIGQUERY_DATASET"))
-	defaultRegion := strings.TrimSpace(os.Getenv("RETCON_REGION"))
-
 	streamName := flag.String("stream", drift.DefaultStreamName, "Spanner change stream name")
 	heartbeatMs := flag.Int64("heartbeat-ms", drift.DefaultHeartbeatMillis, "change stream heartbeat interval in milliseconds")
-	archiveDataset := flag.String("archive-dataset", defaultDataset, "optional BigQuery dataset ID for audit archiving")
-	archiveLocation := flag.String("archive-location", defaultRegion, "BigQuery dataset location used when creating dataset")
-	ensureSchema := flag.Bool("ensure-archive-schema", true, "ensure BigQuery change_records table and recovery_events view exist on startup")
 	startTSRaw := flag.String("start-ts", "", "optional RFC3339 start timestamp when initializing root partition (defaults to Spanner CURRENT_TIMESTAMP)")
 	flag.Parse()
 
@@ -68,33 +60,12 @@ func run() error {
 
 	logger := log.New(os.Stderr, "detector: ", log.LstdFlags|log.LUTC)
 
-	var archiver drift.Archiver = drift.NoopArchiver{}
-	if ds := strings.TrimSpace(*archiveDataset); ds != "" {
-		bqClient, err := bigquery.NewClient(ctx, project)
-		if err != nil {
-			return fmt.Errorf("open bigquery client: %w", err)
-		}
-		defer bqClient.Close()
-
-		bqArchiver, err := drift.NewBigQueryArchiver(bqClient, ds)
-		if err != nil {
-			return err
-		}
-		if *ensureSchema {
-			if err := bqArchiver.EnsureSchema(ctx, strings.TrimSpace(*archiveLocation)); err != nil {
-				return fmt.Errorf("ensure bigquery archive schema: %w", err)
-			}
-		}
-		archiver = bqArchiver
-		logger.Printf("BigQuery archiving enabled (dataset=%s)", ds)
-	}
-
 	st, err := drift.NewSpannerStore(client)
 	if err != nil {
 		return err
 	}
 
-	det, err := drift.NewDetector(st, st, st, archiver, businessPKs, drift.DetectorConfig{
+	det, err := drift.NewDetector(st, st, st, businessPKs, drift.DetectorConfig{
 		StreamName:      *streamName,
 		StartTimestamp:  startTs,
 		HeartbeatMillis: *heartbeatMs,

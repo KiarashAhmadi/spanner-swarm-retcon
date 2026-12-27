@@ -8,7 +8,6 @@ dependencies = [
   "retcon-sdk",
   "retcon-demo",
   "httpx>=0.27.0",
-  "google-cloud-bigquery>=3.25.0",
 ]
 
 [dependency-groups]
@@ -36,5 +35,5 @@ testpaths = ["tests"]
 markers = [
   "integration: tests requiring a real Cloud Spanner instance",
   "demo: full M5.2 PoC acceptance test using real Gemini and real Cloud Spanner",
-  "deployed: smoke test against deployed Cloud Run services, Spanner, and BigQuery",
+  "deployed: smoke test against deployed Cloud Run services and Cloud Spanner",
 ]

@@ -12,7 +12,6 @@ Options:
   --pause            Scale detector and dispatcher worker pools to 0 instances and
                      pause the Cloud Scheduler job (non-destructive; re-run deploy.sh to resume).
   --yes, -y          Skip interactive confirmation prompt for full teardown.
-  --delete-bigquery  Also delete the BigQuery audit dataset ($RETCON_BIGQUERY_DATASET).
   --delete-database  Also drop the Spanner database ($RETCON_DATABASE; required).
   -h, --help         Show this help message.
 EOF
@@ -20,7 +19,6 @@ EOF
 
 PAUSE_ONLY=false
 ASSUME_YES=false
-DELETE_BIGQUERY=false
 DELETE_DATABASE=false
 
 while [[ $# -gt 0 ]]; do
@@ -31,10 +29,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --yes|-y)
       ASSUME_YES=true
-      shift
-      ;;
-    --delete-bigquery)
-      DELETE_BIGQUERY=true
       shift
       ;;
     --delete-database)
@@ -57,7 +51,6 @@ PROJECT="${RETCON_SPANNER_PROJECT:?Set RETCON_SPANNER_PROJECT to your GCP projec
 INSTANCE="${RETCON_SPANNER_INSTANCE:?Set RETCON_SPANNER_INSTANCE to your Spanner instance ID}"
 REGION="${RETCON_REGION:-europe-west1}"
 DATABASE="${RETCON_DATABASE:?Set RETCON_DATABASE to your target Spanner database ID}"
-BQ_DATASET="${RETCON_BIGQUERY_DATASET:-retcon_audit}"
 AR_REPO="${RETCON_AR_REPO:-retcon}"
 BUILD_BUCKET="${RETCON_BUILD_BUCKET:-${PROJECT}-retcon-build-sources}"
 
@@ -123,9 +116,6 @@ echo "  - Cloud Run services:     ${COORDINATOR_SVC}, ${DASHBOARD_SVC}"
 echo "  - Artifact Registry repo: ${AR_REPO}"
 echo "  - Cloud Build bucket:     gs://${BUILD_BUCKET}"
 echo "  - Service accounts:       ${RUNTIME_SA}, ${BUILD_SA}, ${SCHEDULER_SA}, ${DASHBOARD_SA}"
-if [[ "${DELETE_BIGQUERY}" == true ]]; then
-  echo "  - BigQuery dataset:       ${BQ_DATASET} (--delete-bigquery)"
-fi
 if [[ "${DELETE_DATABASE}" == true ]]; then
   echo "  - Spanner database:       ${INSTANCE}/${DATABASE} (--delete-database)"
 fi
@@ -213,15 +203,7 @@ for sa in "${RUNTIME_SA}" "${BUILD_SA}" "${SCHEDULER_SA}" "${DASHBOARD_SA}"; do
   fi
 done
 
-echo "[7/7] Processing optional BigQuery and Spanner database deletion..."
-if [[ "${DELETE_BIGQUERY}" == true ]]; then
-  RETCON_SPANNER_PROJECT="${PROJECT}" \
-  RETCON_BIGQUERY_DATASET="${BQ_DATASET}" \
-    "${SCRIPT_DIR}/bigquery/teardown.sh"
-else
-  echo "Leaving BigQuery dataset '${BQ_DATASET}' intact (pass --delete-bigquery to remove)."
-fi
-
+echo "[7/7] Processing optional Spanner database deletion..."
 if [[ "${DELETE_DATABASE}" == true ]]; then
   if gcloud spanner databases describe "${DATABASE}" \
     --instance="${INSTANCE}" \

@@ -12,7 +12,7 @@ help: ## Show available targets
 	@echo "  make check-dashboard    Run gofmt/vet/build/test in dashboard/ and typecheck/build/test in dashboard/web/"
 	@echo "  make check-integration  Run Go, Python, demo, and e2e integration tests on a real Spanner instance"
 	@echo "  make check-demo         Run the M5.2 five PoC acceptance checks with real Gemini and real Spanner"
-	@echo "  make smoke-deployed     Run the deployed Cloud Run + Spanner + BigQuery smoke test"
+	@echo "  make smoke-deployed     Run the deployed Cloud Run + Spanner smoke test"
 
 check: check-go check-python check-dashboard ## Run all offline Go, Python, and dashboard checks
 
@@ -100,5 +100,5 @@ check-demo: ## Run M5.2 five PoC acceptance checks (real Gemini + real Spanner) 
 		go run ./internal/testdb/withdb --extra-ddl ../demo/schema/support_swarm.sql -- bash -euo pipefail -c ' \
 			cd ../e2e && uv run pytest -s -v -m demo'
 
-smoke-deployed: ## Run deployed Cloud Run + Spanner + BigQuery smoke test (no local binaries, no DB create/drop)
+smoke-deployed: ## Run deployed Cloud Run + Spanner smoke test (no local binaries, no DB create/drop)
 	cd e2e && uv run pytest -s -v -m deployed

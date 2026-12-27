@@ -19,7 +19,7 @@ Status: M0–M6 complete (deferred post-MVP tasks are M0.3, M2.4, M4.3, and M5.3
 - `schema/` — Cloud Spanner DDL migrations; the sole contract shared between Go and Python.
 - `demo/` — E-commerce support swarm proof-of-concept workload.
 - `e2e/` — Cross-component integration and demo verification tests.
-- `infra/` — Cloud infrastructure provisioning (Spanner, BigQuery archive, deployment configs).
+- `infra/` — Cloud infrastructure provisioning (Spanner, deployment configs).
 - `docs/` — High-level design, invariants, binding contracts, Spanner notes, decisions, and open questions.
 - `tasks/` — Milestone task backlog (M0–M6 complete; M7–M8 pending) with dependencies, owned files, and done criteria.
 
@@ -28,7 +28,7 @@ Status: M0–M6 complete (deferred post-MVP tasks are M0.3, M2.4, M4.3, and M5.3
 - `make check` — run formatting, linting, build, and offline unit tests for Go (`controlplane/`, including `go vet -tags integration ./...`, and `dashboard/`), Python across `sdk/`, `demo/`, and `e2e/`, and the dashboard frontend in `dashboard/web/` (requires `node_modules`). Run before every commit.
 - `make check-integration` — creates one temporary Cloud Spanner database via `controlplane/internal/testdb/withdb`, applies `schema/migrations/`, runs Go (`-p 1 -tags integration`), `sdk/`, `demo/`, and `e2e/` integration tests against the real instance configured by `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE`, and drops the database on exit.
 - `make check-demo` — runs the M5.2 five PoC acceptance checks with real Vertex AI Gemini and real Cloud Spanner inside a temporary database via `withdb`.
-- `make smoke-deployed` — runs the end-to-end deployed smoke test against a live Cloud Run coordinator, worker pools, Spanner database (`RETCON_DATABASE`), and BigQuery dataset (`RETCON_BIGQUERY_DATASET`) without starting local binaries or creating/dropping databases.
+- `make smoke-deployed` — runs the end-to-end deployed smoke test against a live Cloud Run coordinator, worker pools, and Spanner database (`RETCON_DATABASE`) without starting local binaries or creating/dropping databases.
 
 ## Rules
 

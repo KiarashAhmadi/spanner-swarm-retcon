@@ -1,6 +1,6 @@
 # Infrastructure
 
-Infrastructure scripts and deployment configuration for Cloud Spanner, BigQuery audit archives, and Cloud Run services (D11, D12, D14).
+Infrastructure scripts and deployment configuration for Cloud Spanner and Cloud Run services (D11, D12, D14).
 
 Never commit real GCP project IDs, instance names, emails, credentials, or internal URLs. Keep local settings in a git-ignored `.env` file.
 
@@ -11,7 +11,6 @@ export RETCON_SPANNER_PROJECT="<your-gcp-project>"
 export RETCON_SPANNER_INSTANCE="<your-spanner-instance>"
 export RETCON_REGION="europe-west1"
 export RETCON_DATABASE="<your-app-database>"   # required (e.g. support-swarm)
-export RETCON_BIGQUERY_DATASET="retcon_audit"
 # Optional: defaults to active `gcloud config get-value account`
 # export RETCON_INVOKER_EMAIL="<your-email>"
 # Optional: comma-separated principals granted IAP access to retcon-dashboard
@@ -61,10 +60,6 @@ gcloud spanner instances delete "$RETCON_SPANNER_INSTANCE" \
   --project="$RETCON_SPANNER_PROJECT"
 ```
 
-## BigQuery Audit Archive (M4.2)
-
-See [bigquery/README.md](bigquery/README.md) for the `change_records` table and `recovery_events` view schema. `infra/deploy.sh` invokes `infra/bigquery/setup.sh` automatically.
-
 ## Onboarding an Existing Database (`retcon` CLI)
 
 To attach Retcon to an existing Cloud Spanner database without recreating it or touching customer rows, run the self-contained `retcon` CLI (embedded `0001_retcon_core.sql`, also packaged at `/usr/local/bin/retcon` in the `controlplane` image):
@@ -83,7 +78,7 @@ go run ./cmd/retcon attach --database="$RETCON_DATABASE" --tables=TableA,app.Tab
 A single multi-stage container image ([controlplane/Dockerfile](../controlplane/Dockerfile), built with [controlplane/cloudbuild.yaml](../controlplane/cloudbuild.yaml) on `gcr.io/distroless/static-debian12:nonroot`) packages static binaries for `coordinator`, `dispatcher`, `detector`, and `retcon`:
 
 - **`retcon-coordinator`**: Cloud Run service (`--no-allow-unauthenticated`, `--min-instances=0`, `--max-instances=2`, `/health` probes).
-- **`retcon-detector`**: Cloud Run worker pool (`1` instance, `1` vCPU, `512Mi`, `-archive-dataset=$RETCON_BIGQUERY_DATASET`, `-ensure-archive-schema=false`).
+- **`retcon-detector`**: Cloud Run worker pool (`1` instance, `1` vCPU, `512Mi`).
 - **`retcon-dispatcher`**: Cloud Run worker pool (`1` instance, `1` vCPU, `512Mi`, `-sink=log`).
 - **`retcon-coordinator-resume`**: Cloud Scheduler job invoking `POST <coordinator-url>/v1/resume` every minute with an OIDC token from `retcon-scheduler`.
 
@@ -126,10 +121,10 @@ cd dashboard/web && npm ci && npm run dev
 
 | Service Account | Permissions |
 | :--- | :--- |
-| `retcon-runtime` | `roles/spanner.databaseUser` on `$RETCON_DATABASE` only; `roles/bigquery.dataEditor` on `$RETCON_BIGQUERY_DATASET` only. |
+| `retcon-runtime` | `roles/spanner.databaseUser` on `$RETCON_DATABASE` only. |
 | `retcon-build` | `roles/artifactregistry.writer` on Artifact Registry repo `retcon` only (pushes `controlplane` and `dashboard` images); `roles/storage.objectViewer` on the regional Cloud Build source bucket (uniform access, 7-day delete lifecycle); `roles/logging.logWriter` for `CLOUD_LOGGING_ONLY`. |
 | `retcon-scheduler` | `roles/run.invoker` on `retcon-coordinator` only (alongside the deploying user and `retcon-dashboard`; never `allUsers`). |
-| `retcon-dashboard` | `roles/run.invoker` on `retcon-coordinator` only (zero Spanner or BigQuery IAM). |
+| `retcon-dashboard` | `roles/run.invoker` on `retcon-coordinator` only (zero Spanner IAM). |
 
 In addition, Google's IAP service agent (`service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com`) is granted `roles/run.invoker` on `retcon-dashboard`, and principals listed in `RETCON_DASHBOARD_USERS` receive `roles/iap.httpsResourceAccessor` on `retcon-dashboard`.
 
@@ -145,7 +140,7 @@ After deployment, verify the live stack with `make smoke-deployed` (see [README.
 
 ### Pause (Zero Ongoing Compute Cost)
 
-To stop Cloud Run worker-pool billing while keeping the coordinator, database, dataset, images, and IAM intact:
+To stop Cloud Run worker-pool billing while keeping the coordinator, database, images, and IAM intact:
 
 ```bash
 ./infra/teardown.sh --pause
@@ -155,12 +150,12 @@ This scales `retcon-detector` and `retcon-dispatcher` to `0` instances and pause
 
 ### Teardown
 
-Removes only resources created by `infra/deploy.sh` (scheduler job, worker pools, coordinator and dashboard services, Artifact Registry repo, build source bucket, and the four service accounts). Prompts for confirmation unless `--yes` is passed; leaves the Spanner database, BigQuery dataset, and Spanner instance intact unless explicitly opted in:
+Removes only resources created by `infra/deploy.sh` (scheduler job, worker pools, coordinator and dashboard services, Artifact Registry repo, build source bucket, and the four service accounts). Prompts for confirmation unless `--yes` is passed; leaves the Spanner database and Spanner instance intact unless explicitly opted in:
 
 ```bash
 ./infra/teardown.sh                                # interactive confirmation
 ./infra/teardown.sh --yes                          # non-interactive
-./infra/teardown.sh --yes --delete-bigquery --delete-database
+./infra/teardown.sh --yes --delete-database
 ```
 
 To also delete the Cloud Spanner instance, run `./infra/spanner-delete.sh`.
@@ -173,4 +168,4 @@ Approximate ongoing costs in `europe-west1` (verify current regional pricing in 
 - **Cloud Run worker pools (`retcon-detector` + `retcon-dispatcher`, 2 × 1 vCPU / 512 MiB continuously)**: ~$0.18–$0.22/hr (~$130–$160/mo), or **$0/hr** after `./infra/teardown.sh --pause`.
 - **Cloud Run coordinator (`--min-instances=0`)**: pennies per day (scales to zero when idle; woken briefly by `/v1/resume`).
 - **Cloud Run dashboard (`--min-instances=0`, native `--iap`)**: negligible (**$0/hr** when idle; no external load balancer required).
-- **Cloud Scheduler (1 job), Artifact Registry, GCS build bucket (7-day lifecycle), BigQuery**: negligible (within or near free-tier limits for PoC volumes).
+- **Cloud Scheduler (1 job), Artifact Registry, GCS build bucket (7-day lifecycle)**: negligible (within or near free-tier limits for PoC volumes).

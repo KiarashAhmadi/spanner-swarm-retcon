@@ -4,7 +4,7 @@ Standalone operator dashboard for Retcon: a Go HTTP server/reverse proxy in `das
 
 ## Architecture
 
-- **No direct Spanner or BigQuery access**: the dashboard only talks to the coordinator over HTTP using a dedicated least-privilege service account (`roles/run.invoker` on the coordinator).
+- **No direct Spanner access**: the dashboard only talks to the coordinator over HTTP using a dedicated least-privilege service account (`roles/run.invoker` on the coordinator).
 - **No `go:embed`**: static assets are served from `RETCON_STATIC_DIR` so the Go module builds and tests independently of `dashboard/web/dist`.
 - **Fail-closed IAP authentication**: in production (behind Cloud Run `--iap`), every `/api/*` request must present a valid `X-Goog-IAP-JWT-Assertion` ES256 JWT signed by Google IAP (`https://www.gstatic.com/iap/verify/public_key-jwk`) with `iss = https://cloud.google.com/iap`, matching `RETCON_IAP_AUDIENCE`, and a non-empty `email` claim.
 - **Server-side identity stamping**: the proxy never trusts browser-supplied actor fields. It overwrites `flagged_by` on `POST /api/incidents` and `resolved_by` on `POST /api/incidents/{id}/reviews` with the verified operator email (removing any case-folding duplicate keys), preserving unknown JSON fields.

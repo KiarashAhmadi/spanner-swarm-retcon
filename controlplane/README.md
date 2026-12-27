@@ -1,6 +1,6 @@
 # Retcon Control Plane
 
-Go control plane for Retcon: stateless recovery coordinator, escrow action dispatcher, Change Stream drift detector & BigQuery audit archiver, and Spanner DDL migration tool (see [docs/contracts.md](../docs/contracts.md) §6–§11).
+Go control plane for Retcon: stateless recovery coordinator, escrow action dispatcher, Change Stream drift detector, and Spanner DDL migration tool (see [docs/contracts.md](../docs/contracts.md) §6–§11).
 
 All persistent state lives in Cloud Spanner (`I8`), and the control plane shares only the Spanner schema in `schema/` with the Python SDK (`D4`). Business tables, columns, and primary keys are discovered dynamically from `INFORMATION_SCHEMA`.
 
@@ -10,7 +10,7 @@ All persistent state lives in Cloud Spanner (`I8`), and the control plane shares
 | :--- | :--- | :--- |
 | `cmd/coordinator` | Stateless HTTP service executing live containment, dry-run preview, surgical MVCC undo, human review resolution, healing replay, startup/periodic resume, and read-only dashboard inspection endpoints (`/v1/*`). | `PORT` (default `8080`) |
 | `cmd/dispatcher` | Worker polling `retcon_ActionQueue` via `RECEIVE_retcon_ActionQueue`, gating dispatch on clean source lineage (`I9`), sending to the configured sink with `ActionId` as `Idempotency-Key`, and recovering stuck `SENDING` actions (`D10`). | `-sink` (`log`\|`http`), `-sink-url`, `-receive-duration`, `-stuck-threshold`, `-sweep-interval` (or `RETCON_DISPATCHER_*` env vars) |
-| `cmd/detector` | Worker consuming the `RetconChanges` Spanner Change Stream, checkpointing `retcon.StreamPartitions`, flagging untracked direct writes in `retcon.DriftEvents`, and optionally streaming all records to BigQuery (`change_records` / `recovery_events`). | `-stream`, `-heartbeat-ms`, `-archive-dataset` (`RETCON_BIGQUERY_DATASET`), `-archive-location` (`RETCON_REGION`), `-ensure-archive-schema`, `-start-ts` |
+| `cmd/detector` | Worker consuming the `RetconChanges` Spanner Change Stream, checkpointing `retcon.StreamPartitions`, and flagging untracked direct writes in `retcon.DriftEvents`. | `-stream`, `-heartbeat-ms`, `-start-ts` |
 | `cmd/retcon` | Self-contained onboarding CLI (embeds `0001_retcon_core.sql`) to inspect a Spanner database, attach Retcon idempotently to opted-in tables (inline `HIDDEN` columns or zero-touch sidecar), or detach cleanly. | `retcon <inspect\|attach\|detach> [--project=...] [--instance=...] [--database=...] [--dry-run\|--apply]` |
 | `cmd/migrate` | Creates or drops a Spanner database and applies `schema/migrations/*.sql` in lexical order. | `migrate <create\|drop> [--project=...] [--instance=...] [--database=...] [--dir=...]` |
 
@@ -32,7 +32,7 @@ export RETCON_DATABASE="<your-app-database>"   # e.g. support-swarm
 - `resolve` — pure 3-way MVCC undo planner shared by dry-run preview (`I12`) and surgical resolve (`I6`, `I7`), FK/interleave-aware 3-phase topological batching and `REFERENTIAL_CONFLICT` guard (`D19`), lossless `GenericColumnValue` read/write-back, and human review resolution.
 - `replay` — idempotent healing replay (`retcon.HandoffsByReplayOf`) re-queueing clean upstream handoffs for `RESOLVED` incidents (`D6`).
 - `escrow` — `retcon_ActionQueue` receiver, claim gate, `LogSink` / `HTTPSink`, and crash-recovery sweeper (`I9`, `D10`).
-- `drift` — Change Stream partition reader, live periodic + cache-miss catalog refresh, `retcon.StreamPartitions` checkpointer, `retcon.RowWrites` drift reconciler, and BigQuery streaming archiver.
+- `drift` — Change Stream partition reader, live periodic + cache-miss catalog refresh, `retcon.StreamPartitions` checkpointer, and `retcon.RowWrites` drift reconciler.
 - `dashboard` — lock-free strong read-only Spanner queries backing `/v1/overview`, `/v1/incidents`, `/v1/steps`, `/v1/lineage/{step_id}`, and `/v1/tables/*` (`D15`).
 - `api` — HTTP router and JSON handlers for coordinator mutation and read-only endpoints.
 - `testdb` & `testdb/withdb` — real-Spanner integration test harness that creates a temporary database, runs a command with `RETCON_TEST_DATABASE`, and drops it on exit or signal (`D5`).
@@ -56,8 +56,8 @@ go run ./cmd/coordinator
 # Run the escrow dispatcher (log sink by default)
 go run ./cmd/dispatcher -sink=log
 
-# Run the Change Stream drift detector (optional BigQuery archiving)
-go run ./cmd/detector -archive-dataset="$RETCON_BIGQUERY_DATASET" -archive-location="$RETCON_REGION"
+# Run the Change Stream drift detector
+go run ./cmd/detector
 ```
 
 ## Verification

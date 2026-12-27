@@ -1,4 +1,4 @@
-"""Deployed Cloud Run + Cloud Spanner + BigQuery end-to-end smoke test.
+"""Deployed Cloud Run + Cloud Spanner end-to-end smoke test.
 
 Excluded from `make check`, `make check-integration`, and `make check-demo`.
 Run via `make smoke-deployed`. Starts NO local binaries and NEVER creates or
@@ -127,65 +127,9 @@ def _wait_for_scoped_drift_event(
     )
 
 
-def _wait_for_bigquery_archive(
-    project: str,
-    dataset: str,
-    incident_id: str,
-    target_row_key: str,
-    rogue_row_key: str,
-    timeout: float = 120.0,
-) -> tuple[int, dict[str, int]]:
-    from google.cloud import bigquery
-
-    bq = bigquery.Client(project=project)
-    change_sql = f"""
-        SELECT COUNT(*) AS cnt
-        FROM `{project}.{dataset}.change_records`
-        WHERE table_name = 'Customers'
-          AND (row_key = @target_key OR row_key = @rogue_key)
-    """
-    recovery_sql = f"""
-        SELECT table_name, COUNT(*) AS cnt
-        FROM `{project}.{dataset}.recovery_events`
-        WHERE JSON_VALUE(keys, '$.IncidentId') = @incident_id
-           OR JSON_VALUE(new_values, '$.IncidentId') = @incident_id
-        GROUP BY table_name
-    """
-    change_cfg = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ScalarQueryParameter("target_key", "STRING", target_row_key),
-            bigquery.ScalarQueryParameter("rogue_key", "STRING", rogue_row_key),
-        ]
-    )
-    recovery_cfg = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ScalarQueryParameter("incident_id", "STRING", incident_id),
-        ]
-    )
-
-    deadline = time.monotonic() + timeout
-    last_change_cnt = 0
-    last_recovery_counts: dict[str, int] = {}
-    while time.monotonic() < deadline:
-        change_rows = list(bq.query(change_sql, job_config=change_cfg).result())
-        last_change_cnt = int(change_rows[0]["cnt"]) if change_rows else 0
-
-        rec_rows = list(bq.query(recovery_sql, job_config=recovery_cfg).result())
-        last_recovery_counts = {str(r["table_name"]): int(r["cnt"]) for r in rec_rows}
-
-        if last_change_cnt >= 2 and "retcon.Incidents" in last_recovery_counts:
-            return last_change_cnt, last_recovery_counts
-        time.sleep(3.0)
-
-    raise TimeoutError(
-        f"Timed out after {timeout}s waiting for BigQuery archive in {dataset}: "
-        f"change_records={last_change_cnt}, recovery_events={last_recovery_counts}"
-    )
-
-
 @pytest.mark.deployed
-def test_deployed_cloud_run_spanner_bigquery_smoke() -> None:
-    """Smoke test against deployed Cloud Run coordinator, dispatcher, detector, Spanner, and BigQuery."""
+def test_deployed_cloud_run_spanner_smoke() -> None:
+    """Smoke test against deployed Cloud Run coordinator, dispatcher, detector, and Spanner."""
     import retcon
     from google.cloud import spanner
 
@@ -194,7 +138,6 @@ def test_deployed_cloud_run_spanner_bigquery_smoke() -> None:
     project = _require_deployed_env("RETCON_SPANNER_PROJECT")
     instance = _require_deployed_env("RETCON_SPANNER_INSTANCE")
     database_id = _require_deployed_env("RETCON_DATABASE")
-    bq_dataset = _require_deployed_env("RETCON_BIGQUERY_DATASET")
 
     auth_headers = {"Authorization": f"Bearer {id_token}"}
 
@@ -435,16 +378,6 @@ def test_deployed_cloud_run_spanner_bigquery_smoke() -> None:
     assert len(rogue_events) >= 1
     assert len(false_positives) == 0, f"SDK/RETCON writes flagged in DriftEvents: {false_positives}"
 
-    # 10. Poll BigQuery change_records and recovery_events for this run (up to 2 minutes).
-    bq_change_cnt, bq_recovery_counts = _wait_for_bigquery_archive(
-        project=project,
-        dataset=bq_dataset,
-        incident_id=incident_id,
-        target_row_key=target_row_key,
-        rogue_row_key=rogue_row_key,
-        timeout=120.0,
-    )
-
     print(
         "\n=== Retcon Deployed Smoke Test Metrics ===\n"
         f"Run suffix / prefix:       {ids.run_suffix} / {ids.prefix}\n"
@@ -460,6 +393,4 @@ def test_deployed_cloud_run_spanner_bigquery_smoke() -> None:
         f"({len(retcon_writes)} RETCON RowWrites), {len(review_rows)} OPEN review\n"
         f"DriftEvents (this run):    {len(rogue_events)} rogue ({rogue_cid}), "
         f"{len(false_positives)} false positives\n"
-        f"BigQuery archive:          change_records={bq_change_cnt}, "
-        f"recovery_events={bq_recovery_counts}\n"
     )

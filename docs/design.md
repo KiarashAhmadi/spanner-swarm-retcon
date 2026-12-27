@@ -20,11 +20,11 @@ Recovery proceeds in three stages:
 
 The [Python SDK](../sdk/README.md) and [Go control plane](../controlplane/README.md) communicate through a shared [Spanner schema](../schema/README.md). Agents commit without calling the coordinator. Recovery can follow those commits immediately, without waiting for a separate tracing system.
 
-![The SDK commits data, lineage, and queued work to Spanner. The coordinator manages recovery, the dispatcher calls external services, and the detector archives changes to BigQuery.](images/architecture.png)
+![The SDK commits data, lineage, and queued work to Spanner. The coordinator manages recovery, the dispatcher calls external services, and the detector flags untracked writes.](images/architecture.png)
 
 The **coordinator** serves the recovery API and stores progress in Spanner so it can resume after a crash. Two independent workers handle external actions (the **dispatcher**) and untracked writes (the **drift detector**).
 
-Operators use the [dashboard](../dashboard/README.md) to inspect lineage, compare row versions, and run recovery. In the [Cloud Run deployment](../infra/README.md), its proxy verifies the operator's Identity-Aware Proxy (IAP) identity and records it on flags and review decisions. The dashboard calls the coordinator and has no direct Spanner or BigQuery access.
+Operators use the [dashboard](../dashboard/README.md) to inspect lineage, compare row versions, and run recovery. In the [Cloud Run deployment](../infra/README.md), its proxy verifies the operator's Identity-Aware Proxy (IAP) identity and records it on flags and review decisions. The dashboard calls the coordinator and has no direct Spanner access.
 
 ## 3. How a turn records its dependencies
 
@@ -99,7 +99,7 @@ The coordinator creates new handoffs under a `RETCON` step. Each points to its o
 
 - **Untracked writes.** The drift detector compares business changes in the Spanner change stream with `RowWrites` by table, key, and commit timestamp. A missing match produces a drift event. Detection is asynchronous: it cannot block a direct write or reconstruct what its author read.
 - **Missing rows.** The SDK records query scopes, but containment and the commit check do not yet use them to infer dependencies on absent results. For example, a bad deletion can change a count without leaving a returned row to trace. Messages exchanged outside tracked channels are also invisible.
-- **History and audit.** The schema configures seven days of row versions. The detector archives change records and recovery events in BigQuery for audit. Archive recovery and forensic replay (rerunning a model against a corrected historical snapshot) are both deferred.
+- **History and retention.** The schema configures seven days of row versions. Forensic replay (rerunning a model against a corrected historical snapshot) is deferred.
 
 The MVP (M0–M5) is complete. The [roadmap](../tasks/README.md) separates deferred work from planned platform extensions (M6–M8). See the [decisions](decisions.md) for rationale, [invariants](invariants.md) for safety guarantees and tests, and [contracts](contracts.md) for exact schema and API rules.
 

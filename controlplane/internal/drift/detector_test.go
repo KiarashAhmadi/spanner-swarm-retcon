@@ -4,9 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -177,18 +174,6 @@ func (l *memLineage) RecordDriftEvent(_ context.Context, ev DriftEvent) error {
 	return nil
 }
 
-type memArchiver struct {
-	mu   sync.Mutex
-	rows []ArchiveRow
-}
-
-func (a *memArchiver) Archive(_ context.Context, rows []ArchiveRow) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.rows = append(a.rows, rows...)
-	return nil
-}
-
 func TestDetectorFlagsRogueWritesAndIgnoresTrackedWrites(t *testing.T) {
 	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 	t1 := t0.Add(time.Second)
@@ -199,7 +184,6 @@ func TestDetectorFlagsRogueWritesAndIgnoresTrackedWrites(t *testing.T) {
 
 	parts := newMemPartitionStore()
 	lineage := newMemLineage()
-	archiver := &memArchiver{}
 
 	// SDK write & retcon recovery write are tracked in retcon.RowWrites.
 	lineage.MarkTracked("Entities", `["e-sdk"]`, t1)
@@ -251,7 +235,7 @@ func TestDetectorFlagsRogueWritesAndIgnoresTrackedWrites(t *testing.T) {
 							Mods:                []Mod{{Keys: json.RawMessage(`{"EntityId":"e-rogue"}`)}},
 						},
 						{
-							// Non-business control table: archived, never flagged as drift.
+							// Non-business control table: skipped, never flagged as drift.
 							CommitTimestamp:     t5,
 							RecordSequence:      "0006",
 							ServerTransactionID: "tx-inc",
@@ -270,7 +254,6 @@ func TestDetectorFlagsRogueWritesAndIgnoresTrackedWrites(t *testing.T) {
 		parts,
 		reader,
 		lineage,
-		archiver,
 		map[string][]PKColumn{"Entities": strPK("EntityId")},
 		DetectorConfig{
 			StreamName:     DefaultStreamName,
@@ -293,9 +276,8 @@ func TestDetectorFlagsRogueWritesAndIgnoresTrackedWrites(t *testing.T) {
 			t.Fatalf("missing drift event for rogue write at %v", ts)
 		}
 	}
-	// All 6 records (including retcon.Incidents) must be archived.
-	if len(archiver.rows) != 6 {
-		t.Fatalf("got %d archived rows, want 6", len(archiver.rows))
+	if got := det.Stats(); got != 3 {
+		t.Fatalf("Stats() = %d, want 3", got)
 	}
 }
 
@@ -308,7 +290,6 @@ func TestDetectorChildPartitionsAndCheckpointResume(t *testing.T) {
 
 	parts := newMemPartitionStore()
 	lineage := newMemLineage()
-	archiver := &memArchiver{}
 
 	reader := &memStreamReader{
 		streams: map[string][]ChangeRecord{
@@ -375,7 +356,7 @@ func TestDetectorChildPartitionsAndCheckpointResume(t *testing.T) {
 
 	// Run 1: bounded up to t3. Root splits into child-a and child-b; root becomes FINISHED, children stay RUNNING at t3.
 	det1, err := NewDetector(
-		parts, reader, lineage, archiver,
+		parts, reader, lineage,
 		map[string][]PKColumn{"Entities": strPK("EntityId")},
 		DetectorConfig{StartTimestamp: t0, EndTimestamp: t3},
 	)
@@ -399,7 +380,7 @@ func TestDetectorChildPartitionsAndCheckpointResume(t *testing.T) {
 	// Run 2 (simulated restart): bounded up to t4. Should resume ONLY child-a and child-b from t3 (not root!).
 	prevReads := len(reader.reads)
 	det2, err := NewDetector(
-		parts, reader, lineage, archiver,
+		parts, reader, lineage,
 		map[string][]PKColumn{"Entities": strPK("EntityId")},
 		DetectorConfig{StartTimestamp: t0, EndTimestamp: t4},
 	)
@@ -478,9 +459,8 @@ func TestDetectorPartitionMergeDeduplicated(t *testing.T) {
 	}
 
 	lineage := newMemLineage()
-	archiver := &memArchiver{}
 	det, err := NewDetector(
-		parts, reader, lineage, archiver,
+		parts, reader, lineage,
 		map[string][]PKColumn{"Entities": strPK("EntityId")},
 		DetectorConfig{StartTimestamp: t0, EndTimestamp: t2},
 	)
@@ -500,33 +480,8 @@ func TestDetectorPartitionMergeDeduplicated(t *testing.T) {
 	if mergedReads != 1 {
 		t.Fatalf("merged-child read %d times, want 1", mergedReads)
 	}
-	if len(archiver.rows) != 1 {
-		t.Fatalf("archived %d rows, want 1", len(archiver.rows))
-	}
-}
-
-func TestBigQuerySchemaDDLMatchesRecoveryTables(t *testing.T) {
-	schemaPath := filepath.Join("..", "..", "..", "infra", "bigquery", "schema.sql")
-	raw, err := os.ReadFile(schemaPath)
-	if err != nil {
-		t.Fatalf("read %s: %v", schemaPath, err)
-	}
-	sql := string(raw)
-	for _, want := range []string{
-		"CREATE TABLE IF NOT EXISTS `${DATASET}.change_records`",
-		"CREATE OR REPLACE VIEW `${DATASET}.recovery_events`",
-		"'retcon.Incidents'",
-		"'retcon.Actions'",
-		"'retcon.ReviewItems'",
-		"'retcon.QuarantinedRows'",
-		"commit_timestamp",
-		"server_transaction_id",
-		"record_sequence",
-		"mod_index",
-	} {
-		if !strings.Contains(sql, want) {
-			t.Fatalf("infra/bigquery/schema.sql missing expected clause %q", want)
-		}
+	if len(lineage.drifts) != 1 {
+		t.Fatalf("got %d drift events, want 1", len(lineage.drifts))
 	}
 }
 
@@ -580,11 +535,10 @@ func TestDetectorLiveCatalogRefresh(t *testing.T) {
 	}
 	parts := newMemPartitionStore()
 	lineage := newMemLineage()
-	archiver := &memArchiver{}
 	reader := &memStreamReader{}
 
 	det, err := NewDetector(
-		parts, reader, lineage, archiver,
+		parts, reader, lineage,
 		map[string][]PKColumn{"Entities": strPK("EntityId")},
 		DetectorConfig{
 			CatalogProvider:        provider,
@@ -721,7 +675,7 @@ func TestDetectorLiveCatalogRefresh(t *testing.T) {
 	defer cancel()
 	blk := &blockingStreamReader{started: make(chan struct{}, 1)}
 	periodicDet, err := NewDetector(
-		newMemPartitionStore(), blk, newMemLineage(), &memArchiver{},
+		newMemPartitionStore(), blk, newMemLineage(),
 		map[string][]PKColumn{"Entities": strPK("EntityId")},
 		DetectorConfig{
 			CatalogProvider:        periodicProvider,

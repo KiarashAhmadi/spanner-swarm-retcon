@@ -184,19 +184,14 @@ class ControlPlaneStack:
         *,
         extra_args: list[str] | None = None,
         extra_env: dict[str, str] | None = None,
-        disable_bigquery_archive: bool = True,
     ) -> ManagedProcess:
         bin_dir = self.build(("coordinator", "dispatcher", "detector"))
         env = self._base_env(extra_env)
-        if disable_bigquery_archive:
-            env.pop("RETCON_BIGQUERY_DATASET", None)
         args = [str(bin_dir / "detector")]
         if extra_args is not None:
             args.extend(extra_args)
         else:
             args.extend(["-heartbeat-ms", "1000"])
-            if disable_bigquery_archive:
-                args.extend(["-archive-dataset", ""])
         proc = subprocess.Popen(
             args,
             cwd=self.controlplane_dir,

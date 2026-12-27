@@ -262,7 +262,7 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 	// Run 1: bounded [startTs, endTs1].
 	runCtx1, cancel1 := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel1()
-	det1, err := drift.NewDetector(st, st, st, nil, businessPKs, drift.DetectorConfig{
+	det1, err := drift.NewDetector(st, st, st, businessPKs, drift.DetectorConfig{
 		StreamName:      drift.DefaultStreamName,
 		StartTimestamp:  startTs,
 		EndTimestamp:    endTs1,
@@ -365,7 +365,7 @@ func TestDriftDetectorFlagsRogueWritesAndResumesCheckpoint(t *testing.T) {
 
 	runCtx2, cancel2 := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel2()
-	det2, err := drift.NewDetector(st, st, st, nil, businessPKs, drift.DetectorConfig{
+	det2, err := drift.NewDetector(st, st, st, businessPKs, drift.DetectorConfig{
 		StreamName:      drift.DefaultStreamName,
 		StartTimestamp:  startTs,
 		EndTimestamp:    endTs2,

@@ -57,7 +57,7 @@ Three consecutive `make check-demo` runs plus two independent verifier runs on f
 
 ## Measured Deployed Smoke Test Metrics (`make smoke-deployed`)
 
-Two consecutive runs against the deployed Cloud Run coordinator service, Cloud Run dispatcher and detector worker pools, Cloud Spanner database, BigQuery audit dataset, and Vertex AI Gemini (`gemini-3.8-flash`):
+Two consecutive runs against the deployed Cloud Run coordinator service, Cloud Run dispatcher and detector worker pools, Cloud Spanner database, and Vertex AI Gemini (`gemini-3.8-flash`):
 
 | Metric | Deployed Run 1 | Deployed Run 2 (Verifier) |
 | :--- | :--- | :--- |
@@ -66,4 +66,3 @@ Two consecutive runs against the deployed Cloud Run coordinator service, Cloud R
 | Escrowed refunds (`CANCELLED` + queue deleted / `COMPENSATION_REQUIRED`) | 2 / 1 | 2 / 1 |
 | Surgical undo (`RETCON` rows / `OPEN` reviews) | 62 / 1 | 62 / 1 |
 | Drift detector (rogue flagged / false positives) | 1 / 0 | 1 / 0 |
-| BigQuery audit archive (`change_records` / `recovery_events` tables) | Verified (`4` / all 4 tables) | Verified (`4` / all 4 tables) |

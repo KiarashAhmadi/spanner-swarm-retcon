@@ -5,7 +5,6 @@ set -euo pipefail
 # - Artifact Registry repo + regional Cloud Build source bucket
 # - Dedicated least-privilege service accounts (runtime, build, scheduler, dashboard)
 # - Spanner database (created core-only if absent; never dropped or recreated)
-# - BigQuery audit dataset + schema
 # - Cloud Build images from controlplane/ and dashboard/
 # - Cloud Run coordinator service, IAP-protected dashboard service, and worker pools
 # - Cloud Scheduler minute-ly /v1/resume job
@@ -14,7 +13,6 @@ PROJECT="${RETCON_SPANNER_PROJECT:?Set RETCON_SPANNER_PROJECT to your GCP projec
 INSTANCE="${RETCON_SPANNER_INSTANCE:?Set RETCON_SPANNER_INSTANCE to your Spanner instance ID}"
 REGION="${RETCON_REGION:-europe-west1}"
 DATABASE="${RETCON_DATABASE:?Set RETCON_DATABASE to your target Spanner database ID}"
-BQ_DATASET="${RETCON_BIGQUERY_DATASET:-retcon_audit}"
 AR_REPO="${RETCON_AR_REPO:-retcon}"
 BUILD_BUCKET="${RETCON_BUILD_BUCKET:-${PROJECT}-retcon-build-sources}"
 
@@ -113,7 +111,7 @@ if [[ "${#DASHBOARD_MEMBERS[@]}" -eq 0 ]]; then
   exit 1
 fi
 
-echo "[1/12] Enabling Cloud Run, Cloud Build, Artifact Registry, Cloud Scheduler, IAP, and Cloud Resource Manager APIs..."
+echo "[1/11] Enabling Cloud Run, Cloud Build, Artifact Registry, Cloud Scheduler, IAP, and Cloud Resource Manager APIs..."
 gcloud services enable \
   run.googleapis.com \
   cloudbuild.googleapis.com \
@@ -124,7 +122,7 @@ gcloud services enable \
   --project="${PROJECT}" \
   --quiet
 
-echo "[2/12] Ensuring Artifact Registry repo '${AR_REPO}' and Cloud Build source bucket 'gs://${BUILD_BUCKET}'..."
+echo "[2/11] Ensuring Artifact Registry repo '${AR_REPO}' and Cloud Build source bucket 'gs://${BUILD_BUCKET}'..."
 if ! gcloud artifacts repositories describe "${AR_REPO}" \
   --location="${REGION}" \
   --project="${PROJECT}" \
@@ -164,7 +162,7 @@ gcloud storage buckets update "gs://${BUILD_BUCKET}" \
   --project="${PROJECT}" \
   --quiet
 
-echo "[3/12] Ensuring service accounts (${RUNTIME_SA_NAME}, ${BUILD_SA_NAME}, ${SCHEDULER_SA_NAME}, ${DASHBOARD_SA_NAME}) and IAP service agent..."
+echo "[3/11] Ensuring service accounts (${RUNTIME_SA_NAME}, ${BUILD_SA_NAME}, ${SCHEDULER_SA_NAME}, ${DASHBOARD_SA_NAME}) and IAP service agent..."
 ensure_service_account "${RUNTIME_SA_NAME}" "Retcon Control Plane Runtime"
 ensure_service_account "${BUILD_SA_NAME}" "Retcon Cloud Build"
 ensure_service_account "${SCHEDULER_SA_NAME}" "Retcon Coordinator Scheduler"
@@ -179,7 +177,7 @@ if ! IAP_ID_OUT="$(gcloud beta services identity create \
   fi
 fi
 
-echo "[4/12] Ensuring Spanner database '${DATABASE}' on instance '${INSTANCE}'..."
+echo "[4/11] Ensuring Spanner database '${DATABASE}' on instance '${INSTANCE}'..."
 if gcloud spanner databases describe "${DATABASE}" \
   --instance="${INSTANCE}" \
   --project="${PROJECT}" \
@@ -195,16 +193,7 @@ else
   )
 fi
 
-echo "[5/12] Ensuring BigQuery audit dataset '${BQ_DATASET}' and dataset-only IAM for runtime SA..."
-RETCON_SPANNER_PROJECT="${PROJECT}" \
-RETCON_REGION="${REGION}" \
-RETCON_BIGQUERY_DATASET="${BQ_DATASET}" \
-  "${SCRIPT_DIR}/bigquery/setup.sh"
-
-retry_iam bq --project_id="${PROJECT}" --location="${REGION}" query --use_legacy_sql=false \
-  "GRANT \`roles/bigquery.dataEditor\` ON SCHEMA \`${PROJECT}.${BQ_DATASET}\` TO \"serviceAccount:${RUNTIME_SA}\""
-
-echo "[6/12] Granting least-privilege Spanner and Cloud Build IAM bindings..."
+echo "[5/11] Granting least-privilege Spanner and Cloud Build IAM bindings..."
 retry_iam gcloud spanner databases add-iam-policy-binding "${DATABASE}" \
   --instance="${INSTANCE}" \
   --member="serviceAccount:${RUNTIME_SA}" \
@@ -231,7 +220,7 @@ retry_iam gcloud projects add-iam-policy-binding "${PROJECT}" \
   --condition=None \
   --quiet >/dev/null
 
-echo "[7/12] Building and pushing controlplane image via Cloud Build in ${REGION}..."
+echo "[6/11] Building and pushing controlplane image via Cloud Build in ${REGION}..."
 GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
 IMAGE_BASE="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/controlplane"
 IMAGE_SHA="${IMAGE_BASE}:${GIT_SHA}"
@@ -246,7 +235,7 @@ gcloud builds submit "${REPO_ROOT}/controlplane" \
   --project="${PROJECT}" \
   --quiet
 
-echo "[8/12] Building and pushing dashboard image via Cloud Build in ${REGION}..."
+echo "[7/11] Building and pushing dashboard image via Cloud Build in ${REGION}..."
 DASHBOARD_IMAGE_BASE="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/dashboard"
 DASHBOARD_IMAGE_SHA="${DASHBOARD_IMAGE_BASE}:${GIT_SHA}"
 DASHBOARD_IMAGE_LATEST="${DASHBOARD_IMAGE_BASE}:latest"
@@ -260,7 +249,7 @@ gcloud builds submit "${REPO_ROOT}/dashboard" \
   --project="${PROJECT}" \
   --quiet
 
-echo "[9/12] Deploying Cloud Run service '${COORDINATOR_SVC}'..."
+echo "[8/11] Deploying Cloud Run service '${COORDINATOR_SVC}'..."
 gcloud run deploy "${COORDINATOR_SVC}" \
   --image="${IMAGE_SHA}" \
   --command=/usr/local/bin/coordinator \
@@ -302,7 +291,7 @@ retry_iam gcloud run services add-iam-policy-binding "${COORDINATOR_SVC}" \
   --project="${PROJECT}" \
   --quiet >/dev/null
 
-echo "[10/12] Deploying IAP-protected Cloud Run service '${DASHBOARD_SVC}'..."
+echo "[9/11] Deploying IAP-protected Cloud Run service '${DASHBOARD_SVC}'..."
 PROJECT_NUMBER="$(gcloud projects describe "${PROJECT}" \
   --format='value(projectNumber)')"
 if [[ -z "${PROJECT_NUMBER}" ]]; then
@@ -352,17 +341,16 @@ for member in "${DASHBOARD_MEMBERS[@]}"; do
     --quiet >/dev/null
 done
 
-echo "[11/12] Deploying Cloud Run worker pools '${DETECTOR_POOL}' and '${DISPATCHER_POOL}'..."
+echo "[10/11] Deploying Cloud Run worker pools '${DETECTOR_POOL}' and '${DISPATCHER_POOL}'..."
 gcloud run worker-pools deploy "${DETECTOR_POOL}" \
   --image="${IMAGE_SHA}" \
   --command=/usr/local/bin/detector \
-  --args="-archive-dataset=${BQ_DATASET},-archive-location=${REGION},-ensure-archive-schema=false" \
   --region="${REGION}" \
   --instances=1 \
   --cpu=1 \
   --memory=512Mi \
   --service-account="${RUNTIME_SA}" \
-  --set-env-vars="RETCON_SPANNER_PROJECT=${PROJECT},RETCON_SPANNER_INSTANCE=${INSTANCE},RETCON_DATABASE=${DATABASE},RETCON_BIGQUERY_DATASET=${BQ_DATASET},RETCON_REGION=${REGION}" \
+  --set-env-vars="RETCON_SPANNER_PROJECT=${PROJECT},RETCON_SPANNER_INSTANCE=${INSTANCE},RETCON_DATABASE=${DATABASE}" \
   --project="${PROJECT}" \
   --quiet
 
@@ -379,7 +367,7 @@ gcloud run worker-pools deploy "${DISPATCHER_POOL}" \
   --project="${PROJECT}" \
   --quiet
 
-echo "[12/12] Ensuring Cloud Scheduler job '${SCHEDULER_JOB}'..."
+echo "[11/11] Ensuring Cloud Scheduler job '${SCHEDULER_JOB}'..."
 RESUME_URI="${COORDINATOR_URL}/v1/resume"
 if gcloud scheduler jobs describe "${SCHEDULER_JOB}" \
   --location="${REGION}" \
@@ -425,4 +413,3 @@ echo "  Dashboard URL:    ${DASHBOARD_URL} (IAP-protected)"
 echo "  Worker pools:     ${DETECTOR_POOL}, ${DISPATCHER_POOL} (1 instance each)"
 echo "  Scheduler job:    ${SCHEDULER_JOB} -> POST ${RESUME_URI}"
 echo "  Spanner DB:       ${INSTANCE}/${DATABASE}"
-echo "  BigQuery dataset: ${BQ_DATASET}"

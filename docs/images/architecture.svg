@@ -116,21 +116,15 @@
   <text class="h" x="784" y="1002">Drift Detector</text>
   <text class="tag" x="1316" y="1001" text-anchor="end">Go, Cloud Run worker pool</text>
   <text class="p" x="784" y="1041">Finds writes that bypassed the SDK and</text>
-  <text class="p" x="784" y="1072">archives every change</text>
+  <text class="p" x="784" y="1072">records drift events in Spanner</text>
 
   <path class="a" d="M110 1098 V1168"/>
   <text class="l" x="128" y="1140">HTTP call with an idempotency key</text>
-  <path class="a" d="M810 1098 V1168"/>
-  <text class="l" x="828" y="1140">All change records</text>
 
   <!-- Destinations -->
   <rect class="outside" x="60" y="1170" width="580" height="104" rx="14"/>
   <text class="h" x="84" y="1214">External APIs</text>
   <text class="p" x="84" y="1250">Refunds, emails and other side effects</text>
-
-  <rect class="outside" x="760" y="1170" width="580" height="104" rx="14"/>
-  <text class="h" x="784" y="1214">BigQuery</text>
-  <text class="p" x="784" y="1250">Long-term audit, beyond the 7-day window</text>
 
   <!-- Key -->
   <rect class="retcon" x="60" y="1308" width="22" height="18" rx="4"/>

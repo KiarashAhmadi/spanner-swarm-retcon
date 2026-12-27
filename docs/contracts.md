@@ -347,11 +347,9 @@ For a `RESOLVED` incident:
 - In one transaction, create a `RETCON` step, insert new `retcon.Handoffs` rows with `ReplayOf = <original HandoffId>`, and send corresponding `retcon_HandoffQueue` messages.
 - The unique index on `ReplayOf` (`retcon.HandoffsByReplayOf`) makes replay idempotent.
 
-## 10. Drift Detection & BigQuery Audit
+## 10. Drift Detection
 
 - For every business-table data change record from `RetconChanges` (read via `READ_RetconChanges(...)`), verify there is a `retcon.RowWrites` row with matching `(TableName, RowKey, CommitTs)`. If missing, insert a `retcon.DriftEvents` row.
-- Stream all change stream records to BigQuery table `change_records` using a stable insert ID.
-- Define a BigQuery view `recovery_events` over `change_records` for `retcon.Incidents`, `retcon.Actions`, `retcon.ReviewItems`, and `retcon.QuarantinedRows`.
 - Checkpoint partitions and parent/child transitions in `retcon.StreamPartitions`.
 
 ## 11. Go Packages & Coordinator HTTP API
@@ -380,7 +378,7 @@ Coordinator HTTP API (JSON, listens on `PORT`, default `8080`; `/healthz` is res
 - `POST /v1/incidents/{id}/replay` `{include_root}`
 - `POST /v1/resume` — resumes every incident in `FLAGGED`, `CONTAINING`, or `RESOLVING`. Also runs on startup.
 
-Read-only dashboard inspection endpoints (D15; Spanner-only via lock-free strong read-only transactions — single-use strong read for `GET /v1/steps`, one consistent strong `ReadOnlyTransaction` per multi-query endpoint so sub-queries share a snapshot timestamp, and two single-use MVCC `ReadTimestamp` reads for `diff` — `schema/` completely untouched, no BigQuery queries, zero new mutations, preserving I6/I12). Common conventions: timestamps are normalized to UTC; empty JSON slices encode as `[]` (never `null`); list endpoints default to `limit=50` (clamped at max `200`) and `offset=0`, fetching `limit+1` rows to return `has_more` and `next_offset`; `/v1/tables/{table}/*` validates `{table}` (canonical `table` or `schema.table`) strictly via `store.IsValidTableName` and against `store.LoadCatalog` (`404` if absent) and quotes each segment separately via `store.QuoteTableName`; large numeric vector columns (`ARRAY<FLOAT32>` or `ARRAY<FLOAT64>` with length `> 8`, e.g. `Embeddings.Embedding`) are summarized as `{"__retcon_vector__": true, "length": N, "element_type": "FLOAT32"|"FLOAT64"}`:
+Read-only dashboard inspection endpoints (D15; Spanner-only via lock-free strong read-only transactions — single-use strong read for `GET /v1/steps`, one consistent strong `ReadOnlyTransaction` per multi-query endpoint so sub-queries share a snapshot timestamp, and two single-use MVCC `ReadTimestamp` reads for `diff` — `schema/` completely untouched, zero new mutations, preserving I6/I12). Common conventions: timestamps are normalized to UTC; empty JSON slices encode as `[]` (never `null`); list endpoints default to `limit=50` (clamped at max `200`) and `offset=0`, fetching `limit+1` rows to return `has_more` and `next_offset`; `/v1/tables/{table}/*` validates `{table}` (canonical `table` or `schema.table`) strictly via `store.IsValidTableName` and against `store.LoadCatalog` (`404` if absent) and quotes each segment separately via `store.QuoteTableName`; large numeric vector columns (`ARRAY<FLOAT32>` or `ARRAY<FLOAT64>` with length `> 8`, e.g. `Embeddings.Embedding`) are summarized as `{"__retcon_vector__": true, "length": N, "element_type": "FLOAT32"|"FLOAT64"}`:
 
 - `GET /v1/overview` — returns `{as_of, incidents_by_phase, open_reviews, actions_by_status, active_quarantined_rows, total_drift_events, total_steps, quarantined_steps, compensation_actions, recent_drift, partitions}` (`compensation_actions` and `recent_drift` capped at 25 newest; `partitions` entries carry `{stream_name, partition_token, state, start_ts, watermark, lag_seconds}`, with `lag_seconds = 0` for `FINISHED` partitions).
 - `GET /v1/incidents?phase=&limit=50&offset=0` — returns `{incidents, has_more, next_offset}` (`contain.Incident` fields plus `open_reviews`, with `steps` counted via `retcon.AgentStepsByIncident`), ordered by `CreatedAt DESC, IncidentId DESC`.

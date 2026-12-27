@@ -123,14 +123,12 @@ func (c DetectorConfig) withDefaults() DetectorConfig {
 }
 
 // Detector consumes a Spanner Change Stream, checkpoints partition progress in
-// StreamPartitions, reconciles business-table mutations against RowWrites to
-// emit DriftEvents (M4.1), and optionally archives all change records to
-// BigQuery (M4.2).
+// StreamPartitions, and reconciles business-table mutations against RowWrites
+// to emit DriftEvents (M4.1).
 type Detector struct {
 	partitions      PartitionStore
 	reader          StreamReader
 	lineage         LineageChecker
-	archiver        Archiver
 	catalogMu       sync.RWMutex
 	businessPKs     map[string][]PKColumn // tableName -> primary key columns in ordinal order
 	refreshMu       sync.Mutex            // serializes catalog refreshes and guards lastMissRefresh
@@ -139,7 +137,6 @@ type Detector struct {
 	now             func() time.Time
 	mu              sync.Mutex
 	driftDetected   int64
-	archivedCount   int64
 }
 
 // NewDetector creates a Detector.
@@ -147,7 +144,6 @@ func NewDetector(
 	partitions PartitionStore,
 	reader StreamReader,
 	lineage LineageChecker,
-	archiver Archiver,
 	businessPKs map[string][]PKColumn,
 	cfg DetectorConfig,
 ) (*Detector, error) {
@@ -160,14 +156,10 @@ func NewDetector(
 	if lineage == nil {
 		return nil, fmt.Errorf("lineage checker is required")
 	}
-	if archiver == nil {
-		archiver = NoopArchiver{}
-	}
 	return &Detector{
 		partitions:  partitions,
 		reader:      reader,
 		lineage:     lineage,
-		archiver:    archiver,
 		businessPKs: copyBusinessPKs(businessPKs),
 		cfg:         cfg.withDefaults(),
 		now:         time.Now,
@@ -235,12 +227,12 @@ func (d *Detector) refreshOnMiss(ctx context.Context, tableName string) ([]PKCol
 	return d.lookupBusinessPKs(tableName)
 }
 
-// Stats returns counts of drift events recorded and rows archived during this
-// Detector's lifetime.
-func (d *Detector) Stats() (driftEvents, archivedRows int64) {
+// Stats returns the count of drift events recorded during this Detector's
+// lifetime.
+func (d *Detector) Stats() (driftEvents int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.driftDetected, d.archivedCount
+	return d.driftDetected
 }
 
 // Run starts (or resumes) all non-FINISHED partitions for the configured change
@@ -463,20 +455,6 @@ func (d *Detector) handleDataChange(ctx context.Context, dcr DataChangeRecord) e
 	if !isBusiness {
 		pkCols, isBusiness = d.refreshOnMiss(ctx, dcr.TableName)
 	}
-
-	archiveRows, err := FormatArchiveRows(dcr, pkCols, d.now().UTC())
-	if err != nil {
-		return fmt.Errorf("format archive rows for %s: %w", dcr.TableName, err)
-	}
-	if len(archiveRows) > 0 {
-		if err := d.archiver.Archive(ctx, archiveRows); err != nil {
-			return fmt.Errorf("archive %d rows for %s: %w", len(archiveRows), dcr.TableName, err)
-		}
-		d.mu.Lock()
-		d.archivedCount += int64(len(archiveRows))
-		d.mu.Unlock()
-	}
-
 	if !isBusiness {
 		return nil
 	}

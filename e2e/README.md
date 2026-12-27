@@ -9,7 +9,7 @@ Cross-component verification tests exercising the Python `retcon` SDK, the `retc
 - `tests/test_multi_run_isolation.py` (`@pytest.mark.integration`) — Runs the scripted scenario twice in the same database with Run 1's `agent-07` flagged/quarantined in between, verifying Run 2 starts fresh conversations and commits cleanly. Runs in `make check-integration`.
 - `tests/test_m5_2_demo_acceptance.py` (`@pytest.mark.demo`) — **M5.2** automated verification of all five PoC acceptance checks from [docs/design.md](../docs/design.md) §8 using real Vertex AI Gemini (`gemini-3.8-flash` + `gemini-embedding-001`) and real Cloud Spanner. Runs via `make check-demo`.
 - `tests/test_m6_6_core_banking_e2e.py` (`@pytest.mark.integration`) — **M6.6** multi-domain brownfield proof against `schemas/core_banking.sql` (zero `retcon_demo` imports). Creates and drops its own throwaway Spanner database (`rt_bank_*`), runs `retcon inspect` / `retcon attach` (inline `HIDDEN` + additive `SIDECAR` on `ledger.ComplianceTags`), exercises all 7 PK types, colliding default-schema `Actions`, 3-way merge, `OVERLAP` review, `ON DELETE CASCADE` `REFERENTIAL_CONFLICT` protection, escrow cancellation, mid-thought commit gate, drift detection, and the read-only dashboard API (**I1–I7, I9, I10, I12**). Runs in `make check-integration`.
-- `tests/test_deployed_smoke.py` (`@pytest.mark.deployed`) — End-to-end smoke test against deployed Cloud Run `coordinator`/`dispatcher`/`detector`, real Cloud Spanner, real Vertex AI Gemini, and BigQuery audit tables (`change_records`, `recovery_events`). Starts no local binaries and never creates or drops a database. Runs via `make smoke-deployed`.
+- `tests/test_deployed_smoke.py` (`@pytest.mark.deployed`) — End-to-end smoke test against deployed Cloud Run `coordinator`/`dispatcher`/`detector`, real Cloud Spanner, and real Vertex AI Gemini. Starts no local binaries and never creates or drops a database. Runs via `make smoke-deployed`.
 
 ## Running
 
@@ -23,6 +23,6 @@ make check-integration
 # M5.2 five PoC acceptance checks (real Gemini + real Spanner in a fresh temp DB)
 make check-demo
 
-# Deployed Cloud Run + Spanner + BigQuery smoke test
+# Deployed Cloud Run + Spanner smoke test
 make smoke-deployed
 ```
