@@ -6,7 +6,10 @@ __pycache__/
 dist/
 .env
 .terraform/
+.terraform.lock.hcl
 *.tfstate*
+*.tfvars
+retcon.yaml
 uv.lock
 dashboard/dashboard
 dashboard/web/node_modules/

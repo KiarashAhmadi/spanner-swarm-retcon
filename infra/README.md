@@ -1,171 +1,171 @@
-# Infrastructure
+# Infrastructure & Customer Onboarding
 
-Infrastructure scripts and deployment configuration for Cloud Spanner and Cloud Run services (D11, D12, D14).
+Declarative infrastructure, Terraform modules, and deployment wrappers for running Retcon on Google Cloud Spanner and Cloud Run (D11, D12, D14, D27, D28).
 
-Never commit real GCP project IDs, instance names, emails, credentials, or internal URLs. Keep local settings in a git-ignored `.env` file.
+Never commit real GCP project IDs, instance names, emails, credentials, or internal URLs. Keep local settings in git-ignored `.env`, `retcon.yaml`, and `*.tfvars` files.
 
-## Environment Variables
+## Prerequisites & Environment Variables
+
+Required tools: `gcloud`, `terraform` (`>= 1.10.0`), `go`, and `python3`.
 
 ```bash
 export RETCON_SPANNER_PROJECT="<your-gcp-project>"
 export RETCON_SPANNER_INSTANCE="<your-spanner-instance>"
 export RETCON_REGION="europe-west1"
-export RETCON_DATABASE="<your-app-database>"   # required (e.g. support-swarm)
+export RETCON_DATABASE="<your-app-database>"   # required unless using retcon.yaml
 # Optional: defaults to active `gcloud config get-value account`
 # export RETCON_INVOKER_EMAIL="<your-email>"
 # Optional: comma-separated principals granted IAP access to retcon-dashboard
 # (defaults to RETCON_INVOKER_EMAIL; supports user:, group:, serviceAccount:, domain: prefixes)
 # export RETCON_DASHBOARD_USERS="<your-email>,group:operators@example.com"
+# Optional: GCS bucket for Terraform remote state (defaults to <project>-retcon-tfstate)
+# export RETCON_TFSTATE_BUCKET="<your-gcp-project>-retcon-tfstate"
 ```
 
-## Cloud Spanner Instance (M0.0)
+## Step 1: Cloud Spanner Enterprise Instance
 
-Retcon uses a regional Cloud Spanner **Enterprise** edition instance (required for Spanner Queues and Spanner Graph) with `200` processing units and no default backup schedule (D11).
+Retcon requires a Cloud Spanner **Enterprise** edition instance (for Spanner Queues and Spanner Graph). Retcon's Terraform modules never create, drop, or alter Spanner instances or databases.
 
-> **Quota note:** At 200 processing units, Cloud Spanner permits up to 20 queues per instance (and 20 databases). Because the Retcon schema creates 2 top-level queues (`retcon_HandoffQueue` and `retcon_ActionQueue`) per database, at most 10 Retcon databases can exist concurrently on a 200 PU instance. Always drop temporary test databases after use.
-
-### Create
-
-Enables `spanner.googleapis.com` and `aiplatform.googleapis.com` and creates the instance if it does not already exist:
+> **Quota note:** At 200 processing units, Cloud Spanner permits up to 20 queues per instance (and 20 databases). Because each attached Retcon database creates 2 top-level queues (`retcon_HandoffQueue` and `retcon_ActionQueue`), at most 10 Retcon databases fit concurrently on a 200 PU instance.
 
 ```bash
-./infra/spanner-create.sh
+./infra/spanner-create.sh     # creates a 200 PU Enterprise instance if absent
+./infra/spanner-delete.sh     # deletes the Spanner instance explicitly
 ```
 
-Equivalent `gcloud` commands:
+## Step 2: Declarative Database Onboarding (`retcon.yaml` & `retcon apply`)
 
-```bash
-gcloud services enable spanner.googleapis.com aiplatform.googleapis.com \
-  --project="$RETCON_SPANNER_PROJECT"
+Start from [retcon.example.yaml](retcon.example.yaml), copy it to a git-ignored `retcon.yaml` at the repo root, and declare your target Spanner databases, tracked tables, per-table recovery policies (`MVCC_RESTORE`, `APPEND_REVERSAL`, `DELTA_RECONCILE`, `REVIEW_ALWAYS`, `READ_ONLY_TRACKED`), `_Clean` views, escrow routes, trusted legacy transaction tags, and guard SQL rules.
 
-gcloud spanner instances create "$RETCON_SPANNER_INSTANCE" \
-  --config="regional-${RETCON_REGION:-europe-west1}" \
-  --edition=ENTERPRISE \
-  --processing-units=200 \
-  --default-backup-schedule-type=NONE \
-  --description="Retcon" \
-  --project="$RETCON_SPANNER_PROJECT"
-```
-
-### Delete
-
-```bash
-./infra/spanner-delete.sh
-```
-
-Equivalent `gcloud` command:
-
-```bash
-gcloud spanner instances delete "$RETCON_SPANNER_INSTANCE" \
-  --project="$RETCON_SPANNER_PROJECT"
-```
-
-## Onboarding an Existing Database (`retcon` CLI)
-
-To attach Retcon to an existing Cloud Spanner database without recreating it or touching customer rows, run the self-contained `retcon` CLI (embedded `0001_retcon_core.sql`, also packaged at `/usr/local/bin/retcon` in the `controlplane` image):
+Preview and apply schema + metadata changes without dropping or recreating any customer database:
 
 ```bash
 cd controlplane
-go run ./cmd/retcon inspect --database="$RETCON_DATABASE"
-go run ./cmd/retcon attach --database="$RETCON_DATABASE" --tables=TableA,app.TableB --dry-run
-go run ./cmd/retcon attach --database="$RETCON_DATABASE" --tables=TableA,app.TableB --apply
+go run ./cmd/retcon apply -f ../retcon.yaml --dry-run
+go run ./cmd/retcon apply -f ../retcon.yaml --apply
 ```
 
-`attach` defaults to `--dry-run` (printing `;`-terminated DDL suitable for DBA migration pipelines such as Flyway/Liquibase/Terraform). Use `--all-tables` to attach every customer base table, `--mode=inline|sidecar` (default `inline` with `HIDDEN` tracking columns so legacy `SELECT *` queries stay unchanged), and `retcon detach [--tables=... | --all] [--drop-columns] [--force] [--dry-run | --apply]` to cleanly remove Retcon objects.
-
-## Control Plane & Dashboard Deployment on Cloud Run (D12, D14)
-
-A single multi-stage container image ([controlplane/Dockerfile](../controlplane/Dockerfile), built with [controlplane/cloudbuild.yaml](../controlplane/cloudbuild.yaml) on `gcr.io/distroless/static-debian12:nonroot`) packages static binaries for `coordinator`, `dispatcher`, `detector`, and `retcon`:
-
-- **`retcon-coordinator`**: Cloud Run service (`--no-allow-unauthenticated`, `--min-instances=0`, `--max-instances=2`, `/health` probes).
-- **`retcon-detector`**: Cloud Run worker pool (`1` instance, `1` vCPU, `512Mi`).
-- **`retcon-dispatcher`**: Cloud Run worker pool (`1` instance, `1` vCPU, `512Mi`, `-sink=log`).
-- **`retcon-coordinator-resume`**: Cloud Scheduler job invoking `POST <coordinator-url>/v1/resume` every minute with an OIDC token from `retcon-scheduler`.
-
-A second multi-stage image ([dashboard/Dockerfile](../dashboard/Dockerfile), built with [dashboard/cloudbuild.yaml](../dashboard/cloudbuild.yaml) on `gcr.io/distroless/static-debian12:nonroot`) packages the standalone Go proxy and built React/Vite/TypeScript SPA:
-
-- **`retcon-dashboard`**: Cloud Run service (`--no-allow-unauthenticated`, `--iap`, `--min-instances=0`, `--max-instances=2`, `1` vCPU, `256Mi`, port `8080`, `/health` probes). Configured with `RETCON_COORDINATOR_URL`, `RETCON_IAP_AUDIENCE=/projects/<PROJECT_NUMBER>/locations/<REGION>/services/retcon-dashboard`, `RETCON_COORDINATOR_AUTH=oidc`, and `RETCON_STATIC_DIR=/srv/web`.
-
-### Identity-Aware Proxy (IAP) Setup & Prerequisites
-
-`infra/deploy.sh` enables `iap.googleapis.com`, ensures the project's IAP service agent exists (`gcloud beta services identity create --service=iap.googleapis.com`), enables Cloud Run native IAP (`--iap`, no external load balancer required), grants the IAP service agent `roles/run.invoker` on `retcon-dashboard`, and grants each principal in `RETCON_DASHBOARD_USERS` `roles/iap.httpsResourceAccessor` on the Cloud Run service via `gcloud iap web add-iam-policy-binding --resource-type=cloud-run`.
-
-Prerequisites before first deploy:
-
-- Configure the project's **OAuth consent screen** (APIs & Services > OAuth consent screen) in the Google Cloud console.
-- Cloud Run's default Google-managed OAuth client restricts sign-in to principals within the same Google Cloud organization. For external users or standalone projects without an organization, configure a custom OAuth client on IAP.
-
-The dashboard proxy also verifies the `X-Goog-IAP-JWT-Assertion` header (ES256, audience `/projects/<PROJECT_NUMBER>/locations/<REGION>/services/retcon-dashboard`) in-process on every `/api/*` request, fails closed at startup if `RETCON_IAP_AUDIENCE` is unset, and overwrites `flagged_by` and `resolved_by` server-side from the verified email.
-
-### Local Dashboard Development
-
-To run the dashboard locally without IAP against a local coordinator (see [dashboard/README.md](../dashboard/README.md) for full details):
+To upgrade an already-attached Retcon database in place with additive core-schema changes:
 
 ```bash
-# Terminal 1: coordinator on :8080
-cd controlplane && go run ./cmd/coordinator
-
-# Terminal 2: dashboard Go proxy on :8081 (IAP explicitly disabled for local dev only)
-cd dashboard && \
-  RETCON_COORDINATOR_URL=http://localhost:8080 \
-  RETCON_IAP_DISABLED=true \
-  go run .
-
-# Terminal 3: Vite dev server (proxies /api -> http://localhost:8081)
-cd dashboard/web && npm ci && npm run dev
+cd controlplane
+go run ./cmd/retcon upgrade --database="$RETCON_DATABASE" --dry-run
+go run ./cmd/retcon upgrade --database="$RETCON_DATABASE" --apply
 ```
 
-### Least-Privilege IAM Model
+`retcon registry -f retcon.yaml` emits the resolved database list as a JSON array consumed by both the coordinator (`RETCON_REGISTRY`) and `infra/terraform/live/runtime` (`TF_VAR_databases`), keeping one source of truth.
 
-`infra/deploy.sh` creates four dedicated service accounts with minimal, resource-scoped roles:
+## Step 3: Terraform Architecture (`infra/terraform/`)
 
-| Service Account | Permissions |
-| :--- | :--- |
-| `retcon-runtime` | `roles/spanner.databaseUser` on `$RETCON_DATABASE` only. |
-| `retcon-build` | `roles/artifactregistry.writer` on Artifact Registry repo `retcon` only (pushes `controlplane` and `dashboard` images); `roles/storage.objectViewer` on the regional Cloud Build source bucket (uniform access, 7-day delete lifecycle); `roles/logging.logWriter` for `CLOUD_LOGGING_ONLY`. |
-| `retcon-scheduler` | `roles/run.invoker` on `retcon-coordinator` only (alongside the deploying user and `retcon-dashboard`; never `allUsers`). |
-| `retcon-dashboard` | `roles/run.invoker` on `retcon-coordinator` only (zero Spanner IAM). |
+All modules and roots pin `hashicorp/google` to `~> 8.12`, which natively supports `google_cloud_run_v2_worker_pool`, `iap_enabled` on `google_cloud_run_v2_service`, and `google_iap_web_cloud_run_service_iam_member`.
 
-In addition, Google's IAP service agent (`service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com`) is granted `roles/run.invoker` on `retcon-dashboard`, and principals listed in `RETCON_DASHBOARD_USERS` receive `roles/iap.httpsResourceAccessor` on `retcon-dashboard`.
+```text
+infra/terraform/
+  modules/retcon/         Reusable runtime module (for customer Terraform repos)
+  modules/retcon-build/   Optional Artifact Registry repo, Cloud Build SA, staging bucket
+  examples/basic/         Public ingress, minimal single-database inputs
+  examples/private/       Internal ingress, Direct VPC egress, PSC Google APIs + DNS, VPC-SC
+  live/build/             Root config wrapping modules/retcon-build (GCS backend prefix: retcon/build)
+  live/runtime/           Root config wrapping modules/retcon + optional smoke fixtures (prefix: retcon/runtime)
+```
 
-### Deploy
+### Reusable Runtime Module (`modules/retcon`)
 
-`infra/deploy.sh` requires `RETCON_DATABASE` explicitly (no default) and is idempotent and safe to re-run: it leaves existing Spanner databases untouched (creating a core-only database via `cmd/migrate create` only if absent):
+Deploys the full Retcon control plane from digest-pinned container images (never touches Spanner DDL):
+
+- **`retcon-coordinator`**: Cloud Run service (`min=0`, `max=2`, `/health` probes) configured with `RETCON_REGISTRY`. Has zero direct Spanner IAM; impersonates each per-database runtime service account via the IAM Credentials API (`iamcredentials.googleapis.com`).
+- **`retcon-dashboard`**: IAP-protected Cloud Run service (`iap_enabled = true`, `min=0`, `max=2`, `256Mi`) serving the operator SPA and reverse-proxying `/api/*` to the coordinator with OIDC and server-side identity stamping.
+- **`retcon-mcp`** (optional, `enable_mcp = true`): Cloud Run service (`min=0`, `max=2`) exposing the Retcon Spanner MCP server over streamable HTTP at `/mcp` (`GET /health`).
+- **`retcon-detector-<db>` & `retcon-dispatcher-<db>`**: Per-database Cloud Run worker pools (`for_each = var.databases`, `worker_instances` defaults to `1`; set `0` to pause). Detector publishes quarantine events to `-notify-topic` and optional `-alert-webhook`. Dispatcher routes escrow actions and compensations via `retcon.EscrowPolicies` with `-sink`/`-sink-url` fallback.
+- **`retcon-guard-<db>` & Cloud Scheduler**: Per-database Cloud Run job (`guard -once`) and per-minute schedule, plus `retcon-coordinator-resume` invoking `POST /v1/resume`. Both obey `schedules_paused`.
+- **Pub/Sub topics** (optional, `create_pubsub_topics = true`): `retcon-actions`, `retcon-compensations`, and `retcon-quarantine-events`.
+- **Private networking & VPC-SC**: Supports `ingress` (`INGRESS_TRAFFIC_INTERNAL_ONLY` / `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER`), Direct VPC egress (`vpc_egress`), an optional Private Service Connect endpoint for Google APIs (`vpc-sc` or `all-apis`) with a private Cloud DNS zone (`psc_google_apis`), and attachment of the project to an existing VPC Service Controls perimeter (`vpc_sc_perimeter_name`). See [examples/private/main.tf](terraform/examples/private/main.tf).
+
+### Validating Terraform Locally
 
 ```bash
-./infra/deploy.sh
+make check-terraform
 ```
 
-After deployment, verify the live stack with `make smoke-deployed` (see [README.md](../README.md)).
+Runs `terraform fmt -check -recursive infra/terraform`, `terraform init -backend=false`, and `terraform validate` across both modules, both examples, and both live roots (requires network access for the HashiCorp provider registry).
+
+## Step 4: Building Images & Deploying (`deploy.sh` / `teardown.sh`)
+
+Because Cloud Run services require pushed images before `live/runtime` can apply, deployment runs in two Terraform roots separated by `infra/build-images.sh`:
+
+1. Ensure the versioned GCS Terraform state bucket (`<project>-retcon-tfstate`, passed via `-backend-config` so no bucket name is committed).
+2. Apply `infra/terraform/live/build` to provision Artifact Registry, the build staging bucket, and `retcon-build`.
+3. Build and push digest-pinned images (`controlplane`, `dashboard`, `mcp`, and optionally `smoke-sink`) via `./infra/build-images.sh`.
+4. Apply `infra/terraform/live/runtime` with the image digests and database registry from `retcon registry -f retcon.yaml`.
+
+```bash
+./infra/deploy.sh                        # standard deployment (reads ./retcon.yaml if present)
+./infra/deploy.sh --smoke-fixtures       # also deploys smoke-sink, secret, workflow, pull subscriptions
+./infra/deploy.sh --plan-only            # build images and run terraform plan on live/runtime
+```
 
 ### Pause (Zero Ongoing Compute Cost)
 
-To stop Cloud Run worker-pool billing while keeping the coordinator, database, images, and IAM intact:
+To stop worker-pool billing while keeping coordinator, dashboard, images, databases, and IAM intact:
 
 ```bash
 ./infra/teardown.sh --pause
 ```
 
-This scales `retcon-detector` and `retcon-dispatcher` to `0` instances and pauses `retcon-coordinator-resume` (`retcon-coordinator` and `retcon-dashboard` already scale to `0` when idle). Re-run `./infra/deploy.sh` to resume.
+This applies `worker_instances = 0` and `schedules_paused = true` on `live/runtime`. Re-run `./infra/deploy.sh` to resume.
 
-### Teardown
+### Full Teardown
 
-Removes only resources created by `infra/deploy.sh` (scheduler job, worker pools, coordinator and dashboard services, Artifact Registry repo, build source bucket, and the four service accounts). Prompts for confirmation unless `--yes` is passed; leaves the Spanner database and Spanner instance intact unless explicitly opted in:
+Destroys `live/runtime` and `live/build` via Terraform. Prompts unless `--yes` is passed; leaves Spanner databases, the Spanner instance, and the Terraform state bucket intact unless `--delete-database` is explicitly passed:
 
 ```bash
-./infra/teardown.sh                                # interactive confirmation
-./infra/teardown.sh --yes                          # non-interactive
+./infra/teardown.sh
+./infra/teardown.sh --yes
 ./infra/teardown.sh --yes --delete-database
 ```
 
-To also delete the Cloud Spanner instance, run `./infra/spanner-delete.sh`.
+## Migrating from a Legacy Script-Deployed Stack
 
-### Expected Running Cost
+Stacks created by the pre-Terraform `gcloud` `deploy.sh` (which used single `retcon-runtime`, `retcon-detector`, and `retcon-dispatcher` names) can be migrated to Terraform cleanly without touching Spanner data:
+
+1. Upgrade your existing Spanner database in place with `retcon upgrade --dry-run` then `--apply` while the old stack is still up.
+2. Confirm no actions are `PENDING`/`SENDING` and no incidents are `FLAGGED`/`CONTAINING`/`RESOLVING`.
+3. Remove the legacy Cloud Run, Scheduler, Artifact Registry, build bucket, and service account resources (leaving Spanner databases intact):
+   ```bash
+   ./infra/teardown-legacy.sh --yes
+   ```
+4. Recreate the stack with Terraform:
+   ```bash
+   ./infra/deploy.sh
+   ```
+
+## Identity-Aware Proxy (IAP) & Local Dashboard Dev
+
+`modules/retcon` enables Cloud Run native IAP (`iap_enabled = true`), grants the project's IAP service agent (`service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com`) `roles/run.invoker` on `retcon-dashboard`, and grants each principal in `dashboard_iap_members` `roles/iap.httpsResourceAccessor`.
+
+Before first deploy, configure the project's **OAuth consent screen** (APIs & Services > OAuth consent screen). Cloud Run's Google-managed OAuth client restricts access to the same Google Cloud organization; standalone projects require a custom OAuth client on IAP.
+
+For local dashboard development without IAP, see [dashboard/README.md](../dashboard/README.md).
+
+## Least-Privilege IAM Model
+
+Every IAM binding in `modules/retcon` and `modules/retcon-build` is non-authoritative (`*_iam_member`):
+
+| Service Account | Permissions |
+| :--- | :--- |
+| `retcon-coordinator` | `roles/iam.serviceAccountTokenCreator` on each `retcon-db-<id>` SA only (zero direct Spanner IAM). |
+| `retcon-db-<id>` (one per DB) | `roles/spanner.databaseUser` on database `<id>` only; `roles/pubsub.publisher` on Retcon topics. (With `smoke_fixtures = true`, also `roles/run.invoker` on `retcon-smoke-sink`, `roles/secretmanager.secretAccessor` on `retcon-sink-token`, and `roles/workflows.invoker`.) |
+| `retcon-dashboard` | `roles/run.invoker` on `retcon-coordinator` only (zero Spanner IAM). |
+| `retcon-scheduler` | `roles/run.invoker` on `retcon-coordinator` and each `retcon-guard-<id>` job. |
+| `retcon-guard` | `roles/spanner.databaseUser` on guard-enabled databases; `roles/run.invoker` on `retcon-coordinator`. |
+| `retcon-mcp` | `roles/spanner.databaseUser` on its single configured target database only. |
+| `retcon-build` | `roles/artifactregistry.writer` on the Retcon AR repo; `roles/storage.objectViewer` on the build source bucket; `roles/logging.logWriter`. |
+
+## Expected Running Cost
 
 Approximate ongoing costs in `europe-west1` (verify current regional pricing in the GCP Pricing Calculator):
 
-- **Cloud Spanner Enterprise (200 PU regional)**: ~$1.30–$1.50/hr (~$950–$1,100/mo if left running 24/7; delete with `./infra/spanner-delete.sh` when not needed).
-- **Cloud Run worker pools (`retcon-detector` + `retcon-dispatcher`, 2 × 1 vCPU / 512 MiB continuously)**: ~$0.18–$0.22/hr (~$130–$160/mo), or **$0/hr** after `./infra/teardown.sh --pause`.
-- **Cloud Run coordinator (`--min-instances=0`)**: pennies per day (scales to zero when idle; woken briefly by `/v1/resume`).
-- **Cloud Run dashboard (`--min-instances=0`, native `--iap`)**: negligible (**$0/hr** when idle; no external load balancer required).
-- **Cloud Scheduler (1 job), Artifact Registry, GCS build bucket (7-day lifecycle)**: negligible (within or near free-tier limits for PoC volumes).
+- **Cloud Spanner Enterprise (200 PU regional)**: ~$1.30–$1.50/hr (~$950–$1,100/mo; delete with `./infra/spanner-delete.sh` when not needed).
+- **Cloud Run worker pools (`retcon-detector-<db>` + `retcon-dispatcher-<db>`, 1 vCPU / 512 MiB each)**: ~$0.10/hr per pool (~$0.40/hr or ~$290/mo for two databases / four pools), or **$0/hr** after `./infra/teardown.sh --pause`.
+- **Cloud Run services (`retcon-coordinator`, `retcon-dashboard`, `retcon-mcp`, `retcon-smoke-sink`)**: scale to zero when idle (negligible).
+- **Cloud Run guard jobs, Cloud Scheduler, Pub/Sub, Secret Manager, Workflows, Artifact Registry, GCS buckets**: negligible for PoC/demo volumes.

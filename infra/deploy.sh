@@ -1,20 +1,91 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent deployment script for the Retcon control plane on Google Cloud:
-# - Artifact Registry repo + regional Cloud Build source bucket
-# - Dedicated least-privilege service accounts (runtime, build, scheduler, dashboard)
-# - Spanner database (created core-only if absent; never dropped or recreated)
-# - Cloud Build images from controlplane/ and dashboard/
-# - Cloud Run coordinator service, IAP-protected dashboard service, and worker pools
-# - Cloud Scheduler minute-ly /v1/resume job
+# Idempotent Terraform wrapper for deploying the Retcon control plane on Google Cloud (D27).
+# Steps:
+#   1. Ensure versioned GCS bucket for Terraform remote state
+#   2. Apply infra/terraform/live/build (Artifact Registry, Cloud Build SA, source bucket)
+#   3. Build and push digest-pinned images via infra/build-images.sh
+#   4. Apply infra/terraform/live/runtime (coordinator, IAP dashboard, MCP, per-DB worker pools & guards)
+#
+# Never creates, drops, or runs DDL against any Cloud Spanner database (use `retcon attach` / `retcon apply`).
+
+usage() {
+  cat <<'EOF'
+Usage: ./infra/deploy.sh [OPTIONS]
+
+Options:
+  --config <path>    Path to retcon.yaml (defaults to ./retcon.yaml if present).
+  --smoke-fixtures   Enable test-only smoke fixtures (smoke-sink, secret, workflow, pull subscriptions).
+  --skip-build       Skip building images (requires RETCON_CONTROLPLANE_IMAGE, RETCON_DASHBOARD_IMAGE, etc.).
+  --plan-only        Run terraform plan for live/runtime instead of apply.
+  -h, --help         Show this help message.
+
+Environment:
+  RETCON_SPANNER_PROJECT   GCP project ID (required)
+  RETCON_SPANNER_INSTANCE  Spanner instance ID (required unless using retcon.yaml with explicit instances)
+  RETCON_DATABASE          Spanner database ID (required when no retcon.yaml is used)
+  RETCON_REGION            GCP region (default: europe-west1)
+  RETCON_TFSTATE_BUCKET    GCS bucket for Terraform state (default: <project>-retcon-tfstate)
+  RETCON_AR_REPO           Artifact Registry repo ID (default: retcon)
+  RETCON_BUILD_BUCKET      Cloud Build source bucket (default: <project>-retcon-build-sources)
+  RETCON_INVOKER_EMAIL     Principal granted run.invoker on coordinator/guard/MCP (default: gcloud account)
+  RETCON_DASHBOARD_USERS   Comma-separated IAP principals (default: RETCON_INVOKER_EMAIL)
+  RETCON_ENABLE_MCP        Deploy retcon-mcp service (default: true)
+  RETCON_MCP_DATABASE_ID   Logical database ID for retcon-mcp (default: first entry in registry)
+  RETCON_SMOKE_FIXTURES    Enable smoke fixtures (default: false)
+  RETCON_WORKER_INSTANCES  Manual instance count for worker pools (default: 1)
+  RETCON_SCHEDULES_PAUSED  Pause Cloud Scheduler jobs (default: false)
+EOF
+}
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+CONFIG_PATH="${RETCON_CONFIG:-}"
+SMOKE_FIXTURES="${RETCON_SMOKE_FIXTURES:-false}"
+SKIP_BUILD="${RETCON_SKIP_BUILD:-false}"
+PLAN_ONLY=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config)
+      CONFIG_PATH="$2"
+      shift 2
+      ;;
+    --smoke-fixtures)
+      SMOKE_FIXTURES=true
+      shift
+      ;;
+    --skip-build)
+      SKIP_BUILD=true
+      shift
+      ;;
+    --plan-only)
+      PLAN_ONLY=true
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
 
 PROJECT="${RETCON_SPANNER_PROJECT:?Set RETCON_SPANNER_PROJECT to your GCP project ID}"
-INSTANCE="${RETCON_SPANNER_INSTANCE:?Set RETCON_SPANNER_INSTANCE to your Spanner instance ID}"
 REGION="${RETCON_REGION:-europe-west1}"
-DATABASE="${RETCON_DATABASE:?Set RETCON_DATABASE to your target Spanner database ID}"
 AR_REPO="${RETCON_AR_REPO:-retcon}"
 BUILD_BUCKET="${RETCON_BUILD_BUCKET:-${PROJECT}-retcon-build-sources}"
+TFSTATE_BUCKET="${RETCON_TFSTATE_BUCKET:-${PROJECT}-retcon-tfstate}"
+ENABLE_MCP="${RETCON_ENABLE_MCP:-true}"
+MCP_DATABASE_ID="${RETCON_MCP_DATABASE_ID:-}"
+WORKER_INSTANCES="${RETCON_WORKER_INSTANCES:-1}"
+SCHEDULES_PAUSED="${RETCON_SCHEDULES_PAUSED:-false}"
 
 INVOKER_EMAIL="${RETCON_INVOKER_EMAIL:-$(gcloud config get-value account 2>/dev/null || true)}"
 if [[ -z "${INVOKER_EMAIL}" ]]; then
@@ -23,150 +94,71 @@ if [[ -z "${INVOKER_EMAIL}" ]]; then
 fi
 RETCON_DASHBOARD_USERS="${RETCON_DASHBOARD_USERS:-${INVOKER_EMAIL}}"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -z "${CONFIG_PATH}" && -f "${REPO_ROOT}/retcon.yaml" ]]; then
+  CONFIG_PATH="${REPO_ROOT}/retcon.yaml"
+fi
 
-RUNTIME_SA_NAME="retcon-runtime"
-BUILD_SA_NAME="retcon-build"
-SCHEDULER_SA_NAME="retcon-scheduler"
-DASHBOARD_SA_NAME="retcon-dashboard"
-
-RUNTIME_SA="${RUNTIME_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
-BUILD_SA="${BUILD_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
-SCHEDULER_SA="${SCHEDULER_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
-DASHBOARD_SA="${DASHBOARD_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
-
-COORDINATOR_SVC="retcon-coordinator"
-DASHBOARD_SVC="retcon-dashboard"
-DETECTOR_POOL="retcon-detector"
-DISPATCHER_POOL="retcon-dispatcher"
-SCHEDULER_JOB="retcon-coordinator-resume"
-
-LIFECYCLE_FILE="$(mktemp)"
-cleanup() {
-  rm -f "${LIFECYCLE_FILE}"
-}
-trap cleanup EXIT
-
-retry_iam() {
-  local attempt
-  for attempt in 1 2 3 4 5 6; do
-    if "$@"; then
-      return 0
-    fi
-    if [[ "${attempt}" -eq 6 ]]; then
-      return 1
-    fi
-    echo "IAM command failed (attempt ${attempt}/6, likely SA propagation delay); retrying in 5s..." >&2
-    sleep 5
-  done
-}
-
-ensure_service_account() {
-  local name="$1"
-  local display_name="$2"
-  local email="${name}@${PROJECT}.iam.gserviceaccount.com"
-  if ! gcloud iam service-accounts describe "${email}" \
-    --project="${PROJECT}" \
-    --quiet >/dev/null 2>&1; then
-    gcloud iam service-accounts create "${name}" \
-      --display-name="${display_name}" \
-      --project="${PROJECT}" \
-      --quiet
-  fi
-}
-
-invoker_member() {
-  local email="$1"
-  if [[ "${email}" == *.gserviceaccount.com ]]; then
-    echo "serviceAccount:${email}"
-  else
-    echo "user:${email}"
-  fi
-}
-
-dashboard_member() {
+format_principal() {
   local entry="$1"
   case "${entry}" in
     user:*|group:*|serviceAccount:*|domain:*)
       echo "${entry}"
       ;;
+    *.gserviceaccount.com)
+      echo "serviceAccount:${entry}"
+      ;;
     *)
-      invoker_member "${entry}"
+      echo "user:${entry}"
       ;;
   esac
 }
 
-DASHBOARD_MEMBERS=()
-IFS=',' read -r -a RAW_DASHBOARD_USERS <<< "${RETCON_DASHBOARD_USERS}"
-for raw_user in "${RAW_DASHBOARD_USERS[@]}"; do
-  trimmed_user="${raw_user#"${raw_user%%[![:space:]]*}"}"
-  trimmed_user="${trimmed_user%"${trimmed_user##*[![:space:]]}"}"
-  if [[ -n "${trimmed_user}" ]]; then
-    DASHBOARD_MEMBERS+=("$(dashboard_member "${trimmed_user}")")
-  fi
-done
-if [[ "${#DASHBOARD_MEMBERS[@]}" -eq 0 ]]; then
+json_array_from_csv() {
+  local csv="$1"
+  python3 - "$csv" <<'PY'
+import json, sys
+
+raw = sys.argv[1]
+out = []
+for item in raw.split(","):
+    s = item.strip()
+    if not s:
+        continue
+    if s.startswith(("user:", "group:", "serviceAccount:", "domain:")):
+        out.append(s)
+    elif s.endswith(".gserviceaccount.com"):
+        out.append(f"serviceAccount:{s}")
+    else:
+        out.append(f"user:{s}")
+print(json.dumps(out))
+PY
+}
+
+COORDINATOR_INVOKERS_JSON="$(json_array_from_csv "${INVOKER_EMAIL}")"
+DASHBOARD_MEMBERS_JSON="$(json_array_from_csv "${RETCON_DASHBOARD_USERS}")"
+if [[ "${DASHBOARD_MEMBERS_JSON}" == "[]" ]]; then
   echo "Error: RETCON_DASHBOARD_USERS produced no valid principals." >&2
   exit 1
 fi
 
-echo "[1/11] Enabling Cloud Run, Cloud Build, Artifact Registry, Cloud Scheduler, IAP, and Cloud Resource Manager APIs..."
-gcloud services enable \
-  run.googleapis.com \
-  cloudbuild.googleapis.com \
-  artifactregistry.googleapis.com \
-  cloudscheduler.googleapis.com \
-  iap.googleapis.com \
-  cloudresourcemanager.googleapis.com \
-  --project="${PROJECT}" \
-  --quiet
-
-echo "[2/11] Ensuring Artifact Registry repo '${AR_REPO}' and Cloud Build source bucket 'gs://${BUILD_BUCKET}'..."
-if ! gcloud artifacts repositories describe "${AR_REPO}" \
-  --location="${REGION}" \
+echo "[1/5] Ensuring Terraform state bucket 'gs://${TFSTATE_BUCKET}' and IAP service identity..."
+if ! gcloud storage buckets describe "gs://${TFSTATE_BUCKET}" \
   --project="${PROJECT}" \
   --quiet >/dev/null 2>&1; then
-  gcloud artifacts repositories create "${AR_REPO}" \
-    --repository-format=docker \
-    --location="${REGION}" \
-    --description="Retcon control plane container images" \
-    --project="${PROJECT}" \
-    --quiet
-fi
-
-if ! gcloud storage buckets describe "gs://${BUILD_BUCKET}" \
-  --project="${PROJECT}" \
-  --quiet >/dev/null 2>&1; then
-  gcloud storage buckets create "gs://${BUILD_BUCKET}" \
+  gcloud storage buckets create "gs://${TFSTATE_BUCKET}" \
     --location="${REGION}" \
     --uniform-bucket-level-access \
+    --public-access-prevention \
     --project="${PROJECT}" \
     --quiet
 fi
-
-cat > "${LIFECYCLE_FILE}" <<'EOF'
-{
-  "rule": [
-    {
-      "action": { "type": "Delete" },
-      "condition": { "age": 7 }
-    }
-  ]
-}
-EOF
-
-gcloud storage buckets update "gs://${BUILD_BUCKET}" \
+gcloud storage buckets update "gs://${TFSTATE_BUCKET}" \
+  --versioning \
   --uniform-bucket-level-access \
-  --lifecycle-file="${LIFECYCLE_FILE}" \
+  --public-access-prevention \
   --project="${PROJECT}" \
   --quiet
 
-echo "[3/11] Ensuring service accounts (${RUNTIME_SA_NAME}, ${BUILD_SA_NAME}, ${SCHEDULER_SA_NAME}, ${DASHBOARD_SA_NAME}) and IAP service agent..."
-ensure_service_account "${RUNTIME_SA_NAME}" "Retcon Control Plane Runtime"
-ensure_service_account "${BUILD_SA_NAME}" "Retcon Cloud Build"
-ensure_service_account "${SCHEDULER_SA_NAME}" "Retcon Coordinator Scheduler"
-ensure_service_account "${DASHBOARD_SA_NAME}" "Retcon Dashboard Proxy"
 if ! IAP_ID_OUT="$(gcloud beta services identity create \
   --service=iap.googleapis.com \
   --project="${PROJECT}" \
@@ -177,239 +169,86 @@ if ! IAP_ID_OUT="$(gcloud beta services identity create \
   fi
 fi
 
-echo "[4/11] Ensuring Spanner database '${DATABASE}' on instance '${INSTANCE}'..."
-if gcloud spanner databases describe "${DATABASE}" \
-  --instance="${INSTANCE}" \
-  --project="${PROJECT}" \
-  --quiet >/dev/null 2>&1; then
-  echo "Spanner database '${DATABASE}' already exists; leaving untouched (run 'retcon attach' if Retcon is not yet attached)."
+echo "[2/5] Applying Terraform build root (infra/terraform/live/build)..."
+BUILD_DIR="${SCRIPT_DIR}/terraform/live/build"
+export TF_VAR_project_id="${PROJECT}"
+export TF_VAR_region="${REGION}"
+export TF_VAR_repository_id="${AR_REPO}"
+export TF_VAR_source_bucket_name="${BUILD_BUCKET}"
+
+terraform -chdir="${BUILD_DIR}" init -reconfigure -input=false \
+  -backend-config="bucket=${TFSTATE_BUCKET}" \
+  -backend-config="prefix=retcon/build"
+terraform -chdir="${BUILD_DIR}" apply -auto-approve -input=false
+
+echo "[3/5] Resolving container image digests..."
+if [[ "${SKIP_BUILD}" == true ]]; then
+  CONTROLPLANE_IMAGE="${RETCON_CONTROLPLANE_IMAGE:?Set RETCON_CONTROLPLANE_IMAGE when using --skip-build}"
+  DASHBOARD_IMAGE="${RETCON_DASHBOARD_IMAGE:?Set RETCON_DASHBOARD_IMAGE when using --skip-build}"
+  MCP_IMAGE="${RETCON_MCP_IMAGE:-}"
+  SMOKE_SINK_IMAGE="${RETCON_SMOKE_SINK_IMAGE:-}"
 else
-  (
-    cd "${REPO_ROOT}/controlplane"
-    RETCON_SPANNER_PROJECT="${PROJECT}" \
-    RETCON_SPANNER_INSTANCE="${INSTANCE}" \
-    RETCON_DATABASE="${DATABASE}" \
-      go run ./cmd/migrate create
-  )
-fi
-
-echo "[5/11] Granting least-privilege Spanner and Cloud Build IAM bindings..."
-retry_iam gcloud spanner databases add-iam-policy-binding "${DATABASE}" \
-  --instance="${INSTANCE}" \
-  --member="serviceAccount:${RUNTIME_SA}" \
-  --role="roles/spanner.databaseUser" \
-  --project="${PROJECT}" \
-  --quiet >/dev/null
-
-retry_iam gcloud artifacts repositories add-iam-policy-binding "${AR_REPO}" \
-  --location="${REGION}" \
-  --member="serviceAccount:${BUILD_SA}" \
-  --role="roles/artifactregistry.writer" \
-  --project="${PROJECT}" \
-  --quiet >/dev/null
-
-retry_iam gcloud storage buckets add-iam-policy-binding "gs://${BUILD_BUCKET}" \
-  --member="serviceAccount:${BUILD_SA}" \
-  --role="roles/storage.objectViewer" \
-  --project="${PROJECT}" \
-  --quiet >/dev/null
-
-retry_iam gcloud projects add-iam-policy-binding "${PROJECT}" \
-  --member="serviceAccount:${BUILD_SA}" \
-  --role="roles/logging.logWriter" \
-  --condition=None \
-  --quiet >/dev/null
-
-echo "[6/11] Building and pushing controlplane image via Cloud Build in ${REGION}..."
-GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
-IMAGE_BASE="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/controlplane"
-IMAGE_SHA="${IMAGE_BASE}:${GIT_SHA}"
-IMAGE_LATEST="${IMAGE_BASE}:latest"
-
-gcloud builds submit "${REPO_ROOT}/controlplane" \
-  --region="${REGION}" \
-  --config="${REPO_ROOT}/controlplane/cloudbuild.yaml" \
-  --gcs-source-staging-dir="gs://${BUILD_BUCKET}/source" \
-  --service-account="projects/${PROJECT}/serviceAccounts/${BUILD_SA}" \
-  --substitutions="_IMAGE=${IMAGE_SHA},_IMAGE_LATEST=${IMAGE_LATEST}" \
-  --project="${PROJECT}" \
-  --quiet
-
-echo "[7/11] Building and pushing dashboard image via Cloud Build in ${REGION}..."
-DASHBOARD_IMAGE_BASE="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/dashboard"
-DASHBOARD_IMAGE_SHA="${DASHBOARD_IMAGE_BASE}:${GIT_SHA}"
-DASHBOARD_IMAGE_LATEST="${DASHBOARD_IMAGE_BASE}:latest"
-
-gcloud builds submit "${REPO_ROOT}/dashboard" \
-  --region="${REGION}" \
-  --config="${REPO_ROOT}/dashboard/cloudbuild.yaml" \
-  --gcs-source-staging-dir="gs://${BUILD_BUCKET}/source" \
-  --service-account="projects/${PROJECT}/serviceAccounts/${BUILD_SA}" \
-  --substitutions="_IMAGE=${DASHBOARD_IMAGE_SHA},_IMAGE_LATEST=${DASHBOARD_IMAGE_LATEST}" \
-  --project="${PROJECT}" \
-  --quiet
-
-echo "[8/11] Deploying Cloud Run service '${COORDINATOR_SVC}'..."
-gcloud run deploy "${COORDINATOR_SVC}" \
-  --image="${IMAGE_SHA}" \
-  --command=/usr/local/bin/coordinator \
-  --region="${REGION}" \
-  --no-allow-unauthenticated \
-  --min-instances=0 \
-  --max-instances=2 \
-  --port=8080 \
-  --startup-probe="httpGet.path=/health,httpGet.port=8080,initialDelaySeconds=2,periodSeconds=5,timeoutSeconds=3,failureThreshold=6" \
-  --liveness-probe="httpGet.path=/health,httpGet.port=8080,periodSeconds=30,timeoutSeconds=5,failureThreshold=3" \
-  --service-account="${RUNTIME_SA}" \
-  --set-env-vars="RETCON_SPANNER_PROJECT=${PROJECT},RETCON_SPANNER_INSTANCE=${INSTANCE},RETCON_DATABASE=${DATABASE}" \
-  --project="${PROJECT}" \
-  --quiet
-
-COORDINATOR_URL="$(gcloud run services describe "${COORDINATOR_SVC}" \
-  --region="${REGION}" \
-  --project="${PROJECT}" \
-  --format='value(status.url)')"
-
-retry_iam gcloud run services add-iam-policy-binding "${COORDINATOR_SVC}" \
-  --region="${REGION}" \
-  --member="serviceAccount:${SCHEDULER_SA}" \
-  --role="roles/run.invoker" \
-  --project="${PROJECT}" \
-  --quiet >/dev/null
-
-retry_iam gcloud run services add-iam-policy-binding "${COORDINATOR_SVC}" \
-  --region="${REGION}" \
-  --member="$(invoker_member "${INVOKER_EMAIL}")" \
-  --role="roles/run.invoker" \
-  --project="${PROJECT}" \
-  --quiet >/dev/null
-
-retry_iam gcloud run services add-iam-policy-binding "${COORDINATOR_SVC}" \
-  --region="${REGION}" \
-  --member="serviceAccount:${DASHBOARD_SA}" \
-  --role="roles/run.invoker" \
-  --project="${PROJECT}" \
-  --quiet >/dev/null
-
-echo "[9/11] Deploying IAP-protected Cloud Run service '${DASHBOARD_SVC}'..."
-PROJECT_NUMBER="$(gcloud projects describe "${PROJECT}" \
-  --format='value(projectNumber)')"
-if [[ -z "${PROJECT_NUMBER}" ]]; then
-  echo "Error: failed to resolve project number for '${PROJECT}'." >&2
-  exit 1
-fi
-IAP_AUDIENCE="/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${DASHBOARD_SVC}"
-IAP_SERVICE_AGENT="service-${PROJECT_NUMBER}@gcp-sa-iap.iam.gserviceaccount.com"
-
-gcloud run deploy "${DASHBOARD_SVC}" \
-  --image="${DASHBOARD_IMAGE_SHA}" \
-  --region="${REGION}" \
-  --no-allow-unauthenticated \
-  --iap \
-  --min-instances=0 \
-  --max-instances=2 \
-  --cpu=1 \
-  --memory=256Mi \
-  --port=8080 \
-  --startup-probe="httpGet.path=/health,httpGet.port=8080,initialDelaySeconds=2,periodSeconds=5,timeoutSeconds=3,failureThreshold=6" \
-  --liveness-probe="httpGet.path=/health,httpGet.port=8080,periodSeconds=30,timeoutSeconds=5,failureThreshold=3" \
-  --service-account="${DASHBOARD_SA}" \
-  --set-env-vars="RETCON_COORDINATOR_URL=${COORDINATOR_URL},RETCON_IAP_AUDIENCE=${IAP_AUDIENCE},RETCON_COORDINATOR_AUTH=oidc,RETCON_STATIC_DIR=/srv/web" \
-  --project="${PROJECT}" \
-  --quiet
-
-DASHBOARD_URL="$(gcloud run services describe "${DASHBOARD_SVC}" \
-  --region="${REGION}" \
-  --project="${PROJECT}" \
-  --format='value(status.url)')"
-
-retry_iam gcloud run services add-iam-policy-binding "${DASHBOARD_SVC}" \
-  --region="${REGION}" \
-  --member="serviceAccount:${IAP_SERVICE_AGENT}" \
-  --role="roles/run.invoker" \
-  --project="${PROJECT}" \
-  --quiet >/dev/null
-
-for member in "${DASHBOARD_MEMBERS[@]}"; do
-  retry_iam gcloud iap web add-iam-policy-binding \
-    --resource-type=cloud-run \
-    --service="${DASHBOARD_SVC}" \
-    --region="${REGION}" \
-    --member="${member}" \
-    --role="roles/iap.httpsResourceAccessor" \
-    --project="${PROJECT}" \
-    --quiet >/dev/null
-done
-
-echo "[10/11] Deploying Cloud Run worker pools '${DETECTOR_POOL}' and '${DISPATCHER_POOL}'..."
-gcloud run worker-pools deploy "${DETECTOR_POOL}" \
-  --image="${IMAGE_SHA}" \
-  --command=/usr/local/bin/detector \
-  --region="${REGION}" \
-  --instances=1 \
-  --cpu=1 \
-  --memory=512Mi \
-  --service-account="${RUNTIME_SA}" \
-  --set-env-vars="RETCON_SPANNER_PROJECT=${PROJECT},RETCON_SPANNER_INSTANCE=${INSTANCE},RETCON_DATABASE=${DATABASE}" \
-  --project="${PROJECT}" \
-  --quiet
-
-gcloud run worker-pools deploy "${DISPATCHER_POOL}" \
-  --image="${IMAGE_SHA}" \
-  --command=/usr/local/bin/dispatcher \
-  --args="-sink=log" \
-  --region="${REGION}" \
-  --instances=1 \
-  --cpu=1 \
-  --memory=512Mi \
-  --service-account="${RUNTIME_SA}" \
-  --set-env-vars="RETCON_SPANNER_PROJECT=${PROJECT},RETCON_SPANNER_INSTANCE=${INSTANCE},RETCON_DATABASE=${DATABASE}" \
-  --project="${PROJECT}" \
-  --quiet
-
-echo "[11/11] Ensuring Cloud Scheduler job '${SCHEDULER_JOB}'..."
-RESUME_URI="${COORDINATOR_URL}/v1/resume"
-if gcloud scheduler jobs describe "${SCHEDULER_JOB}" \
-  --location="${REGION}" \
-  --project="${PROJECT}" \
-  --quiet >/dev/null 2>&1; then
-  gcloud scheduler jobs update http "${SCHEDULER_JOB}" \
-    --location="${REGION}" \
-    --schedule="* * * * *" \
-    --uri="${RESUME_URI}" \
-    --http-method=POST \
-    --oidc-service-account-email="${SCHEDULER_SA}" \
-    --oidc-token-audience="${COORDINATOR_URL}" \
-    --project="${PROJECT}" \
-    --quiet
-  JOB_STATE="$(gcloud scheduler jobs describe "${SCHEDULER_JOB}" \
-    --location="${REGION}" \
-    --project="${PROJECT}" \
-    --format='value(state)')"
-  if [[ "${JOB_STATE}" == "PAUSED" ]]; then
-    gcloud scheduler jobs resume "${SCHEDULER_JOB}" \
-      --location="${REGION}" \
-      --project="${PROJECT}" \
-      --quiet
+  BUILD_ARGS=(--env)
+  if [[ "${SMOKE_FIXTURES}" == true ]]; then
+    BUILD_ARGS+=(--with-smoke-sink)
   fi
-else
-  gcloud scheduler jobs create http "${SCHEDULER_JOB}" \
-    --location="${REGION}" \
-    --schedule="* * * * *" \
-    --uri="${RESUME_URI}" \
-    --http-method=POST \
-    --oidc-service-account-email="${SCHEDULER_SA}" \
-    --oidc-token-audience="${COORDINATOR_URL}" \
-    --project="${PROJECT}" \
-    --quiet
+  if [[ "${ENABLE_MCP}" != true ]]; then
+    BUILD_ARGS+=(--skip-mcp)
+  fi
+  BUILD_ENV="$(
+    RETCON_SPANNER_PROJECT="${PROJECT}" \
+    RETCON_REGION="${REGION}" \
+    RETCON_AR_REPO="${AR_REPO}" \
+    RETCON_BUILD_BUCKET="${BUILD_BUCKET}" \
+      "${SCRIPT_DIR}/build-images.sh" "${BUILD_ARGS[@]}"
+  )"
+  CONTROLPLANE_IMAGE="$(printf '%s\n' "${BUILD_ENV}" | awk -F= '$1=="CONTROLPLANE_IMAGE"{print substr($0, index($0,"=")+1)}')"
+  DASHBOARD_IMAGE="$(printf '%s\n' "${BUILD_ENV}" | awk -F= '$1=="DASHBOARD_IMAGE"{print substr($0, index($0,"=")+1)}')"
+  MCP_IMAGE="$(printf '%s\n' "${BUILD_ENV}" | awk -F= '$1=="MCP_IMAGE"{print substr($0, index($0,"=")+1)}')"
+  SMOKE_SINK_IMAGE="$(printf '%s\n' "${BUILD_ENV}" | awk -F= '$1=="SMOKE_SINK_IMAGE"{print substr($0, index($0,"=")+1)}')"
 fi
+
+echo "[4/5] Resolving database registry for Terraform runtime root..."
+if [[ -n "${CONFIG_PATH}" ]]; then
+  echo "Using database registry from ${CONFIG_PATH} via 'retcon registry'..."
+  DATABASES_JSON="$(cd "${REPO_ROOT}/controlplane" && go run ./cmd/retcon registry -f "${CONFIG_PATH}")"
+else
+  INSTANCE="${RETCON_SPANNER_INSTANCE:?Set RETCON_SPANNER_INSTANCE or provide --config retcon.yaml}"
+  DATABASE="${RETCON_DATABASE:?Set RETCON_DATABASE or provide --config retcon.yaml}"
+  DATABASES_JSON="$(python3 - "${PROJECT}" "${INSTANCE}" "${DATABASE}" <<'PY'
+import json, sys
+project, instance, database = sys.argv[1:4]
+print(json.dumps([{"id": database, "project": project, "instance": instance, "database": database}]))
+PY
+)"
+fi
+
+echo "[5/5] Running Terraform runtime root (infra/terraform/live/runtime)..."
+RUNTIME_DIR="${SCRIPT_DIR}/terraform/live/runtime"
+export TF_VAR_controlplane_image="${CONTROLPLANE_IMAGE}"
+export TF_VAR_dashboard_image="${DASHBOARD_IMAGE}"
+export TF_VAR_enable_mcp="${ENABLE_MCP}"
+export TF_VAR_mcp_image="${MCP_IMAGE}"
+export TF_VAR_mcp_database_id="${MCP_DATABASE_ID}"
+export TF_VAR_databases="${DATABASES_JSON}"
+export TF_VAR_coordinator_invokers="${COORDINATOR_INVOKERS_JSON}"
+export TF_VAR_dashboard_iap_members="${DASHBOARD_MEMBERS_JSON}"
+export TF_VAR_worker_instances="${WORKER_INSTANCES}"
+export TF_VAR_schedules_paused="${SCHEDULES_PAUSED}"
+export TF_VAR_smoke_fixtures="${SMOKE_FIXTURES}"
+export TF_VAR_smoke_sink_image="${SMOKE_SINK_IMAGE}"
+
+terraform -chdir="${RUNTIME_DIR}" init -reconfigure -input=false \
+  -backend-config="bucket=${TFSTATE_BUCKET}" \
+  -backend-config="prefix=retcon/runtime"
+
+if [[ "${PLAN_ONLY}" == true ]]; then
+  terraform -chdir="${RUNTIME_DIR}" plan -input=false
+  exit 0
+fi
+
+terraform -chdir="${RUNTIME_DIR}" apply -auto-approve -input=false
 
 echo ""
-echo "Deployment complete."
-echo "  Control plane:    ${IMAGE_SHA}"
-echo "  Dashboard image:  ${DASHBOARD_IMAGE_SHA}"
-echo "  Coordinator URL:  ${COORDINATOR_URL}"
-echo "  Dashboard URL:    ${DASHBOARD_URL} (IAP-protected)"
-echo "  Worker pools:     ${DETECTOR_POOL}, ${DISPATCHER_POOL} (1 instance each)"
-echo "  Scheduler job:    ${SCHEDULER_JOB} -> POST ${RESUME_URI}"
-echo "  Spanner DB:       ${INSTANCE}/${DATABASE}"
+echo "Deployment complete. Terraform outputs:"
+terraform -chdir="${RUNTIME_DIR}" output

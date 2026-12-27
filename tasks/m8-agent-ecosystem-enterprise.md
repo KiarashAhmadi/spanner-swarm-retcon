@@ -8,7 +8,7 @@ Enable any MCP-compatible agent framework to plug into Retcon, package declarati
   - **Scope:** Expose the Retcon SDK as a standard Model Context Protocol (MCP) server pointed at any attached Spanner database. Auto-generate typed read, query, filtered aggregate, vector search, write, handoff, and escrowed action tools from `INFORMATION_SCHEMA` and `retcon.TablePolicies`, enforcing single-snapshot reads, I1/I2 commit gating, I3 think-outside-txn, I10 ID-only lineage, and I11 aggregate limits for any MCP-compatible agent framework (ADK, LangGraph, CrewAI, or non-Python agents).
   - **Done when:** Integration tests drive multi-turn agent reads, writes, and escrowed actions through the MCP server against a real Spanner database and verify causal lineage, commit-gate rejection under containment (I1, I2, I3, I10, I11), and surgical undo.
 
-- [ ] **M8.2 Declarative `retcon.yaml` manifest and reusable Terraform deployment module**
+- [x] **M8.2 Declarative `retcon.yaml` manifest and reusable Terraform deployment module**
   - **Needs:** M6.4, M7.1, M7.3
   - **Files:** `infra/terraform/`, `controlplane/internal/config/`, `controlplane/cmd/retcon/`, `infra/deploy.sh`, `infra/teardown.sh`, `infra/build-images.sh`, `Makefile`, `infra/README.md`
   - **Scope:** Define a declarative `retcon.yaml` configuration schema (target Spanner databases, managed tables, undo policies, escrow sink routes, trusted legacy tags) applied via `retcon apply`, paired with a reusable Terraform module deploying versioned container images for the coordinator, IAP dashboard, dispatcher, and detector with VPC-SC / Private Service Connect support.

@@ -2,7 +2,7 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
 
-.PHONY: help check check-go check-python check-dashboard check-integration check-demo smoke-deployed
+.PHONY: help check check-go check-python check-dashboard check-terraform check-integration check-demo smoke-deployed
 
 help: ## Show available targets
 	@echo "Retcon workflow targets:"
@@ -10,6 +10,7 @@ help: ## Show available targets
 	@echo "  make check-go           Run gofmt, go vet (incl. integration tag), go build, and go test in controlplane/"
 	@echo "  make check-python       Run ruff check, ruff format --check, and offline pytest in sdk/, demo/, and e2e/"
 	@echo "  make check-dashboard    Run gofmt/vet/build/test in dashboard/ and typecheck/build/test in dashboard/web/"
+	@echo "  make check-terraform    Run terraform fmt -check, init -backend=false, and validate across infra/terraform/"
 	@echo "  make check-integration  Run Go, Python, demo, and e2e integration tests on a real Spanner instance"
 	@echo "  make check-demo         Run the M5.2 five PoC acceptance checks with real Gemini and real Spanner"
 	@echo "  make smoke-deployed     Run the deployed Cloud Run + Spanner smoke test"
@@ -64,6 +65,20 @@ check-dashboard: ## Verify dashboard Go proxy and React frontend (offline; requi
 		if node -e 'const s = require("./package.json").scripts || {}; process.exit(s.test && !s.test.includes("no test specified") ? 0 : 1)'; then \
 			npm test; \
 		fi
+
+check-terraform: ## Format-check and validate all Terraform modules, examples, and live roots (needs provider download access)
+	terraform fmt -check -recursive infra/terraform
+	for dir in \
+		infra/terraform/modules/retcon \
+		infra/terraform/modules/retcon-build \
+		infra/terraform/examples/basic \
+		infra/terraform/examples/private \
+		infra/terraform/live/build \
+		infra/terraform/live/runtime; do \
+		echo "==> terraform validate $${dir}"; \
+		terraform -chdir="$${dir}" init -backend=false -input=false -no-color >/dev/null; \
+		terraform -chdir="$${dir}" validate -no-color; \
+	done
 
 check-integration: ## Run Go, Python, demo, and e2e integration tests in temporary Spanner DBs
 	cd controlplane && \
