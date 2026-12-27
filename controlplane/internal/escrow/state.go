@@ -1,6 +1,8 @@
 package escrow
 
 import (
+	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
@@ -11,12 +13,37 @@ const (
 	// retried by the crash-recovery sweeper (D10, docs/contracts.md §7).
 	DefaultStuckThreshold = 30 * time.Second
 
-	// DefaultSweepInterval is how often the crash-recovery sweeper scans for
-	// stuck SENDING actions.
+	// DefaultSweepInterval is how often the crash-recovery and compensation
+	// sweepers scan retcon.Actions.
 	DefaultSweepInterval = 10 * time.Second
 
 	// DefaultReceiveDuration is the server-side RECEIVE_retcon_ActionQueue window.
 	DefaultReceiveDuration = "20m"
+
+	// DefaultPolicyRefreshInterval is how often the sink router reloads
+	// retcon.EscrowPolicies from Spanner.
+	DefaultPolicyRefreshInterval = 30 * time.Second
+)
+
+// retcon.Actions.ApprovalStatus values (M7.3).
+const (
+	ApprovalStatusRequired = "REQUIRED"
+	ApprovalStatusApproved = "APPROVED"
+	ApprovalStatusRejected = "REJECTED"
+)
+
+// retcon.Actions.CompensationStatus values (M7.3, D23).
+const (
+	CompensationStatusSending = "SENDING"
+	CompensationStatusSent    = "SENT"
+)
+
+// retcon.EscrowPolicies.SinkType / CompensationSinkType values (M7.3).
+const (
+	SinkTypeLog      = "LOG"
+	SinkTypeHTTP     = "HTTP"
+	SinkTypePubSub   = "PUBSUB"
+	SinkTypeWorkflow = "WORKFLOW"
 )
 
 // ClaimDecision captures the transactional gate decision for an action before
@@ -28,18 +55,69 @@ const (
 	ClaimSkipNotPending
 	ClaimSkipHoldNotExpired
 	ClaimSkipQuarantined
+	ClaimSkipApprovalRequired
 )
+
+// ClaimInput bundles all state evaluated inside the transactional claim gate (I9).
+type ClaimInput struct {
+	ActionStatus    string
+	StepStatus      string
+	ApprovalStatus  string
+	HoldUntil       time.Time
+	CreatedAt       time.Time
+	Now             time.Time
+	Payload         json.RawMessage
+	HasPolicy       bool
+	PolicyHoldSec   int64
+	PolicyHoldRules []HoldRule
+}
 
 // EvaluateClaim checks I9 preconditions: the action must be PENDING, its source
 // step must be CLEAN, and its hold window must have elapsed (HoldUntil <= now).
 func EvaluateClaim(actionStatus, stepStatus string, holdUntil, now time.Time) ClaimDecision {
-	if actionStatus != store.ActionStatusPending {
+	return EvaluateClaimFull(ClaimInput{
+		ActionStatus: actionStatus,
+		StepStatus:   stepStatus,
+		HoldUntil:    holdUntil,
+		Now:          now,
+	})
+}
+
+// EvaluateClaimFull enforces all I9 claim-gate preconditions:
+//  1. Action Status must be PENDING.
+//  2. Source step Status must be CLEAN.
+//  3. ApprovalStatus must not be REQUIRED or REJECTED; if the live policy's
+//     HoldRules require approval, ApprovalStatus must be APPROVED.
+//  4. Effective hold deadline = max(HoldUntil, CreatedAt + evaluated HoldSeconds)
+//     must have elapsed (<= Now), so an out-of-date SDK cannot shorten a hold.
+func EvaluateClaimFull(in ClaimInput) ClaimDecision {
+	if in.ActionStatus != store.ActionStatusPending {
 		return ClaimSkipNotPending
 	}
-	if stepStatus != store.StepStatusClean {
+	if in.StepStatus != store.StepStatusClean {
 		return ClaimSkipQuarantined
 	}
-	if holdUntil.After(now) {
+
+	approval := strings.ToUpper(strings.TrimSpace(in.ApprovalStatus))
+	if approval == ApprovalStatusRequired || approval == ApprovalStatusRejected {
+		return ClaimSkipApprovalRequired
+	}
+
+	effectiveHoldUntil := in.HoldUntil
+	if in.HasPolicy {
+		eval := EvaluateHoldRules(in.PolicyHoldSec, in.PolicyHoldRules, in.Payload)
+		if eval.RequireApproval && approval != ApprovalStatusApproved {
+			return ClaimSkipApprovalRequired
+		}
+		if !in.CreatedAt.IsZero() {
+			policyHoldUntil := in.CreatedAt.Add(time.Duration(eval.HoldSeconds) * time.Second)
+			if policyHoldUntil.After(effectiveHoldUntil) {
+				effectiveHoldUntil = policyHoldUntil
+			}
+		}
+	}
+
+	if effectiveHoldUntil.After(in.Now) {
 		return ClaimSkipHoldNotExpired
 	}
 	return ClaimProceed
@@ -70,4 +148,25 @@ func IsStuckSending(status string, sendingAt, now time.Time, threshold time.Dura
 		return true
 	}
 	return !now.Before(sendingAt.Add(threshold))
+}
+
+// CanClaimCompensation reports whether an action is eligible to have its
+// compensation event sent by the dispatcher sweeper (D23).
+// Only actions in COMPENSATION_REQUIRED whose external side effect was actually
+// dispatched (SentAt set) and whose compensation has not yet completed
+// (CompensationSentAt unset and CompensationStatus != SENT) are eligible.
+func CanClaimCompensation(actionStatus string, sentAtSet bool, compStatus string, compSentAtSet bool) bool {
+	if actionStatus != store.ActionStatusCompensationRequired {
+		return false
+	}
+	if !sentAtSet || compSentAtSet {
+		return false
+	}
+	return strings.ToUpper(strings.TrimSpace(compStatus)) != CompensationStatusSent
+}
+
+// CompensationIdempotencyKey returns the stable idempotency key for a
+// compensation event (docs/contracts.md §7, D23).
+func CompensationIdempotencyKey(actionID string) string {
+	return actionID + ":compensation"
 }

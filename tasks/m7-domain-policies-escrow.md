@@ -22,7 +22,7 @@ Adapt recovery, drift detection, and action dispatch to real retail and core-ban
     - Optionally generate `<Table>_Clean` views (filtering out active `retcon.QuarantinedRows`) and emit quarantine notifications so critical legacy services can guard reads against quarantined rows.
   - **Done when:** Integration tests confirm trusted legacy writes generate zero false-positive drift events, untagged rogue writes still record `DriftEvents`, and external mutations against a quarantined row trigger the elevated alert.
 
-- [ ] **M7.3 Multi-sink escrow routing, dynamic risk holds, and compensation hooks**
+- [x] **M7.3 Multi-sink escrow routing, dynamic risk holds, and compensation hooks**
   - **Needs:** M6.1, M3.4
   - **Files:** `schema/`, `schema/hold_rule_vectors.json`, `controlplane/internal/escrow/`, `controlplane/cmd/dispatcher/`, `controlplane/internal/api/`, `dashboard/server.go`, `sdk/src/retcon/committer.py`, `docs/contracts.md`
   - **Scope:** Replace the dispatcher's single global sink (`-sink` / `-sink-url`) with per-`ActionType` routing configured in `retcon.EscrowPolicies`:

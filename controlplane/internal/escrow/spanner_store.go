@@ -16,11 +16,18 @@ import (
 
 var validReceiveDurationRe = regexp.MustCompile(`^[0-9]+(ms|s|m|h)$`)
 
-// SpannerStore implements Store backed by Cloud Spanner Actions, AgentSteps,
-// and ActionQueue.
+// SpannerStore implements Store, PolicyLoader, and CompensationStore backed by
+// Cloud Spanner retcon.Actions, retcon.AgentSteps, retcon.EscrowPolicies, and
+// retcon_ActionQueue.
 type SpannerStore struct {
 	client *spanner.Client
 }
+
+var (
+	_ Store             = (*SpannerStore)(nil)
+	_ PolicyLoader      = (*SpannerStore)(nil)
+	_ CompensationStore = (*SpannerStore)(nil)
+)
 
 // NewSpannerStore constructs a SpannerStore using client.
 func NewSpannerStore(client *spanner.Client) (*SpannerStore, error) {
@@ -30,8 +37,8 @@ func NewSpannerStore(client *spanner.Client) (*SpannerStore, error) {
 	return &SpannerStore{client: client}, nil
 }
 
-// Receive streams ready messages from retcon_ActionQueue using RECEIVE_retcon_ActionQueue on
-// a strong single-use read.
+// Receive streams ready messages from retcon_ActionQueue using
+// RECEIVE_retcon_ActionQueue on a strong single-use read.
 func (s *SpannerStore) Receive(ctx context.Context, maxDuration string, onAction func(ctx context.Context, actionID string) error) error {
 	if maxDuration == "" {
 		maxDuration = DefaultReceiveDuration
@@ -63,8 +70,9 @@ func (s *SpannerStore) Receive(ctx context.Context, maxDuration string, onAction
 	}
 }
 
-// ClaimAction atomically checks action/step eligibility (I9) and transitions an
-// eligible PENDING action to SENDING while acking its ActionQueue message (D10).
+// ClaimAction atomically checks action/step/approval/dynamic-hold eligibility
+// (I9) and transitions an eligible PENDING action to SENDING while acking its
+// retcon_ActionQueue message (D10).
 func (s *SpannerStore) ClaimAction(ctx context.Context, actionID string) (*ClaimedAction, ClaimDecision, error) {
 	var (
 		claimed  *ClaimedAction
@@ -77,10 +85,14 @@ func (s *SpannerStore) ClaimAction(ctx context.Context, actionID string) (*Claim
 		decision = ClaimSkipNotPending
 
 		stmt := spanner.Statement{
-			SQL: `SELECT a.ActionId, a.StepId, a.ActionType, a.Payload, a.Status, a.HoldUntil,
-			             s.Status AS StepStatus, CURRENT_TIMESTAMP() AS NowTs
+			SQL: `SELECT a.ActionId, a.StepId, a.ActionType, a.Payload, a.Status,
+			             a.HoldUntil, a.CreatedAt, a.ApprovalStatus,
+			             s.Status AS StepStatus,
+			             p.ActionType AS PolicyActionType, p.HoldSeconds, p.HoldRules,
+			             CURRENT_TIMESTAMP() AS NowTs
 			      FROM retcon.Actions a
 			      JOIN retcon.AgentSteps s ON a.StepId = s.StepId
+			      LEFT JOIN retcon.EscrowPolicies p ON a.ActionType = p.ActionType
 			      WHERE a.ActionId = @action_id`,
 			Params: map[string]any{"action_id": actionID},
 		}
@@ -99,20 +111,53 @@ func (s *SpannerStore) ClaimAction(ctx context.Context, actionID string) (*Claim
 		var (
 			id, stepID, actionType, actionStatus, stepStatus string
 			payload                                          spanner.NullJSON
-			holdUntil, nowTs                                 time.Time
+			holdUntil, createdAt, nowTs                      time.Time
+			approvalStatus                                   spanner.NullString
+			policyActionType                                 spanner.NullString
+			policyHoldSec                                    spanner.NullInt64
+			policyHoldRules                                  spanner.NullJSON
 		)
-		if err := row.Columns(&id, &stepID, &actionType, &payload, &actionStatus, &holdUntil, &stepStatus, &nowTs); err != nil {
+		if err := row.Columns(
+			&id, &stepID, &actionType, &payload, &actionStatus,
+			&holdUntil, &createdAt, &approvalStatus,
+			&stepStatus,
+			&policyActionType, &policyHoldSec, &policyHoldRules,
+			&nowTs,
+		); err != nil {
 			return fmt.Errorf("scan action %s: %w", actionID, err)
-		}
-
-		decision = EvaluateClaim(actionStatus, stepStatus, holdUntil, nowTs)
-		if decision != ClaimProceed {
-			return nil
 		}
 
 		rawPayload, err := nullJSONToRaw(payload)
 		if err != nil {
 			return fmt.Errorf("encode payload for action %s: %w", actionID, err)
+		}
+
+		var parsedRules []HoldRule
+		if policyActionType.Valid && policyHoldRules.Valid {
+			rawRules, err := nullJSONToRawOptional(policyHoldRules)
+			if err != nil {
+				return fmt.Errorf("encode hold_rules for action %s: %w", actionID, err)
+			}
+			parsedRules, err = ParseHoldRules(rawRules)
+			if err != nil {
+				return fmt.Errorf("parse hold_rules for action %s: %w", actionID, err)
+			}
+		}
+
+		decision = EvaluateClaimFull(ClaimInput{
+			ActionStatus:    actionStatus,
+			StepStatus:      stepStatus,
+			ApprovalStatus:  approvalStatus.StringVal,
+			HoldUntil:       holdUntil,
+			CreatedAt:       createdAt,
+			Now:             nowTs,
+			Payload:         rawPayload,
+			HasPolicy:       policyActionType.Valid,
+			PolicyHoldSec:   policyHoldSec.Int64,
+			PolicyHoldRules: parsedRules,
+		})
+		if decision != ClaimProceed {
+			return nil
 		}
 
 		muts := []*spanner.Mutation{
@@ -242,9 +287,252 @@ func (s *SpannerStore) ListStuckSending(ctx context.Context, olderThan time.Dura
 	}
 }
 
+// LoadEscrowPolicies reads all rows from retcon.EscrowPolicies using a strong
+// single-use read.
+func (s *SpannerStore) LoadEscrowPolicies(ctx context.Context) (map[string]EscrowPolicy, error) {
+	stmt := spanner.Statement{
+		SQL: `SELECT ActionType, RiskTier, HoldSeconds,
+		             SinkType, SinkConfig,
+		             CompensationSinkType, CompensationSinkConfig,
+		             HoldRules
+		      FROM retcon.EscrowPolicies`,
+	}
+	iter := s.client.Single().WithTimestampBound(spanner.StrongRead()).Query(ctx, stmt)
+	defer iter.Stop()
+
+	out := make(map[string]EscrowPolicy)
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return out, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("query retcon.EscrowPolicies: %w", err)
+		}
+		var (
+			actionType, riskTier   string
+			holdSeconds            int64
+			sinkType, compSinkType spanner.NullString
+			sinkCfg, compSinkCfg   spanner.NullJSON
+			holdRulesJSON          spanner.NullJSON
+		)
+		if err := row.Columns(
+			&actionType, &riskTier, &holdSeconds,
+			&sinkType, &sinkCfg,
+			&compSinkType, &compSinkCfg,
+			&holdRulesJSON,
+		); err != nil {
+			return nil, fmt.Errorf("scan retcon.EscrowPolicies: %w", err)
+		}
+		rawSinkCfg, err := nullJSONToRawOptional(sinkCfg)
+		if err != nil {
+			return nil, fmt.Errorf("encode sink_config for %s: %w", actionType, err)
+		}
+		rawCompCfg, err := nullJSONToRawOptional(compSinkCfg)
+		if err != nil {
+			return nil, fmt.Errorf("encode compensation_sink_config for %s: %w", actionType, err)
+		}
+		rawRules, err := nullJSONToRawOptional(holdRulesJSON)
+		if err != nil {
+			return nil, fmt.Errorf("encode hold_rules for %s: %w", actionType, err)
+		}
+		rules, err := ParseHoldRules(rawRules)
+		if err != nil {
+			return nil, fmt.Errorf("parse hold_rules for %s: %w", actionType, err)
+		}
+		out[actionType] = EscrowPolicy{
+			ActionType:             actionType,
+			RiskTier:               riskTier,
+			HoldSeconds:            holdSeconds,
+			SinkType:               sinkType.StringVal,
+			SinkConfig:             rawSinkCfg,
+			CompensationSinkType:   compSinkType.StringVal,
+			CompensationSinkConfig: rawCompCfg,
+			HoldRules:              rules,
+		}
+	}
+}
+
+// ListPendingCompensations returns actions in COMPENSATION_REQUIRED whose
+// original side effect was dispatched (SentAt IS NOT NULL) and whose
+// compensation has not yet been recorded (CompensationSentAt IS NULL).
+func (s *SpannerStore) ListPendingCompensations(ctx context.Context) ([]CompensationAction, error) {
+	stmt := spanner.Statement{
+		SQL: `SELECT ActionId, StepId, ActionType, IncidentId, Payload, SentAt
+		      FROM retcon.Actions
+		      WHERE Status = @status
+		        AND SentAt IS NOT NULL
+		        AND CompensationSentAt IS NULL
+		      ORDER BY SentAt ASC`,
+		Params: map[string]any{
+			"status": store.ActionStatusCompensationRequired,
+		},
+	}
+	iter := s.client.Single().WithTimestampBound(spanner.StrongRead()).Query(ctx, stmt)
+	defer iter.Stop()
+
+	var out []CompensationAction
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return out, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("query pending compensations: %w", err)
+		}
+		var (
+			actionID, stepID, actionType string
+			incidentID                   spanner.NullString
+			payload                      spanner.NullJSON
+			sentAt                       time.Time
+		)
+		if err := row.Columns(&actionID, &stepID, &actionType, &incidentID, &payload, &sentAt); err != nil {
+			return nil, fmt.Errorf("scan pending compensation: %w", err)
+		}
+		rawPayload, err := nullJSONToRaw(payload)
+		if err != nil {
+			return nil, fmt.Errorf("encode compensation payload for %s: %w", actionID, err)
+		}
+		out = append(out, CompensationAction{
+			ActionID:   actionID,
+			StepID:     stepID,
+			ActionType: actionType,
+			IncidentID: incidentID.StringVal,
+			Payload:    rawPayload,
+			SentAt:     sentAt.UTC(),
+		})
+	}
+}
+
+// ClaimCompensation verifies in a read-write transaction that actionID is still
+// eligible for compensation delivery (D23) and marks CompensationStatus='SENDING'.
+func (s *SpannerStore) ClaimCompensation(ctx context.Context, actionID string) (*CompensationAction, bool, error) {
+	var (
+		claimed *CompensationAction
+		ok      bool
+	)
+
+	_, err := s.client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		claimed = nil
+		ok = false
+
+		row, err := txn.ReadRow(
+			ctx,
+			store.TableActions,
+			spanner.Key{actionID},
+			[]string{
+				"StepId", "ActionType", "IncidentId", "Payload", "Status",
+				"SentAt", "CompensationStatus", "CompensationSentAt",
+			},
+		)
+		if err != nil {
+			if spanner.ErrCode(err) == codes.NotFound {
+				return nil
+			}
+			return fmt.Errorf("read action %s for compensation: %w", actionID, err)
+		}
+
+		var (
+			stepID, actionType, status string
+			incidentID, compStatus     spanner.NullString
+			payload                    spanner.NullJSON
+			sentAt, compSentAt         spanner.NullTime
+		)
+		if err := row.Columns(&stepID, &actionType, &incidentID, &payload, &status, &sentAt, &compStatus, &compSentAt); err != nil {
+			return fmt.Errorf("scan action %s for compensation: %w", actionID, err)
+		}
+
+		if !CanClaimCompensation(status, sentAt.Valid, compStatus.StringVal, compSentAt.Valid) {
+			return nil
+		}
+
+		rawPayload, err := nullJSONToRaw(payload)
+		if err != nil {
+			return fmt.Errorf("encode compensation payload for %s: %w", actionID, err)
+		}
+
+		if err := txn.BufferWrite([]*spanner.Mutation{
+			spanner.Update(
+				store.TableActions,
+				[]string{"ActionId", "CompensationStatus"},
+				[]any{actionID, CompensationStatusSending},
+			),
+		}); err != nil {
+			return err
+		}
+
+		claimed = &CompensationAction{
+			ActionID:   actionID,
+			StepID:     stepID,
+			ActionType: actionType,
+			IncidentID: incidentID.StringVal,
+			Payload:    rawPayload,
+			SentAt:     sentAt.Time.UTC(),
+		}
+		ok = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return claimed, ok, nil
+}
+
+// MarkCompensationSent records CompensationStatus='SENT' and CompensationSentAt
+// after the compensation sink acknowledges delivery (D23).
+func (s *SpannerStore) MarkCompensationSent(ctx context.Context, actionID string) error {
+	_, err := s.client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		stmt := spanner.Statement{
+			SQL: `SELECT CompensationSentAt, CURRENT_TIMESTAMP() AS NowTs
+			      FROM retcon.Actions
+			      WHERE ActionId = @action_id`,
+			Params: map[string]any{"action_id": actionID},
+		}
+		iter := txn.Query(ctx, stmt)
+		defer iter.Stop()
+
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read action %s compensation state: %w", actionID, err)
+		}
+		var (
+			compSentAt spanner.NullTime
+			nowTs      time.Time
+		)
+		if err := row.Columns(&compSentAt, &nowTs); err != nil {
+			return fmt.Errorf("scan action %s compensation state: %w", actionID, err)
+		}
+		if compSentAt.Valid {
+			return nil
+		}
+		return txn.BufferWrite([]*spanner.Mutation{
+			spanner.Update(
+				store.TableActions,
+				[]string{"ActionId", "CompensationStatus", "CompensationSentAt"},
+				[]any{actionID, CompensationStatusSent, nowTs.UTC()},
+			),
+		})
+	})
+	return err
+}
+
 func nullJSONToRaw(v spanner.NullJSON) (json.RawMessage, error) {
 	if !v.Valid || v.Value == nil {
 		return json.RawMessage(`{}`), nil
+	}
+	b, err := json.Marshal(v.Value)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(b), nil
+}
+
+func nullJSONToRawOptional(v spanner.NullJSON) (json.RawMessage, error) {
+	if !v.Valid || v.Value == nil {
+		return nil, nil
 	}
 	b, err := json.Marshal(v.Value)
 	if err != nil {

@@ -361,13 +361,19 @@ Each batch transaction atomically performs (I4):
 
 All containment operations are idempotent; no leases or locks between coordinator instances are required (I8).
 
-## 7. Escrow Dispatcher (D10, I9)
+## 7. Escrow Dispatcher (D10, D23, D26, I9)
 
 1. Receive ready messages from `retcon_ActionQueue` via `RECEIVE_retcon_ActionQueue(...)` using a strong read.
-2. In one read-write transaction: check that the action is `PENDING`, `HoldUntil` has passed, and the source step is `CLEAN`. If so, set `Status = 'SENDING'`, `SendingAt = PENDING_COMMIT_TIMESTAMP()`, and ack/delete the `retcon_ActionQueue` message. If the source step is `QUARANTINED` while the action is still `PENDING`, do nothing (containment deletes the message).
-3. Outside the transaction, invoke the external sink (`log` or `http` POST) with `ActionId` as the `Idempotency-Key`.
+2. In one read-write transaction: join `retcon.Actions`, `retcon.AgentSteps`, and (left join) `retcon.EscrowPolicies` and check that the action is `PENDING`, its source step is `CLEAN`, approval is satisfied (`ApprovalStatus` is not `REQUIRED`/`REJECTED`, and `APPROVED` if live `HoldRules` require approval), and the effective hold deadline `max(HoldUntil, CreatedAt + evaluated HoldSeconds)` has passed (so an out-of-date SDK cannot shorten a hold). If eligible, set `Status = 'SENDING'`, `SendingAt = PENDING_COMMIT_TIMESTAMP()`, and ack/delete the `retcon_ActionQueue` message. If the source step is `QUARANTINED` while the action is still `PENDING`, do nothing (containment deletes the message).
+3. Outside the transaction, route by `ActionType` via the cached `retcon.EscrowPolicies` `Router` (refreshing periodically and on rate-limited cache miss; falling back to the dispatcher's `-sink` / `-sink-url` default sink when `SinkType` is unset):
+   - **`PUBSUB`**: publishes JSON body to `topic` (optional `project`, defaulting to `RETCON_SPANNER_PROJECT`) with attributes `action_id`, `idempotency_key`, `action_type`, and `step_id` (tested with `pstest` on real Spanner per D26).
+   - **`HTTP`**: POSTs JSON body to `url` with `Idempotency-Key` and `auth` (`none` | `oidc` Google ID token | `secret` Bearer token fetched and cached from Secret Manager).
+   - **`WORKFLOW`**: creates a Cloud Workflows execution via the Workflow Executions v1 REST API with `{action_id, idempotency_key, action_type, step_id, payload}` inside the JSON `argument`. Because Cloud Workflows has no native idempotency key, delivery is **at-least-once** and the target workflow must deduplicate on `idempotency_key`.
+   - **`LOG`**: writes structured JSON lines.
 4. Update the action: if still `SENDING`, set `Status = 'SENT'` and `SentAt`; if containment already moved it to `COMPENSATION_REQUIRED`, keep `COMPENSATION_REQUIRED` and only set `SentAt`.
 5. Crash recovery: periodically scan `retcon.Actions` stuck in `SENDING` for more than 30 seconds and re-send with the same `ActionId` idempotency key.
+6. **Dynamic hold rules (`HoldRules`):** JSON array of `{path, op, value, hold_seconds, require_approval}` supporting dotted paths (with optional array indices) and operators `>`, `>=`, `<`, `<=`, `==`, `!=`, `in`, `not_in`, `exists`. The effective hold is the largest matching `hold_seconds`, never less than `EscrowPolicies.HoldSeconds`; `require_approval` is the logical OR of matching rules. Shared golden test vectors live in `schema/hold_rule_vectors.json` and are tested by both Go and Python.
+7. **Compensation sweeper (D23):** periodically scan `retcon.Actions` where `Status = 'COMPENSATION_REQUIRED' AND SentAt IS NOT NULL AND CompensationSentAt IS NULL`. For each action whose `ActionType` has a `CompensationSinkType` configured, claim it (`CompensationStatus = 'SENDING'`), deliver `{action_id, action_type, step_id, incident_id, payload, sent_at}` to the compensation sink with `Idempotency-Key: <ActionId>:compensation`, and record `CompensationStatus = 'SENT'` and `CompensationSentAt` (using `CURRENT_TIMESTAMP()`). Actions without `SentAt` are never compensated; adding a compensation sink later makes eligible historical actions dispatchable.
 
 ## 8. Surgical Undo & Review (D7, D9, I6, I7, I12)
 
@@ -424,7 +430,7 @@ Packages under `controlplane/`:
 - `internal/testdb`: `Client(t)`, `Commit(t, StepSpec)` fixture matching SDK writes, neutral fixture `testdata/generic_fixture.sql`, and `cmd` `internal/testdb/withdb` (supporting repeatable `--extra-ddl <path>`).
 - `internal/lineage`: `BlastRadius(ctx, txn *spanner.ReadOnlyTransaction, stepID, incidentID string) (*Cone, error)` returning `Cone` (`Steps`, `Rows` with contaminated commit times, `Handoffs`, `Actions`).
 - `internal/registry`: multi-database configuration loader (`RETCON_REGISTRY` inline JSON array `[{"id","project","instance","database","service_account"}]` or `RETCON_REGISTRY_FILE`, falling back to `RETCON_SPANNER_PROJECT` / `RETCON_SPANNER_INSTANCE` / `RETCON_DATABASE` with `id = RETCON_DATABASE`) and isolated per-database Spanner client opener with optional IAM service account impersonation (`spanner.Scope`).
-- `internal/contain`, `internal/api` + `cmd/coordinator` (`internal/api/resolve.go`, `internal/api/replay.go`, `internal/api/dashboard.go`, and `internal/api/multidb.go` wire resolve, replay, read-only dashboard, and multi-database routing).
+- `internal/contain`, `internal/api` + `cmd/coordinator` (`internal/api/resolve.go`, `internal/api/replay.go`, `internal/api/actions.go`, `internal/api/dashboard.go`, and `internal/api/multidb.go` wire resolve, replay, action approval, read-only dashboard, and multi-database routing).
 - `internal/dashboard`: read-only Spanner queries powering the operator dashboard endpoints.
 - `internal/resolve`, `internal/replay`.
 - `internal/escrow` + `cmd/dispatcher`, `internal/drift` (including `CatalogProvider` / `RefreshCatalog` for live periodic and rate-limited cache-miss catalog refresh) + `cmd/detector`.
@@ -442,6 +448,8 @@ Coordinator HTTP API (JSON, listens on `PORT`, default `8080`; `/healthz` is res
 - `GET /v1/incidents/{id}/reviews`
 - `POST /v1/incidents/{id}/reviews` `{table, row_key, choice, resolved_by}`
 - `POST /v1/incidents/{id}/replay` `{include_root}`
+- `GET /v1/actions?approval_status=&status=&limit=50&offset=0` — lists `retcon.Actions` ordered by `CreatedAt DESC, ActionId DESC` and returns `{actions: [{action_id, step_id, action_type, status, approval_status, approved_by, approved_at?, hold_until, created_at, sending_at?, sent_at?, incident_id?, compensation_status?, compensation_sent_at?, payload}], has_more, next_offset}`.
+- `POST /v1/actions/{id}/approval` `{decision: "approve"|"reject", decided_by}` — atomically approves (`ApprovalStatus = 'APPROVED'`, `ApprovedBy`, `ApprovedAt`, and sends `retcon_ActionQueue` with `deliver_time = HoldUntil`; `409` if source step is quarantined or action is not awaiting approval) or rejects (`ApprovalStatus = 'REJECTED'`, `Status = 'CANCELLED'`, acks queue defensively) and returns the updated action.
 - `POST /v1/resume` — resumes every incident in `FLAGGED`, `CONTAINING`, or `RESOLVING` across every registered database and reports per database (`{databases: {<id>: ResumeResult}, resumed, contained, resolved, errors?}`). Also runs on startup. (`POST /v1/db/{id}/resume` resumes only database `{id}`.)
 
 Read-only dashboard inspection endpoints (D15; Spanner-only via lock-free strong read-only transactions — single-use strong read for `GET /v1/steps`, one consistent strong `ReadOnlyTransaction` per multi-query endpoint so sub-queries share a snapshot timestamp, and two single-use MVCC `ReadTimestamp` reads for `diff` — `schema/` completely untouched, zero new mutations, preserving I6/I12). Common conventions: timestamps are normalized to UTC; empty JSON slices encode as `[]` (never `null`); list endpoints default to `limit=50` (clamped at max `200`) and `offset=0`, fetching `limit+1` rows to return `has_more` and `next_offset`; `/v1/tables/{table}/*` validates `{table}` (canonical `table` or `schema.table`) strictly via `store.IsValidTableName` and against `store.LoadCatalog` (`404` if absent) and quotes each segment separately via `store.QuoteTableName`; large numeric vector columns (`ARRAY<FLOAT32>` or `ARRAY<FLOAT64>` with length `> 8`, e.g. `Embeddings.Embedding`) are summarized as `{"__retcon_vector__": true, "length": N, "element_type": "FLOAT32"|"FLOAT64"}`:
@@ -491,7 +499,7 @@ client.receive_handoffs(max_duration="5s", *, to_agent=None) -> Iterator[Handoff
 - All reads in a turn share one snapshot timestamp: the first read is a strong single-use read that captures the read timestamp; subsequent reads use single-use reads at that exact timestamp, so no transaction stays open during `think()` (I3).
 - Every read performs a strong quarantine check and raises `QuarantinedError` early (D8).
 - `commit()` uses mutations only (no DML) in order: gate reads, escrow policy + `CURRENT_TIMESTAMP`, then writes (`AgentSteps` / `Handoffs` / `Actions` parent mutations before interleaved child/queue `send` mutations).
-- `HoldUntil` = queue `deliver_time` = `now + HoldSeconds` (default `900s` for unknown action types).
+- `HoldUntil` = `now + evaluated HoldSeconds` (default `900s` for unknown action types), evaluated against `retcon.EscrowPolicies.HoldRules` using the shared rules in `schema/hold_rule_vectors.json`. When no matching rule requires approval, `retcon_ActionQueue` is sent with `deliver_time = HoldUntil`; when approval is required, `ApprovalStatus = 'REQUIRED'` is written and no queue message is sent until an operator approves via `POST /v1/actions/{id}/approval` (D23, I9).
 - Writing the same `(table, key)` twice in one turn raises an error.
 
 ## 13. Testing Conventions

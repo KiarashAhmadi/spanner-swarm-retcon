@@ -1,5 +1,7 @@
 // Command dispatcher runs the Retcon escrow dispatcher service that holds
-// external side effects and gates dispatch on clean lineage (M3.4, I9, D10).
+// external side effects, routes actions to per-ActionType sinks, enforces
+// dynamic holds and approval gating on clean lineage (M3.4, M7.3, I9, D10, D23),
+// and delivers compensation events for quarantined-after-dispatch actions.
 package main
 
 import (
@@ -27,25 +29,28 @@ func main() {
 }
 
 func run() error {
-	defaultSink := envOrDefault("RETCON_DISPATCHER_SINK", "log")
+	defaultSinkMode := envOrDefault("RETCON_DISPATCHER_SINK", "log")
 	defaultSinkURL := strings.TrimSpace(os.Getenv("RETCON_DISPATCHER_SINK_URL"))
 	defaultReceive := envOrDefault("RETCON_DISPATCHER_RECEIVE_DURATION", escrow.DefaultReceiveDuration)
 	defaultStuck := durationEnvOrDefault("RETCON_DISPATCHER_STUCK_THRESHOLD", escrow.DefaultStuckThreshold)
 	defaultSweep := durationEnvOrDefault("RETCON_DISPATCHER_SWEEP_INTERVAL", escrow.DefaultSweepInterval)
+	defaultPolicyRefresh := durationEnvOrDefault("RETCON_DISPATCHER_POLICY_REFRESH", escrow.DefaultPolicyRefreshInterval)
 
-	sinkMode := flag.String("sink", defaultSink, "external sink mode: log or http")
-	sinkURL := flag.String("sink-url", defaultSinkURL, "target URL when -sink=http")
+	sinkMode := flag.String("sink", defaultSinkMode, "default external sink mode for unrouted action types: log or http")
+	sinkURL := flag.String("sink-url", defaultSinkURL, "default target URL when -sink=http")
 	receiveDur := flag.String("receive-duration", defaultReceive, "RECEIVE_retcon_ActionQueue max_duration (e.g. 20m)")
 	stuckThreshold := flag.Duration("stuck-threshold", defaultStuck, "age after which SENDING actions are re-dispatched")
-	sweepInterval := flag.Duration("sweep-interval", defaultSweep, "interval between stuck SENDING sweeps")
+	sweepInterval := flag.Duration("sweep-interval", defaultSweep, "interval between stuck SENDING and compensation sweeps")
+	policyRefresh := flag.Duration("policy-refresh", defaultPolicyRefresh, "interval between retcon.EscrowPolicies cache refreshes")
 	flag.Parse()
 
-	dbPath, err := spannerDatabasePathFromEnv()
+	project, dbPath, err := spannerDatabasePathFromEnv()
 	if err != nil {
 		return err
 	}
+	region := strings.TrimSpace(os.Getenv("RETCON_REGION"))
 
-	sink, err := buildSink(*sinkMode, *sinkURL)
+	defaultSink, err := buildSink(*sinkMode, *sinkURL)
 	if err != nil {
 		return err
 	}
@@ -64,8 +69,22 @@ func run() error {
 		return err
 	}
 
+	router, err := escrow.NewRouter(st, escrow.RouterOptions{
+		DefaultSink:     defaultSink,
+		DefaultProject:  project,
+		DefaultRegion:   region,
+		RefreshInterval: *policyRefresh,
+		LogOutput:       os.Stdout,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = router.Close()
+	}()
+
 	logger := log.New(os.Stderr, "dispatcher: ", log.LstdFlags|log.LUTC)
-	disp, err := escrow.NewDispatcher(st, sink, escrow.Config{
+	disp, err := escrow.NewDispatcher(st, router, escrow.Config{
 		ReceiveDuration: *receiveDur,
 		StuckThreshold:  *stuckThreshold,
 		SweepInterval:   *sweepInterval,
@@ -75,7 +94,10 @@ func run() error {
 		return err
 	}
 
-	logger.Printf("starting escrow dispatcher (sink=%s, stuck_threshold=%s, sweep_interval=%s)", *sinkMode, *stuckThreshold, *sweepInterval)
+	logger.Printf(
+		"starting escrow dispatcher (default_sink=%s, stuck_threshold=%s, sweep_interval=%s, policy_refresh=%s)",
+		*sinkMode, *stuckThreshold, *sweepInterval, *policyRefresh,
+	)
 	err = disp.Run(ctx)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		return err
@@ -95,8 +117,8 @@ func buildSink(mode, url string) (escrow.Sink, error) {
 	}
 }
 
-func spannerDatabasePathFromEnv() (string, error) {
-	project := strings.TrimSpace(os.Getenv("RETCON_SPANNER_PROJECT"))
+func spannerDatabasePathFromEnv() (project, dbPath string, err error) {
+	project = strings.TrimSpace(os.Getenv("RETCON_SPANNER_PROJECT"))
 	instance := strings.TrimSpace(os.Getenv("RETCON_SPANNER_INSTANCE"))
 	database := strings.TrimSpace(os.Getenv("RETCON_DATABASE"))
 	var missing []string
@@ -110,9 +132,9 @@ func spannerDatabasePathFromEnv() (string, error) {
 		missing = append(missing, "RETCON_DATABASE")
 	}
 	if len(missing) > 0 {
-		return "", fmt.Errorf("missing required env var(s): %s", strings.Join(missing, ", "))
+		return "", "", fmt.Errorf("missing required env var(s): %s", strings.Join(missing, ", "))
 	}
-	return fmt.Sprintf("projects/%s/instances/%s/databases/%s", project, instance, database), nil
+	return project, fmt.Sprintf("projects/%s/instances/%s/databases/%s", project, instance, database), nil
 }
 
 func envOrDefault(key, fallback string) string {
