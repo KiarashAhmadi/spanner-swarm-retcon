@@ -37,6 +37,7 @@ resource "google_cloud_run_v2_service" "coordinator" {
       }
 
       resources {
+        cpu_idle = true
         limits = {
           cpu    = var.coordinator_cpu
           memory = var.coordinator_memory
@@ -127,6 +128,7 @@ resource "google_cloud_run_v2_service" "dashboard" {
       }
 
       resources {
+        cpu_idle = true
         limits = {
           cpu    = "1"
           memory = "256Mi"
@@ -231,6 +233,7 @@ resource "google_cloud_run_v2_service" "mcp" {
       }
 
       resources {
+        cpu_idle = true
         limits = {
           cpu    = "1"
           memory = "512Mi"
