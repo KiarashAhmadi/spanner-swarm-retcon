@@ -82,7 +82,12 @@ CREATE UNIQUE NULL_FILTERED INDEX retcon.HandoffsByReplayOf ON retcon.Handoffs(R
 CREATE TABLE retcon.EscrowPolicies (
   ActionType STRING(64) NOT NULL,
   RiskTier STRING(16) NOT NULL,        -- LOW | MEDIUM | HIGH
-  HoldSeconds INT64 NOT NULL
+  HoldSeconds INT64 NOT NULL,
+  SinkType STRING(16),
+  SinkConfig JSON,
+  CompensationSinkType STRING(16),
+  CompensationSinkConfig JSON,
+  HoldRules JSON
 ) PRIMARY KEY (ActionType);
 
 CREATE TABLE retcon.Actions (
@@ -95,7 +100,12 @@ CREATE TABLE retcon.Actions (
   SendingAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
   SentAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
   IncidentId STRING(36),
-  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+  ApprovalStatus STRING(16),
+  ApprovedBy STRING(128),
+  ApprovedAt TIMESTAMP,
+  CompensationStatus STRING(16),
+  CompensationSentAt TIMESTAMP
 ) PRIMARY KEY (ActionId);
 
 CREATE INDEX retcon.ActionsByStep ON retcon.Actions(StepId);
@@ -147,7 +157,8 @@ CREATE TABLE retcon.DriftEvents (
   CommitTs TIMESTAMP NOT NULL,
   ModType STRING(8) NOT NULL,
   ServerTransactionId STRING(MAX),
-  DetectedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+  DetectedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+  TransactionTag STRING(64)
 ) PRIMARY KEY (TableName, RowKey, CommitTs);
 
 CREATE TABLE retcon.StreamPartitions (
@@ -172,6 +183,58 @@ CREATE TABLE retcon.RowHeads (
   LastStepId STRING(36) NOT NULL,
   LastCommitTs TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (TableName, RowKey);
+
+CREATE TABLE retcon.TablePolicies (
+  TableName STRING(260) NOT NULL,
+  Policy STRING(24) NOT NULL,
+  DeltaColumns ARRAY<STRING(128)>,     -- DELTA_RECONCILE
+  ReversalConfig JSON,                 -- APPEND_REVERSAL
+  UpdatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+  CONSTRAINT TablePolicyCheck CHECK (Policy IN
+    ('MVCC_RESTORE','APPEND_REVERSAL','DELTA_RECONCILE','REVIEW_ALWAYS','READ_ONLY_TRACKED'))
+) PRIMARY KEY (TableName);
+
+CREATE TABLE retcon.DriftRules (
+  TableName STRING(260) NOT NULL,      -- canonical name or '*'
+  TransactionTag STRING(64) NOT NULL,  -- exact tag, or prefix ending in '*'
+  Disposition STRING(16) NOT NULL,     -- TRUSTED | DRIFT
+  UpdatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (TableName, TransactionTag);
+
+CREATE TABLE retcon.Alerts (
+  AlertId STRING(64) NOT NULL,         -- deterministic hash, so re-detection is idempotent
+  Kind STRING(40) NOT NULL,            -- QUARANTINED_ROW_MUTATED_EXTERNALLY | GUARD_BREACH
+  Severity STRING(8) NOT NULL,
+  TableName STRING(260),
+  RowKey STRING(1024),
+  CommitTs TIMESTAMP,
+  IncidentId STRING(36),
+  StepId STRING(36),
+  TransactionTag STRING(64),
+  Source STRING(128),
+  Detail JSON,
+  NotifiedAt TIMESTAMP,
+  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (AlertId);
+
+CREATE TABLE retcon.GuardRules (
+  RuleName STRING(64) NOT NULL,
+  Query STRING(MAX) NOT NULL,          -- must return a StepId column
+  IntervalSeconds INT64 NOT NULL,
+  Mode STRING(16) NOT NULL,            -- CONTAIN | PREVIEW
+  AlertChannels ARRAY<STRING(64)>,
+  Enabled BOOL NOT NULL,
+  LastRunAt TIMESTAMP
+) PRIMARY KEY (RuleName);
+
+CREATE TABLE retcon.GuardTriggers (
+  Source STRING(128) NOT NULL,         -- rule name or external source
+  DedupeKey STRING(256) NOT NULL,      -- defaults to StepId
+  StepId STRING(36) NOT NULL,
+  Mode STRING(16) NOT NULL,
+  IncidentId STRING(36),
+  FiredAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (Source, DedupeKey);
 
 -- Top-level non-interleaved queues (Spanner disallows queues in named schemas and
 -- cross-schema interleaving; kept in sync with retcon.Handoffs / retcon.Actions via

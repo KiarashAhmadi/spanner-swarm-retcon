@@ -1,5 +1,5 @@
-// Command retcon inspects, attaches Retcon to, and detaches Retcon from existing
-// Cloud Spanner databases (M6.4).
+// Command retcon manages Cloud Spanner Retcon onboarding, schema upgrades,
+// views, and declarative configuration.
 package main
 
 import (
@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -19,19 +20,54 @@ import (
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
-const (
-	usageText = `usage: retcon <inspect|attach|detach> [flags]
+const commandTimeout = 15 * time.Minute
 
-Commands:
-  inspect  Inspect a Spanner database (edition, dialect, retention, tables, Retcon status).
-  attach   Plan (default --dry-run) or --apply Retcon attachment to selected tables.
-  detach   Plan (default --dry-run) or --apply Retcon detachment (--tables or --all).
+type subcommandFunc func(args []string, getenv func(string) string, stdout, stderr io.Writer) int
 
-Environment defaults:
-  RETCON_SPANNER_PROJECT, RETCON_SPANNER_INSTANCE, RETCON_DATABASE
-`
-	commandTimeout = 15 * time.Minute
-)
+type subcommandEntry struct {
+	name    string
+	summary string
+	run     subcommandFunc
+}
+
+var subcommandRegistry = map[string]subcommandEntry{}
+
+// registerSubcommand adds a CLI subcommand to the dispatch table. Subcommand
+// files (upgrade.go, views.go, apply.go, registry.go) call this from init().
+func registerSubcommand(name, summary string, fn subcommandFunc) {
+	subcommandRegistry[name] = subcommandEntry{
+		name:    name,
+		summary: summary,
+		run:     fn,
+	}
+}
+
+func init() {
+	registerSubcommand("inspect", "Inspect a Spanner database (edition, dialect, retention, tables, Retcon status).", runInspect)
+	registerSubcommand("attach", "Plan (default --dry-run) or --apply Retcon attachment to selected tables.", runAttach)
+	registerSubcommand("detach", "Plan (default --dry-run) or --apply Retcon detachment (--tables or --all).", runDetach)
+}
+
+func registeredSubcommandNames() []string {
+	names := make([]string, 0, len(subcommandRegistry))
+	for k := range subcommandRegistry {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func usageText() string {
+	names := registeredSubcommandNames()
+	var b strings.Builder
+	fmt.Fprintf(&b, "usage: retcon <%s> [flags]\n\nCommands:\n", strings.Join(names, "|"))
+	for _, name := range names {
+		entry := subcommandRegistry[name]
+		fmt.Fprintf(&b, "  %-10s %s\n", entry.name, entry.summary)
+	}
+	b.WriteString("\nEnvironment defaults:\n  RETCON_SPANNER_PROJECT, RETCON_SPANNER_INSTANCE, RETCON_DATABASE\n")
+	return b.String()
+}
 
 type cliConfig struct {
 	subcmd     string
@@ -64,6 +100,24 @@ func (c *csvSliceFlag) Set(val string) error {
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Getenv, os.Stdout, os.Stderr))
+}
+
+func run(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintf(stderr, "retcon: missing subcommand\n\n%s", usageText())
+		return 2
+	}
+	subcmd := args[0]
+	if subcmd == "-h" || subcmd == "--help" || subcmd == "help" {
+		fmt.Fprint(stdout, usageText())
+		return 0
+	}
+	entry, ok := subcommandRegistry[subcmd]
+	if !ok {
+		fmt.Fprintf(stderr, "retcon: unknown subcommand %q\n\n%s", subcmd, usageText())
+		return 2
+	}
+	return entry.run(args[1:], getenv, stdout, stderr)
 }
 
 func parseArgs(args []string, getenv func(string) string) (*cliConfig, error) {
@@ -209,10 +263,23 @@ func parseArgs(args []string, getenv func(string) string) (*cliConfig, error) {
 	return cfg, nil
 }
 
-func run(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
-	cfg, err := parseArgs(args, getenv)
+func runInspect(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	return runCoreSubcommand("inspect", args, getenv, stdout, stderr)
+}
+
+func runAttach(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	return runCoreSubcommand("attach", args, getenv, stdout, stderr)
+}
+
+func runDetach(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	return runCoreSubcommand("detach", args, getenv, stdout, stderr)
+}
+
+func runCoreSubcommand(subcmd string, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	fullArgs := append([]string{subcmd}, args...)
+	cfg, err := parseArgs(fullArgs, getenv)
 	if err != nil {
-		fmt.Fprintf(stderr, "retcon: %v\n\n%s", err, usageText)
+		fmt.Fprintf(stderr, "retcon: %v\n\n%s", err, usageText())
 		return 2
 	}
 

@@ -125,7 +125,12 @@ CREATE UNIQUE NULL_FILTERED INDEX retcon.HandoffsByReplayOf ON retcon.Handoffs(R
 CREATE TABLE retcon.EscrowPolicies (
   ActionType STRING(64) NOT NULL,
   RiskTier STRING(16) NOT NULL,        -- LOW | MEDIUM | HIGH
-  HoldSeconds INT64 NOT NULL
+  HoldSeconds INT64 NOT NULL,
+  SinkType STRING(16),
+  SinkConfig JSON,
+  CompensationSinkType STRING(16),
+  CompensationSinkConfig JSON,
+  HoldRules JSON
 ) PRIMARY KEY (ActionType);
 CREATE TABLE retcon.Actions (
   ActionId STRING(36) NOT NULL,        -- also the idempotency key
@@ -137,7 +142,12 @@ CREATE TABLE retcon.Actions (
   SendingAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
   SentAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
   IncidentId STRING(36),
-  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+  ApprovalStatus STRING(16),
+  ApprovedBy STRING(128),
+  ApprovedAt TIMESTAMP,
+  CompensationStatus STRING(16),
+  CompensationSentAt TIMESTAMP
 ) PRIMARY KEY (ActionId);
 CREATE INDEX retcon.ActionsByStep ON retcon.Actions(StepId);
 CREATE INDEX retcon.ActionsByStatus ON retcon.Actions(Status, SendingAt);
@@ -184,7 +194,8 @@ CREATE TABLE retcon.DriftEvents (
   CommitTs TIMESTAMP NOT NULL,
   ModType STRING(8) NOT NULL,
   ServerTransactionId STRING(MAX),
-  DetectedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+  DetectedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+  TransactionTag STRING(64)
 ) PRIMARY KEY (TableName, RowKey, CommitTs);
 CREATE TABLE retcon.StreamPartitions (
   StreamName STRING(128) NOT NULL,
@@ -208,6 +219,58 @@ CREATE TABLE retcon.RowHeads (
   LastStepId STRING(36) NOT NULL,
   LastCommitTs TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (TableName, RowKey);
+
+CREATE TABLE retcon.TablePolicies (
+  TableName STRING(260) NOT NULL,
+  Policy STRING(24) NOT NULL,
+  DeltaColumns ARRAY<STRING(128)>,     -- DELTA_RECONCILE
+  ReversalConfig JSON,                 -- APPEND_REVERSAL
+  UpdatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+  CONSTRAINT TablePolicyCheck CHECK (Policy IN
+    ('MVCC_RESTORE','APPEND_REVERSAL','DELTA_RECONCILE','REVIEW_ALWAYS','READ_ONLY_TRACKED'))
+) PRIMARY KEY (TableName);
+
+CREATE TABLE retcon.DriftRules (
+  TableName STRING(260) NOT NULL,      -- canonical name or '*'
+  TransactionTag STRING(64) NOT NULL,  -- exact tag, or prefix ending in '*'
+  Disposition STRING(16) NOT NULL,     -- TRUSTED | DRIFT
+  UpdatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (TableName, TransactionTag);
+
+CREATE TABLE retcon.Alerts (
+  AlertId STRING(64) NOT NULL,         -- deterministic hash, so re-detection is idempotent
+  Kind STRING(40) NOT NULL,            -- QUARANTINED_ROW_MUTATED_EXTERNALLY | GUARD_BREACH
+  Severity STRING(8) NOT NULL,
+  TableName STRING(260),
+  RowKey STRING(1024),
+  CommitTs TIMESTAMP,
+  IncidentId STRING(36),
+  StepId STRING(36),
+  TransactionTag STRING(64),
+  Source STRING(128),
+  Detail JSON,
+  NotifiedAt TIMESTAMP,
+  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (AlertId);
+
+CREATE TABLE retcon.GuardRules (
+  RuleName STRING(64) NOT NULL,
+  Query STRING(MAX) NOT NULL,          -- must return a StepId column
+  IntervalSeconds INT64 NOT NULL,
+  Mode STRING(16) NOT NULL,            -- CONTAIN | PREVIEW
+  AlertChannels ARRAY<STRING(64)>,
+  Enabled BOOL NOT NULL,
+  LastRunAt TIMESTAMP
+) PRIMARY KEY (RuleName);
+
+CREATE TABLE retcon.GuardTriggers (
+  Source STRING(128) NOT NULL,         -- rule name or external source
+  DedupeKey STRING(256) NOT NULL,      -- defaults to StepId
+  StepId STRING(36) NOT NULL,
+  Mode STRING(16) NOT NULL,
+  IncidentId STRING(36),
+  FiredAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (Source, DedupeKey);
 
 -- Top-level non-interleaved queues (kept in sync via transactional Send/Ack).
 CREATE QUEUE retcon_HandoffQueue (
@@ -357,7 +420,7 @@ For a `RESOLVED` incident:
 Packages under `controlplane/`:
 - `internal/store`: centralized core object names & canonical table-name helpers (`names.go`: `SchemaRetcon`, `Table*`, `Index*`, `GraphRetcon`, `QueueHandoff`, `QueueAction`, `DefaultChangeStream`, `CanonicalTableName`, `SplitTableName`, `IsValidTableName`, `QuoteTableName`, `IsRetconTable`), status/kind/tracking-mode constants, `RowKey`, `ParseRowKey`, `LoadCatalog(ctx, client) (map[string]Table, error)`, `RetconStep(stepID, runID string, writes []Write) []*spanner.Mutation`.
 - `internal/migrate` & `cmd/migrate`: embeds a byte-for-byte copy of `schema/migrations/0001_retcon_core.sql` (`core_schema.sql` / `CoreSchemaSQL`, verified by `TestEmbeddedCoreSchemaMatchesMigration`) so container builds (`controlplane/Dockerfile`, whose build context is `controlplane/`) stay self-contained; exports `EmbeddedCoreStatements`, `LoadDDLPaths`, `CreateDatabaseWithExtraDDL`, `CreateDatabaseRaw`, and `UpdateDatabaseDDL`.
-- `internal/attach` & `cmd/retcon`: onboarding CLI (`inspect [--json]`, `attach --tables=... | --all-tables [--mode=inline|sidecar] [--hidden-columns=auto|true|false] [--retention=7d] [--stream=RetconChanges] [--dry-run | --apply]`, `detach [--tables=... | --all] [--drop-columns] [--force] [--dry-run | --apply]`). `attach` and `detach` default to `--dry-run` (printing `;`-terminated DDL); `--apply` executes via `UpdateDatabaseDdl` and transactional `retcon.TrackedTables` updates without recreating the database or touching customer rows. Packaged at `/usr/local/bin/retcon` alongside `coordinator`, `dispatcher`, and `detector`.
+- `internal/attach` & `cmd/retcon`: onboarding and upgrade CLI (`inspect [--json]`, `attach --tables=... | --all-tables [--mode=inline|sidecar] [--hidden-columns=auto|true|false] [--retention=7d] [--stream=RetconChanges] [--dry-run | --apply]`, `detach [--tables=... | --all] [--drop-columns] [--force] [--dry-run | --apply]`, `upgrade [--dry-run | --apply]`). `attach`, `detach`, and `upgrade` default to `--dry-run` (printing `;`-terminated DDL); `--apply` executes via `UpdateDatabaseDdl` (plus transactional `retcon.TrackedTables` updates for `attach`/`detach`) without recreating the database or touching customer rows. `upgrade` diffs the embedded declarative core schema against `INFORMATION_SCHEMA` and only emits additive `CREATE TABLE`, `CREATE INDEX`, and nullable `ALTER TABLE ... ADD COLUMN` statements (refusing any other schema difference, D20). Packaged at `/usr/local/bin/retcon` alongside `coordinator`, `dispatcher`, and `detector`.
 - `internal/testdb`: `Client(t)`, `Commit(t, StepSpec)` fixture matching SDK writes, neutral fixture `testdata/generic_fixture.sql`, and `cmd` `internal/testdb/withdb` (supporting repeatable `--extra-ddl <path>`).
 - `internal/lineage`: `BlastRadius(ctx, txn *spanner.ReadOnlyTransaction, stepID, incidentID string) (*Cone, error)` returning `Cone` (`Steps`, `Rows` with contaminated commit times, `Handoffs`, `Actions`).
 - `internal/contain`, `internal/api` + `cmd/coordinator` (`internal/api/resolve.go`, `internal/api/replay.go`, and `internal/api/dashboard.go` wire resolve, replay, and read-only dashboard routes).

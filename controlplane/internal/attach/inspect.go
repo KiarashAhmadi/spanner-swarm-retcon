@@ -88,18 +88,27 @@ type TableReport struct {
 	ColumnsHidden   bool               `json:"columns_hidden"`
 }
 
+// CoreColumnInfo describes one column of a retcon.* table from INFORMATION_SCHEMA.
+type CoreColumnInfo struct {
+	Name        string `json:"name"`
+	SpannerType string `json:"spanner_type"`
+	Nullable    bool   `json:"nullable"`
+}
+
 // RetconStatus summarizes the current state of Retcon objects in a database.
 type RetconStatus struct {
-	SchemaExists           bool     `json:"schema_exists"`
-	ExistingTables         []string `json:"existing_tables"`
-	ExistingIndexes        []string `json:"existing_indexes"`
-	ExistingQueues         []string `json:"existing_queues"`
-	GraphExists            bool     `json:"graph_exists"`
-	StreamName             string   `json:"stream_name"`
-	StreamExists           bool     `json:"stream_exists"`
-	WatchedTables          []string `json:"watched_tables"`
-	LegacyCollisions       []string `json:"legacy_collisions,omitempty"`
-	IsolatedSameNameTables []string `json:"isolated_same_name_tables,omitempty"`
+	SchemaExists           bool                                 `json:"schema_exists"`
+	ExistingTables         []string                             `json:"existing_tables"`
+	ExistingColumns        map[string][]string                  `json:"existing_columns,omitempty"`
+	ExistingColumnDefs     map[string]map[string]CoreColumnInfo `json:"existing_column_defs,omitempty"`
+	ExistingIndexes        []string                             `json:"existing_indexes"`
+	ExistingQueues         []string                             `json:"existing_queues"`
+	GraphExists            bool                                 `json:"graph_exists"`
+	StreamName             string                               `json:"stream_name"`
+	StreamExists           bool                                 `json:"stream_exists"`
+	WatchedTables          []string                             `json:"watched_tables"`
+	LegacyCollisions       []string                             `json:"legacy_collisions,omitempty"`
+	IsolatedSameNameTables []string                             `json:"isolated_same_name_tables,omitempty"`
 }
 
 // InspectReport captures everything needed to inspect a target Spanner database
@@ -157,11 +166,13 @@ func InspectWithStream(ctx context.Context, project, instanceID, databaseID, str
 		Schemas:          []string{},
 		Tables:           []TableReport{},
 		Retcon: RetconStatus{
-			ExistingTables:  []string{},
-			ExistingIndexes: []string{},
-			ExistingQueues:  []string{},
-			StreamName:      streamName,
-			WatchedTables:   []string{},
+			ExistingTables:     []string{},
+			ExistingColumns:    map[string][]string{},
+			ExistingColumnDefs: map[string]map[string]CoreColumnInfo{},
+			ExistingIndexes:    []string{},
+			ExistingQueues:     []string{},
+			StreamName:         streamName,
+			WatchedTables:      []string{},
 		},
 	}
 
@@ -242,6 +253,9 @@ func InspectWithStream(ctx context.Context, project, instanceID, databaseID, str
 		return nil, err
 	}
 	if err := inspectTablesAndColumns(ctx, ro, report); err != nil {
+		return nil, err
+	}
+	if err := inspectRetconColumns(ctx, ro, report); err != nil {
 		return nil, err
 	}
 	if err := inspectForeignKeys(ctx, ro, report); err != nil {
@@ -620,6 +634,48 @@ func inspectForeignKeys(ctx context.Context, ro *spanner.ReadOnlyTransaction, re
 		}
 	}
 	return nil
+}
+
+func inspectRetconColumns(ctx context.Context, ro *spanner.ReadOnlyTransaction, report *InspectReport) error {
+	if !report.Retcon.SchemaExists {
+		return nil
+	}
+	if report.Retcon.ExistingColumns == nil {
+		report.Retcon.ExistingColumns = make(map[string][]string)
+	}
+	if report.Retcon.ExistingColumnDefs == nil {
+		report.Retcon.ExistingColumnDefs = make(map[string]map[string]CoreColumnInfo)
+	}
+	iter := ro.Query(ctx, spanner.Statement{
+		SQL: `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, SPANNER_TYPE, IS_NULLABLE
+		      FROM INFORMATION_SCHEMA.COLUMNS
+		      WHERE TABLE_SCHEMA = 'retcon'
+		      ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+	})
+	defer iter.Stop()
+	for {
+		row, err := iter.Next()
+		if err == iterator.Done {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("inspect retcon columns: %w", err)
+		}
+		var schema, tblName, colName, spannerType, isNullable string
+		if err := row.Columns(&schema, &tblName, &colName, &spannerType, &isNullable); err != nil {
+			return fmt.Errorf("scan retcon column: %w", err)
+		}
+		canonical := store.CanonicalTableName(schema, tblName)
+		report.Retcon.ExistingColumns[canonical] = append(report.Retcon.ExistingColumns[canonical], colName)
+		if report.Retcon.ExistingColumnDefs[canonical] == nil {
+			report.Retcon.ExistingColumnDefs[canonical] = make(map[string]CoreColumnInfo)
+		}
+		report.Retcon.ExistingColumnDefs[canonical][colName] = CoreColumnInfo{
+			Name:        colName,
+			SpannerType: spannerType,
+			Nullable:    strings.EqualFold(strings.TrimSpace(isNullable), "YES"),
+		}
+	}
 }
 
 func inspectRetconIndexes(ctx context.Context, ro *spanner.ReadOnlyTransaction, report *InspectReport) error {

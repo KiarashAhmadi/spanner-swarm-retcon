@@ -117,3 +117,44 @@ const (
 	StreamStateRunning  = "RUNNING"
 	StreamStateFinished = "FINISHED"
 )
+
+// TablePolicies.Policy values.
+const (
+	PolicyMVCCRestore     = "MVCC_RESTORE"
+	PolicyAppendReversal  = "APPEND_REVERSAL"
+	PolicyDeltaReconcile  = "DELTA_RECONCILE"
+	PolicyReviewAlways    = "REVIEW_ALWAYS"
+	PolicyReadOnlyTracked = "READ_ONLY_TRACKED"
+)
+
+// DriftRules.Disposition values.
+const (
+	DriftDispositionTrusted = "TRUSTED"
+	DriftDispositionDrift   = "DRIFT"
+)
+
+// Alerts.Kind values.
+const (
+	AlertKindQuarantinedRowMutated = "QUARANTINED_ROW_MUTATED_EXTERNALLY"
+	AlertKindGuardBreach           = "GUARD_BREACH"
+)
+
+// Alerts.Severity values.
+const (
+	AlertSeverityLow    = "LOW"
+	AlertSeverityMedium = "MEDIUM"
+	AlertSeverityHigh   = "HIGH"
+)
+
+// GuardRules.Mode and GuardTriggers.Mode values.
+const (
+	GuardModeContain = "CONTAIN"
+	GuardModePreview = "PREVIEW"
+)
+
+// Actions.ApprovalStatus values.
+const (
+	ApprovalStatusRequired = "REQUIRED"
+	ApprovalStatusApproved = "APPROVED"
+	ApprovalStatusRejected = "REJECTED"
+)

@@ -101,6 +101,7 @@ func TestRetconSchemaConstants(t *testing.T) {
 		TableHandoffs, TableEscrowPolicies, TableActions, TableIncidents,
 		TableQuarantinedRows, TableReviewItems, TableDriftEvents, TableStreamPartitions,
 		TableTrackedTables, TableRowHeads,
+		TableTablePolicies, TableDriftRules, TableAlerts, TableGuardRules, TableGuardTriggers,
 	}
 	for _, tbl := range tables {
 		if !IsRetconTable(tbl) {

@@ -32,6 +32,11 @@ const (
 	TableStreamPartitions = "retcon.StreamPartitions"
 	TableTrackedTables    = "retcon.TrackedTables"
 	TableRowHeads         = "retcon.RowHeads"
+	TableTablePolicies    = "retcon.TablePolicies"
+	TableDriftRules       = "retcon.DriftRules"
+	TableAlerts           = "retcon.Alerts"
+	TableGuardRules       = "retcon.GuardRules"
+	TableGuardTriggers    = "retcon.GuardTriggers"
 
 	// Core Retcon secondary indexes.
 	IndexAgentStepsByConversation  = "retcon.AgentStepsByConversation"

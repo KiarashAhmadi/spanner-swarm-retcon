@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -77,5 +79,72 @@ func TestParseArgsAndEnvDefaults(t *testing.T) {
 		if code := run(args, emptyEnv, &stdout, &stderr); code != 2 {
 			t.Errorf("run(%v) exit code = %d, want 2 (stderr=%q)", args, code, stderr.String())
 		}
+	}
+}
+
+func TestUpgradeArgsAndSubcommandDispatch(t *testing.T) {
+	baseEnv := envMap(map[string]string{
+		"RETCON_SPANNER_PROJECT":  "proj-env",
+		"RETCON_SPANNER_INSTANCE": "inst-env",
+		"RETCON_DATABASE":         "db-env",
+	})
+
+	// Default dry-run.
+	cfg, err := parseUpgradeArgs(nil, baseEnv)
+	if err != nil {
+		t.Fatalf("parseUpgradeArgs default: %v", err)
+	}
+	if !cfg.dryRun || cfg.apply || cfg.project != "proj-env" || cfg.instance != "inst-env" || cfg.database != "db-env" {
+		t.Fatalf("unexpected default upgrade cfg: %+v", cfg)
+	}
+
+	// Explicit --apply clears dry-run.
+	cfg, err = parseUpgradeArgs([]string{"--database=other-db", "--apply"}, baseEnv)
+	if err != nil {
+		t.Fatalf("parseUpgradeArgs --apply: %v", err)
+	}
+	if !cfg.apply || cfg.dryRun || cfg.database != "other-db" {
+		t.Fatalf("unexpected --apply upgrade cfg: %+v", cfg)
+	}
+
+	// Mutual exclusion of --dry-run=true and --apply=true.
+	if _, err := parseUpgradeArgs([]string{"--dry-run=true", "--apply=true"}, baseEnv); err == nil {
+		t.Fatal("expected error when both --dry-run=true and --apply=true are passed")
+	}
+
+	// Missing env vars exits 2 via dispatch.
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"upgrade"}, envMap(nil), &stdout, &stderr); code != 2 {
+		t.Fatalf("run(upgrade) without env = %d, want 2 (stderr=%q)", code, stderr.String())
+	}
+
+	// Help lists all registered subcommands including upgrade.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"--help"}, baseEnv, &stdout, &stderr); code != 0 {
+		t.Fatalf("run(--help) = %d, want 0", code)
+	}
+	for _, cmd := range []string{"inspect", "attach", "detach", "upgrade"} {
+		if !strings.Contains(stdout.String(), cmd) {
+			t.Errorf("help output missing subcommand %q:\n%s", cmd, stdout.String())
+		}
+	}
+
+	// Dispatch table invokes custom registered subcommands cleanly.
+	var gotArgs []string
+	registerSubcommand("test-hook", "Temporary dispatch test hook.", func(args []string, getenv func(string) string, out, errW io.Writer) int {
+		gotArgs = append([]string(nil), args...)
+		_, _ = io.WriteString(out, "hook-ok")
+		return 0
+	})
+	defer delete(subcommandRegistry, "test-hook")
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"test-hook", "--flag=1"}, baseEnv, &stdout, &stderr); code != 0 {
+		t.Fatalf("run(test-hook) = %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+	if stdout.String() != "hook-ok" || !reflect.DeepEqual(gotArgs, []string{"--flag=1"}) {
+		t.Fatalf("test-hook got out=%q args=%v", stdout.String(), gotArgs)
 	}
 }

@@ -47,14 +47,19 @@ func TestLoadDefaultMigrations(t *testing.T) {
 	}
 
 	var (
-		hasAlter        bool
-		hasSchema       bool
-		hasRetconGraph  bool
-		hasTracked      bool
-		hasRowHeads     bool
-		hasChangeStream bool
-		hasHandoffQueue bool
-		hasActionQueue  bool
+		hasAlter         bool
+		hasSchema        bool
+		hasRetconGraph   bool
+		hasTracked       bool
+		hasRowHeads      bool
+		hasTablePolicies bool
+		hasDriftRules    bool
+		hasAlerts        bool
+		hasGuardRules    bool
+		hasGuardTriggers bool
+		hasChangeStream  bool
+		hasHandoffQueue  bool
+		hasActionQueue   bool
 	)
 	for _, s := range stmts {
 		if strings.Contains(s, "${DATABASE}") {
@@ -77,6 +82,16 @@ func TestLoadDefaultMigrations(t *testing.T) {
 			hasTracked = true
 		case strings.Contains(s, "CREATE TABLE retcon.RowHeads"):
 			hasRowHeads = true
+		case strings.Contains(s, "CREATE TABLE retcon.TablePolicies"):
+			hasTablePolicies = true
+		case strings.Contains(s, "CREATE TABLE retcon.DriftRules"):
+			hasDriftRules = true
+		case strings.Contains(s, "CREATE TABLE retcon.Alerts"):
+			hasAlerts = true
+		case strings.Contains(s, "CREATE TABLE retcon.GuardRules"):
+			hasGuardRules = true
+		case strings.Contains(s, "CREATE TABLE retcon.GuardTriggers"):
+			hasGuardTriggers = true
 		case strings.Contains(s, "CREATE CHANGE STREAM RetconChanges"):
 			hasChangeStream = true
 		case strings.Contains(s, "CREATE QUEUE retcon_HandoffQueue"):
@@ -86,9 +101,13 @@ func TestLoadDefaultMigrations(t *testing.T) {
 		}
 	}
 
-	if !hasAlter || !hasSchema || !hasRetconGraph || !hasTracked || !hasRowHeads || !hasChangeStream || !hasHandoffQueue || !hasActionQueue {
-		t.Fatalf("missing expected core DDL objects: alter=%v schema=%v retconGraph=%v tracked=%v rowHeads=%v changeStream=%v handoffQ=%v actionQ=%v",
-			hasAlter, hasSchema, hasRetconGraph, hasTracked, hasRowHeads, hasChangeStream, hasHandoffQueue, hasActionQueue)
+	if !hasAlter || !hasSchema || !hasRetconGraph || !hasTracked || !hasRowHeads ||
+		!hasTablePolicies || !hasDriftRules || !hasAlerts || !hasGuardRules || !hasGuardTriggers ||
+		!hasChangeStream || !hasHandoffQueue || !hasActionQueue {
+		t.Fatalf("missing expected core DDL objects: alter=%v schema=%v retconGraph=%v tracked=%v rowHeads=%v policies=%v driftRules=%v alerts=%v guardRules=%v guardTriggers=%v changeStream=%v handoffQ=%v actionQ=%v",
+			hasAlter, hasSchema, hasRetconGraph, hasTracked, hasRowHeads,
+			hasTablePolicies, hasDriftRules, hasAlerts, hasGuardRules, hasGuardTriggers,
+			hasChangeStream, hasHandoffQueue, hasActionQueue)
 	}
 }
 

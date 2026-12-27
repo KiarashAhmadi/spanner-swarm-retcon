@@ -125,3 +125,11 @@ func FormatDetachPlan(plan *DetachPlan) string {
 	}
 	return b.String()
 }
+
+// FormatUpgradePlan renders an UpgradePlan as semicolon-terminated SQL.
+func FormatUpgradePlan(plan *UpgradePlan) string {
+	if plan == nil {
+		return "-- No DDL changes required.\n"
+	}
+	return FormatPlanSQL(plan.DDL, plan.Warnings)
+}

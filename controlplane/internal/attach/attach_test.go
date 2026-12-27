@@ -1,11 +1,14 @@
 package attach
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/migrate"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
@@ -279,6 +282,7 @@ func sampleAttachedReport() *InspectReport {
 				store.TableHandoffs, store.TableEscrowPolicies, store.TableActions, store.TableIncidents,
 				store.TableQuarantinedRows, store.TableReviewItems, store.TableDriftEvents, store.TableStreamPartitions,
 				store.TableTrackedTables, store.TableRowHeads,
+				store.TableTablePolicies, store.TableDriftRules, store.TableAlerts, store.TableGuardRules, store.TableGuardTriggers,
 			},
 			ExistingIndexes: []string{
 				store.IndexAgentStepsByConversation, store.IndexAgentStepsByIncident, store.IndexRowWritesByRow,
@@ -388,5 +392,224 @@ func TestBuildDetachPlan_AndFormatting(t *testing.T) {
 	sqlOut := FormatPlanSQL([]string{"CREATE SCHEMA retcon"}, []string{"sample warning"})
 	if !strings.Contains(sqlOut, "sample warning") || !strings.Contains(sqlOut, "CREATE SCHEMA retcon;") {
 		t.Fatalf("FormatPlanSQL unexpected output:\n%s", sqlOut)
+	}
+}
+
+func reportFromCoreStatements(t *testing.T, stmts []string) *InspectReport {
+	t.Helper()
+	rep := sampleAttachedReport()
+	rep.Retcon.ExistingTables = nil
+	rep.Retcon.ExistingIndexes = nil
+	rep.Retcon.ExistingQueues = nil
+	rep.Retcon.ExistingColumns = map[string][]string{}
+	rep.Retcon.ExistingColumnDefs = map[string]map[string]CoreColumnInfo{}
+	rep.Retcon.SchemaExists = false
+	rep.Retcon.GraphExists = false
+	for _, stmt := range stmts {
+		kind, name := classifyCoreStatement(stmt)
+		switch kind {
+		case "SCHEMA":
+			rep.Retcon.SchemaExists = true
+		case "TABLE":
+			rep.Retcon.ExistingTables = append(rep.Retcon.ExistingTables, name)
+			cols, err := parseCreateTableColumns(stmt)
+			if err != nil {
+				t.Fatalf("parseCreateTableColumns(%s): %v", name, err)
+			}
+			defs := make(map[string]CoreColumnInfo, len(cols))
+			for _, c := range cols {
+				rep.Retcon.ExistingColumns[name] = append(rep.Retcon.ExistingColumns[name], c.Name)
+				defs[c.Name] = CoreColumnInfo{
+					Name:        c.Name,
+					SpannerType: c.SpannerType,
+					Nullable:    !c.NotNull,
+				}
+			}
+			rep.Retcon.ExistingColumnDefs[name] = defs
+		case "INDEX":
+			rep.Retcon.ExistingIndexes = append(rep.Retcon.ExistingIndexes, name)
+		case "QUEUE":
+			rep.Retcon.ExistingQueues = append(rep.Retcon.ExistingQueues, name)
+		case "PROPERTY_GRAPH":
+			rep.Retcon.GraphExists = true
+		}
+	}
+	return rep
+}
+
+func TestParseCreateTableColumns_AllEmbeddedCoreTables(t *testing.T) {
+	stmts := migrate.EmbeddedCoreStatements("app-db")
+	tableCount := 0
+	for _, stmt := range stmts {
+		kind, name := classifyCoreStatement(stmt)
+		if kind != "TABLE" {
+			continue
+		}
+		tableCount++
+		cols, err := parseCreateTableColumns(stmt)
+		if err != nil {
+			t.Fatalf("parseCreateTableColumns(%s) failed: %v", name, err)
+		}
+		if len(cols) == 0 {
+			t.Fatalf("parseCreateTableColumns(%s) returned 0 columns", name)
+		}
+		for _, c := range cols {
+			if c.Name == "" || c.SpannerType == "" {
+				t.Errorf("table %s parsed incomplete column %+v", name, c)
+			}
+			if strings.EqualFold(c.Name, "CONSTRAINT") || strings.EqualFold(c.Name, "CHECK") {
+				t.Errorf("table %s leaked constraint as column: %+v", name, c)
+			}
+		}
+	}
+	if tableCount != 19 {
+		t.Fatalf("expected 19 core tables in embedded schema, got %d", tableCount)
+	}
+}
+
+func TestBuildUpgradePlan_M6ToM7AndIdempotent(t *testing.T) {
+	m6Bytes, err := os.ReadFile(filepath.Join("testdata", "core_schema_m6.sql"))
+	if err != nil {
+		t.Fatalf("read testdata/core_schema_m6.sql: %v", err)
+	}
+	m6Stmts := migrate.SplitStatements(string(m6Bytes), "app-db")
+	m6Report := reportFromCoreStatements(t, m6Stmts)
+
+	plan, err := BuildUpgradePlan(m6Report, UpgradeOptions{DatabaseID: "app-db"})
+	if err != nil {
+		t.Fatalf("BuildUpgradePlan(M6->M7): %v", err)
+	}
+	if plan.IsNoop() {
+		t.Fatal("M6->M7 upgrade plan should not be a noop")
+	}
+
+	// Expect exactly 11 nullable ADD COLUMN + 5 CREATE TABLE = 16 statements.
+	if len(plan.DDL) != 16 {
+		t.Fatalf("expected 16 DDL statements (11 ADD COLUMN + 5 CREATE TABLE), got %d:\n%s",
+			len(plan.DDL), strings.Join(plan.DDL, "\n"))
+	}
+	joined := strings.Join(plan.DDL, "\n")
+	for _, want := range []string{
+		"ALTER TABLE retcon.EscrowPolicies ADD COLUMN SinkType STRING(16)",
+		"ALTER TABLE retcon.EscrowPolicies ADD COLUMN SinkConfig JSON",
+		"ALTER TABLE retcon.EscrowPolicies ADD COLUMN CompensationSinkType STRING(16)",
+		"ALTER TABLE retcon.EscrowPolicies ADD COLUMN CompensationSinkConfig JSON",
+		"ALTER TABLE retcon.EscrowPolicies ADD COLUMN HoldRules JSON",
+		"ALTER TABLE retcon.Actions ADD COLUMN ApprovalStatus STRING(16)",
+		"ALTER TABLE retcon.Actions ADD COLUMN ApprovedBy STRING(128)",
+		"ALTER TABLE retcon.Actions ADD COLUMN ApprovedAt TIMESTAMP",
+		"ALTER TABLE retcon.Actions ADD COLUMN CompensationStatus STRING(16)",
+		"ALTER TABLE retcon.Actions ADD COLUMN CompensationSentAt TIMESTAMP",
+		"ALTER TABLE retcon.DriftEvents ADD COLUMN TransactionTag STRING(64)",
+		"CREATE TABLE retcon.TablePolicies",
+		"CREATE TABLE retcon.DriftRules",
+		"CREATE TABLE retcon.Alerts",
+		"CREATE TABLE retcon.GuardRules",
+		"CREATE TABLE retcon.GuardTriggers",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("M6->M7 upgrade plan missing %q\nfull DDL:\n%s", want, joined)
+		}
+	}
+
+	// BuildAttachPlan on the same M6 report should also emit the missing core ADD COLUMN statements.
+	attachPlan, err := BuildAttachPlan(m6Report, AttachOptions{
+		DatabaseID: "app-db",
+		Tables:     []string{"PrimaryItems"},
+	})
+	if err != nil {
+		t.Fatalf("BuildAttachPlan(M6 report): %v", err)
+	}
+	attachJoined := strings.Join(attachPlan.DDL, "\n")
+	for _, want := range []string{
+		"ALTER TABLE retcon.Actions ADD COLUMN ApprovalStatus STRING(16)",
+		"ALTER TABLE retcon.EscrowPolicies ADD COLUMN HoldRules JSON",
+		"ALTER TABLE retcon.DriftEvents ADD COLUMN TransactionTag STRING(64)",
+		"CREATE TABLE retcon.TablePolicies",
+	} {
+		if !strings.Contains(attachJoined, want) {
+			t.Errorf("BuildAttachPlan on M6 report missing %q\nfull DDL:\n%s", want, attachJoined)
+		}
+	}
+
+	// Already at M7 -> upgrade plan is empty noop.
+	m7Report := reportFromCoreStatements(t, migrate.EmbeddedCoreStatements("app-db"))
+	noopPlan, err := BuildUpgradePlan(m7Report, UpgradeOptions{DatabaseID: "app-db"})
+	if err != nil {
+		t.Fatalf("BuildUpgradePlan(M7->M7): %v", err)
+	}
+	if !noopPlan.IsNoop() {
+		t.Fatalf("expected noop upgrade plan at M7, got %v", noopPlan.DDL)
+	}
+	if got := FormatUpgradePlan(noopPlan); !strings.Contains(got, "No DDL changes required") {
+		t.Fatalf("FormatUpgradePlan(noop) = %q", got)
+	}
+}
+
+func TestBuildUpgradePlan_RefusesNonAdditiveChanges(t *testing.T) {
+	baseM7 := func() *InspectReport {
+		return reportFromCoreStatements(t, migrate.EmbeddedCoreStatements("app-db"))
+	}
+
+	// 1. Missing retcon schema.
+	rNoSchema := baseM7()
+	rNoSchema.Retcon.SchemaExists = false
+	if _, err := BuildUpgradePlan(rNoSchema, UpgradeOptions{DatabaseID: "app-db"}); err == nil || !strings.Contains(err.Error(), "schema") {
+		t.Fatalf("expected schema error, got %v", err)
+	}
+
+	// 2. Missing queue.
+	rNoQueue := baseM7()
+	rNoQueue.Retcon.ExistingQueues = []string{store.QueueHandoff}
+	if _, err := BuildUpgradePlan(rNoQueue, UpgradeOptions{DatabaseID: "app-db"}); err == nil || !strings.Contains(err.Error(), store.QueueAction) {
+		t.Fatalf("expected missing queue error naming %s, got %v", store.QueueAction, err)
+	}
+
+	// 3. Missing property graph.
+	rNoGraph := baseM7()
+	rNoGraph.Retcon.GraphExists = false
+	if _, err := BuildUpgradePlan(rNoGraph, UpgradeOptions{DatabaseID: "app-db"}); err == nil || !strings.Contains(err.Error(), store.GraphRetcon) {
+		t.Fatalf("expected missing graph error naming %s, got %v", store.GraphRetcon, err)
+	}
+
+	// 4. NOT NULL ADD COLUMN refused.
+	rNotNull := baseM7()
+	nonNullTarget := []string{
+		`CREATE TABLE retcon.DriftEvents (
+			TableName STRING(260) NOT NULL,
+			RowKey STRING(1024) NOT NULL,
+			CommitTs TIMESTAMP NOT NULL,
+			ModType STRING(8) NOT NULL,
+			ServerTransactionId STRING(MAX),
+			DetectedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+			TransactionTag STRING(64),
+			RequiredNewCol STRING(32) NOT NULL
+		) PRIMARY KEY (TableName, RowKey, CommitTs)`,
+	}
+	if _, err := buildUpgradePlanFromStatements(rNotNull, nonNullTarget); err == nil || !strings.Contains(err.Error(), "RequiredNewCol") || !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL ADD COLUMN refusal naming RequiredNewCol, got %v", err)
+	}
+
+	// 5. Dropped column (DROP COLUMN) refused.
+	rDrop := baseM7()
+	rDrop.Retcon.ExistingColumns[store.TableDriftEvents] = append(rDrop.Retcon.ExistingColumns[store.TableDriftEvents], "LegacyRemovedCol")
+	if _, err := BuildUpgradePlan(rDrop, UpgradeOptions{DatabaseID: "app-db"}); err == nil || !strings.Contains(err.Error(), "LegacyRemovedCol") {
+		t.Fatalf("expected DROP COLUMN refusal naming LegacyRemovedCol, got %v", err)
+	}
+
+	// 6. Column type/nullability mismatch (ALTER COLUMN) refused.
+	rType := baseM7()
+	def := rType.Retcon.ExistingColumnDefs[store.TableDriftEvents]["TransactionTag"]
+	def.SpannerType = "STRING(32)"
+	rType.Retcon.ExistingColumnDefs[store.TableDriftEvents]["TransactionTag"] = def
+	if _, err := BuildUpgradePlan(rType, UpgradeOptions{DatabaseID: "app-db"}); err == nil || !strings.Contains(err.Error(), "TransactionTag") {
+		t.Fatalf("expected type mismatch refusal naming TransactionTag, got %v", err)
+	}
+
+	// 7. PostgreSQL dialect refused.
+	rPG := baseM7()
+	rPG.Dialect = DialectPostgreSQL
+	if _, err := BuildUpgradePlan(rPG, UpgradeOptions{DatabaseID: "app-db"}); err == nil {
+		t.Fatal("expected error for PostgreSQL dialect")
 	}
 }
