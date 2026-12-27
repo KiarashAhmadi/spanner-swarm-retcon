@@ -423,15 +423,18 @@ Packages under `controlplane/`:
 - `internal/attach` & `cmd/retcon`: onboarding and upgrade CLI (`inspect [--json]`, `attach --tables=... | --all-tables [--mode=inline|sidecar] [--hidden-columns=auto|true|false] [--retention=7d] [--stream=RetconChanges] [--dry-run | --apply]`, `detach [--tables=... | --all] [--drop-columns] [--force] [--dry-run | --apply]`, `upgrade [--dry-run | --apply]`). `attach`, `detach`, and `upgrade` default to `--dry-run` (printing `;`-terminated DDL); `--apply` executes via `UpdateDatabaseDdl` (plus transactional `retcon.TrackedTables` updates for `attach`/`detach`) without recreating the database or touching customer rows. `upgrade` diffs the embedded declarative core schema against `INFORMATION_SCHEMA` and only emits additive `CREATE TABLE`, `CREATE INDEX`, and nullable `ALTER TABLE ... ADD COLUMN` statements (refusing any other schema difference, D20). Packaged at `/usr/local/bin/retcon` alongside `coordinator`, `dispatcher`, and `detector`.
 - `internal/testdb`: `Client(t)`, `Commit(t, StepSpec)` fixture matching SDK writes, neutral fixture `testdata/generic_fixture.sql`, and `cmd` `internal/testdb/withdb` (supporting repeatable `--extra-ddl <path>`).
 - `internal/lineage`: `BlastRadius(ctx, txn *spanner.ReadOnlyTransaction, stepID, incidentID string) (*Cone, error)` returning `Cone` (`Steps`, `Rows` with contaminated commit times, `Handoffs`, `Actions`).
-- `internal/contain`, `internal/api` + `cmd/coordinator` (`internal/api/resolve.go`, `internal/api/replay.go`, and `internal/api/dashboard.go` wire resolve, replay, and read-only dashboard routes).
+- `internal/registry`: multi-database configuration loader (`RETCON_REGISTRY` inline JSON array `[{"id","project","instance","database","service_account"}]` or `RETCON_REGISTRY_FILE`, falling back to `RETCON_SPANNER_PROJECT` / `RETCON_SPANNER_INSTANCE` / `RETCON_DATABASE` with `id = RETCON_DATABASE`) and isolated per-database Spanner client opener with optional IAM service account impersonation (`spanner.Scope`).
+- `internal/contain`, `internal/api` + `cmd/coordinator` (`internal/api/resolve.go`, `internal/api/replay.go`, `internal/api/dashboard.go`, and `internal/api/multidb.go` wire resolve, replay, read-only dashboard, and multi-database routing).
 - `internal/dashboard`: read-only Spanner queries powering the operator dashboard endpoints.
 - `internal/resolve`, `internal/replay`.
 - `internal/escrow` + `cmd/dispatcher`, `internal/drift` (including `CatalogProvider` / `RefreshCatalog` for live periodic and rate-limited cache-miss catalog refresh) + `cmd/detector`.
 
-Every Go binary (and `infra/deploy.sh` / `infra/teardown.sh`) requires `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE` explicitly (no default database name; e.g. `<your-app-database>` / `support-swarm`).
+Every Go binary (and `infra/deploy.sh` / `infra/teardown.sh`) requires `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE` explicitly (no default database name; e.g. `<your-app-database>` / `support-swarm`); `cmd/coordinator` alternatively accepts `RETCON_REGISTRY` or `RETCON_REGISTRY_FILE` for multi-database operation (D24).
 
 Coordinator HTTP API (JSON, listens on `PORT`, default `8080`; `/healthz` is reserved by Cloud Run):
 - `GET /health`
+- `GET /v1/databases` — returns `{databases: [{id, default}]}` listing registered databases in registry order (first entry has `default: true`).
+- `/v1/db/{id}/<rest>` — routes to `/v1/<rest>` on database `{id}`'s isolated `api.Server` (unknown `{id}` returns `404`). Unprefixed `/v1/<rest>` paths route to the first (default) registry entry, except `POST /v1/resume` which covers every registered database.
 - `POST /v1/incidents` `{step_id, reason, flagged_by}` — runs containment synchronously and returns `{incident_id, phase, steps, sweeps, created_at, contained_at}` (flagging the same step twice returns the existing incident).
 - `GET /v1/incidents/{id}`
 - `POST /v1/preview` `{step_id}`
@@ -439,7 +442,7 @@ Coordinator HTTP API (JSON, listens on `PORT`, default `8080`; `/healthz` is res
 - `GET /v1/incidents/{id}/reviews`
 - `POST /v1/incidents/{id}/reviews` `{table, row_key, choice, resolved_by}`
 - `POST /v1/incidents/{id}/replay` `{include_root}`
-- `POST /v1/resume` — resumes every incident in `FLAGGED`, `CONTAINING`, or `RESOLVING`. Also runs on startup.
+- `POST /v1/resume` — resumes every incident in `FLAGGED`, `CONTAINING`, or `RESOLVING` across every registered database and reports per database (`{databases: {<id>: ResumeResult}, resumed, contained, resolved, errors?}`). Also runs on startup. (`POST /v1/db/{id}/resume` resumes only database `{id}`.)
 
 Read-only dashboard inspection endpoints (D15; Spanner-only via lock-free strong read-only transactions — single-use strong read for `GET /v1/steps`, one consistent strong `ReadOnlyTransaction` per multi-query endpoint so sub-queries share a snapshot timestamp, and two single-use MVCC `ReadTimestamp` reads for `diff` — `schema/` completely untouched, zero new mutations, preserving I6/I12). Common conventions: timestamps are normalized to UTC; empty JSON slices encode as `[]` (never `null`); list endpoints default to `limit=50` (clamped at max `200`) and `offset=0`, fetching `limit+1` rows to return `has_more` and `next_offset`; `/v1/tables/{table}/*` validates `{table}` (canonical `table` or `schema.table`) strictly via `store.IsValidTableName` and against `store.LoadCatalog` (`404` if absent) and quotes each segment separately via `store.QuoteTableName`; large numeric vector columns (`ARRAY<FLOAT32>` or `ARRAY<FLOAT64>` with length `> 8`, e.g. `Embeddings.Embedding`) are summarized as `{"__retcon_vector__": true, "length": N, "element_type": "FLOAT32"|"FLOAT64"}`:
 
@@ -495,7 +498,7 @@ client.receive_handoffs(max_duration="5s", *, to_agent=None) -> Iterator[Handoff
 
 - Integration tests use Go build tag `integration` and pytest marker `integration`.
 - `make check` runs offline checks plus `go vet -tags integration ./...`.
-- `go run ./internal/testdb/withdb [--extra-ddl <path>]... -- <cmd>` creates `rt_<random>` (max 30 chars) with core `schema/migrations/` plus any `--extra-ddl` workload/fixture files, sets `RETCON_TEST_DATABASE`, runs `<cmd>`, drops the database on success, failure, `SIGINT`, and `SIGTERM`, and waits/retries if the instance is at its database limit.
-- `make check-integration` runs two temporary databases sequentially: (1) Go `controlplane/`, Python `sdk/`, and core `e2e/` tests against `controlplane/internal/testdb/testdata/generic_fixture.sql`; (2) `demo/` integration tests and `e2e/tests/test_multi_run_isolation.py` against `demo/schema/support_swarm.sql`. `make check-demo` uses `--extra-ddl ../demo/schema/support_swarm.sql`.
+- `go run ./internal/testdb/withdb [--secondary] [--extra-ddl <path>]... -- <cmd>` creates `rt_<random>` (max 30 chars) with core `schema/migrations/` plus any `--extra-ddl` workload/fixture files, sets `RETCON_TEST_DATABASE` (and, with `--secondary`, creates and always drops a second temporary database exported as `RETCON_TEST_DATABASE_B`), runs `<cmd>`, drops all temporary databases on success, failure, `SIGINT`, and `SIGTERM`, and waits/retries if the instance is at its database limit.
+- `make check-integration` runs two temporary-database passes sequentially: (1) Go `controlplane/`, Python `sdk/`, and core `e2e/` tests against two temporary databases (`withdb --secondary --extra-ddl ../controlplane/internal/testdb/testdata/generic_fixture.sql`); (2) `demo/` integration tests and `e2e/tests/test_multi_run_isolation.py` against `demo/schema/support_swarm.sql`. `make check-demo` uses `--extra-ddl ../demo/schema/support_swarm.sql`.
 - Go integration tests run with `-p 1`. Because tests share one database, every test uses fresh UUIDs and asserts only on its own IDs.
 - Test names/docstrings explicitly name the invariant IDs they verify (e.g. `TestI4_...`).

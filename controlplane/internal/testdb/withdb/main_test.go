@@ -26,38 +26,46 @@ func TestWrappedGRPCErrors(t *testing.T) {
 	}
 }
 
-func TestParseArgsExtraDDL(t *testing.T) {
-	extra, cmd, err := parseArgs([]string{"--", "go", "test", "./..."})
+func TestParseArgsExtraDDLAndSecondary(t *testing.T) {
+	opts, err := parseArgs([]string{"--", "go", "test", "./..."})
 	if err != nil {
 		t.Fatalf("parseArgs basic: %v", err)
 	}
-	if len(extra) != 0 {
-		t.Fatalf("extra = %v, want empty", extra)
+	if opts.secondary {
+		t.Fatal("secondary = true, want false")
 	}
-	if !reflect.DeepEqual(cmd, []string{"go", "test", "./..."}) {
-		t.Fatalf("cmd = %v, want [go test ./...]", cmd)
+	if len(opts.extraDDL) != 0 {
+		t.Fatalf("extra = %v, want empty", opts.extraDDL)
+	}
+	if !reflect.DeepEqual(opts.cmdArgs, []string{"go", "test", "./..."}) {
+		t.Fatalf("cmd = %v, want [go test ./...]", opts.cmdArgs)
 	}
 
-	extra, cmd, err = parseArgs([]string{"--extra-ddl", "a.sql", "--extra-ddl=dir/b", "--", "pytest", "--extra-ddl", "ignored"})
+	opts, err = parseArgs([]string{"--secondary", "--extra-ddl", "a.sql", "--extra-ddl=dir/b", "--", "pytest", "--secondary", "--extra-ddl", "ignored"})
 	if err != nil {
-		t.Fatalf("parseArgs repeatable extra-ddl: %v", err)
+		t.Fatalf("parseArgs secondary + repeatable extra-ddl: %v", err)
 	}
-	if !reflect.DeepEqual(extra, []string{"a.sql", "dir/b"}) {
-		t.Fatalf("extra = %v, want [a.sql dir/b]", extra)
+	if !opts.secondary {
+		t.Fatal("secondary = false, want true")
 	}
-	if !reflect.DeepEqual(cmd, []string{"pytest", "--extra-ddl", "ignored"}) {
-		t.Fatalf("cmd = %v, want [pytest --extra-ddl ignored]", cmd)
+	if !reflect.DeepEqual(opts.extraDDL, []string{"a.sql", "dir/b"}) {
+		t.Fatalf("extra = %v, want [a.sql dir/b]", opts.extraDDL)
+	}
+	if !reflect.DeepEqual(opts.cmdArgs, []string{"pytest", "--secondary", "--extra-ddl", "ignored"}) {
+		t.Fatalf("cmd = %v, want [pytest --secondary --extra-ddl ignored]", opts.cmdArgs)
 	}
 
 	for _, bad := range [][]string{
 		nil,
 		{"--"},
+		{"--secondary"},
+		{"--secondary", "--"},
 		{"--extra-ddl", "a.sql"},
 		{"--extra-ddl", "a.sql", "--"},
 		{"--extra-ddl", "   ", "--", "echo", "hi"},
 		{"--unknown-flag", "--", "echo", "hi"},
 	} {
-		if _, _, err := parseArgs(bad); err == nil {
+		if _, err := parseArgs(bad); err == nil {
 			t.Errorf("parseArgs(%v) succeeded, want error", bad)
 		}
 	}

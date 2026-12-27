@@ -1,6 +1,7 @@
 // Command withdb creates a temporary Cloud Spanner database with Retcon
-// migrations applied, exports RETCON_TEST_DATABASE, runs a command, and always
-// drops the temporary database on exit, failure, SIGINT, or SIGTERM.
+// migrations applied, exports RETCON_TEST_DATABASE (and optionally
+// RETCON_TEST_DATABASE_B when --secondary is set), runs a command, and always
+// drops all temporary databases on exit, failure, SIGINT, or SIGTERM.
 package main
 
 import (
@@ -34,7 +35,7 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
-const usageLine = "usage: withdb [--extra-ddl <path>]... -- <command> [args...]"
+const usageLine = "usage: withdb [--secondary] [--extra-ddl <path>]... -- <command> [args...]"
 
 type stringSliceFlag []string
 
@@ -50,23 +51,35 @@ func (s *stringSliceFlag) Set(val string) error {
 	return nil
 }
 
-func parseArgs(args []string) (extraDDL []string, cmdArgs []string, err error) {
+type parsedOptions struct {
+	secondary bool
+	extraDDL  []string
+	cmdArgs   []string
+}
+
+func parseArgs(args []string) (parsedOptions, error) {
 	fs := flag.NewFlagSet("withdb", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var extra stringSliceFlag
+	var secondary bool
+	fs.BoolVar(&secondary, "secondary", false, "also create a second temporary database exported as RETCON_TEST_DATABASE_B")
 	fs.Var(&extra, "extra-ddl", "additional DDL file or directory to apply after core migrations (repeatable)")
 	if err := fs.Parse(args); err != nil {
-		return nil, nil, err
+		return parsedOptions{}, err
 	}
-	cmdArgs = fs.Args()
+	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		return nil, nil, errors.New("missing command")
+		return parsedOptions{}, errors.New("missing command")
 	}
-	return extra, cmdArgs, nil
+	return parsedOptions{
+		secondary: secondary,
+		extraDDL:  extra,
+		cmdArgs:   cmdArgs,
+	}, nil
 }
 
 func run(args []string) int {
-	extraDDL, cmdArgs, err := parseArgs(args)
+	opts, err := parseArgs(args)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, usageLine)
 		return 2
@@ -92,10 +105,86 @@ func run(args []string) int {
 		return 1
 	}
 
+	var dbIDB string
+	if opts.secondary {
+		for {
+			dbIDB, err = randomDBID()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "withdb: generate secondary database ID: %v\n", err)
+				return 1
+			}
+			if dbIDB != dbID {
+				break
+			}
+		}
+	}
+
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
+	if ok := createTempDatabase(project, instance, dbID, opts.extraDDL, sigCh); !ok {
+		return 1
+	}
+	defer dropDatabase(project, instance, dbID)
+
+	if opts.secondary {
+		if ok := createTempDatabase(project, instance, dbIDB, opts.extraDDL, sigCh); !ok {
+			return 1
+		}
+		defer dropDatabase(project, instance, dbIDB)
+	}
+
+	cmd := exec.Command(opts.cmdArgs[0], opts.cmdArgs[1:]...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	env := setEnv(os.Environ(), "RETCON_TEST_DATABASE", dbID)
+	if opts.secondary {
+		env = setEnv(env, "RETCON_TEST_DATABASE_B", dbIDB)
+	}
+	cmd.Env = env
+
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "withdb: start %q: %v\n", opts.cmdArgs[0], err)
+		return 1
+	}
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	var waitErr error
+	select {
+	case waitErr = <-waitCh:
+	case sig := <-sigCh:
+		if opts.secondary {
+			fmt.Fprintf(os.Stderr, "withdb: received %s, terminating child and dropping %s and %s...\n", sig, dbID, dbIDB)
+		} else {
+			fmt.Fprintf(os.Stderr, "withdb: received %s, terminating child and dropping %s...\n", sig, dbID)
+		}
+		_ = cmd.Process.Signal(sig)
+		select {
+		case waitErr = <-waitCh:
+		case <-time.After(15 * time.Second):
+			_ = cmd.Process.Kill()
+			waitErr = <-waitCh
+		}
+	}
+
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			return exitErr.ExitCode()
+		}
+		fmt.Fprintf(os.Stderr, "withdb: wait error: %v\n", waitErr)
+		return 1
+	}
+	return 0
+}
+
+func createTempDatabase(project, instance, dbID string, extraDDL []string, sigCh <-chan os.Signal) bool {
 	createCtx, cancelCreate := context.WithTimeout(context.Background(), createRetryTimeout)
 	createDone := make(chan struct{})
 	watcherDone := make(chan struct{})
@@ -123,49 +212,9 @@ func run(args []string) int {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "withdb: create database %s failed: %v\n", dbID, err)
 		}
-		return 1
+		return false
 	}
-	defer dropDatabase(project, instance, dbID)
-
-	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.Env = setEnv(os.Environ(), "RETCON_TEST_DATABASE", dbID)
-
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "withdb: start %q: %v\n", cmdArgs[0], err)
-		return 1
-	}
-
-	waitCh := make(chan error, 1)
-	go func() {
-		waitCh <- cmd.Wait()
-	}()
-
-	var waitErr error
-	select {
-	case waitErr = <-waitCh:
-	case sig := <-sigCh:
-		fmt.Fprintf(os.Stderr, "withdb: received %s, terminating child and dropping %s...\n", sig, dbID)
-		_ = cmd.Process.Signal(sig)
-		select {
-		case waitErr = <-waitCh:
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			waitErr = <-waitCh
-		}
-	}
-
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			return exitErr.ExitCode()
-		}
-		fmt.Fprintf(os.Stderr, "withdb: wait error: %v\n", waitErr)
-		return 1
-	}
-	return 0
+	return true
 }
 
 func randomDBID() (string, error) {

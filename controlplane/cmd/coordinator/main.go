@@ -1,5 +1,5 @@
 // Command coordinator runs the stateless Retcon recovery coordinator service
-// (live containment, surgical resolution, and replay).
+// (live containment, surgical resolution, replay, and multi-database routing).
 package main
 
 import (
@@ -14,9 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"cloud.google.com/go/spanner"
-
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/api"
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/registry"
 )
 
 func main() {
@@ -27,21 +26,9 @@ func main() {
 }
 
 func run() error {
-	project := strings.TrimSpace(os.Getenv("RETCON_SPANNER_PROJECT"))
-	instance := strings.TrimSpace(os.Getenv("RETCON_SPANNER_INSTANCE"))
-	database := strings.TrimSpace(os.Getenv("RETCON_DATABASE"))
-	var missing []string
-	if project == "" {
-		missing = append(missing, "RETCON_SPANNER_PROJECT")
-	}
-	if instance == "" {
-		missing = append(missing, "RETCON_SPANNER_INSTANCE")
-	}
-	if database == "" {
-		missing = append(missing, "RETCON_DATABASE")
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("missing required env var(s): %s", strings.Join(missing, ", "))
+	entries, err := registry.LoadFromEnv()
+	if err != nil {
+		return err
 	}
 
 	port := strings.TrimSpace(os.Getenv("PORT"))
@@ -52,24 +39,33 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	dbPath := fmt.Sprintf("projects/%s/instances/%s/databases/%s", project, instance, database)
-	client, err := spanner.NewClient(ctx, dbPath)
+	reg, err := registry.Open(ctx, entries)
 	if err != nil {
-		return fmt.Errorf("open spanner client %s: %w", dbPath, err)
+		return err
 	}
-	defer client.Close()
+	defer reg.Close()
 
-	srv := api.NewServer(client)
+	srv, err := api.NewMultiServerFromRegistry(reg)
+	if err != nil {
+		return err
+	}
 
-	// Resume any incomplete incidents (FLAGGED, CONTAINING, RESOLVING) on startup (I8).
+	// Resume any incomplete incidents (FLAGGED, CONTAINING, RESOLVING) across
+	// every registered database on startup (I8).
 	resumeRes, err := srv.Resume(ctx)
 	if err != nil {
 		return fmt.Errorf("startup resume failed: %w", err)
 	}
-	if len(resumeRes.Errors) > 0 {
-		log.Printf("coordinator: startup resume completed with errors: resumed=%v errors=%v", resumeRes.Resumed, resumeRes.Errors)
-	} else if len(resumeRes.Resumed) > 0 {
-		log.Printf("coordinator: startup resumed incidents: contained=%v resolved=%v", resumeRes.Contained, resumeRes.Resolved)
+	for _, id := range srv.DatabaseIDs() {
+		dbRes := resumeRes.Databases[id]
+		if dbRes == nil {
+			continue
+		}
+		if len(dbRes.Errors) > 0 {
+			log.Printf("coordinator: startup resume db=%s completed with errors: resumed=%v errors=%v", id, dbRes.Resumed, dbRes.Errors)
+		} else if len(dbRes.Resumed) > 0 {
+			log.Printf("coordinator: startup resumed db=%s incidents: contained=%v resolved=%v", id, dbRes.Contained, dbRes.Resolved)
+		}
 	}
 
 	httpServer := &http.Server{
@@ -80,7 +76,7 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("coordinator: listening on :%s", port)
+		log.Printf("coordinator: listening on :%s (databases=%v default=%s)", port, srv.DatabaseIDs(), srv.DefaultID())
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

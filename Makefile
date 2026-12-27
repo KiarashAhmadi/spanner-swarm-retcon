@@ -67,7 +67,7 @@ check-dashboard: ## Verify dashboard Go proxy and React frontend (offline; requi
 
 check-integration: ## Run Go, Python, demo, and e2e integration tests in temporary Spanner DBs
 	cd controlplane && \
-		go run ./internal/testdb/withdb --extra-ddl ../controlplane/internal/testdb/testdata/generic_fixture.sql -- bash -euo pipefail -c ' \
+		go run ./internal/testdb/withdb --secondary --extra-ddl ../controlplane/internal/testdb/testdata/generic_fixture.sql -- bash -euo pipefail -c ' \
 			go test -v -p 1 -tags integration ./... && \
 			(cd ../sdk && \
 				if uv run python -c "import google.cloud.spanner" 2>/dev/null; then \
