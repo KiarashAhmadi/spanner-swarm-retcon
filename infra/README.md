@@ -70,6 +70,7 @@ infra/terraform/
   examples/private/       Internal ingress, Direct VPC egress, PSC Google APIs + DNS, VPC-SC
   live/build/             Root config wrapping modules/retcon-build (GCS backend prefix: retcon/build)
   live/runtime/           Root config wrapping modules/retcon + optional smoke fixtures (prefix: retcon/runtime)
+  live/support-portal/    Isolated Cloud Support Portal root wrapping modules/retcon (prefix: retcon/support-portal)
 ```
 
 ### Reusable Runtime Module (`modules/retcon`)
@@ -90,7 +91,7 @@ Deploys the full Retcon control plane from digest-pinned container images (never
 make check-terraform
 ```
 
-Runs `terraform fmt -check -recursive infra/terraform`, `terraform init -backend=false`, and `terraform validate` across both modules, both examples, and both live roots (requires network access for the HashiCorp provider registry).
+Runs `terraform fmt -check -recursive infra/terraform`, `terraform init -backend=false`, and `terraform validate` across both modules, both examples, and all three live roots (requires network access for the HashiCorp provider registry).
 
 ## Step 4: Building Images & Deploying (`deploy.sh` / `teardown.sh`)
 
@@ -126,6 +127,20 @@ Destroys `live/runtime` and `live/build` via Terraform. Prompts unless `--yes` i
 ./infra/teardown.sh --yes
 ./infra/teardown.sh --yes --delete-database
 ```
+
+## Cloud Support Portal (Isolated Stack, M10)
+
+The interactive all-Gemini Cloud Support Portal (D33, in progress) runs in its own Terraform root (`infra/terraform/live/support-portal`, GCS backend prefix `retcon/support-portal`) with `name_prefix = "portal"`, dedicated Pub/Sub topics (`portal-actions`, `portal-compensations`, `portal-quarantine-events`), and an isolated Spanner database (default `support-portal`). It never modifies `infra/terraform/live/runtime` or existing databases.
+
+- **Declarative manifest:** [support-portal.example.yaml](support-portal.example.yaml) declares all 10 tracked business tables (`clean_view: true`), `refund_instant` (1 s) and `refund_standard` (600 s) HTTP OIDC escrow + compensation routes, `legacy-sync` trusted tag, `refund-velocity` preview guard, and the `customer_links` named query.
+- **Images:** `./infra/build-images.sh --with-portal` adds `portal-backend` (`demo/cloudbuild.yaml`) and `portal-web` (`dashboard/cloudbuild.support.yaml`); `--portal-only` builds only those two images. Default invocations without either flag are unchanged.
+- **Deploy / pause / teardown:**
+  ```bash
+  ./infra/portal-deploy.sh                 # or: make portal-deploy (supports --skip-build, --skip-bootstrap, --plan-only, --enable-intake)
+  ./infra/portal-teardown.sh --pause       # or: make portal-pause (scales worker pools to 0, pauses schedules + queue, disables intake)
+  ./infra/portal-teardown.sh --destroy     # destroys live/support-portal only; pass --drop-database to also drop the owned DB
+  ```
+- **Least-privilege portal service accounts** (all prefixed with `name_prefix`, default `portal`): `portal-web` (`roles/run.invoker` on `portal-controller` only; zero Spanner/coordinator IAM), `portal-controller` (`roles/spanner.databaseUser` on the portal DB only, `roles/cloudtasks.enqueuer` on the portal queue, `roles/iam.serviceAccountUser` on `portal-tasks`), `portal-worker` (zero Spanner IAM; `roles/run.invoker` on `portal-controller` and `portal-mcp` via `mcp_agent_bindings`, plus `roles/aiplatform.user`), `portal-tasks` (`roles/run.invoker` on `portal-worker` only), `portal-sched` (`roles/run.invoker` on `portal-controller` only), and `portal-sink` (zero Spanner IAM; `roles/run.invoker` on `portal-controller` only; invoked by the portal database's Retcon runtime SA).
 
 ## Migrating from a Legacy Script-Deployed Stack
 

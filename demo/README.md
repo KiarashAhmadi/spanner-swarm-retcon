@@ -155,3 +155,7 @@ If Gemini reports a tier other than VIP, or declines a refund, the run fails. Th
 - [../e2e/tests/test_m5_2_demo_acceptance.py](../e2e/tests/test_m5_2_demo_acceptance.py): the checks behind `make check-demo`.
 
 For how containment, undo, and review work, see the [design](../docs/design.md).
+
+## Cloud Support Portal (M10, in progress)
+
+An interactive, all-Gemini cloud support portal builds on this schema without changing the M5 benchmark (D33). It layers `demo/schema/support_portal.sql` on top of `demo/schema/support_swarm.sql` in an isolated Spanner database, runs Spanner-less workers (`demo/src/retcon_demo/portal/`) through `retcon-mcp`, and deploys behind Cloud Run IAP via `infra/terraform/live/support-portal`. See the [deployment guide](../infra/README.md#cloud-support-portal-isolated-stack-m10) and [M10 backlog](../tasks/m10-cloud-support-portal.md).

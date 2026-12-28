@@ -6,18 +6,21 @@ SHELL := /bin/bash
 STATICCHECK := go run honnef.co/go/tools/cmd/staticcheck@v0.8.2
 DEADCODE := go run golang.org/x/tools/cmd/deadcode@v0.54.0
 
-.PHONY: help check check-go check-python check-dashboard check-terraform check-integration check-demo smoke-deployed
+.PHONY: help check check-go check-python check-dashboard check-terraform check-integration check-demo smoke-deployed smoke-support-portal portal-deploy portal-pause
 
 help: ## Show available targets
 	@echo "Retcon workflow targets:"
-	@echo "  make check              Run Go, Python, and dashboard formatting, lint, build, and tests (offline)"
-	@echo "  make check-go           Run gofmt, go mod tidy -diff, go vet (incl. integration tag), go build, staticcheck, deadcode, and go test in controlplane/"
-	@echo "  make check-python       Run ruff check, ruff format --check, and offline pytest in sdk/, demo/, mcp/, and e2e/"
-	@echo "  make check-dashboard    Run gofmt/mod tidy/vet/build/staticcheck/deadcode/test in dashboard/ and typecheck/build/test in dashboard/web/"
-	@echo "  make check-terraform    Run terraform fmt -check, init -backend=false, and validate across infra/terraform/"
-	@echo "  make check-integration  Run Go, Python, demo, and e2e integration tests on a real Spanner instance"
-	@echo "  make check-demo         Run the M5.2 five PoC acceptance checks with real Gemini and real Spanner"
-	@echo "  make smoke-deployed     Run the deployed Cloud Run + Spanner smoke test"
+	@echo "  make check                 Run Go, Python, and dashboard formatting, lint, build, and tests (offline)"
+	@echo "  make check-go              Run gofmt, go mod tidy -diff, go vet (incl. integration tag), go build, staticcheck, deadcode, and go test in controlplane/"
+	@echo "  make check-python          Run ruff check, ruff format --check, and offline pytest in sdk/, demo/, mcp/, and e2e/"
+	@echo "  make check-dashboard       Run gofmt/mod tidy/vet/build/staticcheck/deadcode/test in dashboard/ and typecheck/build/test in dashboard/web/"
+	@echo "  make check-terraform       Run terraform fmt -check, init -backend=false, and validate across infra/terraform/"
+	@echo "  make check-integration     Run Go, Python, demo, and e2e integration tests on a real Spanner instance"
+	@echo "  make check-demo            Run the M5.2 five PoC acceptance checks with real Gemini and real Spanner"
+	@echo "  make smoke-deployed        Run the deployed Cloud Run + Spanner smoke test"
+	@echo "  make smoke-support-portal  Run the deployed Cloud Support Portal smoke test"
+	@echo "  make portal-deploy         Deploy or update the isolated Cloud Support Portal stack"
+	@echo "  make portal-pause          Pause the Cloud Support Portal worker pools, schedules, queue, and intake"
 
 check: check-go check-python check-dashboard ## Run all offline Go, Python, and dashboard checks
 
@@ -86,6 +89,7 @@ check-dashboard: ## Verify dashboard Go proxy and React frontend (offline; requi
 		fi && \
 		npm run typecheck && \
 		npm run build && \
+		npm run build:support && \
 		npm test
 
 check-terraform: ## Format-check and validate all Terraform modules, examples, and live roots (needs provider download access)
@@ -96,7 +100,8 @@ check-terraform: ## Format-check and validate all Terraform modules, examples, a
 		infra/terraform/examples/basic \
 		infra/terraform/examples/private \
 		infra/terraform/live/build \
-		infra/terraform/live/runtime; do \
+		infra/terraform/live/runtime \
+		infra/terraform/live/support-portal; do \
 		echo "==> terraform validate $${dir}"; \
 		terraform -chdir="$${dir}" init -backend=false -input=false -no-color >/dev/null; \
 		terraform -chdir="$${dir}" validate -no-color; \
@@ -120,3 +125,12 @@ check-demo: ## Run M5.2 five PoC acceptance checks (real Gemini + real Spanner) 
 
 smoke-deployed: ## Run deployed Cloud Run + Spanner smoke test (no local binaries, no DB create/drop)
 	cd e2e && uv run pytest -s -v -m deployed
+
+smoke-support-portal: ## Run deployed Cloud Support Portal smoke test
+	cd e2e && uv run pytest -s -v -m portal_deployed
+
+portal-deploy: ## Deploy or update the isolated Cloud Support Portal stack
+	./infra/portal-deploy.sh
+
+portal-pause: ## Pause the Cloud Support Portal worker pools, schedules, queue, and intake
+	./infra/portal-teardown.sh --pause

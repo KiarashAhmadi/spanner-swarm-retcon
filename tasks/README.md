@@ -25,3 +25,4 @@ How to work this backlog:
 - [m7-domain-policies-escrow.md](m7-domain-policies-escrow.md) — Phase 2: Per-table recovery policies (`APPEND_REVERSAL`, `DELTA_RECONCILE`, `REVIEW_ALWAYS`), legacy traffic coexistence, multi-sink escrow routing, and anomaly triggers
 - [m8-agent-ecosystem-enterprise.md](m8-agent-ecosystem-enterprise.md) — Phase 3: Retcon Spanner MCP server, `retcon.yaml` + Terraform module, and multi-DB control plane/dashboard
 - [m9-mcp-enforced-path.md](m9-mcp-enforced-path.md) — Phase 4: MCP as the enforced agent path (Spanner-backed durable turns, caller identity binding, named queries, IAM rollout)
+- [m10-cloud-support-portal.md](m10-cloud-support-portal.md) — Phase 5: Cloud Support Portal (isolated database and Terraform root, all-Gemini MCP workers, Go IAP proxy, Google Liquid Glass UI — in progress)

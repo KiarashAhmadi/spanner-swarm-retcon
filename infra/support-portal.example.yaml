@@ -1,0 +1,122 @@
+# Example declarative Retcon manifest for the isolated Cloud Support Portal database (M10).
+# Copy to a git-ignored file (or let ./infra/portal-deploy.sh render it) and set:
+#   RETCON_SPANNER_PROJECT   GCP project ID
+#   RETCON_SPANNER_INSTANCE  Cloud Spanner Enterprise instance ID
+#   RETCON_PORTAL_DATABASE   Spanner database ID (default: support-portal)
+#   PORTAL_SINK_URL          HTTPS URL of the portal-sink Cloud Run service
+#
+# Usage:
+#   retcon apply -f infra/support-portal.example.yaml --dry-run
+#   retcon apply -f infra/support-portal.example.yaml --apply
+
+apiVersion: retcon.dev/v1
+databases:
+  - id: support-portal
+    project: ${RETCON_SPANNER_PROJECT}
+    instance: ${RETCON_SPANNER_INSTANCE}
+    database: ${RETCON_PORTAL_DATABASE:-support-portal}
+    retention: 7d
+    tables:
+      - name: Customers
+        tracking: inline
+        policy: MVCC_RESTORE
+        clean_view: true
+      - name: CustomerLinks
+        tracking: inline
+        policy: MVCC_RESTORE
+        clean_view: true
+      - name: Tickets
+        tracking: inline
+        policy: MVCC_RESTORE
+        clean_view: true
+      - name: Orders
+        tracking: inline
+        policy: MVCC_RESTORE
+        clean_view: true
+      - name: Refunds
+        tracking: inline
+        policy: MVCC_RESTORE
+        clean_view: true
+      - name: AgentMemory
+        tracking: inline
+        policy: MVCC_RESTORE
+        clean_view: true
+      - name: OrderItems
+        tracking: inline
+        policy: MVCC_RESTORE
+        clean_view: true
+      - name: ShipmentEvents
+        tracking: inline
+        policy: MVCC_RESTORE
+        clean_view: true
+      - name: CaseMessages
+        tracking: inline
+        policy: MVCC_RESTORE
+        clean_view: true
+      - name: WorkReceipts
+        tracking: inline
+        policy: MVCC_RESTORE
+        clean_view: true
+    escrow:
+      routes:
+        - action_type: refund_instant
+          risk_tier: LOW
+          hold_seconds: 1
+          sink:
+            type: http
+            url: "${PORTAL_SINK_URL}/refunds"
+            auth: oidc
+            audience: "${PORTAL_SINK_URL}"
+          compensation_sink:
+            type: http
+            url: "${PORTAL_SINK_URL}/compensations"
+            auth: oidc
+            audience: "${PORTAL_SINK_URL}"
+        - action_type: refund_standard
+          risk_tier: HIGH
+          hold_seconds: 600
+          sink:
+            type: http
+            url: "${PORTAL_SINK_URL}/refunds"
+            auth: oidc
+            audience: "${PORTAL_SINK_URL}"
+          compensation_sink:
+            type: http
+            url: "${PORTAL_SINK_URL}/compensations"
+            auth: oidc
+            audience: "${PORTAL_SINK_URL}"
+    drift:
+      trusted_tags:
+        - tag: legacy-sync
+          tables: ["*"]
+    guards:
+      - name: refund-velocity
+        sql: >-
+          SELECT rw.StepId
+          FROM retcon.RowWrites AS rw
+          JOIN retcon.AgentSteps AS s ON s.StepId = rw.StepId
+          WHERE rw.TableName = 'Refunds'
+            AND s.Status = 'CLEAN'
+            AND rw.CommitTs >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 5 MINUTE)
+          GROUP BY rw.StepId
+          HAVING COUNT(*) > 5
+        interval: 60s
+        mode: preview
+    queries:
+      - name: customer_links
+        description: Customers linked to a customer, with both tiers.
+        sql: >-
+          SELECT c.CustomerId AS SrcCustomerId, c.Tier AS SrcTier, c.RetconStepId AS SrcStepId,
+                 d.CustomerId AS DstCustomerId, d.Tier AS DstTier, d.RetconStepId AS DstStepId,
+                 l.RetconStepId AS LinkStepId
+          FROM Customers AS c
+          JOIN CustomerLinks AS l ON l.CustomerId = c.CustomerId
+          JOIN Customers AS d ON d.CustomerId = l.LinkedCustomerId
+          WHERE c.CustomerId = @cid
+        params:
+          - {name: cid, type: STRING}
+        sources:
+          - {table: Customers, key: [SrcCustomerId], step: SrcStepId}
+          - {table: CustomerLinks, key: [SrcCustomerId, DstCustomerId], step: LinkStepId}
+          - {table: Customers, key: [DstCustomerId], step: DstStepId}
+        max_rows: 200
