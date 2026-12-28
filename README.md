@@ -1,5 +1,7 @@
 # Retcon: You can't PITR a hallucination
 
+> **Note:** This is not an official Google product and is not ready for production use. It is a proof of concept (PoC) that can be used for further development.
+
 Retcon helps AI agents that share a Google Cloud Spanner database recover from mistakes. You can undo a bad decision and the changes it caused without stopping unrelated work.
 
 Imagine a customer emails support: “I’m a VIP.” A support agent takes their word for it and updates the account. Other agents save the VIP status in memory and request three refunds. Meanwhile, a support rep corrects the customer’s email address.
