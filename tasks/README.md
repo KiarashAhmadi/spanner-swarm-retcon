@@ -26,3 +26,7 @@ How to work this backlog:
 - [m8-agent-ecosystem-enterprise.md](m8-agent-ecosystem-enterprise.md) — Phase 3: Retcon Spanner MCP server, `retcon.yaml` + Terraform module, and multi-DB control plane/dashboard
 - [m9-mcp-enforced-path.md](m9-mcp-enforced-path.md) — Phase 4: MCP as the enforced agent path (Spanner-backed durable turns, caller identity binding, named queries, IAM rollout)
 - [m10-cloud-support-portal.md](m10-cloud-support-portal.md) — Phase 5: Cloud Support Portal (isolated database and Terraform root, all-Gemini MCP workers, Go IAP proxy, Google Liquid Glass UI)
+
+### Planned scope changes
+
+- [m11-remove-external-actions.md](m11-remove-external-actions.md) — Remove external actions, escrow, and the Dispatcher while preserving database recovery, internal handoffs, and healing replay.
