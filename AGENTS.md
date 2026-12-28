@@ -6,7 +6,7 @@ Status: M0–M8 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2
 ## Read First
 
 1. [docs/design.md](docs/design.md) — high-level design (source of truth).
-2. [docs/invariants.md](docs/invariants.md) — system invariants (I1–I12) that every change must preserve.
+2. [docs/invariants.md](docs/invariants.md) — system invariants (I1–I13) that every change must preserve.
 3. [docs/contracts.md](docs/contracts.md) — binding schema, row-key, Go package, HTTP API, Python SDK, MCP server, and operational contracts.
 4. [tasks/README.md](tasks/README.md) and your assigned milestone file in `tasks/`.
 5. Before any Spanner schema, query, queue, or change-stream work: [docs/spanner-notes.md](docs/spanner-notes.md).
@@ -47,7 +47,7 @@ Status: M0–M8 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2
 A task is done when:
 
 1. Its `Done when` condition in `tasks/` holds.
-2. Tests exist and explicitly name the invariant IDs (I1–I12) they cover, with [docs/invariants.md](docs/invariants.md) updated.
+2. Tests exist and explicitly name the invariant IDs (I1–I13) they cover, with [docs/invariants.md](docs/invariants.md) updated.
 3. `make check` and `make check-integration` pass cleanly.
 4. The task's checkbox in `tasks/` is ticked in the same commit.
 5. Changes are committed on `main` and pushed.
