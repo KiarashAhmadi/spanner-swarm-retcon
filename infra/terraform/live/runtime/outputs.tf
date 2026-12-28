@@ -77,3 +77,7 @@ output "smoke_secret_name" {
 output "smoke_workflow_name" {
   value = var.smoke_fixtures ? google_workflows_workflow.smoke_action_sink[0].name : null
 }
+
+output "smoke_agent_email" {
+  value = local.smoke_agent_enabled ? google_service_account.smoke_agent[0].email : null
+}

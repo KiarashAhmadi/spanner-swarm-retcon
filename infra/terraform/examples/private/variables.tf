@@ -60,7 +60,16 @@ variable "dashboard_iap_members" {
 }
 
 variable "mcp_invokers" {
-  description = "Agent service accounts granted roles/run.invoker on the internal MCP server."
+  description = "Additional principals granted roles/run.invoker on the internal MCP server."
   type        = list(string)
   default     = []
+}
+
+variable "mcp_agent_bindings" {
+  description = "IAM member -> agent IDs (and optional step kinds) it may act as through retcon-mcp. Each key is also granted roles/run.invoker. Keys must be serviceAccount:<email> or user:<email>."
+  type = map(object({
+    agents = list(string)
+    kinds  = optional(list(string), ["AGENT"])
+  }))
+  default = {}
 }

@@ -17,6 +17,13 @@ locals {
       guard_env           = db.guard_env
     }
   }
+  smoke_agent_bindings = local.smoke_agent_enabled ? {
+    "serviceAccount:${local.smoke_agent_email}" = {
+      agents = ["mcp-smoke-*"]
+      kinds  = ["AGENT"]
+    }
+  } : {}
+  effective_mcp_agent_bindings = merge(local.smoke_agent_bindings, var.mcp_agent_bindings)
 }
 
 module "retcon" {
@@ -31,6 +38,7 @@ module "retcon" {
   mcp_image             = var.mcp_image
   mcp_database_id       = var.mcp_database_id
   mcp_invokers          = length(var.mcp_invokers) > 0 ? var.mcp_invokers : var.coordinator_invokers
+  mcp_agent_bindings    = local.effective_mcp_agent_bindings
   databases             = local.databases_map
   default_database_id   = local.default_database_id
   coordinator_invokers  = var.coordinator_invokers
@@ -45,4 +53,6 @@ module "retcon" {
   vpc_egress            = var.vpc_egress
   psc_google_apis       = var.psc_google_apis
   vpc_sc_perimeter_name = var.vpc_sc_perimeter_name
+
+  depends_on = [google_service_account.smoke_agent]
 }

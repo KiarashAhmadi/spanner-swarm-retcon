@@ -16,7 +16,7 @@ Usage: ./infra/deploy.sh [OPTIONS]
 
 Options:
   --config <path>    Path to retcon.yaml (defaults to ./retcon.yaml if present).
-  --smoke-fixtures   Enable test-only smoke fixtures (smoke-sink, secret, workflow, pull subscriptions).
+  --smoke-fixtures   Enable test-only smoke fixtures (smoke-sink, secret, workflow, pull subscriptions, smoke-agent SA).
   --skip-build       Skip building images (requires RETCON_CONTROLPLANE_IMAGE, RETCON_DASHBOARD_IMAGE, etc.).
   --plan-only        Run terraform plan for live/runtime instead of apply.
   -h, --help         Show this help message.
@@ -33,6 +33,8 @@ Environment:
   RETCON_DASHBOARD_USERS   Comma-separated IAP principals (default: RETCON_INVOKER_EMAIL)
   RETCON_ENABLE_MCP        Deploy retcon-mcp service (default: true)
   RETCON_MCP_DATABASE_ID   Logical database ID for retcon-mcp (default: first entry in registry)
+  RETCON_MCP_AGENT_BINDINGS Optional JSON object mapping serviceAccount:<email> or user:<email>
+                           to {"agents":[...],"kinds":["AGENT"]} for retcon-mcp (default: {})
   RETCON_SMOKE_FIXTURES    Enable smoke fixtures (default: false)
   RETCON_WORKER_INSTANCES  Manual instance count for worker pools (default: 1)
   RETCON_SCHEDULES_PAUSED  Pause Cloud Scheduler jobs (default: false)
@@ -84,6 +86,25 @@ BUILD_BUCKET="${RETCON_BUILD_BUCKET:-${PROJECT}-retcon-build-sources}"
 TFSTATE_BUCKET="${RETCON_TFSTATE_BUCKET:-${PROJECT}-retcon-tfstate}"
 ENABLE_MCP="${RETCON_ENABLE_MCP:-true}"
 MCP_DATABASE_ID="${RETCON_MCP_DATABASE_ID:-}"
+MCP_AGENT_BINDINGS="${RETCON_MCP_AGENT_BINDINGS:-}"
+if [[ -z "${MCP_AGENT_BINDINGS//[[:space:]]/}" ]]; then
+  MCP_AGENT_BINDINGS="{}"
+fi
+if ! python3 - "${MCP_AGENT_BINDINGS}" <<'PY'
+import json, sys
+
+try:
+    parsed = json.loads(sys.argv[1])
+except json.JSONDecodeError as exc:
+    print(f"Error: RETCON_MCP_AGENT_BINDINGS is not valid JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(parsed, dict):
+    print("Error: RETCON_MCP_AGENT_BINDINGS must be a JSON object.", file=sys.stderr)
+    sys.exit(1)
+PY
+then
+  exit 1
+fi
 WORKER_INSTANCES="${RETCON_WORKER_INSTANCES:-1}"
 SCHEDULES_PAUSED="${RETCON_SCHEDULES_PAUSED:-false}"
 
@@ -230,6 +251,7 @@ export TF_VAR_dashboard_image="${DASHBOARD_IMAGE}"
 export TF_VAR_enable_mcp="${ENABLE_MCP}"
 export TF_VAR_mcp_image="${MCP_IMAGE}"
 export TF_VAR_mcp_database_id="${MCP_DATABASE_ID}"
+export TF_VAR_mcp_agent_bindings="${MCP_AGENT_BINDINGS}"
 export TF_VAR_databases="${DATABASES_JSON}"
 export TF_VAR_coordinator_invokers="${COORDINATOR_INVOKERS_JSON}"
 export TF_VAR_dashboard_iap_members="${DASHBOARD_MEMBERS_JSON}"

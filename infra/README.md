@@ -1,6 +1,6 @@
 # Infrastructure & Customer Onboarding
 
-Declarative infrastructure, Terraform modules, and deployment wrappers for running Retcon on Google Cloud Spanner and Cloud Run (D11, D12, D14, D27, D28).
+Declarative infrastructure, Terraform modules, and deployment wrappers for running Retcon on Google Cloud Spanner and Cloud Run (D11, D12, D14, D27, D28, D29, D30).
 
 Never commit real GCP project IDs, instance names, emails, credentials, or internal URLs. Keep local settings in git-ignored `.env`, `retcon.yaml`, and `*.tfvars` files.
 
@@ -20,6 +20,9 @@ export RETCON_DATABASE="<your-app-database>"   # required unless using retcon.ya
 # export RETCON_DASHBOARD_USERS="<your-email>,group:operators@example.com"
 # Optional: GCS bucket for Terraform remote state (defaults to <project>-retcon-tfstate)
 # export RETCON_TFSTATE_BUCKET="<your-gcp-project>-retcon-tfstate"
+# Optional: JSON object binding IAM members (serviceAccount:<email> or user:<email>) to
+# retcon-mcp agent ID patterns and allowed step kinds (default: {}, kinds default to ["AGENT"])
+# export RETCON_MCP_AGENT_BINDINGS='{"serviceAccount:agent@<your-gcp-project>.iam.gserviceaccount.com":{"agents":["support-*"],"kinds":["AGENT"]}}'
 ```
 
 ## Step 1: Cloud Spanner Enterprise Instance
@@ -75,7 +78,7 @@ Deploys the full Retcon control plane from digest-pinned container images (never
 
 - **`retcon-coordinator`**: Cloud Run service (`min=0`, `max=2`, `/health` probes) configured with `RETCON_REGISTRY`. Has zero direct Spanner IAM; impersonates each per-database runtime service account via the IAM Credentials API (`iamcredentials.googleapis.com`).
 - **`retcon-dashboard`**: IAP-protected Cloud Run service (`iap_enabled = true`, `min=0`, `max=2`, `256Mi`) serving the operator SPA and reverse-proxying `/api/*` to the coordinator with OIDC and server-side identity stamping.
-- **`retcon-mcp`** (optional, `enable_mcp = true`): Cloud Run service (`min=0`, `max=2`) exposing the Retcon Spanner MCP server over streamable HTTP at `/mcp` (`GET /health`).
+- **`retcon-mcp`** (optional, `enable_mcp = true`): Cloud Run service (`min=0`, `max=2`) exposing the Retcon Spanner MCP server over streamable HTTP at `/mcp` (`GET /health`). Runs with `RETCON_MCP_AUTH_MODE=cloud-run` and trusts Cloud Run's IAM-validated ID token (preferring `X-Serverless-Authorization` over `Authorization`), so the module forbids `allUsers` and `allAuthenticatedUsers` in `mcp_invokers` and enforces per-principal `mcp_agent_bindings` (whose keys are automatically granted `roles/run.invoker`, with `RETCON` forbidden in `kinds`).
 - **`retcon-detector-<db>` & `retcon-dispatcher-<db>`**: Per-database Cloud Run worker pools (`for_each = var.databases`, `worker_instances` defaults to `1`; set `0` to pause). Detector publishes quarantine events to `-notify-topic` and optional `-alert-webhook`. Dispatcher routes escrow actions and compensations via `retcon.EscrowPolicies` with `-sink`/`-sink-url` fallback.
 - **`retcon-guard-<db>` & Cloud Scheduler**: Per-database Cloud Run job (`guard -once`) and per-minute schedule, plus `retcon-coordinator-resume` invoking `POST /v1/resume`. Both obey `schedules_paused`.
 - **Pub/Sub topics** (optional, `create_pubsub_topics = true`): `retcon-actions`, `retcon-compensations`, and `retcon-quarantine-events`.
@@ -100,7 +103,7 @@ Because Cloud Run services require pushed images before `live/runtime` can apply
 
 ```bash
 ./infra/deploy.sh                        # standard deployment (reads ./retcon.yaml if present)
-./infra/deploy.sh --smoke-fixtures       # also deploys smoke-sink, secret, workflow, pull subscriptions
+./infra/deploy.sh --smoke-fixtures       # also deploys smoke-sink, secret, workflow, pull subscriptions, and retcon-smoke-agent SA
 ./infra/deploy.sh --plan-only            # build images and run terraform plan on live/runtime
 ```
 
@@ -159,6 +162,8 @@ Every IAM binding in `modules/retcon` and `modules/retcon-build` is non-authorit
 | `retcon-scheduler` | `roles/run.invoker` on `retcon-coordinator` and each `retcon-guard-<id>` job. |
 | `retcon-guard` | `roles/spanner.databaseUser` on guard-enabled databases; `roles/run.invoker` on `retcon-coordinator`. |
 | `retcon-mcp` | `roles/spanner.databaseUser` on its single configured target database only. |
+| Agent service accounts (`mcp_agent_bindings`) | Zero Spanner IAM; `roles/run.invoker` on `retcon-mcp` only, scoped to the bound agent ID patterns and step kinds (D29, D30). |
+| `retcon-smoke-agent` (`smoke_fixtures = true`, `enable_mcp = true`) | Zero Spanner IAM; `roles/run.invoker` on `retcon-mcp` bound to `mcp-smoke-*` (`AGENT` only). `coordinator_invokers` receive `roles/iam.serviceAccountTokenCreator` on this SA for deployed smoke tests. |
 | `retcon-build` | `roles/artifactregistry.writer` on the Retcon AR repo; `roles/storage.objectViewer` on the build source bucket; `roles/logging.logWriter`. |
 
 ## Expected Running Cost

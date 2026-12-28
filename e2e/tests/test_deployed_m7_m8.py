@@ -21,7 +21,10 @@ Agreed environment variables (with Terraform live/runtime outputs):
   - RETCON_GUARD_JOB                        (default: retcon-guard-banking-ledger)
   - RETCON_SINK_SECRET                      (default: retcon-sink-token)
   - RETCON_WORKFLOW_NAME                    (default: retcon-action-sink)
-  - RETCON_MCP_ID_TOKEN                     (optional; minted for RETCON_MCP_URL if unset)
+  - RETCON_MCP_ID_TOKEN                     (optional override for test_deployed_m8_1 MCP token)
+  - RETCON_SMOKE_AGENT_EMAIL                (optional; default: retcon-smoke-agent@<project>.iam.gserviceaccount.com)
+  - RETCON_SMOKE_AGENT_ID_TOKEN             (optional; impersonated ID token override for RETCON_SMOKE_AGENT_EMAIL)
+  - RETCON_OPERATOR_MCP_ID_TOKEN            (optional; unbound operator ID token for RETCON_MCP_URL; falls back to RETCON_ID_TOKEN)
   - RETCON_SMOKE_SINK_ID_TOKEN              (optional; minted for RETCON_SMOKE_SINK_URL if unset)
 """
 
@@ -101,6 +104,98 @@ def _mint_id_token(audience: str, env_var: str | None = None) -> str:
     if fallback:
         return fallback
     pytest.fail(f"Unable to obtain OIDC ID token for audience {audience!r} (set {env_var}).")
+
+
+def _smoke_agent_email(project: str) -> str:
+    return _env_or_default(
+        "RETCON_SMOKE_AGENT_EMAIL",
+        f"retcon-smoke-agent@{project}.iam.gserviceaccount.com",
+    )
+
+
+def _impersonated_access_credentials(target_sa: str) -> Any:
+    import google.auth
+    from google.auth import impersonated_credentials
+
+    source_creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    return impersonated_credentials.Credentials(
+        source_credentials=source_creds,
+        target_principal=target_sa,
+        target_scopes=[
+            "https://www.googleapis.com/auth/spanner.data",
+            "https://www.googleapis.com/auth/cloud-platform",
+        ],
+        lifetime=300,
+    )
+
+
+def _mint_impersonated_id_token(audience: str, target_sa: str, env_var: str | None = None) -> str:
+    if env_var:
+        explicit = os.environ.get(env_var, "").strip()
+        if explicit:
+            return explicit
+
+    try:
+        from google.auth import impersonated_credentials
+        from google.auth.exceptions import GoogleAuthError
+        from google.auth.transport.requests import Request
+
+        target_creds = _impersonated_access_credentials(target_sa)
+        id_creds = impersonated_credentials.IDTokenCredentials(
+            target_creds,
+            target_audience=audience,
+            include_email=True,
+        )
+        id_creds.refresh(Request())
+        if id_creds.token:
+            return str(id_creds.token)
+    except (GoogleAuthError, OSError, ValueError) as exc:
+        _LOG.debug(
+            "impersonated IDTokenCredentials unavailable for %s (%s): %s",
+            target_sa,
+            audience,
+            exc,
+        )
+
+    try:
+        proc = subprocess.run(
+            [
+                "gcloud",
+                "auth",
+                "print-identity-token",
+                f"--impersonate-service-account={target_sa}",
+                f"--audiences={audience}",
+                "--include-email",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        tok = proc.stdout.strip()
+        if tok:
+            return tok
+    except (subprocess.SubprocessError, OSError) as exc:
+        _LOG.debug(
+            "gcloud impersonated print-identity-token failed for %s (%s): %s",
+            target_sa,
+            audience,
+            exc,
+        )
+
+    pytest.fail(
+        f"Unable to mint impersonated OIDC ID token for {target_sa!r} "
+        f"(audience {audience!r}; set {env_var or 'RETCON_SMOKE_AGENT_ID_TOKEN'})."
+    )
+
+
+def _build_unsigned_jwt(claims: dict[str, Any]) -> str:
+    def _b64url(obj: dict[str, Any]) -> str:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    header = {"alg": "RS256", "typ": "JWT"}
+    return f"{_b64url(header)}.{_b64url(claims)}.SIGNATURE_REMOVED_BY_GOOGLE"
 
 
 def _gcp_access_token() -> str:
@@ -245,18 +340,28 @@ def _wait_for_action_status(
 class _McpStreamableHttpClient:
     """Minimal MCP Streamable HTTP JSON-RPC 2.0 client using httpx."""
 
-    def __init__(self, base_url: str, id_token: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        id_token: str,
+        *,
+        auth_header: str = "Authorization",
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         self._endpoint = f"{base_url.rstrip('/')}/mcp"
         self._id_token = id_token
+        self._auth_header = auth_header
+        self._extra_headers = dict(extra_headers) if extra_headers else {}
         self._session_id: str | None = None
         self._req_id = 0
 
     def _headers(self) -> dict[str, str]:
         hdrs = {
-            "Authorization": f"Bearer {self._id_token}",
+            self._auth_header: f"Bearer {self._id_token}",
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
+        hdrs.update(self._extra_headers)
         if self._session_id:
             hdrs["Mcp-Session-Id"] = self._session_id
         return hdrs
@@ -1106,7 +1211,14 @@ def test_deployed_m8_1_i1_i2_i6_mcp_multi_turn_quarantine_and_undo() -> None:
     db_b = _require_env("RETCON_DATABASE_B")
     mcp_url = _require_env("RETCON_MCP_URL").rstrip("/")
 
-    mcp_token = _mint_id_token(mcp_url, "RETCON_MCP_ID_TOKEN")
+    explicit_mcp_token = os.environ.get("RETCON_MCP_ID_TOKEN", "").strip()
+    if explicit_mcp_token:
+        mcp_token = explicit_mcp_token
+    else:
+        smoke_agent_email = _smoke_agent_email(project)
+        mcp_token = _mint_impersonated_id_token(
+            mcp_url, smoke_agent_email, "RETCON_SMOKE_AGENT_ID_TOKEN"
+        )
     coord_headers = {"Authorization": f"Bearer {coord_token}"}
 
     # Verify MCP health with ID token.
@@ -1244,3 +1356,231 @@ def test_deployed_m8_1_i1_i2_i6_mcp_multi_turn_quarantine_and_undo() -> None:
                 headers=coord_headers,
                 timeout=60.0,
             )
+
+
+@pytest.mark.deployed
+def test_deployed_m9_4_i13_i1_i2_mcp_identity_isolation_and_named_queries() -> None:
+    """I13, I1, I2: MCP caller binding, header spoofing, Spanner IAM isolation (D29), and named queries (D32)."""
+    from google.api_core.exceptions import PermissionDenied
+    from google.cloud import spanner
+
+    project = _require_env("RETCON_SPANNER_PROJECT")
+    instance = _require_env("RETCON_SPANNER_INSTANCE")
+    db_a = _require_env("RETCON_DATABASE")
+    db_b = os.environ.get("RETCON_DATABASE_B", "").strip()
+    mcp_url = _require_env("RETCON_MCP_URL").rstrip("/")
+    smoke_agent_email = _smoke_agent_email(project)
+
+    smoke_token = _mint_impersonated_id_token(
+        mcp_url, smoke_agent_email, "RETCON_SMOKE_AGENT_ID_TOKEN"
+    )
+    operator_token = (
+        os.environ.get("RETCON_OPERATOR_MCP_ID_TOKEN", "").strip()
+        or os.environ.get("RETCON_ID_TOKEN", "").strip()
+        or _mint_id_token(mcp_url)
+    )
+
+    run_id = _unique_run_id("m9-4-mcp")
+
+    smoke_mcp = _McpStreamableHttpClient(mcp_url, smoke_token)
+    smoke_mcp.initialize()
+    tools = set(smoke_mcp.list_tools())
+
+    if "insert_Customers" in tools:
+        mcp_db_id = db_a
+    elif db_b and "insert_Accounts" in tools:
+        mcp_db_id = db_b
+    else:
+        mcp_db_id = db_a
+
+    # 1. Out-of-binding agent ID refused (I13).
+    err, body = smoke_mcp.call_tool(
+        "begin_turn",
+        {"agent_id": "unauthorized-agent", "run_id": f"{run_id}-unauth"},
+    )
+    assert err is True, f"Expected unauthorized-agent to be refused, got {body}"
+    assert body.get("error") == "FORBIDDEN_AGENT", body
+    assert body.get("stop") is True, body
+
+    # 2. Unbound invoker refused (I13).
+    # Assumes the operator principal invoking the smoke test is not bound in mcp_agent_bindings.
+    operator_mcp = _McpStreamableHttpClient(mcp_url, operator_token)
+    operator_mcp.initialize()
+    op_err, op_body = operator_mcp.call_tool(
+        "begin_turn",
+        {"agent_id": "mcp-smoke-agent", "run_id": f"{run_id}-unbound"},
+    )
+    assert op_err is True, (
+        "Expected unbound operator invoker to be refused (ensure the operator principal is not "
+        f"listed in mcp_agent_bindings), got {op_body}"
+    )
+    assert op_body.get("error") == "FORBIDDEN_AGENT", op_body
+    assert op_body.get("stop") is True, op_body
+
+    # 3. Header spoofing rejected (I13): X-Serverless-Authorization takes precedence over Authorization.
+    forged_jwt = _build_unsigned_jwt({"email": smoke_agent_email, "email_verified": True})
+    spoof_mcp = _McpStreamableHttpClient(
+        mcp_url,
+        operator_token,
+        auth_header="X-Serverless-Authorization",
+        extra_headers={"Authorization": f"Bearer {forged_jwt}"},
+    )
+    spoof_mcp.initialize()
+    spoof_err, spoof_body = spoof_mcp.call_tool(
+        "begin_turn",
+        {"agent_id": "mcp-smoke-agent", "run_id": f"{run_id}-spoof"},
+    )
+    assert spoof_err is True, (
+        f"Expected spoofed Authorization header to be refused, got {spoof_body}"
+    )
+    assert spoof_body.get("error") == "FORBIDDEN_AGENT", spoof_body
+    assert spoof_body.get("stop") is True, spoof_body
+
+    # 4. Direct Spanner read denied for the Spanner-less smoke agent (D29).
+    smoke_creds = _impersonated_access_credentials(smoke_agent_email)
+    smoke_sp_client = spanner.Client(project=project, credentials=smoke_creds)
+    try:
+        smoke_db = smoke_sp_client.instance(instance).database(mcp_db_id)
+        with pytest.raises(PermissionDenied), smoke_db.snapshot() as snap:
+            list(snap.execute_sql("SELECT 1"))
+    finally:
+        smoke_sp_client.close()
+
+    # 5. Named query returns rows and records lineage (I1, I2, D32).
+    assert "run_customer_links" in tools, (
+        "Expected named query tool 'run_customer_links' in MCP tools "
+        f"(apply retcon.yaml queries: to {mcp_db_id}); got {sorted(tools)}"
+    )
+    assert "insert_Customers" in tools and "insert_CustomerLinks" in tools, (
+        f"Expected Customers and CustomerLinks insert tools on {mcp_db_id}; got {sorted(tools)}"
+    )
+
+    sp_client = spanner.Client(project=project)
+    database = sp_client.instance(instance).database(mcp_db_id)
+    src_cust_id = f"c-{run_id}-src"
+    dst_cust_id = f"c-{run_id}-dst"
+    src_rk = _encode_row_key((src_cust_id,))
+    dst_rk = _encode_row_key((dst_cust_id,))
+    link_rk = _encode_row_key((src_cust_id, dst_cust_id))
+
+    try:
+        err, seed_turn = smoke_mcp.call_tool(
+            "begin_turn",
+            {"agent_id": "mcp-smoke-seed", "run_id": f"{run_id}-seed"},
+        )
+        assert not err, f"begin_turn (seed) failed: {seed_turn}"
+        seed_turn_id = seed_turn["turn_id"]
+
+        for cid, tier in ((src_cust_id, "GOLD"), (dst_cust_id, "STANDARD")):
+            err, ins = smoke_mcp.call_tool(
+                "insert_Customers",
+                {
+                    "turn_id": seed_turn_id,
+                    "row": {
+                        "CustomerId": cid,
+                        "Name": f"MCP Query Smoke {cid}",
+                        "Email": f"{cid}@example.com",
+                        "Tier": tier,
+                        "Notes": "m9.4 smoke",
+                    },
+                },
+            )
+            assert not err and ins.get("staged") is True, f"insert_Customers failed: {ins}"
+
+        err, link_ins = smoke_mcp.call_tool(
+            "insert_CustomerLinks",
+            {
+                "turn_id": seed_turn_id,
+                "row": {
+                    "CustomerId": src_cust_id,
+                    "LinkedCustomerId": dst_cust_id,
+                    "Relation": "household",
+                },
+            },
+        )
+        assert not err and link_ins.get("staged") is True, (
+            f"insert_CustomerLinks failed: {link_ins}"
+        )
+
+        err, seed_commit = smoke_mcp.call_tool("commit_turn", {"turn_id": seed_turn_id})
+        assert not err, f"commit_turn (seed) failed: {seed_commit}"
+        seed_step_id = seed_commit["step_id"]
+
+        err, q_turn = smoke_mcp.call_tool(
+            "begin_turn",
+            {"agent_id": "mcp-smoke-query", "run_id": f"{run_id}-query"},
+        )
+        assert not err, f"begin_turn (query) failed: {q_turn}"
+        q_turn_id = q_turn["turn_id"]
+
+        err, q_body = smoke_mcp.call_tool(
+            "run_customer_links",
+            {"turn_id": q_turn_id, "params": {"cid": src_cust_id}},
+        )
+        assert not err, f"run_customer_links failed: {q_body}"
+        rows = q_body.get("rows") or []
+        assert len(rows) == 1, f"Expected 1 linked customer row for {src_cust_id}, got {rows}"
+        row = rows[0]
+        assert (
+            isinstance(row, dict) and src_cust_id in row.values() and dst_cust_id in row.values()
+        ), f"Expected returned row to contain {src_cust_id} and {dst_cust_id}, got {row}"
+
+        err, q_commit = smoke_mcp.call_tool("commit_turn", {"turn_id": q_turn_id})
+        assert not err, f"commit_turn (query) failed: {q_commit}"
+        q_step_id = q_commit["step_id"]
+
+        with database.snapshot(multi_use=True) as snap:
+            inputs = list(
+                snap.execute_sql(
+                    "SELECT SourceStepId, TableName, RowKey FROM retcon.StepInputs "
+                    "WHERE StepId = @sid AND Kind = 'READ'",
+                    params={"sid": q_step_id},
+                    param_types={"sid": spanner.param_types.STRING},
+                )
+            )
+            scopes = list(
+                snap.execute_sql(
+                    "SELECT Kind FROM retcon.StepScopes WHERE StepId = @sid",
+                    params={"sid": q_step_id},
+                    param_types={"sid": spanner.param_types.STRING},
+                )
+            )
+
+        input_tuples = {(str(r[0]), str(r[1]), str(r[2])) for r in inputs}
+        assert (seed_step_id, "Customers", src_rk) in input_tuples, (
+            f"Expected READ StepInput for source customer {src_rk}, got {input_tuples}"
+        )
+        assert (seed_step_id, "Customers", dst_rk) in input_tuples, (
+            f"Expected READ StepInput for destination customer {dst_rk}, got {input_tuples}"
+        )
+        if any(tbl == "CustomerLinks" for _sid, tbl, _rk in input_tuples):
+            assert (seed_step_id, "CustomerLinks", link_rk) in input_tuples, (
+                f"Expected READ StepInput for CustomerLinks {link_rk}, got {input_tuples}"
+            )
+        scope_kinds = {str(r[0]) for r in scopes}
+        assert "SQL" in scope_kinds, (
+            f"Expected SQL StepScopes row for named query step {q_step_id}, got {scope_kinds}"
+        )
+    finally:
+        trusted_tag: str | None = None
+        try:
+            with database.snapshot() as snap:
+                tag_rows = list(
+                    snap.execute_sql(
+                        "SELECT TransactionTag FROM retcon.DriftRules "
+                        "WHERE Disposition = 'TRUSTED' AND TableName = '*' LIMIT 1"
+                    )
+                )
+            if tag_rows:
+                trusted_tag = str(tag_rows[0][0]).rstrip("*")
+        except Exception as exc:  # noqa: BLE001
+            _LOG.debug("Skipping trusted tag lookup during cleanup: %s", exc)
+
+        def _cleanup(txn: Any) -> None:
+            txn.delete("CustomerLinks", spanner.KeySet(keys=[[src_cust_id, dst_cust_id]]))
+            txn.delete("Customers", spanner.KeySet(keys=[[src_cust_id], [dst_cust_id]]))
+
+        if trusted_tag:
+            database.run_in_transaction(_cleanup, transaction_tag=trusted_tag)
+        else:
+            database.run_in_transaction(_cleanup)

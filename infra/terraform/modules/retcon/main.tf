@@ -10,7 +10,15 @@ locals {
     [for id in local.database_ids_sorted : id if id != local.default_db_id],
   )
 
-  mcp_db_id = var.mcp_database_id != "" ? var.mcp_database_id : local.default_db_id
+  mcp_db_id        = var.mcp_database_id != "" ? var.mcp_database_id : local.default_db_id
+  mcp_all_invokers = setunion(toset(var.mcp_invokers), toset(keys(var.mcp_agent_bindings)))
+  mcp_agent_bindings_json = jsonencode({
+    for k, v in var.mcp_agent_bindings :
+    lower(replace(k, "/^(serviceAccount|user):/", "")) => {
+      agents = v.agents
+      kinds  = [for kind in coalesce(v.kinds, ["AGENT"]) : upper(trimspace(kind))]
+    }
+  })
 
   guard_databases = {
     for k, v in var.databases : k => v if v.enable_guard

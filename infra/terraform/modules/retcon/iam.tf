@@ -159,9 +159,9 @@ resource "google_iap_web_cloud_run_service_iam_member" "dashboard_users" {
   member                 = each.value
 }
 
-# MCP invokers.
+# MCP invokers (explicit invokers plus principals bound in mcp_agent_bindings; zero Spanner IAM granted).
 resource "google_cloud_run_v2_service_iam_member" "mcp_invokers" {
-  for_each = var.enable_mcp ? toset(var.mcp_invokers) : toset([])
+  for_each = var.enable_mcp ? local.mcp_all_invokers : toset([])
 
   project  = var.project_id
   location = var.region

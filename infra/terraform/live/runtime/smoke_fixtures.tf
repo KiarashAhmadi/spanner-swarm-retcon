@@ -4,6 +4,7 @@
 # - Secret retcon-sink-token (with accessor IAM for per-database runtime SAs)
 # - Cloud Workflow retcon-action-sink (with invoker IAM for per-database runtime SAs)
 # - Cloud Run service retcon-smoke-sink (scales 0..1 so POST + GET /requests share one instance)
+# - Spanner-less service account retcon-smoke-agent (when enable_mcp is true, bound to mcp-smoke-*)
 
 locals {
   smoke_apis = var.smoke_fixtures ? toset([
@@ -29,7 +30,10 @@ locals {
     }
   ]...)
 
-  smoke_sink_enabled = var.smoke_fixtures && var.smoke_sink_image != ""
+  smoke_sink_enabled  = var.smoke_fixtures && var.smoke_sink_image != ""
+  smoke_agent_enabled = var.smoke_fixtures && var.enable_mcp
+  # Deterministic plan-time email so module.retcon's for_each on mcp_invokers is known during plan.
+  smoke_agent_email = "${var.name_prefix}-smoke-agent@${var.project_id}.iam.gserviceaccount.com"
 }
 
 resource "google_project_service" "smoke_apis" {
@@ -239,4 +243,21 @@ resource "google_cloud_run_v2_service_iam_member" "smoke_sink_operator_invokers"
   name     = google_cloud_run_v2_service.smoke_sink[0].name
   role     = "roles/run.invoker"
   member   = each.value
+}
+
+# Spanner-less MCP smoke-test agent service account (bound to mcp-smoke-* in main.tf; zero Spanner IAM).
+resource "google_service_account" "smoke_agent" {
+  count = local.smoke_agent_enabled ? 1 : 0
+
+  project      = var.project_id
+  account_id   = "${var.name_prefix}-smoke-agent"
+  display_name = "Retcon Smoke MCP Agent (No Spanner IAM)"
+}
+
+resource "google_service_account_iam_member" "smoke_agent_token_creator" {
+  for_each = local.smoke_agent_enabled ? toset(var.coordinator_invokers) : toset([])
+
+  service_account_id = google_service_account.smoke_agent[0].name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = each.value
 }

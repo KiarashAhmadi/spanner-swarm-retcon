@@ -7,13 +7,21 @@
 module "retcon" {
   source = "../../modules/retcon"
 
-  project_id            = var.project_id
-  region                = var.region
-  controlplane_image    = var.controlplane_image
-  dashboard_image       = var.dashboard_image
-  enable_mcp            = true
-  mcp_image             = var.mcp_image
-  mcp_invokers          = var.mcp_invokers
+  project_id         = var.project_id
+  region             = var.region
+  controlplane_image = var.controlplane_image
+  dashboard_image    = var.dashboard_image
+  enable_mcp         = true
+  mcp_image          = var.mcp_image
+  mcp_invokers       = var.mcp_invokers
+  # Bind each agent service account to the agent ID patterns it may act as (zero Spanner IAM):
+  #   mcp_agent_bindings = {
+  #     "serviceAccount:support-agent@my-project.iam.gserviceaccount.com" = {
+  #       agents = ["support-*"]
+  #       kinds  = ["AGENT"]
+  #     }
+  #   }
+  mcp_agent_bindings    = var.mcp_agent_bindings
   dashboard_iap_members = var.dashboard_iap_members
 
   ingress           = "INGRESS_TRAFFIC_INTERNAL_ONLY"

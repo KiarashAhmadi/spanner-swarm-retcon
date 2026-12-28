@@ -255,6 +255,16 @@ resource "google_cloud_run_v2_service" "mcp" {
         value = var.databases[local.mcp_db_id].database
       }
 
+      env {
+        name  = "RETCON_MCP_AUTH_MODE"
+        value = "cloud-run"
+      }
+
+      env {
+        name  = "RETCON_MCP_AGENT_BINDINGS"
+        value = local.mcp_agent_bindings_json
+      }
+
       startup_probe {
         initial_delay_seconds = 2
         period_seconds        = 5

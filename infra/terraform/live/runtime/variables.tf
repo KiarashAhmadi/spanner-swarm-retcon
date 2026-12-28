@@ -47,6 +47,58 @@ variable "mcp_invokers" {
   description = "Principals granted roles/run.invoker on retcon-mcp."
   type        = list(string)
   default     = []
+
+  validation {
+    condition = alltrue([
+      for m in var.mcp_invokers :
+      !contains(["allusers", "allauthenticatedusers"], lower(trimspace(m)))
+    ])
+    error_message = "mcp_invokers must not include allUsers or allAuthenticatedUsers because retcon-mcp trusts Cloud Run IAM-validated ID tokens."
+  }
+}
+
+variable "mcp_agent_bindings" {
+  description = "IAM member -> agent IDs (and optional step kinds) it may act as through retcon-mcp. Each key is also granted roles/run.invoker. Keys must be serviceAccount:<email> or user:<email>."
+  type = map(object({
+    agents = list(string)
+    kinds  = optional(list(string), ["AGENT"])
+  }))
+  default = {}
+
+  validation {
+    condition = alltrue([
+      for k, _ in var.mcp_agent_bindings :
+      can(regex("^(serviceAccount|user):[^\\s:@]+@[^\\s:@]+$", k))
+    ])
+    error_message = "Every key in mcp_agent_bindings must be a 'serviceAccount:<email>' or 'user:<email>' IAM member."
+  }
+
+  validation {
+    condition = length(distinct([
+      for k, _ in var.mcp_agent_bindings :
+      lower(replace(k, "/^(serviceAccount|user):/", ""))
+    ])) == length(var.mcp_agent_bindings)
+    error_message = "mcp_agent_bindings must not contain duplicate emails after stripping the serviceAccount:/user: prefix and lowercasing."
+  }
+
+  validation {
+    condition = alltrue([
+      for _, v in var.mcp_agent_bindings :
+      length(v.agents) > 0 && alltrue([for a in v.agents : trimspace(a) != ""])
+    ])
+    error_message = "Every mcp_agent_bindings entry must specify at least one non-empty agent ID pattern."
+  }
+
+  validation {
+    condition = alltrue([
+      for _, v in var.mcp_agent_bindings :
+      length(coalesce(v.kinds, ["AGENT"])) > 0 && alltrue([
+        for kind in coalesce(v.kinds, ["AGENT"]) :
+        contains(["AGENT", "HUMAN", "IMPORT"], upper(trimspace(kind)))
+      ])
+    ])
+    error_message = "mcp_agent_bindings kinds may only contain AGENT, HUMAN, or IMPORT (RETCON is forbidden)."
+  }
 }
 
 variable "databases" {
@@ -172,7 +224,7 @@ variable "vpc_sc_perimeter_name" {
 
 # Smoke-test-only fixtures (disabled by default for customer deployments).
 variable "smoke_fixtures" {
-  description = "When true, creates test-only fixtures: retcon-smoke-sink Cloud Run service, retcon-sink-token secret, retcon-action-sink Cloud Workflow, and pull subscriptions for the three Pub/Sub topics."
+  description = "When true, creates test-only fixtures: retcon-smoke-sink Cloud Run service, retcon-sink-token secret, retcon-action-sink Cloud Workflow, pull subscriptions for the three Pub/Sub topics, and (when enable_mcp is true) the Spanner-less retcon-smoke-agent service account."
   type        = bool
   default     = false
 }
