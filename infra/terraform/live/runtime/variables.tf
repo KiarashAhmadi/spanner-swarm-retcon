@@ -25,16 +25,9 @@ variable "dashboard_image" {
   type        = string
 }
 
-variable "enable_mcp" {
-  description = "Whether to deploy the Retcon Spanner MCP Cloud Run service."
-  type        = bool
-  default     = true
-}
-
 variable "mcp_image" {
-  description = "Digest-pinned Retcon MCP container image (required when enable_mcp is true)."
+  description = "Digest-pinned Retcon MCP container image."
   type        = string
-  default     = ""
 }
 
 variable "mcp_database_id" {
@@ -224,7 +217,7 @@ variable "vpc_sc_perimeter_name" {
 
 # Smoke-test-only fixtures (disabled by default for customer deployments).
 variable "smoke_fixtures" {
-  description = "When true, creates test-only fixtures: retcon-smoke-sink Cloud Run service, retcon-sink-token secret, retcon-action-sink Cloud Workflow, pull subscriptions for the three Pub/Sub topics, and (when enable_mcp is true) the Spanner-less retcon-smoke-agent service account."
+  description = "When true, creates test-only fixtures: retcon-smoke-sink Cloud Run service, retcon-sink-token secret, retcon-action-sink Cloud Workflow, pull subscriptions for the three Pub/Sub topics, and the Spanner-less retcon-smoke-agent service account."
   type        = bool
   default     = false
 }

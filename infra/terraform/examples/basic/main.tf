@@ -7,6 +7,8 @@ module "retcon" {
   region                = var.region
   controlplane_image    = var.controlplane_image
   dashboard_image       = var.dashboard_image
+  mcp_image             = var.mcp_image
+  mcp_agent_bindings    = var.mcp_agent_bindings
   coordinator_invokers  = var.coordinator_invokers
   dashboard_iap_members = var.dashboard_iap_members
 

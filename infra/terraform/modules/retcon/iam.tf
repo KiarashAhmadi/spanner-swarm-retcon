@@ -27,8 +27,6 @@ resource "google_service_account" "dashboard" {
 }
 
 resource "google_service_account" "mcp" {
-  count = var.enable_mcp ? 1 : 0
-
   project      = var.project_id
   account_id   = "${var.name_prefix}-mcp"
   display_name = "Retcon Spanner MCP Server"
@@ -85,13 +83,11 @@ resource "google_spanner_database_iam_member" "guard_db_user" {
 
 # MCP SA accesses only its configured target database.
 resource "google_spanner_database_iam_member" "mcp_db_user" {
-  count = var.enable_mcp ? 1 : 0
-
   project  = coalesce(var.databases[local.mcp_db_id].project, var.project_id)
   instance = var.databases[local.mcp_db_id].instance
   database = var.databases[local.mcp_db_id].database
   role     = "roles/spanner.databaseUser"
-  member   = "serviceAccount:${google_service_account.mcp[0].email}"
+  member   = "serviceAccount:${google_service_account.mcp.email}"
 
   lifecycle {
     precondition {
@@ -161,11 +157,11 @@ resource "google_iap_web_cloud_run_service_iam_member" "dashboard_users" {
 
 # MCP invokers (explicit invokers plus principals bound in mcp_agent_bindings; zero Spanner IAM granted).
 resource "google_cloud_run_v2_service_iam_member" "mcp_invokers" {
-  for_each = var.enable_mcp ? local.mcp_all_invokers : toset([])
+  for_each = local.mcp_all_invokers
 
   project  = var.project_id
   location = var.region
-  name     = google_cloud_run_v2_service.mcp[0].name
+  name     = google_cloud_run_v2_service.mcp.name
   role     = "roles/run.invoker"
   member   = each.value
 }

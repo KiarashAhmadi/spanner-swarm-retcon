@@ -17,7 +17,7 @@ Usage: ./infra/deploy.sh [OPTIONS]
 Options:
   --config <path>    Path to retcon.yaml (defaults to ./retcon.yaml if present).
   --smoke-fixtures   Enable test-only smoke fixtures (smoke-sink, secret, workflow, pull subscriptions, smoke-agent SA).
-  --skip-build       Skip building images (requires RETCON_CONTROLPLANE_IMAGE, RETCON_DASHBOARD_IMAGE, etc.).
+  --skip-build       Skip building images (requires RETCON_CONTROLPLANE_IMAGE, RETCON_DASHBOARD_IMAGE, and RETCON_MCP_IMAGE).
   --plan-only        Run terraform plan for live/runtime instead of apply.
   -h, --help         Show this help message.
 
@@ -31,7 +31,6 @@ Environment:
   RETCON_BUILD_BUCKET      Cloud Build source bucket (default: <project>-retcon-build-sources)
   RETCON_INVOKER_EMAIL     Principal granted run.invoker on coordinator/guard/MCP (default: gcloud account)
   RETCON_DASHBOARD_USERS   Comma-separated IAP principals (default: RETCON_INVOKER_EMAIL)
-  RETCON_ENABLE_MCP        Deploy retcon-mcp service (default: true)
   RETCON_MCP_DATABASE_ID   Logical database ID for retcon-mcp (default: first entry in registry)
   RETCON_MCP_AGENT_BINDINGS Optional JSON object mapping serviceAccount:<email> or user:<email>
                            to {"agents":[...],"kinds":["AGENT"]} for retcon-mcp (default: {})
@@ -84,7 +83,11 @@ REGION="${RETCON_REGION:-europe-west1}"
 AR_REPO="${RETCON_AR_REPO:-retcon}"
 BUILD_BUCKET="${RETCON_BUILD_BUCKET:-${PROJECT}-retcon-build-sources}"
 TFSTATE_BUCKET="${RETCON_TFSTATE_BUCKET:-${PROJECT}-retcon-tfstate}"
-ENABLE_MCP="${RETCON_ENABLE_MCP:-true}"
+# retcon-mcp is the only path agents have to Spanner (D29), so it is always deployed.
+if [[ "${RETCON_ENABLE_MCP:-true}" != true ]]; then
+  echo "Error: RETCON_ENABLE_MCP is no longer supported; retcon-mcp is always deployed. Unset it." >&2
+  exit 1
+fi
 MCP_DATABASE_ID="${RETCON_MCP_DATABASE_ID:-}"
 MCP_AGENT_BINDINGS="${RETCON_MCP_AGENT_BINDINGS:-}"
 if [[ -z "${MCP_AGENT_BINDINGS//[[:space:]]/}" ]]; then
@@ -206,15 +209,12 @@ echo "[3/5] Resolving container image digests..."
 if [[ "${SKIP_BUILD}" == true ]]; then
   CONTROLPLANE_IMAGE="${RETCON_CONTROLPLANE_IMAGE:?Set RETCON_CONTROLPLANE_IMAGE when using --skip-build}"
   DASHBOARD_IMAGE="${RETCON_DASHBOARD_IMAGE:?Set RETCON_DASHBOARD_IMAGE when using --skip-build}"
-  MCP_IMAGE="${RETCON_MCP_IMAGE:-}"
+  MCP_IMAGE="${RETCON_MCP_IMAGE:?Set RETCON_MCP_IMAGE when using --skip-build}"
   SMOKE_SINK_IMAGE="${RETCON_SMOKE_SINK_IMAGE:-}"
 else
   BUILD_ARGS=(--env)
   if [[ "${SMOKE_FIXTURES}" == true ]]; then
     BUILD_ARGS+=(--with-smoke-sink)
-  fi
-  if [[ "${ENABLE_MCP}" != true ]]; then
-    BUILD_ARGS+=(--skip-mcp)
   fi
   BUILD_ENV="$(
     RETCON_SPANNER_PROJECT="${PROJECT}" \
@@ -248,7 +248,6 @@ echo "[5/5] Running Terraform runtime root (infra/terraform/live/runtime)..."
 RUNTIME_DIR="${SCRIPT_DIR}/terraform/live/runtime"
 export TF_VAR_controlplane_image="${CONTROLPLANE_IMAGE}"
 export TF_VAR_dashboard_image="${DASHBOARD_IMAGE}"
-export TF_VAR_enable_mcp="${ENABLE_MCP}"
 export TF_VAR_mcp_image="${MCP_IMAGE}"
 export TF_VAR_mcp_database_id="${MCP_DATABASE_ID}"
 export TF_VAR_mcp_agent_bindings="${MCP_AGENT_BINDINGS}"

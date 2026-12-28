@@ -196,8 +196,6 @@ resource "google_cloud_run_v2_service" "dashboard" {
 }
 
 resource "google_cloud_run_v2_service" "mcp" {
-  count = var.enable_mcp ? 1 : 0
-
   project             = var.project_id
   location            = var.region
   name                = "${var.name_prefix}-mcp"
@@ -206,7 +204,7 @@ resource "google_cloud_run_v2_service" "mcp" {
   labels              = var.labels
 
   template {
-    service_account = google_service_account.mcp[0].email
+    service_account = google_service_account.mcp.email
 
     scaling {
       min_instance_count = 0
@@ -288,17 +286,27 @@ resource "google_cloud_run_v2_service" "mcp" {
     }
   }
 
-  lifecycle {
-    precondition {
-      condition     = var.mcp_image != ""
-      error_message = "mcp_image must be non-empty when enable_mcp is true."
-    }
-  }
-
   depends_on = [
     google_project_service.runtime_apis,
     google_spanner_database_iam_member.mcp_db_user,
   ]
+}
+
+# retcon-mcp used to be optional (count = var.enable_mcp ? 1 : 0). These keep existing
+# deployments from destroying and recreating the service, its service account, and its Spanner grant.
+moved {
+  from = google_cloud_run_v2_service.mcp[0]
+  to   = google_cloud_run_v2_service.mcp
+}
+
+moved {
+  from = google_service_account.mcp[0]
+  to   = google_service_account.mcp
+}
+
+moved {
+  from = google_spanner_database_iam_member.mcp_db_user[0]
+  to   = google_spanner_database_iam_member.mcp_db_user
 }
 
 resource "google_cloud_run_v2_worker_pool" "detector" {

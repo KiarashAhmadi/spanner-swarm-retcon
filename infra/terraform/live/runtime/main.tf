@@ -17,7 +17,7 @@ locals {
       guard_env           = db.guard_env
     }
   }
-  smoke_agent_bindings = local.smoke_agent_enabled ? {
+  smoke_agent_bindings = var.smoke_fixtures ? {
     "serviceAccount:${local.smoke_agent_email}" = {
       agents = ["mcp-smoke-*"]
       kinds  = ["AGENT"]
@@ -34,7 +34,6 @@ module "retcon" {
   name_prefix           = var.name_prefix
   controlplane_image    = var.controlplane_image
   dashboard_image       = var.dashboard_image
-  enable_mcp            = var.enable_mcp
   mcp_image             = var.mcp_image
   mcp_database_id       = var.mcp_database_id
   mcp_invokers          = length(var.mcp_invokers) > 0 ? var.mcp_invokers : var.coordinator_invokers

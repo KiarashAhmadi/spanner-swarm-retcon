@@ -11,7 +11,6 @@ module "retcon" {
   region             = var.region
   controlplane_image = var.controlplane_image
   dashboard_image    = var.dashboard_image
-  enable_mcp         = true
   mcp_image          = var.mcp_image
   mcp_invokers       = var.mcp_invokers
   # Bind each agent service account to the agent ID patterns it may act as (zero Spanner IAM):

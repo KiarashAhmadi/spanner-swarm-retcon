@@ -36,16 +36,14 @@ variable "dashboard_image" {
   type        = string
 }
 
-variable "enable_mcp" {
-  description = "Whether to deploy the optional Retcon Spanner MCP Cloud Run service."
-  type        = bool
-  default     = false
-}
-
 variable "mcp_image" {
-  description = "Versioned container image reference for the Retcon MCP server (required when enable_mcp is true)."
+  description = "Versioned container image reference (preferably digest-pinned) for the Retcon Spanner MCP server, the only path agents have to Spanner (D29)."
   type        = string
-  default     = ""
+
+  validation {
+    condition     = trimspace(var.mcp_image) != ""
+    error_message = "mcp_image must be non-empty: retcon-mcp is always deployed."
+  }
 }
 
 variable "mcp_database_id" {

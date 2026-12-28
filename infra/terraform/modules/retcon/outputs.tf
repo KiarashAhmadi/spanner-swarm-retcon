@@ -24,13 +24,13 @@ output "dashboard_iap_audience" {
 }
 
 output "mcp_url" {
-  description = "HTTPS URL of the optional Retcon MCP Cloud Run service (null when disabled)."
-  value       = var.enable_mcp ? google_cloud_run_v2_service.mcp[0].uri : null
+  description = "HTTPS URL of the Retcon MCP Cloud Run service."
+  value       = google_cloud_run_v2_service.mcp.uri
 }
 
 output "mcp_service_name" {
-  description = "Cloud Run service name of the optional Retcon MCP server (null when disabled)."
-  value       = var.enable_mcp ? google_cloud_run_v2_service.mcp[0].name : null
+  description = "Cloud Run service name of the Retcon MCP server."
+  value       = google_cloud_run_v2_service.mcp.name
 }
 
 output "detector_worker_pool_names" {
@@ -79,8 +79,8 @@ output "guard_service_account_email" {
 }
 
 output "mcp_service_account_email" {
-  description = "Service account email used by retcon-mcp (null when disabled)."
-  value       = var.enable_mcp ? google_service_account.mcp[0].email : null
+  description = "Service account email used by retcon-mcp."
+  value       = google_service_account.mcp.email
 }
 
 output "database_service_account_emails" {

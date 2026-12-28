@@ -18,7 +18,6 @@ Options:
   --with-smoke-sink  Also build and push the smoke-sink image (e2e/smoke_sink/Dockerfile).
   --with-portal      Also build and push portal-backend and portal-web images.
   --portal-only      Build and push only portal-backend and portal-web images.
-  --skip-mcp         Skip building the Retcon MCP server image (mcp/Dockerfile).
   --env              Print KEY=VALUE lines on stdout (logs go to stderr).
   -h, --help         Show this help message.
 
@@ -35,7 +34,6 @@ EOF
 WITH_SMOKE_SINK="${RETCON_SMOKE_FIXTURES:-false}"
 WITH_PORTAL=false
 PORTAL_ONLY=false
-BUILD_MCP="${RETCON_ENABLE_MCP:-true}"
 ENV_OUTPUT=false
 
 while [[ $# -gt 0 ]]; do
@@ -51,10 +49,6 @@ while [[ $# -gt 0 ]]; do
     --portal-only)
       WITH_PORTAL=true
       PORTAL_ONLY=true
-      shift
-      ;;
-    --skip-mcp)
-      BUILD_MCP=false
       shift
       ;;
     --env)
@@ -218,11 +212,9 @@ if [[ "${PORTAL_ONLY}" != true ]]; then
   CONTROLPLANE_IMAGE="$(build_with_config "controlplane" "${REPO_ROOT}/controlplane" "${REPO_ROOT}/controlplane/cloudbuild.yaml")"
   DASHBOARD_IMAGE="$(build_with_config "dashboard" "${REPO_ROOT}/dashboard" "${REPO_ROOT}/dashboard/cloudbuild.yaml")"
 
-  if [[ "${BUILD_MCP}" == true ]]; then
-    MCP_CB="${TMP_DIR}/mcp.cloudbuild.yaml"
-    write_root_cloudbuild "mcp/Dockerfile" "${MCP_CB}"
-    MCP_IMAGE="$(build_with_config "mcp" "${REPO_ROOT}" "${MCP_CB}" "${ROOT_IGNORE}")"
-  fi
+  MCP_CB="${TMP_DIR}/mcp.cloudbuild.yaml"
+  write_root_cloudbuild "mcp/Dockerfile" "${MCP_CB}"
+  MCP_IMAGE="$(build_with_config "mcp" "${REPO_ROOT}" "${MCP_CB}" "${ROOT_IGNORE}")"
 
   if [[ "${WITH_SMOKE_SINK}" == true ]]; then
     SMOKE_CB="${TMP_DIR}/smoke_sink.cloudbuild.yaml"
@@ -253,9 +245,7 @@ else
   if [[ "${PORTAL_ONLY}" != true ]]; then
     echo "  controlplane:   ${CONTROLPLANE_IMAGE}"
     echo "  dashboard:      ${DASHBOARD_IMAGE}"
-    if [[ -n "${MCP_IMAGE}" ]]; then
-      echo "  mcp:            ${MCP_IMAGE}"
-    fi
+    echo "  mcp:            ${MCP_IMAGE}"
     if [[ -n "${SMOKE_SINK_IMAGE}" ]]; then
       echo "  smoke-sink:     ${SMOKE_SINK_IMAGE}"
     fi

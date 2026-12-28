@@ -145,11 +145,10 @@ PY
   export TF_VAR_dashboard_image="$(read_output dashboard_image)"
   export TF_VAR_mcp_image="$(read_output mcp_image)"
   export TF_VAR_smoke_sink_image="$(read_output smoke_sink_image)"
-  if [[ -z "${TF_VAR_controlplane_image}" || -z "${TF_VAR_dashboard_image}" ]]; then
-    echo "Error: could not read deployed image digests from Terraform state outputs." >&2
+  if [[ -z "${TF_VAR_controlplane_image}" || -z "${TF_VAR_dashboard_image}" || -z "${TF_VAR_mcp_image}" ]]; then
+    echo "Error: could not read deployed image digests (controlplane, dashboard, mcp) from Terraform state outputs. Re-run ./infra/deploy.sh first." >&2
     exit 1
   fi
-  export TF_VAR_enable_mcp="$( [[ -n "${TF_VAR_mcp_image}" ]] && echo true || echo false )"
   export TF_VAR_smoke_fixtures="$( [[ -n "$(read_output smoke_secret_name)" ]] && echo true || echo false )"
   export TF_VAR_databases="$(resolve_databases_json)"
 
