@@ -26,7 +26,7 @@ Status: M0–M8 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2
 
 ## Commands
 
-- `make check` — run formatting, linting, build, and offline unit tests for Go (`controlplane/`, including `go vet -tags integration ./...`, and `dashboard/`), Python across `sdk/`, `demo/`, `mcp/`, and `e2e/`, and the dashboard frontend in `dashboard/web/` (requires `node_modules`). Run before every commit.
+- `make check` — run formatting, linting, build, and offline unit tests for Go (`controlplane/` and `dashboard/`, including `go mod tidy -diff`, `go vet -tags integration ./...`, and pinned `staticcheck` and `deadcode`, which fail on unused or unreachable code), Python across `sdk/`, `demo/`, `mcp/`, and `e2e/` (including the Markdown link and path checks in `e2e/tests/test_docs.py`), and the dashboard frontend in `dashboard/web/` (requires `node_modules`). Run before every commit.
 - `make check-terraform` — run `terraform fmt -check -recursive infra/terraform`, `terraform init -backend=false`, and `terraform validate` across both modules, both examples, and both live roots (requires provider download access).
 - `make check-integration` — creates temporary Cloud Spanner databases via `controlplane/internal/testdb/withdb --secondary`, applies `schema/migrations/`, runs Go (`-p 1 -tags integration`), `sdk/`, `mcp/`, `demo/`, and `e2e/` integration tests against the real instance configured by `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE`, and drops all temporary databases on exit.
 - `make check-demo` — runs the M5.2 five PoC acceptance checks with real Vertex AI Gemini and real Cloud Spanner inside a temporary database via `withdb`.

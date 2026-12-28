@@ -2,14 +2,18 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
 
+# Pinned Go analysis tools, fetched into the Go module cache on first use.
+STATICCHECK := go run honnef.co/go/tools/cmd/staticcheck@v0.8.2
+DEADCODE := go run golang.org/x/tools/cmd/deadcode@v0.54.0
+
 .PHONY: help check check-go check-python check-dashboard check-terraform check-integration check-demo smoke-deployed
 
 help: ## Show available targets
 	@echo "Retcon workflow targets:"
 	@echo "  make check              Run Go, Python, and dashboard formatting, lint, build, and tests (offline)"
-	@echo "  make check-go           Run gofmt, go vet (incl. integration tag), go build, and go test in controlplane/"
+	@echo "  make check-go           Run gofmt, go mod tidy -diff, go vet (incl. integration tag), go build, staticcheck, deadcode, and go test in controlplane/"
 	@echo "  make check-python       Run ruff check, ruff format --check, and offline pytest in sdk/, demo/, mcp/, and e2e/"
-	@echo "  make check-dashboard    Run gofmt/vet/build/test in dashboard/ and typecheck/build/test in dashboard/web/"
+	@echo "  make check-dashboard    Run gofmt/mod tidy/vet/build/staticcheck/deadcode/test in dashboard/ and typecheck/build/test in dashboard/web/"
 	@echo "  make check-terraform    Run terraform fmt -check, init -backend=false, and validate across infra/terraform/"
 	@echo "  make check-integration  Run Go, Python, demo, and e2e integration tests on a real Spanner instance"
 	@echo "  make check-demo         Run the M5.2 five PoC acceptance checks with real Gemini and real Spanner"
@@ -17,7 +21,7 @@ help: ## Show available targets
 
 check: check-go check-python check-dashboard ## Run all offline Go, Python, and dashboard checks
 
-check-go: ## Verify Go formatting, vet, build, and unit tests
+check-go: ## Verify Go formatting, module tidiness, vet, build, staticcheck, dead code, and unit tests
 	cd controlplane && \
 		unformatted="$$(gofmt -l .)" && \
 		if [ -n "$$unformatted" ]; then \
@@ -25,9 +29,17 @@ check-go: ## Verify Go formatting, vet, build, and unit tests
 			echo "$$unformatted"; \
 			exit 1; \
 		fi && \
+		go mod tidy -diff && \
 		go vet ./... && \
 		go vet -tags integration ./... && \
 		go build ./... && \
+		$(STATICCHECK) -tags integration ./... && \
+		dead="$$($(DEADCODE) -test -tags integration ./... || echo "deadcode failed to run")" && \
+		if [ -n "$$dead" ]; then \
+			echo "Unreachable Go functions (remove them or add a caller):"; \
+			echo "$$dead"; \
+			exit 1; \
+		fi && \
 		go test ./...
 
 check-python: ## Verify Python lint, formatting, and offline tests across sdk/, demo/, mcp/, and e2e/
@@ -56,8 +68,16 @@ check-dashboard: ## Verify dashboard Go proxy and React frontend (offline; requi
 			echo "$$unformatted"; \
 			exit 1; \
 		fi && \
+		go mod tidy -diff && \
 		go vet ./... && \
 		go build -o /dev/null . && \
+		$(STATICCHECK) ./... && \
+		dead="$$($(DEADCODE) -test ./... || echo "deadcode failed to run")" && \
+		if [ -n "$$dead" ]; then \
+			echo "Unreachable Go functions in dashboard/ (remove them or add a caller):"; \
+			echo "$$dead"; \
+			exit 1; \
+		fi && \
 		go test ./...
 	cd dashboard/web && \
 		if [ ! -d node_modules ]; then \

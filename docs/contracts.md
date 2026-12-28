@@ -528,7 +528,7 @@ client.receive_handoffs(max_duration="5s", *, to_agent=None) -> Iterator[Handoff
 ## 13. Testing Conventions
 
 - Integration tests use Go build tag `integration` and pytest marker `integration`.
-- `make check` runs offline checks plus `go vet -tags integration ./...`.
+- `make check` runs offline checks plus `go vet -tags integration ./...`, `go mod tidy -diff`, pinned `staticcheck` and `deadcode` in both Go modules (with `-tags integration` in `controlplane/`), and the Markdown link and path checks in `e2e/tests/test_docs.py`.
 - `go run ./internal/testdb/withdb [--secondary] [--extra-ddl <path>]... -- <cmd>` creates `rt_<random>` (max 30 chars) with core `schema/migrations/` plus any `--extra-ddl` workload/fixture files, sets `RETCON_TEST_DATABASE` (and, with `--secondary`, creates and always drops a second temporary database exported as `RETCON_TEST_DATABASE_B`), runs `<cmd>`, drops all temporary databases on success, failure, `SIGINT`, and `SIGTERM`, and waits/retries if the instance is at its database limit.
 - `make check-integration` runs two temporary-database passes sequentially: (1) Go `controlplane/`, Python `sdk/`, and core `e2e/` tests against two temporary databases (`withdb --secondary --extra-ddl ../controlplane/internal/testdb/testdata/generic_fixture.sql`); (2) `demo/` integration tests and `e2e/tests/test_multi_run_isolation.py` against `demo/schema/support_swarm.sql`. `make check-demo` uses `--extra-ddl ../demo/schema/support_swarm.sql`.
 - Go integration tests run with `-p 1`. Because tests share one database, every test uses fresh UUIDs and asserts only on its own IDs.
