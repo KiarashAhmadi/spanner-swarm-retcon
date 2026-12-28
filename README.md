@@ -20,7 +20,7 @@ For each tracked step, Retcon records what the agent read, what it changed, and 
 
 In the [support demo](demo/README.md), Retcon cancelled two pending refunds while unrelated agents kept working. The third refund request had already gone out. Retcon flagged it for follow-up because changing a database record can’t reverse a payment.
 
-[See the measured results](demo/README.md#measured-m52-acceptance-metrics-real-spanner-200-pu--real-gemini-gemini-38-flash) · [View the architecture diagram](docs/images/architecture.png)
+[See the measured results](demo/README.md#results) · [View the architecture diagram](docs/images/architecture.png)
 
 ## Inside the dashboard
 
@@ -36,7 +36,7 @@ These screenshots use fictional sample data.
 
 ## Where to go next
 
-- **Try the example:** [Run the support demo](demo/README.md#running) with Cloud Spanner and Gemini.
+- **Try the example:** [Run the support demo](demo/README.md#run-it) with Cloud Spanner and Gemini.
 - **Connect your agents:** Use the [Python SDK](sdk/README.md) or the [Model Context Protocol (MCP) server](mcp/README.md).
 - **Set up Retcon:** [Connect a database and deploy](infra/README.md), [configure guardrails](docs/guardrails.md), or [run the dashboard locally](dashboard/README.md#local-development).
 - **Explore the design:** Read [how recovery works and where its limits are](docs/design.md) or see the [safety guarantees and tests](docs/invariants.md).

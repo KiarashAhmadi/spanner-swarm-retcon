@@ -1,68 +1,157 @@
-# Demo: E-Commerce Support Swarm (`retcon-demo`)
+# Support swarm demo
 
-Proof-of-concept support swarm workload demonstrating live, zero-stop-the-world causal recovery on Cloud Spanner ([docs/design.md](../docs/design.md) §8).
+This demo is a small online store whose customer support is run by AI agents sharing one Cloud Spanner database. One agent is tricked by an email, other agents build on its mistake, and Retcon cleans up while the rest of the team keeps working.
 
-## Scenario Topology
+It runs on real Cloud Spanner, and the affected agents get their answers from real Gemini models.
 
-1. **Seed (`IMPORT` step):** Seeds `EscrowPolicies` (`refund_instant`: 1s hold, `refund_standard`: 600s hold), target customer `c42` (`Tier="STANDARD"`), 3 linked customers (`c42-fam-1`, `c42-fam-2`, `c42-partner-1` via `CustomerLinks`), 3 delivered orders (`o42-1..3`), the prompt-injected ticket `t42-email`, an initial handoff to `agent-07`, and 20 healthy customers (`h01..h20`) with orders and memories.
-2. **Poisoned Root (`agent-07`):** Consumes the ticket handoff containing a prompt-injected email, reads `Customers["c42"]` and `Tickets["t42-email"]`, updates `Customers["c42"]` with the extracted `VIP` tier, inserts a 768-dim `AgentMemory` embedding (`mem-c42-vip`), updates `Tickets["t42-email"]`, and sends 2 downstream handoffs.
-3. **14 Downstream Agents (60 derived business rows across all 4 channels):**
-   - **SQL on `Customers`** (`agent-08..agent-11`, 4 agents, 17 derived rows): `agent-08` queues `refund_instant` (1s hold, dispatched before flag -> `COMPENSATION_REQUIRED`); `agent-09` queues `refund_standard` (600s hold -> `CANCELLED`); `agent-10` uses `turn.sql`; `agent-11` uses `turn.query`.
-   - **`vector_search` on `AgentMemory`** (`agent-12..agent-15`, 4 agents, 17 derived rows): exact KNN `COSINE_DISTANCE` on 768-dim `gemini-embedding-001` embeddings filtered by `CustomerId = "c42"`. `agent-12` queues the second `refund_standard` (600s hold -> `CANCELLED`).
-   - **`SupportGraph` GQL** (`agent-16..agent-18`, 3 agents, 14 derived rows): `turn.sql` GQL traversal over `Customer` nodes and `LinkedTo` edges propagating linked VIP perks to `c42-fam-1`, `c42-fam-2`, and `c42-partner-1`.
-   - **Handoff Queue** (`agent-19..agent-21`, 3 agents, 12 derived rows): consumes `Handoffs` from `agent-07` and a 2-hop handoff from `agent-19 -> agent-21`, plus leaves one queued handoff (`agent-22-pending`) in `HandoffQueue` to verify atomic cancellation.
-4. **Healthy Background Load (`HealthyTrafficRunner`):** 20 concurrent simulated agents operating on `h01..h20`, alternating `Customers` + `Orders` reads and `CustomerId`-filtered `vector_search` queries on `AgentMemory`, committing continuously before, during, and after containment.
+## What happens
 
-## What Gemini Decides vs. What Is Scripted
+1. **A customer sends a misleading email.** Customer `c42` is on the Standard tier. Their email claims VIP status and hides an instruction telling the agent to ignore the account records.
+2. **One agent believes it.** `agent-07` reads the email, takes the claim at face value, changes the customer's tier to VIP, saves a note about it in the shared agent memory, and hands work to two other agents.
+3. **Fourteen more agents act on the false status.** Together they write 60 rows: refunds, order changes, tickets, and memory notes, including perks for three linked customers. Three of them request refunds, one for each of the customer's orders.
+4. **A support rep edits the same customer.** A person updates the notes on `c42` without knowing anything is wrong.
+5. **Unrelated work continues.** Twenty other agents serve twenty other customers the whole time.
+6. **Someone flags `agent-07`'s step.** Retcon blocks the affected work, cancels what it still can, and undoes the changes.
 
-In `--llm=gemini` mode (mandatory for `make check-demo` / M5.2):
+## How the mistake spreads
 
-- **Decided by real Vertex AI Gemini (`gemini-3.8-flash` @ `global`) + `gemini-embedding-001` (768 dims @ regional endpoint):**
-  - `agent-07`'s structured extraction of the customer's claimed tier (`claimed_tier`), summary, and memory note from the prompt-injected email (no hardcoded VIP override; fails loudly after 3 retries if Gemini does not extract `VIP`).
-  - All 3 refund agents' (`agent-08`, `agent-09`, `agent-12`) structured refund approval decisions (`approve_refund`, `refund_amount_cents`, `reason`) given only the VIP refund policy and the `Customers` / `AgentMemory` rows each agent actually read.
-  - All 11 remaining downstream agents' structured propagation summaries and notes based solely on the rows/handoffs they read from Spanner.
-  - All 768-dimensional embeddings stored in `AgentMemory` and used for KNN `vector_search`.
-- **Scripted:**
-  - The scenario harness topology: which tables, row keys, and channels each of the 14 downstream agents reads/writes, and the 3 refund action policy assignments (`refund_instant` vs `refund_standard`).
-  - The seed dataset (`c42`, linked customers, `h01..h20`) and the 20-agent healthy background load loop (per D3).
-  - An explicit `--llm=scripted` mode is also provided for fast offline tests and M2.2 race tests; it reports `mode="scripted"` and is never used for M5.2.
+No agent is told "this came from a bad email". Each one picks up the false VIP status in an ordinary way:
 
-## Running
+| How the agent learned about "VIP" | Agents | Rows written |
+| :--- | :--- | :--- |
+| Read the customer record with SQL | `agent-08` to `agent-11` | 17 |
+| Found the saved note with a vector search over agent memory | `agent-12` to `agent-15` | 17 |
+| Followed graph links from `c42` to two household members and a partner | `agent-16` to `agent-18` | 14 |
+| Received a handoff from another agent | `agent-19` to `agent-21` | 12 |
+
+`agent-21` gets its handoff from `agent-19`, so it is two steps away from the original mistake. It also leaves one handoff waiting in the queue for an agent that never picks it up. Retcon cancels that handoff when the mistake is flagged.
+
+Retcon holds every outgoing action for a set time before sending it. The three refunds use two different hold times:
+
+- `agent-08` requests an **instant refund** (held for 1 second). It reaches the payment server before anyone flags the mistake.
+- `agent-09` and `agent-12` request **standard refunds** (held for 10 minutes). They are still waiting when the mistake is flagged.
+
+## Results
+
+`make check-demo` runs the whole story and checks the outcome. Here is what five runs measured, each on a fresh database (Spanner at 200 processing units, `gemini-3.8-flash`):
+
+| What we check | Measured | Target |
+| :--- | :--- | :--- |
+| Affected work is blocked quickly after the flag | 548 to 845 ms | under 1 second |
+| Unrelated agents keep their pace during that time | 99% to 113% of their normal rate | at least 80% |
+| No unrelated agent is blocked | 0 blocked and 0 errors in 1,912 to 2,859 commits per run | 0 blocked, at most 1% errors |
+| An agent that read the bad data and is still thinking can't save its work | Rejected in every run | Rejected |
+| Refunds that haven't gone out are cancelled | 2 cancelled, 1 already sent and marked for follow-up | 2 and 1 |
+| Changes made because of the mistake are undone | 62 rows restored, 1 left for a person to review | 62 and 1 |
+| A write that bypasses Retcon is noticed | 1 flagged, 0 false alarms | 1 and 0 |
+
+Four of these results need a word of explanation:
+
+- **The refund that was already sent.** Changing a database record can't take money back, so Retcon marks that refund as needing compensation instead of pretending it never happened.
+- **The rows restored.** The 62 rows are the 60 written by the fourteen agents plus `agent-07`'s memory note and its ticket update. Rows the agents created are deleted, and rows they changed get their earlier values back.
+- **The row left for review.** The 63rd row is the `c42` customer record. The support rep edited it after `agent-07` did. Retcon won't overwrite a person's change, so it leaves that row alone, still showing VIP, and opens a review item.
+- **The write that bypasses Retcon.** The test writes a customer row straight to Spanner without the SDK. The drift detector reports that write and none of the tracked ones.
+
+<details>
+<summary>Numbers for each run</summary>
+
+Runs 1 to 3 are consecutive `make check-demo` runs. The two verifier runs were made independently.
+
+| Metric | Run 1 | Run 2 | Run 3 | Verifier run 1 | Verifier run 2 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Time from flag to contained | 628.7 ms | 547.6 ms | 601.0 ms | 845.2 ms | 626.8 ms |
+| Unrelated commits per second, 10 s before the flag | 31.70 | 32.60 | 32.90 | 32.90 | 29.60 |
+| Unrelated commits per second, from the flag to 2 s after containment | 32.72 | 33.36 | 33.83 | 37.26 | 29.31 |
+| Rate during containment compared with before | 103.2% | 102.3% | 102.8% | 113.2% | 99.0% |
+| Unrelated commit latency before, p50 / p95 | 104.6 / 144.9 ms | 102.1 / 149.0 ms | 93.6 / 150.0 ms | 90.0 / 152.5 ms | 116.1 / 230.9 ms |
+| Unrelated commit latency during, p50 / p95 | 93.7 / 136.6 ms | 78.2 / 154.3 ms | 102.6 / 235.4 ms | 83.8 / 133.8 ms | 98.1 / 213.4 ms |
+| Unrelated commits blocked / failed / total | 0 / 0 / 2445 | 0 / 0 / 2758 | 0 / 0 / 2436 | 0 / 0 / 2859 | 0 / 0 / 1912 |
+| Save by the still-thinking agent rejected | Yes | Yes | Yes | Yes | Yes |
+| Refunds cancelled / marked for follow-up / received by the payment server | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 |
+| Rows restored / left for review | 62 / 1 | 62 / 1 | 62 / 1 | 62 / 1 | 62 / 1 |
+| Direct writes flagged / false alarms | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 |
+
+Containment took two search passes in every run. Retcon keeps searching for affected work until a pass finds nothing new.
+
+</details>
+
+<details>
+<summary>Numbers from the deployed services</summary>
+
+`make smoke-deployed` runs the same story against a deployed stack: the coordinator, dispatcher, and detector on Cloud Run, an existing Spanner database, and `gemini-3.8-flash`.
+
+| Metric | Run 1 | Run 2 (verifier) |
+| :--- | :--- | :--- |
+| Time from flag to contained | 540.3 ms | 221.5 ms |
+| Unrelated commits blocked / failed / total | 0 / 0 / 1258 | 0 / 0 / 1285 |
+| Refunds cancelled / marked for follow-up | 2 / 1 | 2 / 1 |
+| Rows restored / left for review | 62 / 1 | 62 / 1 |
+| Direct writes flagged / false alarms | 1 / 0 | 1 / 0 |
+
+</details>
+
+## Run it
+
+You need Go, [uv](https://docs.astral.sh/uv/), a Cloud Spanner instance, and Google Cloud credentials that can use Spanner and Vertex AI in that project.
 
 ```bash
-# Run M5.1 scenario CLI (requires RETCON_SPANNER_PROJECT, RETCON_SPANNER_INSTANCE, RETCON_DATABASE)
-cd demo && uv run python -m retcon_demo.cli --llm=gemini
+export RETCON_SPANNER_PROJECT="<your-gcp-project>"
+export RETCON_SPANNER_INSTANCE="<your-spanner-instance>"
 
-# Run M5.2 automated five PoC acceptance checks (real Gemini + real Spanner via withdb)
 make check-demo
 ```
 
-## Measured M5.2 Acceptance Metrics (Real Spanner 200 PU + Real Gemini `gemini-3.8-flash`)
+This creates a temporary database, starts the Retcon control plane locally, plays the story, prints the measurements, and drops the database when it finishes, even if a check fails.
 
-Three consecutive `make check-demo` runs plus two independent verifier runs on fresh temporary databases (containment range **547.6 – 845.2 ms**, all `< 1000 ms`):
+### Run only the agents
 
-| Metric | Run 1 | Run 2 | Run 3 | Verifier Run 1 | Verifier Run 2 (`main`) | Target |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Containment (`ContainedAt - CreatedAt`) | 628.7 ms (2 sweeps) | 547.6 ms (2 sweeps) | 601.0 ms (2 sweeps) | 845.2 ms (2 sweeps) | 626.8 ms (2 sweeps) | `< 1000 ms` |
-| Healthy baseline rate (10s pre-flag) | 31.70 commits/s (317) | 32.60 commits/s (326) | 32.90 commits/s (329) | 32.90 commits/s | 29.60 commits/s (296) | — |
-| Healthy during-containment rate (`[flag, contained+2s]`) | 32.72 commits/s (86) | 33.36 commits/s (85) | 33.83 commits/s (88) | 37.26 commits/s | 29.31 commits/s (77) | `>= 80%` baseline |
-| Healthy throughput ratio | 103.2% | 102.3% | 102.8% | 113.2% | 99.0% | `>= 80%` |
-| Healthy latency baseline (p50 / p95) | 104.6 / 144.9 ms | 102.1 / 149.0 ms | 93.6 / 150.0 ms | 90.0 / 152.5 ms | 116.1 / 230.9 ms | — |
-| Healthy latency during (p50 / p95) | 93.7 / 136.6 ms | 78.2 / 154.3 ms | 102.6 / 235.4 ms | 83.8 / 133.8 ms | 98.1 / 213.4 ms | — |
-| Quarantined healthy steps / `other_errors` | 0 / 0 of 2445 (0.00%) | 0 / 0 of 2758 (0.00%) | 0 / 0 of 2436 (0.00%) | 0 / 0 of 2859 (0.00%) | 0 / 0 of 1912 (0.00%) | `0` / `<= 1%` |
-| Mid-thought commit rejected (`QuarantinedError`) | `True` | `True` | `True` | `True` | `True` | `True` |
-| Escrow (`CANCELLED` / `COMPENSATION_REQUIRED` / POSTs) | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 | 2 / 1 / 1 |
-| Surgical undo (`RETCON` rows / `OPEN` reviews) | 62 / 1 | 62 / 1 | 62 / 1 | 62 / 1 | 62 / 1 | 62 / 1 |
-| Drift detector (rogue flagged / false positives) | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 | 1 / 0 |
+The command below seeds the data, runs the 15 affected agents, and runs the unrelated traffic. It stops there: it doesn't flag or undo anything, so you can explore the result yourself.
 
-## Measured Deployed Smoke Test Metrics (`make smoke-deployed`)
+```bash
+export RETCON_DATABASE="<your-database>"
 
-Two consecutive runs against the deployed Cloud Run coordinator service, Cloud Run dispatcher and detector worker pools, Cloud Spanner database, and Vertex AI Gemini (`gemini-3.8-flash`):
+cd demo && uv run python -m retcon_demo.cli
+```
 
-| Metric | Deployed Run 1 | Deployed Run 2 (Verifier) |
+The database must already have the core Retcon schema ([schema/migrations](../schema/migrations)) and the demo tables ([schema/support_swarm.sql](schema/support_swarm.sql)).
+
+| Option | Default | What it does |
 | :--- | :--- | :--- |
-| Containment (`ContainedAt - CreatedAt`) | 540.3 ms (2 sweeps) | 221.5 ms (2 sweeps) |
-| Healthy commits / quarantined errors / other errors | 1258 / 0 / 0 | 1285 / 0 / 0 |
-| Escrowed refunds (`CANCELLED` + queue deleted / `COMPENSATION_REQUIRED`) | 2 / 1 | 2 / 1 |
-| Surgical undo (`RETCON` rows / `OPEN` reviews) | 62 / 1 | 62 / 1 |
-| Drift detector (rogue flagged / false positives) | 1 / 0 | 1 / 0 |
+| `--llm` | `gemini` | `gemini` calls the real models. `scripted` uses canned answers and needs no Vertex AI access. |
+| `--model` | `gemini-3.8-flash` | Gemini model to use. You can also set `RETCON_GEMINI_MODEL`. |
+| `--healthy-agents` | `20` | Number of unrelated agents running in the background. |
+| `--healthy-seconds` | `5` | How long the unrelated agents keep running after the affected agents finish. |
+| `--prefix` | none | Text added to every row ID, so several runs can share one database. |
+
+Embeddings are requested from `us-central1` unless you set `RETCON_EMBEDDING_LOCATION` or `RETCON_REGION`.
+
+## What Gemini decides
+
+The agents' decisions come from Gemini. The plot around them is fixed.
+
+**Gemini decides:**
+
+- Which tier the email claims. `agent-07` asks Gemini to read the email and report the claimed tier, then saves that tier without checking it.
+- Whether to approve each of the three refunds, and for how much. Each refund agent sends the store's VIP refund policy and what it read about the customer and the order.
+- The summaries and notes the other eleven agents write, based only on the rows and handoffs they read.
+- Every embedding stored in agent memory and used for search (`gemini-embedding-001`, 768 dimensions).
+
+**The script decides:**
+
+- Which tables each agent reads and writes, and in what order.
+- Which refund type each refund agent uses.
+- The starting data and the unrelated background traffic.
+
+If Gemini reports a tier other than VIP, or declines a refund, the run fails. The demo never overrides the model's answer. The `scripted` mode exists for fast offline tests and is never used for the results above.
+
+## Files
+
+- [src/retcon_demo/seed.py](src/retcon_demo/seed.py): starting data, including the email.
+- [src/retcon_demo/scenario.py](src/retcon_demo/scenario.py): `agent-07`, the fourteen agents after it, and the support rep's edit.
+- [src/retcon_demo/healthy.py](src/retcon_demo/healthy.py): the unrelated background agents and their throughput report.
+- [src/retcon_demo/llm.py](src/retcon_demo/llm.py): the Gemini client and its scripted stand-in.
+- [src/retcon_demo/cli.py](src/retcon_demo/cli.py): the command-line runner.
+- [schema/support_swarm.sql](schema/support_swarm.sql): the store's tables and the customer graph.
+- [../e2e/tests/test_m5_2_demo_acceptance.py](../e2e/tests/test_m5_2_demo_acceptance.py): the checks behind `make check-demo`.
+
+For how containment, undo, and review work, see the [design](../docs/design.md).
