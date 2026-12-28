@@ -11,7 +11,7 @@ from typing import Any
 import mcp.types as mcp_types
 from google.cloud.spanner_v1.data_types import JsonObject
 from retcon.catalog import Catalog, TableSchema
-from retcon.client import Client
+from retcon.client import Client, Turn
 from retcon.committer import evaluate_hold_rules
 from retcon.errors import (
     DuplicateWriteError,
@@ -41,7 +41,13 @@ from retcon_mcp.schema import (
     to_json_safe,
     vector_columns,
 )
-from retcon_mcp.turns import TurnManager, UnknownTurnError
+from retcon_mcp.turns import (
+    DEFAULT_PRINCIPAL,
+    TurnConflictError,
+    TurnStore,
+    TurnTooLargeError,
+    UnknownTurnError,
+)
 
 TABLE_POLICIES_NAME = "retcon.TablePolicies"
 
@@ -227,7 +233,12 @@ def _build_update_row_schema(table: TableSchema) -> dict[str, Any]:
     }
 
 
-ToolHandler = Callable[[Mapping[str, Any]], dict[str, Any]]
+def _turn_id_arg(args: Mapping[str, Any]) -> str:
+    raw = args.get("turn_id")
+    return raw if isinstance(raw, str) else ""
+
+
+ToolHandler = Callable[[Mapping[str, Any], str], dict[str, Any]]
 
 
 class ToolRegistry:
@@ -237,7 +248,7 @@ class ToolRegistry:
         self,
         *,
         client: Client,
-        turns: TurnManager,
+        turns: TurnStore,
         catalog: Catalog,
         table_policies: Mapping[str, str],
         escrow_policies: Mapping[str, EscrowPolicyInfo],
@@ -346,7 +357,7 @@ class ToolRegistry:
             handler=self._handle_abort_turn,
         )
 
-    def _handle_begin_turn(self, args: Mapping[str, Any]) -> dict[str, Any]:
+    def _handle_begin_turn(self, args: Mapping[str, Any], principal: str) -> dict[str, Any]:
         agent_id = args.get("agent_id")
         if not isinstance(agent_id, str) or not agent_id:
             raise ValueError("agent_id must be a non-empty string")
@@ -360,38 +371,39 @@ class ToolRegistry:
         if not isinstance(kind, str):
             raise TypeError("kind must be a string")
 
-        managed = self._turns.begin_turn(
+        meta = self._turns.begin_turn(
+            principal=principal,
             agent_id=agent_id,
             run_id=run_id,
             handoff_id=handoff_id,
             kind=kind,
         )
         return {
-            "turn_id": managed.turn_id,
-            "agent_id": managed.agent_id,
-            "run_id": managed.run_id,
-            "turn_seq": managed.turn_seq,
-            "prev_step_id": managed.prev_step_id,
+            "turn_id": meta.turn_id,
+            "agent_id": meta.agent_id,
+            "run_id": meta.run_id,
+            "turn_seq": meta.turn_seq,
+            "prev_step_id": meta.prev_step_id,
         }
 
-    def _handle_commit_turn(self, args: Mapping[str, Any]) -> dict[str, Any]:
+    def _handle_commit_turn(self, args: Mapping[str, Any], principal: str) -> dict[str, Any]:
         turn_id = args.get("turn_id")
         if not isinstance(turn_id, str) or not turn_id:
             raise ValueError("turn_id must be a non-empty string")
-        managed, result = self._turns.commit_turn(turn_id)
+        meta, result = self._turns.commit_turn(turn_id, principal=principal)
         return {
-            "turn_id": managed.turn_id,
+            "turn_id": meta.turn_id,
             "step_id": result.step_id,
             "commit_ts": format_timestamp_rfc3339_utc(result.commit_ts),
-            "run_id": managed.run_id,
-            "turn_seq": managed.turn_seq,
+            "run_id": meta.run_id,
+            "turn_seq": meta.turn_seq,
         }
 
-    def _handle_abort_turn(self, args: Mapping[str, Any]) -> dict[str, Any]:
+    def _handle_abort_turn(self, args: Mapping[str, Any], principal: str) -> dict[str, Any]:
         turn_id = args.get("turn_id")
         if not isinstance(turn_id, str) or not turn_id:
             raise ValueError("turn_id must be a non-empty string")
-        self._turns.abort_turn(turn_id)
+        self._turns.abort_turn(turn_id, principal=principal)
         return {"turn_id": turn_id, "aborted": True}
 
     # ------------------------------------------------------------------
@@ -444,18 +456,29 @@ class ToolRegistry:
             handler=self._handle_receive_handoffs,
         )
 
-    def _handle_send_handoff(self, args: Mapping[str, Any]) -> dict[str, Any]:
-        managed = self._turns.get_turn(str(args.get("turn_id") or ""))
+    def _handle_send_handoff(self, args: Mapping[str, Any], principal: str) -> dict[str, Any]:
+        turn_id = _turn_id_arg(args)
         to_agent = args.get("to_agent")
         if not isinstance(to_agent, str) or not to_agent:
             raise ValueError("to_agent must be a non-empty string")
         if "payload" not in args:
             raise ValueError("payload is required")
-        with managed.lock:
-            handoff_id = managed.turn.handoff(to_agent, args["payload"])
+        payload = args["payload"]
+
+        def _apply(turn: Turn) -> tuple[dict[str, Any], str]:
+            handoff_id = turn.handoff(to_agent, payload)
+            op = {
+                "op": "handoff",
+                "handoff_id": handoff_id,
+                "to_agent": to_agent,
+                "payload": to_json_safe(payload),
+            }
+            return op, handoff_id
+
+        handoff_id = self._turns.stage_op(turn_id, principal=principal, apply_fn=_apply)
         return {"handoff_id": handoff_id, "to_agent": to_agent}
 
-    def _handle_receive_handoffs(self, args: Mapping[str, Any]) -> dict[str, Any]:
+    def _handle_receive_handoffs(self, args: Mapping[str, Any], _principal: str) -> dict[str, Any]:
         to_agent = args.get("to_agent")
         if to_agent is not None and (not isinstance(to_agent, str) or not to_agent):
             raise ValueError("to_agent must be a non-empty string when provided")
@@ -469,7 +492,6 @@ class ToolRegistry:
             received.append(handoff)
             if len(received) >= limit:
                 break
-        self._turns.cache_handoffs(received)
         return {
             "handoffs": [
                 {
@@ -520,8 +542,8 @@ class ToolRegistry:
             handler=self._handle_request_action,
         )
 
-    def _handle_request_action(self, args: Mapping[str, Any]) -> dict[str, Any]:
-        managed = self._turns.get_turn(str(args.get("turn_id") or ""))
+    def _handle_request_action(self, args: Mapping[str, Any], principal: str) -> dict[str, Any]:
+        turn_id = _turn_id_arg(args)
         action_type = args.get("action_type")
         if not isinstance(action_type, str) or not action_type:
             raise ValueError("action_type must be a non-empty string")
@@ -534,8 +556,17 @@ class ToolRegistry:
             raise ValueError("payload is required")
         payload = args["payload"]
 
-        with managed.lock:
-            action_id = managed.turn.action(action_type, payload)
+        def _apply(turn: Turn) -> tuple[dict[str, Any], str]:
+            action_id = turn.action(action_type, payload)
+            op = {
+                "op": "action",
+                "action_id": action_id,
+                "action_type": action_type,
+                "payload": to_json_safe(payload),
+            }
+            return op, action_id
+
+        action_id = self._turns.stage_op(turn_id, principal=principal, apply_fn=_apply)
 
         policy = self._escrow_policies.get(action_type)
         if policy is not None:
@@ -569,11 +600,19 @@ class ToolRegistry:
         policy = self._table_policies.get(table.name, POLICY_MVCC_RESTORE)
 
         # 1. get_<table>
-        def _handle_get(args: Mapping[str, Any], *, _tbl: TableSchema = table) -> dict[str, Any]:
-            managed = self._turns.get_turn(str(args.get("turn_id") or ""))
+        def _handle_get(
+            args: Mapping[str, Any],
+            principal: str,
+            *,
+            _tbl: TableSchema = table,
+        ) -> dict[str, Any]:
+            turn_id = _turn_id_arg(args)
             key = coerce_key_for_table(_tbl, args.get("key"))
-            with managed.lock:
-                row = managed.turn.get(_tbl.name, key)
+            row = self._turns.run_read(
+                turn_id,
+                principal=principal,
+                fn=lambda turn: turn.get(_tbl.name, key),
+            )
             return {"found": row is not None, "row": row}
 
         self._register(
@@ -592,15 +631,23 @@ class ToolRegistry:
         )
 
         # 2. query_<table>
-        def _handle_query(args: Mapping[str, Any], *, _tbl: TableSchema = table) -> dict[str, Any]:
-            managed = self._turns.get_turn(str(args.get("turn_id") or ""))
+        def _handle_query(
+            args: Mapping[str, Any],
+            principal: str,
+            *,
+            _tbl: TableSchema = table,
+        ) -> dict[str, Any]:
+            turn_id = _turn_id_arg(args)
             where = coerce_where_for_table(_tbl, args.get("where"), required=False)
             order_by = args.get("order_by")
             if order_by is not None and not isinstance(order_by, str):
                 raise ValueError("order_by must be a string")
             limit = args.get("limit", 50)
-            with managed.lock:
-                rows = managed.turn.query(_tbl.name, where=where, order_by=order_by, limit=limit)
+            rows = self._turns.run_read(
+                turn_id,
+                principal=principal,
+                fn=lambda turn: turn.query(_tbl.name, where=where, order_by=order_by, limit=limit),
+            )
             return {"rows": rows, "count": len(rows)}
 
         self._register(
@@ -624,9 +671,12 @@ class ToolRegistry:
 
         # 3. aggregate_<table> (filter required in JSON Schema AND enforced by SDK; I11)
         def _handle_aggregate(
-            args: Mapping[str, Any], *, _tbl: TableSchema = table
+            args: Mapping[str, Any],
+            principal: str,
+            *,
+            _tbl: TableSchema = table,
         ) -> dict[str, Any]:
-            managed = self._turns.get_turn(str(args.get("turn_id") or ""))
+            turn_id = _turn_id_arg(args)
             op = args.get("op")
             if not isinstance(op, str) or op.upper() not in _AGGREGATE_OPS:
                 raise ValueError(f"op must be one of {_AGGREGATE_OPS}")
@@ -634,9 +684,13 @@ class ToolRegistry:
             if column is not None and not isinstance(column, str):
                 raise ValueError("column must be a string when provided")
             where = coerce_where_for_table(_tbl, args.get("where"), required=True)
-            with managed.lock:
-                value = managed.turn.aggregate(_tbl.name, op.upper(), column=column, where=where)
-            return {"op": op.upper(), "column": column, "value": value}
+            op_upper = op.upper()
+            value = self._turns.run_read(
+                turn_id,
+                principal=principal,
+                fn=lambda turn: turn.aggregate(_tbl.name, op_upper, column=column, where=where),
+            )
+            return {"op": op_upper, "column": column, "value": value}
 
         agg_props: dict[str, Any] = {
             "turn_id": {"type": "string", "minLength": 1},
@@ -671,12 +725,13 @@ class ToolRegistry:
 
             def _handle_vector_search(
                 args: Mapping[str, Any],
+                principal: str,
                 *,
                 _tbl: TableSchema = table,
                 _vec_names: tuple[str, ...] = tuple(vec_col_names),
                 _default_col: str | None = default_vec_col,
             ) -> dict[str, Any]:
-                managed = self._turns.get_turn(str(args.get("turn_id") or ""))
+                turn_id = _turn_id_arg(args)
                 column = args.get("column", _default_col)
                 if not isinstance(column, str) or column not in _vec_names:
                     raise ValueError(f"column must be one of {list(_vec_names)}")
@@ -685,8 +740,11 @@ class ToolRegistry:
                     raise ValueError("vector must be a non-empty array of numbers")
                 k = args.get("k", 5)
                 where = coerce_where_for_table(_tbl, args.get("where"), required=False)
-                with managed.lock:
-                    rows = managed.turn.vector_search(_tbl.name, column, vector, k=k, where=where)
+                rows = self._turns.run_read(
+                    turn_id,
+                    principal=principal,
+                    fn=lambda turn: turn.vector_search(_tbl.name, column, vector, k=k, where=where),
+                )
                 return {"rows": rows, "count": len(rows)}
 
             vec_required = ["turn_id", "vector"]
@@ -726,11 +784,21 @@ class ToolRegistry:
         if policy == POLICY_READ_ONLY_TRACKED:
             return
 
-        def _handle_insert(args: Mapping[str, Any], *, _tbl: TableSchema = table) -> dict[str, Any]:
-            managed = self._turns.get_turn(str(args.get("turn_id") or ""))
+        def _handle_insert(
+            args: Mapping[str, Any],
+            principal: str,
+            *,
+            _tbl: TableSchema = table,
+        ) -> dict[str, Any]:
+            turn_id = _turn_id_arg(args)
             row = coerce_row_for_table(_tbl, args.get("row"), require_all_non_nullable=True)
-            with managed.lock:
-                managed.turn.insert(_tbl.name, row)
+            op = {"op": "insert", "table": _tbl.name, "row": to_json_safe(row)}
+
+            def _apply(turn: Turn) -> tuple[dict[str, Any], None]:
+                turn.insert(_tbl.name, row)
+                return op, None
+
+            self._turns.stage_op(turn_id, principal=principal, apply_fn=_apply)
             return {"staged": True, "op": "INSERT", "table": _tbl.name}
 
         self._register(
@@ -748,11 +816,21 @@ class ToolRegistry:
             handler=_handle_insert,
         )
 
-        def _handle_update(args: Mapping[str, Any], *, _tbl: TableSchema = table) -> dict[str, Any]:
-            managed = self._turns.get_turn(str(args.get("turn_id") or ""))
+        def _handle_update(
+            args: Mapping[str, Any],
+            principal: str,
+            *,
+            _tbl: TableSchema = table,
+        ) -> dict[str, Any]:
+            turn_id = _turn_id_arg(args)
             row = coerce_row_for_table(_tbl, args.get("row"), require_all_non_nullable=False)
-            with managed.lock:
-                managed.turn.update(_tbl.name, row)
+            op = {"op": "update", "table": _tbl.name, "row": to_json_safe(row)}
+
+            def _apply(turn: Turn) -> tuple[dict[str, Any], None]:
+                turn.update(_tbl.name, row)
+                return op, None
+
+            self._turns.stage_op(turn_id, principal=principal, apply_fn=_apply)
             return {"staged": True, "op": "UPDATE", "table": _tbl.name}
 
         self._register(
@@ -770,11 +848,21 @@ class ToolRegistry:
             handler=_handle_update,
         )
 
-        def _handle_delete(args: Mapping[str, Any], *, _tbl: TableSchema = table) -> dict[str, Any]:
-            managed = self._turns.get_turn(str(args.get("turn_id") or ""))
+        def _handle_delete(
+            args: Mapping[str, Any],
+            principal: str,
+            *,
+            _tbl: TableSchema = table,
+        ) -> dict[str, Any]:
+            turn_id = _turn_id_arg(args)
             key = coerce_key_for_table(_tbl, args.get("key"))
-            with managed.lock:
-                managed.turn.delete(_tbl.name, key)
+            op = {"op": "delete", "table": _tbl.name, "key": to_json_safe(key)}
+
+            def _apply(turn: Turn) -> tuple[dict[str, Any], None]:
+                turn.delete(_tbl.name, key)
+                return op, None
+
+            self._turns.stage_op(turn_id, principal=principal, apply_fn=_apply)
             return {"staged": True, "op": "DELETE", "table": _tbl.name}
 
         self._register(
@@ -800,6 +888,8 @@ class ToolRegistry:
         self,
         name: str,
         arguments: Mapping[str, Any] | None = None,
+        *,
+        principal: str = DEFAULT_PRINCIPAL,
     ) -> mcp_types.CallToolResult:
         """Execute a registered tool and return a structured MCP CallToolResult."""
         handler = self._handlers.get(name)
@@ -813,7 +903,7 @@ class ToolRegistry:
 
         args = arguments if arguments is not None else {}
         try:
-            payload = handler(args)
+            payload = handler(args, principal)
             return _ok_result(payload)
         except QuarantinedError as exc:
             return _error_result(
@@ -860,6 +950,20 @@ class ToolRegistry:
         except UnknownTurnError as exc:
             return _error_result(
                 code="UNKNOWN_TURN",
+                message=str(exc),
+                retryable=False,
+                stop=False,
+            )
+        except TurnConflictError as exc:
+            return _error_result(
+                code="TURN_CONFLICT",
+                message=str(exc),
+                retryable=True,
+                stop=False,
+            )
+        except TurnTooLargeError as exc:
+            return _error_result(
+                code="TURN_TOO_LARGE",
                 message=str(exc),
                 retryable=False,
                 stop=False,

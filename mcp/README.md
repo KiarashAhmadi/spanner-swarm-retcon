@@ -1,6 +1,6 @@
 # Retcon Spanner MCP Server (`retcon-mcp`)
 
-Model Context Protocol (MCP) server exposing any Retcon-attached Cloud Spanner database to MCP-compatible agent frameworks (ADK, LangGraph, CrewAI, or non-Python agents) on top of `retcon-sdk` (D25).
+Model Context Protocol (MCP) server exposing any Retcon-attached Cloud Spanner database to MCP-compatible agent frameworks (ADK, LangGraph, CrewAI, or non-Python agents) on top of `retcon-sdk` (D25, D31). In-flight turn state is persisted in `retcon.PendingTurns` (no in-process turn state or handoff cache), and the streamable HTTP transport defaults to stateless (`stateless_http=True`) so successive calls for a turn can land on different instances.
 
 ## Tools
 
@@ -17,9 +17,11 @@ Named-schema tables map `.` to `__` in tool names (for example `app.Assets` beco
 
 Tool failures return `CallToolResult(is_error=True)` with JSON payload `{"error", "retryable", "stop", "message"}`:
 
-- `QUARANTINED` (`retryable: false`, `stop: true`) — returned when an early read check or `commit_turn` hits a quarantined step, row, or cancelled handoff (`I2`); the active turn is released so the agent stops rather than retries.
+- `QUARANTINED` (`retryable: false`, `stop: true`) — returned when an early read check or `commit_turn` hits a quarantined step, row, or cancelled handoff (`I2`); the active `OPEN` turn row is deleted so the agent stops rather than retries.
 - `READ_ONLY_TABLE` — returned if a stale tool cache attempts to write to a `READ_ONLY_TRACKED` table and is rejected by `retcon-sdk`'s `ReadOnlyTableError`.
 - `UNBOUNDED_QUERY` — returned when `aggregate_<table>` is invoked without a non-empty `where` filter (`I11`).
+- `TURN_CONFLICT` (`retryable: true`, `stop: false`) — returned when concurrent updates to the same `turn_id` exhaust the 3 optimistic-concurrency retries.
+- `TURN_TOO_LARGE` (`retryable: false`, `stop: false`) — returned when serialized pending turn state would exceed the 4 MiB UTF-8 limit.
 
 ## Running
 
@@ -28,6 +30,10 @@ Required environment variables (or equivalent CLI flags):
 - `RETCON_SPANNER_PROJECT`
 - `RETCON_SPANNER_INSTANCE`
 - `RETCON_DATABASE`
+
+Optional environment variables (or equivalent CLI flags):
+
+- `RETCON_MCP_TURN_TTL_SECONDS` / `--turn-ttl-seconds` — pending turn TTL in seconds (default `1800`).
 
 ```bash
 # Streamable HTTP (serves /mcp and GET /health on 0.0.0.0:${PORT:-8080})

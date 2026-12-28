@@ -11,6 +11,7 @@ import uvicorn
 from retcon.client import Client
 
 from retcon_mcp.server import RetconMCPServer
+from retcon_mcp.turns import DEFAULT_TURN_TTL_SECONDS
 
 
 def _require_setting(cli_val: str | None, env_name: str) -> str:
@@ -59,6 +60,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Cloud Spanner database ID (default: RETCON_DATABASE).",
     )
+    parser.add_argument(
+        "--turn-ttl-seconds",
+        type=int,
+        default=int(os.environ.get("RETCON_MCP_TURN_TTL_SECONDS", str(DEFAULT_TURN_TTL_SECONDS))),
+        help=(
+            "Pending turn TTL in seconds "
+            f"(default: RETCON_MCP_TURN_TTL_SECONDS or {DEFAULT_TURN_TTL_SECONDS})."
+        ),
+    )
     return parser
 
 
@@ -70,7 +80,7 @@ def main(argv: list[str] | None = None) -> None:
 
     client = Client(project, instance, database)
     try:
-        server = RetconMCPServer(client)
+        server = RetconMCPServer(client, turn_ttl_seconds=args.turn_ttl_seconds)
         if args.transport == "stdio":
             anyio.run(server.run_stdio)
         else:

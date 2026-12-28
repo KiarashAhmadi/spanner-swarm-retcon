@@ -237,6 +237,25 @@ CREATE TABLE retcon.GuardTriggers (
   FiredAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (Source, DedupeKey);
 
+CREATE TABLE retcon.PendingTurns (     -- in-flight MCP turn state (D31); not lineage
+  TurnId STRING(36) NOT NULL,
+  Principal STRING(320) NOT NULL,      -- verified caller, or 'local' when auth is off
+  AgentId STRING(64) NOT NULL,
+  RunId STRING(64) NOT NULL,
+  TurnSeq INT64 NOT NULL,
+  Kind STRING(16) NOT NULL,
+  PrevStepId STRING(36),
+  StepId STRING(36) NOT NULL,          -- the step this turn commits as (idempotent commit)
+  Status STRING(16) NOT NULL,          -- OPEN | COMMITTED
+  State STRING(MAX) NOT NULL,          -- JSON text; emptied to '{}' on commit
+  Version INT64 NOT NULL,
+  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+  UpdatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+  ExpiresAt TIMESTAMP NOT NULL,
+  CONSTRAINT PendingTurnStatusCheck CHECK (Status IN ('OPEN','COMMITTED'))
+) PRIMARY KEY (TurnId),
+  ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 1 DAY));
+
 -- Top-level non-interleaved queues (Spanner disallows queues in named schemas and
 -- cross-schema interleaving; kept in sync with retcon.Handoffs / retcon.Actions via
 -- transactional Send/Ack).

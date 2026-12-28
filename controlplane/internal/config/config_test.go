@@ -472,7 +472,7 @@ databases:
 				store.TableActions, store.TableAgentSteps, store.TableAlerts,
 				store.TableDriftEvents, store.TableDriftRules,
 				store.TableEscrowPolicies, store.TableGuardRules, store.TableGuardTriggers,
-				store.TableHandoffs, store.TableIncidents,
+				store.TableHandoffs, store.TableIncidents, store.TablePendingTurns,
 				store.TableQuarantinedRows, store.TableReviewItems, store.TableRowHeads,
 				store.TableRowWrites, store.TableStepInputs, store.TableStepScopes,
 				store.TableStreamPartitions, store.TableTablePolicies, store.TableTrackedTables,

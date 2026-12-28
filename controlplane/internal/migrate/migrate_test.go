@@ -57,6 +57,7 @@ func TestLoadDefaultMigrations(t *testing.T) {
 		hasAlerts        bool
 		hasGuardRules    bool
 		hasGuardTriggers bool
+		hasPendingTurns  bool
 		hasChangeStream  bool
 		hasHandoffQueue  bool
 		hasActionQueue   bool
@@ -92,7 +93,12 @@ func TestLoadDefaultMigrations(t *testing.T) {
 			hasGuardRules = true
 		case strings.Contains(s, "CREATE TABLE retcon.GuardTriggers"):
 			hasGuardTriggers = true
+		case strings.Contains(s, "CREATE TABLE retcon.PendingTurns"):
+			hasPendingTurns = true
 		case strings.Contains(s, "CREATE CHANGE STREAM RetconChanges"):
+			if strings.Contains(s, "PendingTurns") {
+				t.Fatalf("RetconChanges must not watch retcon.PendingTurns: %q", s)
+			}
 			hasChangeStream = true
 		case strings.Contains(s, "CREATE QUEUE retcon_HandoffQueue"):
 			hasHandoffQueue = true
@@ -103,11 +109,11 @@ func TestLoadDefaultMigrations(t *testing.T) {
 
 	if !hasAlter || !hasSchema || !hasRetconGraph || !hasTracked || !hasRowHeads ||
 		!hasTablePolicies || !hasDriftRules || !hasAlerts || !hasGuardRules || !hasGuardTriggers ||
-		!hasChangeStream || !hasHandoffQueue || !hasActionQueue {
-		t.Fatalf("missing expected core DDL objects: alter=%v schema=%v retconGraph=%v tracked=%v rowHeads=%v policies=%v driftRules=%v alerts=%v guardRules=%v guardTriggers=%v changeStream=%v handoffQ=%v actionQ=%v",
+		!hasPendingTurns || !hasChangeStream || !hasHandoffQueue || !hasActionQueue {
+		t.Fatalf("missing expected core DDL objects: alter=%v schema=%v retconGraph=%v tracked=%v rowHeads=%v policies=%v driftRules=%v alerts=%v guardRules=%v guardTriggers=%v pendingTurns=%v changeStream=%v handoffQ=%v actionQ=%v",
 			hasAlter, hasSchema, hasRetconGraph, hasTracked, hasRowHeads,
 			hasTablePolicies, hasDriftRules, hasAlerts, hasGuardRules, hasGuardTriggers,
-			hasChangeStream, hasHandoffQueue, hasActionQueue)
+			hasPendingTurns, hasChangeStream, hasHandoffQueue, hasActionQueue)
 	}
 }
 

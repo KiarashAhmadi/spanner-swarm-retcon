@@ -70,7 +70,7 @@ for handoff in client.receive_handoffs(max_duration="5s", to_agent="worker-agent
 
 ## Public API Summary
 
-- **Client & turns:** `Client`, `Agent`, `Turn`, `CommitResult`, `Handoff`, `RowSource`
+- **Client & turns:** `Client` (including `resume_turn(...)` to reconstruct a `Turn` from persisted metadata without querying Spanner), `Agent`, `Turn` (including `export_read_state()`, `restore_read_state(...)`, optional `handoff_id`/`action_id` on `handoff()`/`action()`, and optional `step_id`/`in_transaction` on `commit()`), `CommitResult`, `Handoff`, `RowSource`
 - **Catalog, policies & keys:** `Catalog`, `TableSchema`, `ColumnSchema`, `POLICY_MVCC_RESTORE`, `POLICY_APPEND_REVERSAL`, `POLICY_DELTA_RECONCILE`, `POLICY_REVIEW_ALWAYS`, `POLICY_READ_ONLY_TRACKED`, `encode_row_key`, `parse_row_key`
 - **Errors:** `RetconError`, `QuarantinedError`, `ReadOnlyTableError`, `UnboundedQueryError`, `HandoffConsumedError`, `DuplicateWriteError`, `TransactionStateError`
 

@@ -62,6 +62,7 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
 - **`retcon.Alerts`**: Idempotent high-priority operational alerts (`AlertId`, `Kind`, `Severity`, `TableName`, `RowKey`, `CommitTs`, `IncidentId`, `StepId`, `TransactionTag`, `Source`, `Detail`, `NotifiedAt`, `CreatedAt`). `AlertId` is a deterministic hash so re-detection is idempotent; `Kind` is `QUARANTINED_ROW_MUTATED_EXTERNALLY` or `GUARD_BREACH`.
 - **`retcon.GuardRules`**: Scheduled Spanner SQL invariant rules (`RuleName`, `Query`, `IntervalSeconds`, `Mode`, `AlertChannels`, `Enabled`, `LastRunAt`). `Query` returns a `StepId` column; `Mode` is `CONTAIN` or `PREVIEW`.
 - **`retcon.GuardTriggers`**: Deduplication log for guardrail triggers (`Source`, `DedupeKey`, `StepId`, `Mode`, `IncidentId`, `FiredAt`), keyed by `(Source, DedupeKey)`.
+- **`retcon.PendingTurns`**: Durable in-flight MCP turn state (D31; not causal lineage). Stores `TurnId`, `Principal` (`'local'` when auth is disabled), `AgentId`, `RunId`, `TurnSeq`, `Kind`, `PrevStepId`, pre-allocated `StepId` (for idempotent commit), `Status` (`OPEN` | `COMMITTED`, enforced by `PendingTurnStatusCheck`), compact JSON `State` (cleared to `'{}'` on commit), optimistic concurrency `Version`, `CreatedAt`, `UpdatedAt`, and `ExpiresAt`. Uses `ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 1 DAY))` for automatic cleanup and is intentionally excluded from `RetconChanges`.
 
 ### Property Graph
 

@@ -37,6 +37,7 @@ const (
 	TableAlerts           = "retcon.Alerts"
 	TableGuardRules       = "retcon.GuardRules"
 	TableGuardTriggers    = "retcon.GuardTriggers"
+	TablePendingTurns     = "retcon.PendingTurns"
 
 	// Core Retcon secondary indexes.
 	IndexAgentStepsByConversation  = "retcon.AgentStepsByConversation"

@@ -273,6 +273,25 @@ CREATE TABLE retcon.GuardTriggers (
   FiredAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (Source, DedupeKey);
 
+CREATE TABLE retcon.PendingTurns (     -- in-flight MCP turn state (D31); not lineage
+  TurnId STRING(36) NOT NULL,
+  Principal STRING(320) NOT NULL,      -- verified caller, or 'local' when auth is off
+  AgentId STRING(64) NOT NULL,
+  RunId STRING(64) NOT NULL,
+  TurnSeq INT64 NOT NULL,
+  Kind STRING(16) NOT NULL,
+  PrevStepId STRING(36),
+  StepId STRING(36) NOT NULL,          -- the step this turn commits as (idempotent commit)
+  Status STRING(16) NOT NULL,          -- OPEN | COMMITTED
+  State STRING(MAX) NOT NULL,          -- JSON text; emptied to '{}' on commit
+  Version INT64 NOT NULL,
+  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+  UpdatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+  ExpiresAt TIMESTAMP NOT NULL,
+  CONSTRAINT PendingTurnStatusCheck CHECK (Status IN ('OPEN','COMMITTED'))
+) PRIMARY KEY (TurnId),
+  ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 1 DAY));
+
 -- Top-level non-interleaved queues (kept in sync via transactional Send/Ack).
 CREATE QUEUE retcon_HandoffQueue (
   HandoffId STRING(36) NOT NULL,
@@ -502,6 +521,9 @@ client = retcon.Client(project, instance, database)
 client.refresh_catalog()
 agent = client.agent(agent_id, run_id=None, kind="AGENT")  # resumes the conversation's last step
 turn = agent.turn(handoff=None)
+turn = client.resume_turn(agent_id=..., run_id=..., kind="AGENT", prev_step_id=None, turn_seq=0, handoff=None)  # reconstructs Turn without querying Spanner (D31)
+turn.export_read_state() -> dict[str, Any]  # JSON-safe snapshot_ts (nanosecond RFC3339), reads, checked_rows, scopes
+turn.restore_read_state(state) -> None      # restores exported state into a fresh open turn before any read
 turn.get(table, key) -> dict | None
 turn.query(table, where={...}, order_by=None, limit=50) -> list[dict]
 turn.aggregate(table, "COUNT"|"SUM"|"MIN"|"MAX"|"AVG", column=None, where={...})  # filter required; reads rows (cap 1000) and computes locally so every row is recorded
@@ -511,9 +533,9 @@ turn.think(fn, *args)  # LLM call; raises if a commit is running
 turn.insert(table, row)
 turn.update(table, row)
 turn.delete(table, key)
-turn.handoff(to_agent, payload) -> str
-turn.action(action_type, payload) -> str
-turn.commit() -> CommitResult(step_id, commit_ts)
+turn.handoff(to_agent, payload, *, handoff_id=None) -> str
+turn.action(action_type, payload, *, action_id=None) -> str
+turn.commit(*, step_id=None, in_transaction=None) -> CommitResult(step_id, commit_ts)  # in_transaction(txn) runs before gate reads
 client.receive_handoffs(max_duration="5s", *, to_agent=None) -> Iterator[Handoff]
 # Errors: QuarantinedError, UnboundedQueryError, HandoffConsumedError, DuplicateWriteError, TransactionStateError, ReadOnlyTableError
 ```
@@ -534,14 +556,15 @@ client.receive_handoffs(max_duration="5s", *, to_agent=None) -> Iterator[Handoff
 - Go integration tests run with `-p 1`. Because tests share one database, every test uses fresh UUIDs and asserts only on its own IDs.
 - Test names/docstrings explicitly name the invariant IDs they verify (e.g. `TestI4_...`).
 
-## 14. Retcon Spanner MCP Server (`retcon-mcp`, D25)
+## 14. Retcon Spanner MCP Server (`retcon-mcp`, D25, D31)
 
-Python MCP server package (`mcp/`, depending on `retcon-sdk` and the official `mcp` SDK) serving stdio (`--transport stdio`) and streamable HTTP (`--transport http`, mounted at `/mcp` plus `GET /health` returning `200 {"status":"ok"}` on `0.0.0.0:${PORT:-8080}`). Requires `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE` explicitly.
+Python MCP server package (`mcp/`, depending on `retcon-sdk` and the official `mcp` SDK) serving stdio (`--transport stdio`) and streamable HTTP (`--transport http`, mounted at `/mcp` with `stateless_http=True` by default, plus `GET /health` returning `200 {"status":"ok"}` on `0.0.0.0:${PORT:-8080}`). Requires `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE` explicitly; `--turn-ttl-seconds` / `RETCON_MCP_TURN_TTL_SECONDS` configures pending turn TTL (default `1800`).
 
-- **Turn lifecycle (state held in process, D25):**
-  - `begin_turn({agent_id, run_id?, handoff_id?, kind?})` -> `{turn_id, agent_id, run_id, turn_seq, prev_step_id}`
-  - `commit_turn({turn_id})` -> `{turn_id, step_id, commit_ts, run_id, turn_seq}`
-  - `abort_turn({turn_id})` -> `{turn_id, aborted: true}`
+- **Turn lifecycle (durable state in `retcon.PendingTurns`, D31; no in-process turn state or handoff cache):**
+  - `begin_turn({agent_id, run_id?, handoff_id?, kind?})` -> `{turn_id, agent_id, run_id, turn_seq, prev_step_id}` (inserts an `OPEN` row owned by the caller `Principal`, defaulting to `'local'`, with pre-allocated `StepId`, `Version = 0`, and `ExpiresAt = CURRENT_TIMESTAMP() + ttl_seconds`; persists only `{handoff_id, step_id, to_agent}` for consumed handoffs, never the payload).
+  - `commit_turn({turn_id})` -> `{turn_id, step_id, commit_ts, run_id, turn_seq}` (replays staged ops and marks the row `COMMITTED` with `State = '{}'` inside the SDK commit transaction; idempotent across duplicate/concurrent calls; `QuarantinedError` and `HandoffConsumedError` delete the `OPEN` row).
+  - `abort_turn({turn_id})` -> `{turn_id, aborted: true}` (deletes the `OPEN`, non-expired row owned by the caller).
+  - Reads and staged writes use optimistic concurrency on `Version` (up to 3 retries on conflict) and enforce a 4 MiB UTF-8 cap on `State`. Expired turns, wrong-principal requests, and unknown IDs return `UNKNOWN_TURN`.
 - **Per-table tools** generated dynamically from `INFORMATION_SCHEMA`, `retcon.TrackedTables`, and `retcon.TablePolicies` (named-schema tables map `.` to `__`, e.g. `app.Assets` -> `app__Assets`; no raw SQL tool is ever exposed):
   - `get_<S>({turn_id, key: {<pk>: ...}})` -> `{found, row}`
   - `query_<S>({turn_id, where?: {...}, order_by?, limit?})` -> `{rows, count}`
@@ -552,4 +575,4 @@ Python MCP server package (`mcp/`, depending on `retcon-sdk` and the official `m
   - `send_handoff({turn_id, to_agent, payload})` -> `{handoff_id, to_agent}`
   - `receive_handoffs({to_agent?, max_duration?, limit?})` -> `{handoffs, count}`
   - `request_action({turn_id, action_type, payload})` -> `{action_id, action_type, hold_seconds, approval_required, risk_tier}` (`action_type` carries an `enum` of configured `retcon.EscrowPolicies` types when non-empty)
-- **Structured errors:** Tool failures return `CallToolResult(is_error=True)` with JSON payload `{error, retryable, stop, message}`. `QuarantinedError` maps to `{"error": "QUARANTINED", "retryable": false, "stop": true, "message": "..."}` and releases the turn so the agent stops rather than retries.
+- **Structured errors:** Tool failures return `CallToolResult(is_error=True)` with JSON payload `{error, retryable, stop, message}`. `QuarantinedError` maps to `{"error": "QUARANTINED", "retryable": false, "stop": true, "message": "..."}` and deletes the `OPEN` turn row so the agent stops rather than retries. `TurnConflictError` maps to `{"error": "TURN_CONFLICT", "retryable": true, "stop": false, "message": "..."}`, and `TurnTooLargeError` maps to `{"error": "TURN_TOO_LARGE", "retryable": false, "stop": false, "message": "..."}`.

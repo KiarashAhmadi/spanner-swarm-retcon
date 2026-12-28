@@ -166,6 +166,10 @@ Checked on the real regional Cloud Spanner Enterprise instance (`200` processing
 
 - **`TO_JSON_STRING` on `ARRAY<STRING>` is rejected:** A guard rule that joined a business table to lineage with `TO_JSON_STRING([CAST(a.AccountId AS STRING)]) = rw.RowKey` failed at execution with `Unimplemented: Unsupported function: TO_JSON_STRING is not supported on values of type ARRAY<STRING>`. Compare a key column with the canonical `RowKey` through `LOWER(CAST(a.AccountId AS STRING)) = JSON_VALUE(PARSE_JSON(rw.RowKey), '$[0]')` instead (the same expression the `_Clean` views use). Checked through the deployed guard Cloud Run job and `gcloud spanner databases execute-sql` on a real instance.
 
+### M9.1 (Row Deletion Policy on Named-Schema Table)
+
+- **`ROW DELETION POLICY` on a named-schema `allow_commit_timestamp` column:** `CREATE TABLE retcon.PendingTurns (...) PRIMARY KEY (TurnId), ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 1 DAY))` (where `CreatedAt` carries `OPTIONS (allow_commit_timestamp = true)`) applies cleanly on a named-schema table via `CreateDatabase`, `UpdateDatabaseDdl` (`TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase`), and drops cleanly in `TestM6_4_AttachInspectDetachLifecycle`. Checked on the real regional Cloud Spanner Enterprise instance during `make check-integration`.
+
 ## From the public docs
 
 - Queues, Spanner Graph, and vector indexes all need Enterprise or Enterprise Plus edition.

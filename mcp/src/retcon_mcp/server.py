@@ -1,7 +1,8 @@
-"""MCP low-level Server wiring for stdio and streamable HTTP transports (M8.1, D25)."""
+"""MCP low-level Server wiring for stdio and streamable HTTP transports (M8.1, M9.1, D25, D31)."""
 
 from __future__ import annotations
 
+import functools
 import threading
 from collections.abc import Mapping
 from typing import Any
@@ -23,7 +24,12 @@ from retcon_mcp.tools import (
     load_escrow_policies,
     load_table_policies,
 )
-from retcon_mcp.turns import TurnManager
+from retcon_mcp.turns import (
+    DEFAULT_PRINCIPAL,
+    DEFAULT_TURN_TTL_SECONDS,
+    SpannerTurnStore,
+    TurnStore,
+)
 
 
 class RetconMCPServer:
@@ -38,9 +44,15 @@ class RetconMCPServer:
         catalog: Catalog | None = None,
         table_policies: Mapping[str, str] | None = None,
         escrow_policies: Mapping[str, EscrowPolicyInfo] | None = None,
+        turn_store: TurnStore | None = None,
+        turn_ttl_seconds: int = DEFAULT_TURN_TTL_SECONDS,
     ) -> None:
         self._client = client
-        self._turns = TurnManager(client)
+        self._turns: TurnStore = (
+            turn_store
+            if turn_store is not None
+            else SpannerTurnStore(client, ttl_seconds=turn_ttl_seconds)
+        )
         self._registry_lock = threading.Lock()
         self._explicit_table_policies = table_policies is not None
         self._explicit_escrow_policies = escrow_policies is not None
@@ -83,7 +95,7 @@ class RetconMCPServer:
         return self._server
 
     @property
-    def turns(self) -> TurnManager:
+    def turns(self) -> TurnStore:
         return self._turns
 
     @property
@@ -124,9 +136,12 @@ class RetconMCPServer:
         with self._registry_lock:
             registry = self._registry
         return await anyio.to_thread.run_sync(
-            registry.call_tool,
-            params.name,
-            params.arguments,
+            functools.partial(
+                registry.call_tool,
+                params.name,
+                params.arguments,
+                principal=DEFAULT_PRINCIPAL,
+            )
         )
 
     def streamable_http_app(
@@ -134,7 +149,7 @@ class RetconMCPServer:
         *,
         host: str = "0.0.0.0",
         streamable_http_path: str = "/mcp",
-        stateless_http: bool = False,
+        stateless_http: bool = True,
         json_response: bool = False,
     ) -> Starlette:
         """Build the Starlette ASGI app serving streamable HTTP at /mcp and GET /health."""
@@ -166,8 +181,9 @@ def create_http_app(
     instance: str,
     database: str,
     host: str = "0.0.0.0",
+    turn_ttl_seconds: int = DEFAULT_TURN_TTL_SECONDS,
 ) -> tuple[RetconMCPServer, Starlette]:
     """Construct a RetconMCPServer backed by Cloud Spanner and return (server, Starlette app)."""
     client = Client(project, instance, database)
-    mcp_srv = RetconMCPServer(client)
+    mcp_srv = RetconMCPServer(client, turn_ttl_seconds=turn_ttl_seconds)
     return mcp_srv, mcp_srv.streamable_http_app(host=host)

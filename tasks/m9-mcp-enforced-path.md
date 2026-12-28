@@ -2,7 +2,7 @@
 
 Make `retcon-mcp` the only way agents reach Cloud Spanner (D29). Agent identities receive `roles/run.invoker` on the MCP service and zero Spanner IAM, so the commit gate (I2), atomic lineage (I1), read-only table policies, and escrow hold rules (I9) are enforced by a server the agent cannot bypass. `retcon-sdk` remains the library embedded inside `retcon-mcp` and used by trusted in-process code (such as the demo and test harnesses).
 
-- [ ] **M9.1 Spanner-backed durable turn state**
+- [x] **M9.1 Spanner-backed durable turn state**
   - **Needs:** M8.1
   - **Files:** `schema/`, `controlplane/internal/migrate/`, `controlplane/internal/store/`, `controlplane/internal/attach/attach_test.go`, `sdk/`, `mcp/`, `docs/contracts.md`, `docs/design.md`, `docs/spanner-notes.md`
   - **Scope:** Move in-flight MCP turn state from in-process memory into `retcon.PendingTurns` with a 1-day row deletion policy (D31; supersedes the in-process part of D25). Add additive SDK helpers (`Turn.export_read_state`, `Turn.restore_read_state`, `Client.resume_turn`, optional `handoff_id`/`action_id` on `Turn.handoff`/`Turn.action`, and optional `step_id`/`in_transaction` on `Turn.commit`). Rewrite `mcp/src/retcon_mcp/turns.py` as a stateless Spanner-backed `TurnStore` with optimistic version concurrency (retry up to 3 times, then `TURN_CONFLICT`), configurable TTL (`RETCON_MCP_TURN_TTL_SECONDS`, default 1800), 4 MiB state cap (`TURN_TOO_LARGE`), atomic idempotent commit (marking the turn `COMMITTED` and clearing `State` to `'{}'` inside the commit transaction), and deletion on abort or quarantine rejection. Default streamable HTTP transport to stateless (`stateless_http=True`). Record `ROW DELETION POLICY` behaviour on named-schema tables in `docs/spanner-notes.md`.

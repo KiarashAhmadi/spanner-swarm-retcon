@@ -560,3 +560,408 @@ def test_m8_1_streamable_http_transport_health_and_tool_roundtrip() -> None:
         finally:
             http_server.should_exit = True
             thread.join(timeout=10.0)
+
+
+@pytest.mark.integration
+def test_m9_1_i1_i3_i10_cross_instance_turn_lifecycle_and_snapshot() -> None:
+    """I1, I3, I10: Begin on srv1, read and stage ops on srv2, commit on srv3 -> one snapshot, complete lineage, State='{}'."""
+    project, instance, database_id = _require_spanner_env()
+    uid = uuid.uuid4().hex[:8]
+    eid1 = f"m91-ent-1-{uid}"
+    eid2 = f"m91-ent-2-{uid}"
+    rid = f"m91-rec-{uid}"
+    action_type = f"m91.action.{uid}"
+    agent_a = f"m91-agent-a-{uid}"
+    agent_b = f"m91-agent-b-{uid}"
+    run_id = f"m91-run-{uid}"
+
+    sp_client = spanner.Client(project=project)
+    database = sp_client.instance(instance).database(database_id)
+
+    def _seed(txn: Any) -> None:
+        txn.insert_or_update(
+            "retcon.EscrowPolicies",
+            columns=["ActionType", "RiskTier", "HoldSeconds"],
+            values=[[action_type, "LOW", 60]],
+        )
+        txn.insert(
+            "Entities",
+            columns=["EntityId", "Label"],
+            values=[[eid1, "Initial-1"], [eid2, "Before-Snapshot-2"]],
+        )
+
+    database.run_in_transaction(_seed)
+
+    with (
+        retcon.Client(project, instance, database_id) as c1,
+        retcon.Client(project, instance, database_id) as c2,
+        retcon.Client(project, instance, database_id) as c3,
+    ):
+        srv1 = RetconMCPServer(c1)
+        srv2 = RetconMCPServer(c2)
+        srv3 = RetconMCPServer(c3)
+
+        # Begin on srv1
+        beg = srv1.registry.call_tool("begin_turn", {"agent_id": agent_a, "run_id": run_id})
+        assert not beg.is_error, beg.structured_content
+        tid = beg.structured_content["turn_id"]
+
+        # First read on srv2 captures the turn's SnapshotTs.
+        r1 = srv2.registry.call_tool("get_Entities", {"turn_id": tid, "key": {"EntityId": eid1}})
+        assert not r1.is_error
+        assert r1.structured_content["row"]["Label"] == "Initial-1"
+
+        # Mutate eid2 after the first read; subsequent read on srv2 must still see the old version (I3).
+        def _mutate_eid2(txn: Any) -> None:
+            txn.update(
+                "Entities", columns=["EntityId", "Label"], values=[[eid2, "After-Snapshot-2"]]
+            )
+
+        database.run_in_transaction(_mutate_eid2)
+
+        r2 = srv2.registry.call_tool("get_Entities", {"turn_id": tid, "key": {"EntityId": eid2}})
+        assert not r2.is_error
+        assert r2.structured_content["row"]["Label"] == "Before-Snapshot-2"
+
+        # Stage insert, update, handoff, and action on srv2.
+        for name, args in (
+            (
+                "insert_Records",
+                {
+                    "turn_id": tid,
+                    "row": {
+                        "RecordId": rid,
+                        "EntityId": eid1,
+                        "Amount": 100,
+                        "Score": 7,
+                        "State": "OPEN",
+                        "Body": "Cross-instance",
+                    },
+                },
+            ),
+            (
+                "update_Entities",
+                {"turn_id": tid, "row": {"EntityId": eid1, "Label": "Updated-1"}},
+            ),
+        ):
+            res = srv2.registry.call_tool(name, args)
+            assert not res.is_error, f"{name} failed: {res.structured_content}"
+
+        ho = srv2.registry.call_tool(
+            "send_handoff",
+            {"turn_id": tid, "to_agent": agent_b, "payload": {"record_id": rid}},
+        )
+        assert not ho.is_error, ho.structured_content
+        handoff_id = ho.structured_content["handoff_id"]
+
+        act = srv2.registry.call_tool(
+            "request_action",
+            {"turn_id": tid, "action_type": action_type, "payload": {"record_id": rid}},
+        )
+        assert not act.is_error, act.structured_content
+        action_id = act.structured_content["action_id"]
+
+        # Commit on srv3.
+        com = srv3.registry.call_tool("commit_turn", {"turn_id": tid})
+        assert not com.is_error, com.structured_content
+        step_id = com.structured_content["step_id"]
+
+    # Verify single SnapshotTs, complete lineage, and PendingTurns cleared to '{}'.
+    step_rows = _query_all(
+        database,
+        "SELECT SnapshotTs, Status FROM retcon.AgentSteps WHERE StepId = @sid",
+        {"sid": step_id},
+        {"sid": param_types.STRING},
+    )
+    assert len(step_rows) == 1
+    snap_ts, status = step_rows[0]
+    assert snap_ts is not None and status == "CLEAN"
+
+    input_rows = _query_all(
+        database,
+        "SELECT TableName, RowKey, SnapshotTs FROM retcon.StepInputs WHERE StepId = @sid",
+        {"sid": step_id},
+        {"sid": param_types.STRING},
+    )
+    assert {(r[0], r[1]) for r in input_rows} == {
+        ("Entities", json.dumps([eid1])),
+        ("Entities", json.dumps([eid2])),
+    }
+    assert all(r[2] == snap_ts for r in input_rows)
+
+    write_rows = _query_all(
+        database,
+        "SELECT TableName, RowKey, Op FROM retcon.RowWrites WHERE StepId = @sid",
+        {"sid": step_id},
+        {"sid": param_types.STRING},
+    )
+    assert {(r[0], r[1], r[2]) for r in write_rows} == {
+        ("Records", json.dumps([rid]), "INSERT"),
+        ("Entities", json.dumps([eid1]), "UPDATE"),
+    }
+
+    assert _query_all(
+        database,
+        "SELECT StepId, ToAgent, Status FROM retcon.Handoffs WHERE HandoffId = @hid",
+        {"hid": handoff_id},
+        {"hid": param_types.STRING},
+    ) == [[step_id, agent_b, "QUEUED"]]
+    assert _query_all(
+        database,
+        "SELECT StepId, ActionType, Status FROM retcon.Actions WHERE ActionId = @aid",
+        {"aid": action_id},
+        {"aid": param_types.STRING},
+    ) == [[step_id, action_type, "PENDING"]]
+
+    pending_rows = _query_all(
+        database,
+        "SELECT Status, State, StepId FROM retcon.PendingTurns WHERE TurnId = @tid",
+        {"tid": tid},
+        {"tid": param_types.STRING},
+    )
+    assert pending_rows == [["COMMITTED", "{}", step_id]]
+
+
+@pytest.mark.integration
+def test_m9_1_i2_cross_instance_quarantine_rejects_commit_and_deletes_pending() -> None:
+    """I2: Quarantine between read on srv1 and commit on srv2 rejects with QUARANTINED and deletes retcon.PendingTurns row."""
+    project, instance, database_id = _require_spanner_env()
+    uid = uuid.uuid4().hex[:8]
+    eid = f"m91-q-ent-{uid}"
+    derived_eid = f"m91-q-derived-{uid}"
+    src_step_id = str(uuid.uuid4())
+    run_id = f"m91-q-run-{uid}"
+
+    sp_client = spanner.Client(project=project)
+    database = sp_client.instance(instance).database(database_id)
+
+    def _seed(txn: Any) -> None:
+        txn.insert(
+            "retcon.AgentSteps",
+            columns=[
+                "StepId",
+                "AgentId",
+                "RunId",
+                "TurnSeq",
+                "Kind",
+                "PrevStepId",
+                "SnapshotTs",
+                "CommitTs",
+                "Status",
+                "IncidentId",
+                "QuarantinedAt",
+            ],
+            values=[
+                [
+                    src_step_id,
+                    f"m91-q-src-{uid}",
+                    f"m91-q-src-run-{uid}",
+                    0,
+                    "AGENT",
+                    None,
+                    None,
+                    spanner.COMMIT_TIMESTAMP,
+                    "CLEAN",
+                    None,
+                    None,
+                ]
+            ],
+        )
+        txn.insert(
+            "Entities",
+            columns=["EntityId", "Label", "RetconStepId", "RetconCommitTs"],
+            values=[[eid, "Clean-Then-Poisoned", src_step_id, spanner.COMMIT_TIMESTAMP]],
+        )
+
+    database.run_in_transaction(_seed)
+
+    with (
+        retcon.Client(project, instance, database_id) as c1,
+        retcon.Client(project, instance, database_id) as c2,
+    ):
+        srv1 = RetconMCPServer(c1)
+        srv2 = RetconMCPServer(c2)
+
+        beg = srv1.registry.call_tool(
+            "begin_turn", {"agent_id": f"m91-q-reader-{uid}", "run_id": run_id}
+        )
+        assert not beg.is_error
+        tid = beg.structured_content["turn_id"]
+
+        r = srv1.registry.call_tool("get_Entities", {"turn_id": tid, "key": {"EntityId": eid}})
+        assert not r.is_error and r.structured_content["found"] is True
+
+        ins = srv1.registry.call_tool(
+            "insert_Entities",
+            {"turn_id": tid, "row": {"EntityId": derived_eid, "Label": "Should-Not-Commit"}},
+        )
+        assert not ins.is_error
+
+        # Quarantine the source step before srv2 commits.
+        def _quarantine(txn: Any) -> None:
+            txn.update(
+                "retcon.AgentSteps",
+                columns=["StepId", "Status", "QuarantinedAt"],
+                values=[[src_step_id, "QUARANTINED", spanner.COMMIT_TIMESTAMP]],
+            )
+
+        database.run_in_transaction(_quarantine)
+
+        com = srv2.registry.call_tool("commit_turn", {"turn_id": tid})
+        assert com.is_error is True
+        assert com.structured_content["error"] == "QUARANTINED"
+        assert com.structured_content["stop"] is True
+        assert com.structured_content["retryable"] is False
+
+    assert (
+        _query_all(
+            database,
+            "SELECT TurnId FROM retcon.PendingTurns WHERE TurnId = @tid",
+            {"tid": tid},
+            {"tid": param_types.STRING},
+        )
+        == []
+    )
+    assert (
+        _query_all(
+            database,
+            "SELECT EntityId FROM Entities WHERE EntityId = @eid",
+            {"eid": derived_eid},
+            {"eid": param_types.STRING},
+        )
+        == []
+    )
+
+
+@pytest.mark.integration
+def test_m9_1_i1_idempotent_and_concurrent_commit_turn() -> None:
+    """I1: Duplicate and concurrent commit_turn calls produce exactly one AgentSteps row and identical results."""
+    project, instance, database_id = _require_spanner_env()
+    uid = uuid.uuid4().hex[:8]
+    run_id_seq = f"m91-idem-seq-{uid}"
+    run_id_conc = f"m91-idem-conc-{uid}"
+    eid_seq = f"m91-idem-e1-{uid}"
+    eid_conc = f"m91-idem-e2-{uid}"
+
+    sp_client = spanner.Client(project=project)
+    database = sp_client.instance(instance).database(database_id)
+
+    with (
+        retcon.Client(project, instance, database_id) as c1,
+        retcon.Client(project, instance, database_id) as c2,
+    ):
+        srv1 = RetconMCPServer(c1)
+        srv2 = RetconMCPServer(c2)
+
+        # Sequential duplicate commit_turn
+        beg1 = srv1.registry.call_tool(
+            "begin_turn", {"agent_id": f"m91-idem-a-{uid}", "run_id": run_id_seq}
+        )
+        tid1 = beg1.structured_content["turn_id"]
+        assert not srv1.registry.call_tool(
+            "insert_Entities", {"turn_id": tid1, "row": {"EntityId": eid_seq, "Label": "Once"}}
+        ).is_error
+        first = srv1.registry.call_tool("commit_turn", {"turn_id": tid1})
+        second = srv2.registry.call_tool("commit_turn", {"turn_id": tid1})
+        assert not first.is_error and not second.is_error
+        assert first.structured_content["step_id"] == second.structured_content["step_id"]
+        assert first.structured_content["commit_ts"] == second.structured_content["commit_ts"]
+
+        # Concurrent commit_turn across two threads and two server instances
+        beg2 = srv1.registry.call_tool(
+            "begin_turn", {"agent_id": f"m91-idem-b-{uid}", "run_id": run_id_conc}
+        )
+        tid2 = beg2.structured_content["turn_id"]
+        assert not srv1.registry.call_tool(
+            "insert_Entities", {"turn_id": tid2, "row": {"EntityId": eid_conc, "Label": "Race"}}
+        ).is_error
+
+        barrier = threading.Barrier(2)
+        results: list[Any] = [None, None]
+
+        def _worker(idx: int, srv: RetconMCPServer) -> None:
+            barrier.wait()
+            results[idx] = srv.registry.call_tool("commit_turn", {"turn_id": tid2})
+
+        t_a = threading.Thread(target=_worker, args=(0, srv1))
+        t_b = threading.Thread(target=_worker, args=(1, srv2))
+        t_a.start()
+        t_b.start()
+        t_a.join(timeout=30.0)
+        t_b.join(timeout=30.0)
+
+        assert results[0] is not None and not results[0].is_error, results[0]
+        assert results[1] is not None and not results[1].is_error, results[1]
+        assert results[0].structured_content["step_id"] == results[1].structured_content["step_id"]
+        assert (
+            results[0].structured_content["commit_ts"] == results[1].structured_content["commit_ts"]
+        )
+
+    steps_conc = _query_all(
+        database,
+        "SELECT StepId FROM retcon.AgentSteps WHERE RunId = @rid",
+        {"rid": run_id_conc},
+        {"rid": param_types.STRING},
+    )
+    assert len(steps_conc) == 1
+
+
+@pytest.mark.integration
+def test_m9_1_expired_and_wrong_principal_return_unknown_turn() -> None:
+    """Expired turns and wrong-principal calls return UNKNOWN_TURN; abort_turn deletes the row."""
+    project, instance, database_id = _require_spanner_env()
+    uid = uuid.uuid4().hex[:8]
+
+    sp_client = spanner.Client(project=project)
+    database = sp_client.instance(instance).database(database_id)
+
+    with retcon.Client(project, instance, database_id) as client:
+        short_srv = RetconMCPServer(client, turn_ttl_seconds=1)
+        beg_exp = short_srv.registry.call_tool(
+            "begin_turn", {"agent_id": f"m91-exp-{uid}", "run_id": f"m91-exp-run-{uid}"}
+        )
+        assert not beg_exp.is_error
+        tid_exp = beg_exp.structured_content["turn_id"]
+
+        time.sleep(1.2)
+        exp_read = short_srv.registry.call_tool(
+            "get_Entities", {"turn_id": tid_exp, "key": {"EntityId": f"missing-{uid}"}}
+        )
+        assert exp_read.is_error is True
+        assert exp_read.structured_content["error"] == "UNKNOWN_TURN"
+        exp_commit = short_srv.registry.call_tool("commit_turn", {"turn_id": tid_exp})
+        assert exp_commit.is_error is True
+        assert exp_commit.structured_content["error"] == "UNKNOWN_TURN"
+
+        srv = RetconMCPServer(client, turn_ttl_seconds=60)
+        beg_p = srv.registry.call_tool(
+            "begin_turn",
+            {"agent_id": f"m91-own-{uid}", "run_id": f"m91-own-run-{uid}"},
+            principal="alice@example.com",
+        )
+        assert not beg_p.is_error
+        tid_p = beg_p.structured_content["turn_id"]
+
+        for tool, args in (
+            ("get_Entities", {"turn_id": tid_p, "key": {"EntityId": f"missing-{uid}"}}),
+            ("insert_Entities", {"turn_id": tid_p, "row": {"EntityId": f"m91-no-{uid}"}}),
+            ("commit_turn", {"turn_id": tid_p}),
+            ("abort_turn", {"turn_id": tid_p}),
+        ):
+            wrong = srv.registry.call_tool(tool, args, principal="bob@example.com")
+            assert wrong.is_error is True
+            assert wrong.structured_content["error"] == "UNKNOWN_TURN"
+
+        ab = srv.registry.call_tool("abort_turn", {"turn_id": tid_p}, principal="alice@example.com")
+        assert ab.is_error is False
+        assert ab.structured_content == {"turn_id": tid_p, "aborted": True}
+
+    assert (
+        _query_all(
+            database,
+            "SELECT TurnId FROM retcon.PendingTurns WHERE TurnId = @tid",
+            {"tid": tid_p},
+            {"tid": param_types.STRING},
+        )
+        == []
+    )

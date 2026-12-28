@@ -14,7 +14,7 @@ from google.cloud.spanner_v1 import param_types
 from google.cloud.spanner_v1.data_types import JsonObject
 
 from retcon.catalog import Catalog, TableSchema
-from retcon.errors import QuarantinedError, UnboundedQueryError
+from retcon.errors import QuarantinedError, TransactionStateError, UnboundedQueryError
 from retcon.rowkey import encode_row_key_typed, extract_table_key, normalize_base64_bytes
 from retcon.types import (
     AGGREGATE_ROW_LIMIT,
@@ -317,6 +317,135 @@ class SnapshotReader:
     @property
     def scopes(self) -> tuple[ScopeRecord, ...]:
         return tuple(self._scopes)
+
+    def export_state(self) -> dict[str, Any]:
+        """Export snapshot timestamp, read lineage, checked rows, and scopes as JSON-safe state."""
+        return {
+            "snapshot_ts": (
+                format_timestamp_rfc3339_utc(self._snapshot_ts)
+                if self._snapshot_ts is not None
+                else None
+            ),
+            "reads": [
+                {
+                    "table": r.table,
+                    "row_key": r.row_key,
+                    "source_step_id": r.source_step_id,
+                    "snapshot_ts": format_timestamp_rfc3339_utc(r.snapshot_ts),
+                }
+                for r in self._reads
+            ],
+            "checked_rows": sorted([t, k] for t, k in self._checked_rows),
+            "scopes": [
+                {
+                    "table": s.table,
+                    "kind": s.kind,
+                    "filters": dict(s.filters),
+                    "row_limit": s.row_limit,
+                    "snapshot_ts": format_timestamp_rfc3339_utc(s.snapshot_ts),
+                }
+                for s in self._scopes
+            ],
+        }
+
+    def restore_state(self, state: Mapping[str, Any]) -> None:
+        """Restore previously exported state into a fresh SnapshotReader before any reads."""
+        if self._snapshot_ts is not None or self._reads or self._checked_rows or self._scopes:
+            raise TransactionStateError(
+                "Cannot restore reader state after reads or snapshot timestamp have been recorded"
+            )
+        if not isinstance(state, Mapping):
+            raise TypeError(f"state must be a mapping, got {type(state).__name__}")
+
+        raw_snapshot_ts = state.get("snapshot_ts")
+        if raw_snapshot_ts is None:
+            snapshot_ts: datetime.datetime | None = None
+        elif isinstance(raw_snapshot_ts, str):
+            snapshot_ts = parse_timestamp_rfc3339(raw_snapshot_ts)
+        else:
+            raise TypeError(
+                f"state['snapshot_ts'] must be an RFC 3339 string or None, "
+                f"got {type(raw_snapshot_ts).__name__}"
+            )
+
+        raw_reads = state.get("reads", [])
+        if not isinstance(raw_reads, list):
+            raise TypeError("state['reads'] must be a list")
+        reads: list[ReadRecord] = []
+        for entry in raw_reads:
+            if not isinstance(entry, Mapping):
+                raise TypeError("each entry in state['reads'] must be a mapping")
+            table = entry.get("table")
+            row_key = entry.get("row_key")
+            source_step_id = entry.get("source_step_id")
+            r_ts = entry.get("snapshot_ts")
+            if (
+                not isinstance(table, str)
+                or not isinstance(row_key, str)
+                or not isinstance(source_step_id, str)
+                or not isinstance(r_ts, str)
+            ):
+                raise TypeError(f"Invalid read record in exported state: {entry!r}")
+            reads.append(
+                ReadRecord(
+                    table=table,
+                    row_key=row_key,
+                    source_step_id=source_step_id,
+                    snapshot_ts=parse_timestamp_rfc3339(r_ts),
+                )
+            )
+
+        raw_checked = state.get("checked_rows", [])
+        if not isinstance(raw_checked, list):
+            raise TypeError("state['checked_rows'] must be a list")
+        checked_rows: set[tuple[str, str]] = set()
+        for pair in raw_checked:
+            if (
+                not isinstance(pair, (list, tuple))
+                or len(pair) != 2
+                or not isinstance(pair[0], str)
+                or not isinstance(pair[1], str)
+            ):
+                raise ValueError(f"Invalid checked_rows entry in exported state: {pair!r}")
+            checked_rows.add((pair[0], pair[1]))
+
+        raw_scopes = state.get("scopes", [])
+        if not isinstance(raw_scopes, list):
+            raise TypeError("state['scopes'] must be a list")
+        scopes: list[ScopeRecord] = []
+        for entry in raw_scopes:
+            if not isinstance(entry, Mapping):
+                raise TypeError("each entry in state['scopes'] must be a mapping")
+            table = entry.get("table")
+            kind = entry.get("kind")
+            filters = entry.get("filters")
+            row_limit = entry.get("row_limit")
+            s_ts = entry.get("snapshot_ts")
+            if (
+                not isinstance(table, str)
+                or not isinstance(kind, str)
+                or not isinstance(filters, Mapping)
+                or (
+                    row_limit is not None
+                    and (isinstance(row_limit, bool) or not isinstance(row_limit, int))
+                )
+                or not isinstance(s_ts, str)
+            ):
+                raise ValueError(f"Invalid scope record in exported state: {entry!r}")
+            scopes.append(
+                ScopeRecord(
+                    table=table,
+                    kind=kind,
+                    filters=dict(filters),
+                    row_limit=row_limit,
+                    snapshot_ts=parse_timestamp_rfc3339(s_ts),
+                )
+            )
+
+        self._snapshot_ts = snapshot_ts
+        self._reads = reads
+        self._checked_rows = checked_rows
+        self._scopes = scopes
 
     def _open_snapshot(self) -> Any:
         if self._snapshot_ts is None:

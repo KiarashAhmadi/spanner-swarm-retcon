@@ -136,6 +136,15 @@ class Turn:
         if self._in_commit:
             raise TransactionStateError("Turn operation cannot run while commit() is active")
 
+    def export_read_state(self) -> dict[str, Any]:
+        """Export this turn's snapshot timestamp and recorded read lineage as JSON-safe state."""
+        return self._reader.export_state()
+
+    def restore_read_state(self, state: Mapping[str, Any]) -> None:
+        """Restore exported read state into this open turn before any reads are executed."""
+        self._ensure_open()
+        self._reader.restore_state(state)
+
     # ------------------------------------------------------------------
     # Read phase (single consistent snapshot; early quarantine check D8)
     # ------------------------------------------------------------------
@@ -289,31 +298,40 @@ class Turn:
             )
         )
 
-    def handoff(self, to_agent: str, payload: Any) -> str:
+    def handoff(self, to_agent: str, payload: Any, *, handoff_id: str | None = None) -> str:
         self._ensure_open()
         if not to_agent:
             raise ValueError("to_agent must be non-empty")
-        handoff_id = str(uuid.uuid4())
+        if handoff_id is not None and (not isinstance(handoff_id, str) or not handoff_id):
+            raise ValueError("handoff_id must be a non-empty string when provided")
+        resolved_handoff_id = handoff_id if handoff_id is not None else str(uuid.uuid4())
         self._pending_handoffs.append(
-            PendingHandoff(handoff_id=handoff_id, to_agent=to_agent, payload=payload)
+            PendingHandoff(handoff_id=resolved_handoff_id, to_agent=to_agent, payload=payload)
         )
-        return handoff_id
+        return resolved_handoff_id
 
-    def action(self, action_type: str, payload: Any) -> str:
+    def action(self, action_type: str, payload: Any, *, action_id: str | None = None) -> str:
         self._ensure_open()
         if not action_type:
             raise ValueError("action_type must be non-empty")
-        action_id = str(uuid.uuid4())
+        if action_id is not None and (not isinstance(action_id, str) or not action_id):
+            raise ValueError("action_id must be a non-empty string when provided")
+        resolved_action_id = action_id if action_id is not None else str(uuid.uuid4())
         self._pending_actions.append(
-            PendingAction(action_id=action_id, action_type=action_type, payload=payload)
+            PendingAction(action_id=resolved_action_id, action_type=action_type, payload=payload)
         )
-        return action_id
+        return resolved_action_id
 
     # ------------------------------------------------------------------
     # Commit phase (serializable quarantine gate + atomic mutations; I1, I2)
     # ------------------------------------------------------------------
 
-    def commit(self) -> CommitResult:
+    def commit(
+        self,
+        *,
+        step_id: str | None = None,
+        in_transaction: Callable[[Any], None] | None = None,
+    ) -> CommitResult:
         self._ensure_open()
         self._in_commit = True
         try:
@@ -331,6 +349,8 @@ class Turn:
                 pending_handoffs=self._pending_handoffs,
                 pending_actions=self._pending_actions,
                 consumed_handoff=self._handoff,
+                step_id=step_id,
+                in_transaction=in_transaction,
             )
         finally:
             self._in_commit = False
@@ -488,6 +508,40 @@ class Client:
             last_step_id=last_step_id,
             next_turn_seq=next_turn_seq,
         )
+
+    def resume_turn(
+        self,
+        *,
+        agent_id: str,
+        run_id: str,
+        kind: str = KIND_AGENT,
+        prev_step_id: str | None = None,
+        turn_seq: int = 0,
+        handoff: Handoff | None = None,
+    ) -> Turn:
+        """Reconstruct a Turn directly from persisted metadata without querying Spanner."""
+        if not isinstance(agent_id, str) or not agent_id:
+            raise ValueError("agent_id must be non-empty")
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("run_id must be non-empty")
+        if kind not in VALID_STEP_KINDS:
+            raise ValueError(
+                f"Invalid step kind {kind!r}; expected one of {sorted(VALID_STEP_KINDS)}"
+            )
+        if isinstance(turn_seq, bool) or not isinstance(turn_seq, int) or turn_seq < 0:
+            raise ValueError("turn_seq must be a non-negative integer")
+        if prev_step_id is not None and (not isinstance(prev_step_id, str) or not prev_step_id):
+            raise ValueError("prev_step_id must be a non-empty string when provided")
+
+        agent = Agent(
+            self,
+            agent_id=agent_id,
+            run_id=run_id,
+            kind=kind,
+            last_step_id=prev_step_id,
+            next_turn_seq=turn_seq,
+        )
+        return Turn(agent, self._database, self.catalog, handoff=handoff)
 
     def receive_handoffs(
         self,

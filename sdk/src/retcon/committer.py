@@ -6,7 +6,7 @@ import datetime
 import decimal
 import json
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from google.cloud import spanner
@@ -327,6 +327,7 @@ class TurnCommitter:
         pending_actions: Sequence[PendingAction],
         consumed_handoff: Handoff | None,
         step_id: str | None = None,
+        in_transaction: Callable[[Any], None] | None = None,
     ) -> CommitResult:
         """Run the commit gate and apply all mutations atomically in one Spanner transaction."""
         resolved_step_id = step_id or str(uuid.uuid4())
@@ -336,6 +337,12 @@ class TurnCommitter:
             # Capture the transaction object from the latest retry attempt so we can read
             # txn.committed after run_in_transaction finishes committing.
             last_txn[0] = txn
+
+            # Run optional caller hook before gate reads so idempotent wrappers can
+            # short-circuit cleanly when already committed, while buffered mutations are
+            # still aborted if a subsequent gate read raises.
+            if in_transaction is not None:
+                in_transaction(txn)
 
             # ------------------------------------------------------------------
             # 1. Commit gate reads (rerun on every Spanner abort retry; I2)
