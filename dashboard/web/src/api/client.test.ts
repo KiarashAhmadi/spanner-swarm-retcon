@@ -32,16 +32,16 @@ describe('API client multi-database prefixing and isolation (I6, I9, I12)', () =
     expect(apiPath('policies', null)).toBe('/api/policies');
 
     expect(apiPath('/overview', 'support-swarm')).toBe('/api/db/support-swarm/overview');
-    expect(apiPath('/policies', 'banking-ledger')).toBe('/api/db/banking-ledger/policies');
-    expect(apiPath('alerts?kind=GUARD_BREACH', 'bank/prod')).toBe(
-      '/api/db/bank%2Fprod/alerts?kind=GUARD_BREACH',
+    expect(apiPath('/policies', 'brownfield-db')).toBe('/api/db/brownfield-db/policies');
+    expect(apiPath('alerts?kind=GUARD_BREACH', 'team/prod')).toBe(
+      '/api/db/team%2Fprod/alerts?kind=GUARD_BREACH',
     );
   });
 
   it('I6/I12: global endpoints never prefix with /api/db even when active database is set', async () => {
     const fetchMock = mockFetchOk({ status: 'ok', databases: [] });
-    setActiveDatabase('banking-ledger');
-    expect(getActiveDatabase()).toBe('banking-ledger');
+    setActiveDatabase('brownfield-db');
+    expect(getActiveDatabase()).toBe('brownfield-db');
 
     await api.getMe();
     await api.getHealth();
@@ -66,7 +66,7 @@ describe('API client multi-database prefixing and isolation (I6, I9, I12)', () =
     await api.listActions({ approval_status: 'REQUIRED', status: 'PENDING', limit: 50 });
     await api.previewStep('step-1');
 
-    setActiveDatabase('banking-ledger');
+    setActiveDatabase('brownfield-db');
     await api.getOverview();
     await api.listPolicies();
     await api.createIncident({ step_id: 'step-2', reason: 'poisoned ledger entry' });
@@ -86,18 +86,18 @@ describe('API client multi-database prefixing and isolation (I6, I9, I12)', () =
       '/api/db/support-swarm/alerts?kind=GUARD_BREACH&limit=10&offset=5',
       '/api/db/support-swarm/actions?approval_status=REQUIRED&status=PENDING&limit=50',
       '/api/db/support-swarm/preview',
-      '/api/db/banking-ledger/overview',
-      '/api/db/banking-ledger/policies',
-      '/api/db/banking-ledger/incidents',
-      '/api/db/banking-ledger/incidents/inc-9/reviews',
-      '/api/db/banking-ledger/resume',
+      '/api/db/brownfield-db/overview',
+      '/api/db/brownfield-db/policies',
+      '/api/db/brownfield-db/incidents',
+      '/api/db/brownfield-db/incidents/inc-9/reviews',
+      '/api/db/brownfield-db/resume',
     ]);
   });
 
   it('I6/I12: createApiClient supports explicit per-database binding and unprefixed fallback', async () => {
     const fetchMock = mockFetchOk({});
     const clientA = createApiClient('support-swarm');
-    const clientB = createApiClient('banking-ledger');
+    const clientB = createApiClient('brownfield-db');
     const fallbackClient = createApiClient(null);
 
     await clientA.listTableRows('Orders', { quarantined: true, limit: 20 });
@@ -108,9 +108,9 @@ describe('API client multi-database prefixing and isolation (I6, I9, I12)', () =
 
     expect(fetchMock.mock.calls.map((c) => c[0])).toEqual([
       '/api/db/support-swarm/tables/Orders/rows?quarantined=true&limit=20',
-      '/api/db/banking-ledger/tables/LedgerEntries/history?row_key=%5B%22e-1%22%5D',
-      '/api/db/banking-ledger/tables/LedgerEntries/diff?row_key=%5B%22e-1%22%5D&commit_ts=2026-12-27T00%3A00%3A00Z',
-      '/api/db/banking-ledger/lineage/step-7?direction=forward&max_depth=5',
+      '/api/db/brownfield-db/tables/LedgerEntries/history?row_key=%5B%22e-1%22%5D',
+      '/api/db/brownfield-db/tables/LedgerEntries/diff?row_key=%5B%22e-1%22%5D&commit_ts=2026-12-27T00%3A00%3A00Z',
+      '/api/db/brownfield-db/lineage/step-7?direction=forward&max_depth=5',
       '/api/policies',
     ]);
   });
@@ -118,14 +118,14 @@ describe('API client multi-database prefixing and isolation (I6, I9, I12)', () =
   it('I9: decideActionApproval posts decision without client-supplied decided_by on prefixed and unprefixed routes', async () => {
     const fetchMock = mockFetchOk({ action_id: 'act-1', approval_status: 'APPROVED' });
 
-    setActiveDatabase('banking-ledger');
+    setActiveDatabase('brownfield-db');
     await api.decideActionApproval('act-1', { decision: 'approve' });
 
     setActiveDatabase(null);
     await api.decideActionApproval('act/2', { decision: 'reject' });
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/db/banking-ledger/actions/act-1/approval');
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/db/brownfield-db/actions/act-1/approval');
     expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
       method: 'POST',
       body: JSON.stringify({ decision: 'approve' }),
@@ -140,11 +140,11 @@ describe('API client multi-database prefixing and isolation (I6, I9, I12)', () =
   it('I6/I12: resolveDatabaseSelection prioritizes URL param, then stored DB, then registry default', () => {
     const dbs = [
       { id: 'support-swarm', default: true },
-      { id: 'banking-ledger', default: false },
+      { id: 'brownfield-db', default: false },
     ];
-    expect(resolveDatabaseSelection('banking-ledger', 'support-swarm', dbs)).toBe('banking-ledger');
-    expect(resolveDatabaseSelection(null, 'banking-ledger', dbs)).toBe('banking-ledger');
-    expect(resolveDatabaseSelection('unknown-db', 'banking-ledger', dbs)).toBe('banking-ledger');
+    expect(resolveDatabaseSelection('brownfield-db', 'support-swarm', dbs)).toBe('brownfield-db');
+    expect(resolveDatabaseSelection(null, 'brownfield-db', dbs)).toBe('brownfield-db');
+    expect(resolveDatabaseSelection('unknown-db', 'brownfield-db', dbs)).toBe('brownfield-db');
     expect(resolveDatabaseSelection('unknown-db', 'also-unknown', dbs)).toBe('support-swarm');
     expect(resolveDatabaseSelection(null, null, dbs)).toBe('support-swarm');
     expect(resolveDatabaseSelection(null, null, [])).toBeNull();

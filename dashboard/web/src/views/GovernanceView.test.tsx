@@ -85,7 +85,7 @@ describe('Dashboard database selector, governance views, and action approval UI 
         return respond({
           databases: [
             { id: 'support-swarm', default: true },
-            { id: 'banking-ledger', default: false },
+            { id: 'brownfield-db', default: false },
           ],
         });
       }
@@ -119,9 +119,9 @@ describe('Dashboard database selector, governance views, and action approval UI 
         });
       }
       if (url.includes('/actions')) {
-        const isBank = url.startsWith('/api/db/banking-ledger/');
+        const isSecondary = url.startsWith('/api/db/brownfield-db/');
         return respond({
-          actions: isBank
+          actions: isSecondary
             ? [
                 {
                   action_id: 'act-42',
@@ -208,22 +208,22 @@ describe('Dashboard database selector, governance views, and action approval UI 
     expect(dbBtn?.textContent).toContain('support-swarm');
     expect(window.localStorage.getItem(DB_STORAGE_KEY)).toBe('support-swarm');
 
-    // Open database selector menu and switch to banking-ledger.
+    // Open database selector menu and switch to brownfield-db.
     await act(async () => {
       dbBtn!.click();
     });
     await flush();
-    const bankOpt = document.querySelector('[data-testid="db-option-banking-ledger"]') as HTMLButtonElement | null;
-    expect(bankOpt).not.toBeNull();
+    const secondaryOpt = document.querySelector('[data-testid="db-option-brownfield-db"]') as HTMLButtonElement | null;
+    expect(secondaryOpt).not.toBeNull();
     await act(async () => {
-      bankOpt!.click();
+      secondaryOpt!.click();
     });
     await flush();
 
-    expect(window.localStorage.getItem(DB_STORAGE_KEY)).toBe('banking-ledger');
-    expect(requests.some((r) => r.url.startsWith('/api/db/banking-ledger/actions'))).toBe(true);
+    expect(window.localStorage.getItem(DB_STORAGE_KEY)).toBe('brownfield-db');
+    expect(requests.some((r) => r.url.startsWith('/api/db/brownfield-db/actions'))).toBe(true);
 
-    // Gated action from banking-ledger renders with Approve button.
+    // Gated action from brownfield-db renders with Approve button.
     const approveBtn = container.querySelector('[data-testid="approve-action-act-42"]') as HTMLButtonElement | null;
     expect(approveBtn).not.toBeNull();
 
@@ -243,7 +243,7 @@ describe('Dashboard database selector, governance views, and action approval UI 
     await flush();
 
     const approvalCall = requests.find(
-      (r) => r.url === '/api/db/banking-ledger/actions/act-42/approval' && r.method === 'POST',
+      (r) => r.url === '/api/db/brownfield-db/actions/act-42/approval' && r.method === 'POST',
     );
     expect(approvalCall).toBeDefined();
     expect(approvalCall?.body).toBe(JSON.stringify({ decision: 'approve' }));
@@ -265,7 +265,7 @@ describe('Dashboard database selector, governance views, and action approval UI 
     await flush();
     const rejectCall = requests.find(
       (r) =>
-        r.url === '/api/db/banking-ledger/actions/act-42/approval' &&
+        r.url === '/api/db/brownfield-db/actions/act-42/approval' &&
         r.method === 'POST' &&
         r.body === JSON.stringify({ decision: 'reject' }),
     );

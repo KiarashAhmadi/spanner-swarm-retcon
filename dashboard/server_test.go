@@ -1357,10 +1357,10 @@ func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 			wantQ   string
 		}{
 			{"/api/databases", "/v1/databases", ""},
-			{"/api/db/banking-ledger/overview", "/v1/db/banking-ledger/overview", ""},
-			{"/api/db/banking-ledger/policies", "/v1/db/banking-ledger/policies", ""},
-			{"/api/db/banking-ledger/alerts?kind=GUARD_BREACH&limit=25&offset=0", "/v1/db/banking-ledger/alerts", "kind=GUARD_BREACH&limit=25&offset=0"},
-			{"/api/db/banking-ledger/actions?approval_status=REQUIRED&limit=50", "/v1/db/banking-ledger/actions", "approval_status=REQUIRED&limit=50"},
+			{"/api/db/brownfield-db/overview", "/v1/db/brownfield-db/overview", ""},
+			{"/api/db/brownfield-db/policies", "/v1/db/brownfield-db/policies", ""},
+			{"/api/db/brownfield-db/alerts?kind=GUARD_BREACH&limit=25&offset=0", "/v1/db/brownfield-db/alerts", "kind=GUARD_BREACH&limit=25&offset=0"},
+			{"/api/db/brownfield-db/actions?approval_status=REQUIRED&limit=50", "/v1/db/brownfield-db/actions", "approval_status=REQUIRED&limit=50"},
 			{"/api/db/support-swarm/tables", "/v1/db/support-swarm/tables", ""},
 		}
 		for _, tc := range cases {
@@ -1405,56 +1405,56 @@ func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 			},
 			{
 				name:    "prefixed incidents flag",
-				inPath:  "/api/db/banking-ledger/incidents",
-				wantEsc: "/v1/db/banking-ledger/incidents",
+				inPath:  "/api/db/brownfield-db/incidents",
+				wantEsc: "/v1/db/brownfield-db/incidents",
 				field:   "flagged_by",
 				dupKey:  "FLAGGED_BY",
 				body:    `{"step_id":"s-1","reason":"bad","flagged_by":"spoof@evil","FLAGGED_BY":"spoof2@evil"}`,
 			},
 			{
 				name:    "prefixed incidents flag trailing slash",
-				inPath:  "/api/db/banking-ledger/incidents/",
-				wantEsc: "/v1/db/banking-ledger/incidents/",
+				inPath:  "/api/db/brownfield-db/incidents/",
+				wantEsc: "/v1/db/brownfield-db/incidents/",
 				field:   "flagged_by",
 				dupKey:  "Flagged_By",
 				body:    `{"step_id":"s-1","reason":"bad","Flagged_By":"spoof@evil"}`,
 			},
 			{
 				name:    "prefixed review resolution",
-				inPath:  "/api/db/banking-ledger/incidents/inc-42/reviews",
-				wantEsc: "/v1/db/banking-ledger/incidents/inc-42/reviews",
+				inPath:  "/api/db/brownfield-db/incidents/inc-42/reviews",
+				wantEsc: "/v1/db/brownfield-db/incidents/inc-42/reviews",
 				field:   "resolved_by",
 				dupKey:  "Resolved_By",
 				body:    `{"table":"LedgerEntries","row_key":"[\"e1\"]","choice":"apply_policy","resolved_by":"spoof@evil","Resolved_By":"spoof2@evil"}`,
 			},
 			{
 				name:    "prefixed review resolution trailing slash",
-				inPath:  "/api/db/banking-ledger/incidents/inc-42/reviews/",
-				wantEsc: "/v1/db/banking-ledger/incidents/inc-42/reviews/",
+				inPath:  "/api/db/brownfield-db/incidents/inc-42/reviews/",
+				wantEsc: "/v1/db/brownfield-db/incidents/inc-42/reviews/",
 				field:   "resolved_by",
 				dupKey:  "RESOLVED_BY",
 				body:    `{"table":"LedgerEntries","row_key":"[\"e1\"]","choice":"keep_current","RESOLVED_BY":"spoof@evil"}`,
 			},
 			{
 				name:    "prefixed action approval",
-				inPath:  "/api/db/banking-ledger/actions/act-99/approval",
-				wantEsc: "/v1/db/banking-ledger/actions/act-99/approval",
+				inPath:  "/api/db/brownfield-db/actions/act-99/approval",
+				wantEsc: "/v1/db/brownfield-db/actions/act-99/approval",
 				field:   "decided_by",
 				dupKey:  "DECIDED_BY",
 				body:    `{"decision":"approve","decided_by":"spoof@evil","DECIDED_BY":"spoof2@evil"}`,
 			},
 			{
 				name:    "prefixed action approval trailing slash",
-				inPath:  "/api/db/banking-ledger/actions/act-99/approval/",
-				wantEsc: "/v1/db/banking-ledger/actions/act-99/approval/",
+				inPath:  "/api/db/brownfield-db/actions/act-99/approval/",
+				wantEsc: "/v1/db/brownfield-db/actions/act-99/approval/",
 				field:   "decided_by",
 				dupKey:  "Decided_By",
 				body:    `{"decision":"reject","Decided_By":"spoof@evil"}`,
 			},
 			{
 				name:    "encoded db and action id preserve RawPath and stamp",
-				inPath:  "/%61pi/db/bank%2Fprod/actions/act%2F7/approval",
-				wantEsc: "/v1/db/bank%2Fprod/actions/act%2F7/approval",
+				inPath:  "/%61pi/db/team%2Fprod/actions/act%2F7/approval",
+				wantEsc: "/v1/db/team%2Fprod/actions/act%2F7/approval",
 				field:   "decided_by",
 				dupKey:  "DECIDED_BY",
 				body:    `{"decision":"approve","DECIDED_BY":"spoof@evil"}`,
@@ -1492,9 +1492,9 @@ func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 		before := hits.Load()
 		for _, p := range []string{
 			"/api/db//incidents",
-			"/api//db/banking-ledger/incidents",
-			"/api/db/banking-ledger//incidents",
-			"/api/db/banking-ledger/actions//act-1/approval",
+			"/api//db/brownfield-db/incidents",
+			"/api/db/brownfield-db//incidents",
+			"/api/db/brownfield-db/actions//act-1/approval",
 			"/api/actions//act-1/approval",
 		} {
 			req := httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{"decision":"approve","decided_by":"evil"}`))
@@ -1509,14 +1509,14 @@ func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 
 	t.Run("unauthenticated and invalid JSON on prefixed approval route fail before forwarding", func(t *testing.T) {
 		before := hits.Load()
-		req := httptest.NewRequest(http.MethodPost, "/api/db/banking-ledger/actions/act-1/approval", strings.NewReader(`{bad`))
+		req := httptest.NewRequest(http.MethodPost, "/api/db/brownfield-db/actions/act-1/approval", strings.NewReader(`{bad`))
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("unauthenticated status = %d, want 401", rec.Code)
 		}
 
-		req = httptest.NewRequest(http.MethodPost, "/api/db/banking-ledger/actions/act-1/approval", strings.NewReader(`[]`))
+		req = httptest.NewRequest(http.MethodPost, "/api/db/brownfield-db/actions/act-1/approval", strings.NewReader(`[]`))
 		req.Header.Set(iapJWTHeader, "valid")
 		rec = httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -1530,7 +1530,7 @@ func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 	})
 
 	t.Run("prefixed preview and resolve routes proxy without stamping", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/api/db/banking-ledger/preview", strings.NewReader(`{"step_id":"s-1"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/db/brownfield-db/preview", strings.NewReader(`{"step_id":"s-1"}`))
 		req.Header.Set(iapJWTHeader, "valid")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -1538,7 +1538,7 @@ func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 			t.Fatalf("POST preview status = %d %s", rec.Code, rec.Body.String())
 		}
 		_, p, _, _, b := readGot()
-		if p != "/v1/db/banking-ledger/preview" || string(b) != `{"step_id":"s-1"}` {
+		if p != "/v1/db/brownfield-db/preview" || string(b) != `{"step_id":"s-1"}` {
 			t.Errorf("preview upstream = %q body=%q", p, string(b))
 		}
 	})
@@ -1620,7 +1620,7 @@ func TestI6_I12_ProxyRefusesTriggersEndpoint(t *testing.T) {
 		}
 		paths := []string{
 			"/api/triggers",
-			"/api/db/banking-ledger/triggers",
+			"/api/db/brownfield-db/triggers",
 		}
 		for _, p := range paths {
 			for _, method := range methods {
@@ -1648,46 +1648,46 @@ func TestI6_I12_ProxyRefusesTriggersEndpoint(t *testing.T) {
 		variants := []string{
 			// Plain and query string
 			"/api/triggers?source=spoof",
-			"/api/db/banking-ledger/triggers?source=spoof",
+			"/api/db/brownfield-db/triggers?source=spoof",
 			// Trailing slashes
 			"/api/triggers/",
 			"/api/triggers///",
-			"/api/db/banking-ledger/triggers/",
-			"/api/db/banking-ledger/triggers//",
+			"/api/db/brownfield-db/triggers/",
+			"/api/db/brownfield-db/triggers//",
 			// Double slashes
 			"/api//triggers",
 			"//api/triggers",
-			"/api//db/banking-ledger/triggers",
-			"/api/db//banking-ledger/triggers",
-			"/api/db/banking-ledger//triggers",
-			"/api//db//banking-ledger//triggers/",
+			"/api//db/brownfield-db/triggers",
+			"/api/db//brownfield-db/triggers",
+			"/api/db/brownfield-db//triggers",
+			"/api//db//brownfield-db//triggers/",
 			// Percent-encoded
 			"/api/%74riggers",
 			"/%61pi/triggers",
-			"/%61pi/db/banking-ledger/triggers",
-			"/api/%64b/banking-ledger/triggers",
-			"/api/%64%62/banking-ledger/%74riggers",
-			"/api/db/banking-ledger/%74riggers",
-			"/api/db/banking-ledger/%74riggers/",
-			"/api/db/bank%2Fprod/triggers",
-			"/api/db/bank%2Fprod/triggers/",
-			"/api/db/bank%2Fprod/%74riggers",
-			"/api/db/banking-ledger/triggers%2F",
+			"/%61pi/db/brownfield-db/triggers",
+			"/api/%64b/brownfield-db/triggers",
+			"/api/%64%62/brownfield-db/%74riggers",
+			"/api/db/brownfield-db/%74riggers",
+			"/api/db/brownfield-db/%74riggers/",
+			"/api/db/team%2Fprod/triggers",
+			"/api/db/team%2Fprod/triggers/",
+			"/api/db/team%2Fprod/%74riggers",
+			"/api/db/brownfield-db/triggers%2F",
 			// Mixed-case db and triggers
-			"/api/DB/banking-ledger/triggers",
-			"/api/Db/banking-ledger/triggers",
-			"/api/dB/banking-ledger/triggers",
-			"/api/DB/banking-ledger/triggers/",
-			"/api/DB/banking-ledger//triggers",
-			"/api/Db/bank%2Fprod/%74riggers",
+			"/api/DB/brownfield-db/triggers",
+			"/api/Db/brownfield-db/triggers",
+			"/api/dB/brownfield-db/triggers",
+			"/api/DB/brownfield-db/triggers/",
+			"/api/DB/brownfield-db//triggers",
+			"/api/Db/team%2Fprod/%74riggers",
 			"/api/Triggers",
-			"/api/db/banking-ledger/TRIGGERS",
+			"/api/db/brownfield-db/TRIGGERS",
 			// Dot-segment traversal and subpaths
 			"/api/foo/../triggers",
-			"/api/db/banking-ledger/foo/../triggers",
+			"/api/db/brownfield-db/foo/../triggers",
 			"/api/foo/%2e%2e/triggers",
 			"/api/triggers/extra",
-			"/api/db/banking-ledger/triggers/extra",
+			"/api/db/brownfield-db/triggers/extra",
 			// Database literally named "triggers" targeting triggers endpoint
 			"/api/db/triggers/triggers",
 		}
@@ -1728,11 +1728,11 @@ func TestI6_I12_ProxyRefusesTriggersEndpoint(t *testing.T) {
 			"/api/triggers",
 			"/api/triggers/",
 			"/api//triggers",
-			"/api/db/banking-ledger/triggers",
-			"/api/db/banking-ledger/triggers/",
-			"/api/db/banking-ledger//triggers",
-			"/api/DB/banking-ledger/%74riggers",
-			"/api/db/bank%2Fprod/triggers",
+			"/api/db/brownfield-db/triggers",
+			"/api/db/brownfield-db/triggers/",
+			"/api/db/brownfield-db//triggers",
+			"/api/DB/brownfield-db/%74riggers",
+			"/api/db/team%2Fprod/triggers",
 		}
 		for _, target := range directTargets {
 			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"source":"forged","mode":"contain","step_id":"s-1"}`))
@@ -1752,8 +1752,8 @@ func TestI6_I12_ProxyRefusesTriggersEndpoint(t *testing.T) {
 		for _, target := range []string{
 			"/api/triggers",
 			"/api//triggers",
-			"/api/db/banking-ledger/triggers",
-			"/api/DB/banking-ledger/triggers",
+			"/api/db/brownfield-db/triggers",
+			"/api/DB/brownfield-db/triggers",
 		} {
 			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"source":"forged"}`))
 			rec := httptest.NewRecorder()
@@ -1773,7 +1773,7 @@ func TestI6_I12_ProxyRefusesTriggersEndpoint(t *testing.T) {
 			wantOut string
 		}{
 			{"/api/tables/triggers/rows", "/v1/tables/triggers/rows"},
-			{"/api/db/banking-ledger/tables/triggers/rows", "/v1/db/banking-ledger/tables/triggers/rows"},
+			{"/api/db/brownfield-db/tables/triggers/rows", "/v1/db/brownfield-db/tables/triggers/rows"},
 			{"/api/db/triggers/overview", "/v1/db/triggers/overview"},
 		}
 		for _, tc := range allowed {

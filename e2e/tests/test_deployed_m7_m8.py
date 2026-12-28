@@ -12,13 +12,13 @@ Agreed environment variables (with Terraform live/runtime outputs):
   - RETCON_SPANNER_INSTANCE
   - RETCON_REGION
   - RETCON_DATABASE                         (default DB, e.g. support-swarm)
-  - RETCON_DATABASE_B                       (secondary DB, e.g. banking-ledger)
+  - RETCON_DATABASE_B                       (secondary DB, e.g. brownfield-db)
   - RETCON_MCP_URL                          (Cloud Run retcon-mcp service URL)
   - RETCON_SMOKE_SINK_URL                   (Cloud Run retcon-smoke-sink service URL)
   - RETCON_ACTIONS_SUBSCRIPTION             (default: retcon-actions-smoke)
   - RETCON_COMPENSATIONS_SUBSCRIPTION       (default: retcon-compensations-smoke)
   - RETCON_QUARANTINE_EVENTS_SUBSCRIPTION   (default: retcon-quarantine-events-smoke)
-  - RETCON_GUARD_JOB                        (default: retcon-guard-banking-ledger)
+  - RETCON_GUARD_JOB                        (default: retcon-guard-brownfield-db)
   - RETCON_SINK_SECRET                      (default: retcon-sink-token)
   - RETCON_WORKFLOW_NAME                    (default: retcon-action-sink)
   - RETCON_MCP_ID_TOKEN                     (optional override for test_deployed_m8_1 MCP token)
@@ -434,7 +434,7 @@ class _McpStreamableHttpClient:
 
 @pytest.mark.deployed
 def test_deployed_m8_3_i6_i12_multi_database_isolation() -> None:
-    """I6, I12: Incidents on support-swarm are invisible through every banking-ledger endpoint and vice versa."""
+    """I6, I12: Incidents on support-swarm are invisible through every brownfield-db endpoint and vice versa."""
     import retcon
 
     coord_url = _require_env("RETCON_COORDINATOR_URL").rstrip("/")
@@ -597,7 +597,7 @@ def test_deployed_m7_1_i6_i7_i12_policies_ledger_reversal_and_balance_reconcile(
     headers = {"Authorization": f"Bearer {id_token}"}
     db_prefix = f"{coord_url}/v1/db/{quote(db_b, safe='')}"
 
-    # Verify configured banking-ledger policies via GET /v1/db/{db_b}/policies.
+    # Verify configured brownfield-db policies via GET /v1/db/{db_b}/policies.
     pol_resp = httpx.get(f"{db_prefix}/policies", headers=headers, timeout=20.0)
     assert pol_resp.status_code == 200, f"GET policies failed: {pol_resp.text}"
     policies = {p["table"]: p for p in (pol_resp.json().get("policies") or [])}
@@ -618,7 +618,7 @@ def test_deployed_m7_1_i6_i7_i12_policies_ledger_reversal_and_balance_reconcile(
     posted_at = datetime.now(UTC)
 
     # 1. Seed initial account with Balance = 1000.00.
-    t_seed = client.agent("banking-seed", run_id=run_id).turn()
+    t_seed = client.agent("brownfield-seed", run_id=run_id).turn()
     t_seed.insert(
         "Accounts",
         {
@@ -632,7 +632,7 @@ def test_deployed_m7_1_i6_i7_i12_policies_ledger_reversal_and_balance_reconcile(
     t_seed.commit()
 
     # 2. Poisoned turn debits Balance by -200.00 (to 800.00) and appends a LedgerEntries row.
-    t_poison = client.agent("banking-poison", run_id=run_id).turn()
+    t_poison = client.agent("brownfield-poison", run_id=run_id).turn()
     acct_row = t_poison.get("Accounts", (acct_id,))
     assert acct_row is not None
     t_poison.update(
@@ -655,7 +655,7 @@ def test_deployed_m7_1_i6_i7_i12_policies_ledger_reversal_and_balance_reconcile(
     poison_res = t_poison.commit()
 
     # 3. Concurrent healthy deposit (+50.00 -> 850.00) lands on top without reading poisoned state.
-    t_deposit = client.agent("banking-deposit", run_id=f"{run_id}-dep", kind="HUMAN").turn()
+    t_deposit = client.agent("brownfield-deposit", run_id=f"{run_id}-dep", kind="HUMAN").turn()
     t_deposit.update(
         "Accounts",
         {
@@ -679,7 +679,7 @@ def test_deployed_m7_1_i6_i7_i12_policies_ledger_reversal_and_balance_reconcile(
         f"Unexpected preview rows: {prev_rows}"
     )
 
-    # 5. Flag + resolve on banking-ledger.
+    # 5. Flag + resolve on brownfield-db.
     flag_resp = httpx.post(
         f"{db_prefix}/incidents",
         headers=headers,
@@ -1085,7 +1085,7 @@ def test_deployed_m7_4_i4_i5_guard_rule_contained_once_across_two_executions() -
     instance = _require_env("RETCON_SPANNER_INSTANCE")
     region = _require_env("RETCON_REGION")
     db_b = _require_env("RETCON_DATABASE_B")
-    guard_job = _env_or_default("RETCON_GUARD_JOB", "retcon-guard-banking-ledger")
+    guard_job = _env_or_default("RETCON_GUARD_JOB", "retcon-guard-brownfield-db")
 
     headers = {"Authorization": f"Bearer {id_token}"}
     db_prefix = f"{coord_url}/v1/db/{quote(db_b, safe='')}"
@@ -1236,7 +1236,7 @@ def test_deployed_m8_1_i1_i2_i6_mcp_multi_turn_quarantine_and_undo() -> None:
     run_id = _unique_run_id("m8-1-mcp")
     sp_client = spanner.Client(project=project)
 
-    # Adapt cleanly to whichever database retcon-mcp is attached to (support-swarm or banking-ledger).
+    # Adapt cleanly to whichever database retcon-mcp is attached to (support-swarm or brownfield-db).
     if "insert_Customers" in tools:
         mcp_db_id = db_a
         table = "Customers"

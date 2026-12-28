@@ -107,7 +107,7 @@ func TestM8_2_I6_I9_I12_RetconApplyDryRunApplyIdempotencyAndPrune(t *testing.T) 
 
 	manifestV1 := `apiVersion: retcon.dev/v1
 databases:
-  - id: banking-test
+  - id: brownfield-test
     project: ${RETCON_SPANNER_PROJECT}
     instance: ${RETCON_SPANNER_INSTANCE}
     database: ${TEST_DB_NAME}
@@ -191,14 +191,14 @@ databases:
 	if err := json.Unmarshal(stdout.Bytes(), &regEntries); err != nil {
 		t.Fatalf("unmarshal registry: %v", err)
 	}
-	if len(regEntries) != 2 || regEntries[0].ID != "banking-test" || regEntries[0].Database != dbID || regEntries[1].ID != "other-unreached" {
+	if len(regEntries) != 2 || regEntries[0].ID != "brownfield-test" || regEntries[0].Database != dbID || regEntries[1].ID != "other-unreached" {
 		t.Fatalf("unexpected registry entries: %+v", regEntries)
 	}
 
-	// 2. First --dry-run (filtered to --database=banking-test) must report DDL + metadata adds and write nothing (I12).
+	// 2. First --dry-run (filtered to --database=brownfield-test) must report DDL + metadata adds and write nothing (I12).
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"apply", "-f", manifestPath, "--database=banking-test", "--dry-run"}, env, &stdout, &stderr); code != 0 {
+	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--dry-run"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply dry-run 1 exit=%d stderr=%q", code, stderr.String())
 	}
 	dry1 := stdout.String()
@@ -229,7 +229,7 @@ databases:
 	// 3. First --apply.
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"apply", "-f", manifestPath, "--database=banking-test", "--apply"}, env, &stdout, &stderr); code != 0 {
+	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--apply"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply 1 exit=%d stderr=%q", code, stderr.String())
 	}
 
@@ -254,7 +254,7 @@ databases:
 	// 4. Second --dry-run after --apply MUST print no changes (I12).
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"apply", "-f", manifestPath, "--database=banking-test", "--dry-run"}, env, &stdout, &stderr); code != 0 {
+	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--dry-run"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply dry-run 2 exit=%d stderr=%q", code, stderr.String())
 	}
 	dry2 := stdout.String()
@@ -321,7 +321,7 @@ databases:
 	// Dry-run v2: must show compensable action notice (I9), changes for escrow+guard, and NOT delete manual-tag (I6).
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"apply", "-f", manifestPath, "--database=banking-test", "--dry-run"}, env, &stdout, &stderr); code != 0 {
+	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--dry-run"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply dry-run v2 exit=%d stderr=%q", code, stderr.String())
 	}
 	dryV2 := stdout.String()
@@ -341,7 +341,7 @@ databases:
 	// Apply v2: prints notice before applying, preserves LastRunAt and manual-tag.
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"apply", "-f", manifestPath, "--database=banking-test", "--apply"}, env, &stdout, &stderr); code != 0 {
+	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--apply"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply v2 exit=%d stderr=%q", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "makes 1 existing COMPENSATION_REQUIRED action(s) eligible") {
@@ -373,7 +373,7 @@ databases:
 	// Second dry-run after v2 apply must print no changes.
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"apply", "-f", manifestPath, "--database=banking-test", "--dry-run"}, env, &stdout, &stderr); code != 0 {
+	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--dry-run"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply dry-run v2 post-apply exit=%d stderr=%q", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "no changes required") {
@@ -383,7 +383,7 @@ databases:
 	// 6. --prune removes manual-tag cleanly and subsequent --dry-run --prune prints no changes.
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"apply", "-f", manifestPath, "--database=banking-test", "--dry-run", "--prune"}, env, &stdout, &stderr); code != 0 {
+	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--dry-run", "--prune"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply dry-run --prune exit=%d stderr=%q", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "- [remove] retcon.DriftRules (*, manual-tag)") {
@@ -395,13 +395,13 @@ databases:
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"apply", "-f", manifestPath, "--database=banking-test", "--apply", "--prune"}, env, &stdout, &stderr); code != 0 {
+	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--apply", "--prune"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply --prune exit=%d stderr=%q", code, stderr.String())
 	}
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"apply", "-f", manifestPath, "--database=banking-test", "--dry-run", "--prune"}, env, &stdout, &stderr); code != 0 {
+	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--dry-run", "--prune"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply dry-run post-prune exit=%d stderr=%q", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "no changes required") {

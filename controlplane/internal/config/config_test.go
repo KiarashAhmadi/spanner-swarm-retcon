@@ -20,10 +20,10 @@ func TestParse_ValidManifestEnvInterpolationAndDefaults(t *testing.T) {
 # Comment with ${UNSET_COMMENT_VAR} must be ignored.
 apiVersion: retcon.dev/v1
 databases:
-  - id: banking-ledger
+  - id: brownfield-db
     project: ${RETCON_SPANNER_PROJECT}
     instance: ${RETCON_SPANNER_INSTANCE}
-    database: banking-ledger
+    database: brownfield-db
     service_account: ${RETCON_SA:-}
     tables:
       - {name: Accounts, tracking: inline, policy: MVCC_RESTORE}
@@ -349,7 +349,7 @@ func TestExampleManifestAndRegistryJSON(t *testing.T) {
 	if len(cfg.Databases) != 2 {
 		t.Fatalf("expected 2 databases in example manifest, got %d", len(cfg.Databases))
 	}
-	if cfg.Databases[0].ID != "support-swarm" || cfg.Databases[1].ID != "banking-ledger" {
+	if cfg.Databases[0].ID != "support-swarm" || cfg.Databases[1].ID != "brownfield-db" {
 		t.Fatalf("unexpected database IDs: %s, %s", cfg.Databases[0].ID, cfg.Databases[1].ID)
 	}
 	if len(cfg.Databases[0].Queries) != 1 || cfg.Databases[0].Queries[0].Name != "customer_links" {
@@ -366,7 +366,7 @@ func TestExampleManifestAndRegistryJSON(t *testing.T) {
 	}
 	want := []RegistryEntry{
 		{ID: "support-swarm", Project: "demo-proj", Instance: "demo-inst", Database: "support-swarm"},
-		{ID: "banking-ledger", Project: "demo-proj", Instance: "demo-inst", Database: "banking-ledger"},
+		{ID: "brownfield-db", Project: "demo-proj", Instance: "demo-inst", Database: "brownfield-db"},
 	}
 	if !reflect.DeepEqual(entries, want) {
 		t.Fatalf("registry entries = %+v, want %+v", entries, want)
@@ -514,10 +514,10 @@ func TestI6_I12_BuildApplyPlan_MixedInlineSidecarCleanViewAndIdempotency(t *test
 	yamlSrc := `
 apiVersion: retcon.dev/v1
 databases:
-  - id: banking-ledger
+  - id: brownfield-db
     project: proj
     instance: inst
-    database: banking-ledger
+    database: brownfield-db
     tables:
       - {name: Accounts, tracking: inline, policy: DELTA_RECONCILE, delta_columns: [Balance], clean_view: true}
       - name: ledger.LedgerEntries
@@ -535,7 +535,7 @@ databases:
 	report := &attach.InspectReport{
 		Project:          "proj",
 		Instance:         "inst",
-		Database:         "banking-ledger",
+		Database:         "brownfield-db",
 		Edition:          attach.EditionEnterprise,
 		QueuesSupported:  true,
 		GraphSupported:   true,
@@ -605,7 +605,7 @@ databases:
 	afterReport := &attach.InspectReport{
 		Project:          "proj",
 		Instance:         "inst",
-		Database:         "banking-ledger",
+		Database:         "brownfield-db",
 		Edition:          attach.EditionEnterprise,
 		QueuesSupported:  true,
 		GraphSupported:   true,

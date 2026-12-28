@@ -14,11 +14,11 @@ import (
 
 func TestParseApplyAndRegistryArgs(t *testing.T) {
 	// apply defaults to --dry-run, supports -f and --file, --database, --prune.
-	a, err := parseApplyArgs([]string{"-f", "retcon.yaml", "--database=banking-ledger", "--prune"})
+	a, err := parseApplyArgs([]string{"-f", "retcon.yaml", "--database=brownfield-db", "--prune"})
 	if err != nil {
 		t.Fatalf("parseApplyArgs: %v", err)
 	}
-	if a.file != "retcon.yaml" || a.databaseID != "banking-ledger" || !a.dryRun || a.apply || !a.prune {
+	if a.file != "retcon.yaml" || a.databaseID != "brownfield-db" || !a.dryRun || a.apply || !a.prune {
 		t.Fatalf("unexpected applyArgs: %+v", a)
 	}
 

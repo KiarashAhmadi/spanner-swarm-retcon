@@ -17,5 +17,5 @@ Enable any MCP-compatible agent framework to plug into Retcon, package declarati
 - [x] **M8.3 Multi-database control plane and dashboard switcher**
   - **Needs:** M6.1, M8.2
   - **Files:** `controlplane/internal/registry/`, `controlplane/cmd/coordinator/`, `controlplane/internal/api/`, `controlplane/internal/dashboard/`, `controlplane/internal/testdb/withdb/`, `dashboard/`, `infra/`
-  - **Scope:** Allow a single coordinator and operator dashboard deployment to manage multiple registered customer Spanner databases (e.g., `retail-orders`, `banking-ledger`, across `dev`/`staging`/`prod`) via a database registry and UI database selector, isolating Spanner client pools and IAM boundaries per database.
+  - **Scope:** Allow a single coordinator and operator dashboard deployment to manage multiple registered customer Spanner databases (e.g., `retail-orders`, `brownfield-db`, across `dev`/`staging`/`prod`) via a database registry and UI database selector, isolating Spanner client pools and IAM boundaries per database.
   - **Done when:** Integration tests verify coordinator and dashboard endpoints route cleanly across at least two independent Spanner databases with strict isolation and zero cross-database leakage (I6, I12).

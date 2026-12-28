@@ -595,7 +595,7 @@ func TestM7_4_CoordinatorClient_RoutingAndOIDC(t *testing.T) {
 	}
 
 	// Named database path with OIDC token.
-	c2, err := NewCoordinatorClient(srv.URL, "banking-ledger", TokenProviderFunc(func(context.Context) (string, error) {
+	c2, err := NewCoordinatorClient(srv.URL, "brownfield-db", TokenProviderFunc(func(context.Context) (string, error) {
 		return "oidc-jwt-123", nil
 	}), srv.Client())
 	if err != nil {
@@ -604,7 +604,7 @@ func TestM7_4_CoordinatorClient_RoutingAndOIDC(t *testing.T) {
 	if _, err := c2.Trigger(context.Background(), TriggerRequest{Source: "r2", Mode: "preview", StepID: "s2"}); err != nil {
 		t.Fatalf("c2.Trigger: %v", err)
 	}
-	if gotPath != "/v1/db/banking-ledger/triggers" || gotAuth != "Bearer oidc-jwt-123" {
+	if gotPath != "/v1/db/brownfield-db/triggers" || gotAuth != "Bearer oidc-jwt-123" {
 		t.Fatalf("c2 got path=%q auth=%q", gotPath, gotAuth)
 	}
 }

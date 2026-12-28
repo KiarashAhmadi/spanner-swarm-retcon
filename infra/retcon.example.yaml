@@ -93,11 +93,11 @@ databases:
           - {table: Customers, key: [DstCustomerId], step: DstStepId}
         max_rows: 200
 
-  - id: banking-ledger
+  - id: brownfield-db
     project: ${RETCON_SPANNER_PROJECT}
     instance: ${RETCON_SPANNER_INSTANCE}
-    database: banking-ledger
-    # service_account: retcon-runtime-banking-ledger@${RETCON_SPANNER_PROJECT}.iam.gserviceaccount.com
+    database: brownfield-db
+    # service_account: retcon-runtime-brownfield-db@${RETCON_SPANNER_PROJECT}.iam.gserviceaccount.com
     retention: 7d
     tables:
       - name: Accounts
