@@ -1,4 +1,4 @@
-"""MCP low-level Server wiring for stdio and streamable HTTP transports (M8.1, M9.1, D25, D31)."""
+"""MCP low-level Server wiring for stdio and streamable HTTP transports (M8.1, M9.1, M9.2, D25, D30, D31)."""
 
 from __future__ import annotations
 
@@ -18,14 +18,20 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from retcon_mcp.auth import (
+    AUTH_MODE_CLOUD_RUN,
+    AUTH_MODE_NONE,
+    AuthPolicy,
+    UnauthenticatedError,
+)
 from retcon_mcp.tools import (
     EscrowPolicyInfo,
     ToolRegistry,
+    error_result,
     load_escrow_policies,
     load_table_policies,
 )
 from retcon_mcp.turns import (
-    DEFAULT_PRINCIPAL,
     DEFAULT_TURN_TTL_SECONDS,
     SpannerTurnStore,
     TurnStore,
@@ -46,6 +52,7 @@ class RetconMCPServer:
         escrow_policies: Mapping[str, EscrowPolicyInfo] | None = None,
         turn_store: TurnStore | None = None,
         turn_ttl_seconds: int = DEFAULT_TURN_TTL_SECONDS,
+        auth: AuthPolicy | None = None,
     ) -> None:
         self._client = client
         self._turns: TurnStore = (
@@ -53,6 +60,7 @@ class RetconMCPServer:
             if turn_store is not None
             else SpannerTurnStore(client, ttl_seconds=turn_ttl_seconds)
         )
+        self._auth = auth if auth is not None else AuthPolicy(mode=AUTH_MODE_NONE)
         self._registry_lock = threading.Lock()
         self._explicit_table_policies = table_policies is not None
         self._explicit_escrow_policies = escrow_policies is not None
@@ -75,6 +83,7 @@ class RetconMCPServer:
             catalog=resolved_catalog,
             table_policies=resolved_table_policies,
             escrow_policies=resolved_escrow_policies,
+            auth=self._auth,
         )
 
         self._server: Server[Any] = Server(
@@ -99,6 +108,10 @@ class RetconMCPServer:
         return self._turns
 
     @property
+    def auth(self) -> AuthPolicy:
+        return self._auth
+
+    @property
     def registry(self) -> ToolRegistry:
         with self._registry_lock:
             return self._registry
@@ -114,6 +127,7 @@ class RetconMCPServer:
             catalog=catalog,
             table_policies=table_policies,
             escrow_policies=escrow_policies,
+            auth=self._auth,
         )
         with self._registry_lock:
             self._registry = new_registry
@@ -130,9 +144,20 @@ class RetconMCPServer:
 
     async def _on_call_tool(
         self,
-        _ctx: Any,
+        ctx: Any,
         params: mcp_types.CallToolRequestParams,
     ) -> mcp_types.CallToolResult:
+        request = getattr(ctx, "request", None)
+        headers = request.headers if request is not None else None
+        try:
+            principal = self._auth.authenticate(headers)
+        except UnauthenticatedError as exc:
+            return error_result(
+                code="UNAUTHENTICATED",
+                message=str(exc),
+                retryable=False,
+                stop=True,
+            )
         with self._registry_lock:
             registry = self._registry
         return await anyio.to_thread.run_sync(
@@ -140,7 +165,7 @@ class RetconMCPServer:
                 registry.call_tool,
                 params.name,
                 params.arguments,
-                principal=DEFAULT_PRINCIPAL,
+                principal=principal,
             )
         )
 
@@ -182,8 +207,10 @@ def create_http_app(
     database: str,
     host: str = "0.0.0.0",
     turn_ttl_seconds: int = DEFAULT_TURN_TTL_SECONDS,
+    auth: AuthPolicy | None = None,
 ) -> tuple[RetconMCPServer, Starlette]:
     """Construct a RetconMCPServer backed by Cloud Spanner and return (server, Starlette app)."""
+    resolved_auth = auth if auth is not None else AuthPolicy(mode=AUTH_MODE_CLOUD_RUN)
     client = Client(project, instance, database)
-    mcp_srv = RetconMCPServer(client, turn_ttl_seconds=turn_ttl_seconds)
+    mcp_srv = RetconMCPServer(client, turn_ttl_seconds=turn_ttl_seconds, auth=resolved_auth)
     return mcp_srv, mcp_srv.streamable_http_app(host=host)

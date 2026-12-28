@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 
@@ -10,6 +11,7 @@ import anyio
 import uvicorn
 from retcon.client import Client
 
+from retcon_mcp.auth import AUTH_MODE_CLOUD_RUN, AUTH_MODE_NONE, AuthPolicy
 from retcon_mcp.server import RetconMCPServer
 from retcon_mcp.turns import DEFAULT_TURN_TTL_SECONDS
 
@@ -69,7 +71,43 @@ def build_parser() -> argparse.ArgumentParser:
             f"(default: RETCON_MCP_TURN_TTL_SECONDS or {DEFAULT_TURN_TTL_SECONDS})."
         ),
     )
+    parser.add_argument(
+        "--auth-mode",
+        choices=(AUTH_MODE_CLOUD_RUN, AUTH_MODE_NONE),
+        default=None,
+        help=(
+            "Caller authentication mode (default: RETCON_MCP_AUTH_MODE, or "
+            "'cloud-run' for --transport http and 'none' for --transport stdio)."
+        ),
+    )
+    parser.add_argument(
+        "--agent-bindings",
+        default=os.environ.get("RETCON_MCP_AGENT_BINDINGS"),
+        help=(
+            "JSON map of caller email to allowed agent patterns and kinds "
+            "(default: RETCON_MCP_AGENT_BINDINGS)."
+        ),
+    )
     return parser
+
+
+def resolve_auth_mode(args: argparse.Namespace) -> str:
+    """Resolve effective auth mode from CLI flag, RETCON_MCP_AUTH_MODE, or transport default."""
+    if args.auth_mode is not None:
+        return str(args.auth_mode)
+    env_mode = (os.environ.get("RETCON_MCP_AUTH_MODE") or "").strip()
+    if env_mode:
+        return env_mode
+    return AUTH_MODE_CLOUD_RUN if args.transport == "http" else AUTH_MODE_NONE
+
+
+def _configure_audit_logging() -> None:
+    audit_logger = logging.getLogger("retcon_mcp.audit")
+    audit_logger.setLevel(logging.INFO)
+    if not audit_logger.handlers and not logging.getLogger().handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        audit_logger.addHandler(handler)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -77,10 +115,18 @@ def main(argv: list[str] | None = None) -> None:
     project = _require_setting(args.project, "RETCON_SPANNER_PROJECT")
     instance = _require_setting(args.instance, "RETCON_SPANNER_INSTANCE")
     database = _require_setting(args.database, "RETCON_DATABASE")
+    try:
+        auth = AuthPolicy.from_config(
+            mode=resolve_auth_mode(args),
+            bindings_json=args.agent_bindings,
+        )
+    except (TypeError, ValueError) as exc:
+        raise SystemExit(f"error: invalid auth configuration: {exc}") from exc
 
+    _configure_audit_logging()
     client = Client(project, instance, database)
     try:
-        server = RetconMCPServer(client, turn_ttl_seconds=args.turn_ttl_seconds)
+        server = RetconMCPServer(client, turn_ttl_seconds=args.turn_ttl_seconds, auth=auth)
         if args.transport == "stdio":
             anyio.run(server.run_stdio)
         else:

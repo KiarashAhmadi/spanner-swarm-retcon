@@ -22,6 +22,7 @@ from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.memory import create_client_server_memory_streams
 
+from retcon_mcp.auth import AUTH_MODE_CLOUD_RUN, AgentBinding, AuthPolicy
 from retcon_mcp.server import RetconMCPServer
 
 
@@ -965,3 +966,173 @@ def test_m9_1_expired_and_wrong_principal_return_unknown_turn() -> None:
         )
         == []
     )
+
+
+@pytest.mark.integration
+def test_m9_2_i13_caller_isolation_and_bound_agent_lineage() -> None:
+    """I13: Cloud Run auth enforces bound agent/kind, cross-principal turn isolation, handoff target, and receive_handoffs filtering."""
+    project, instance, database_id = _require_spanner_env()
+    uid = uuid.uuid4().hex[:8]
+    principal_a = f"alice-{uid}@example.com"
+    principal_b = f"bob-{uid}@example.com"
+    agent_a = f"m92-a-{uid}-worker"
+    agent_b = f"m92-b-{uid}-worker"
+    run_id = f"m92-run-{uid}"
+    eid = f"m92-e-{uid}"
+
+    auth = AuthPolicy(
+        mode=AUTH_MODE_CLOUD_RUN,
+        bindings={
+            principal_a: AgentBinding(agents=(f"m92-a-{uid}-*",), kinds=("AGENT",)),
+            principal_b: AgentBinding(agents=(f"m92-b-{uid}-*",), kinds=("AGENT",)),
+        },
+    )
+    sp_client = spanner.Client(project=project)
+    database = sp_client.instance(instance).database(database_id)
+
+    with retcon.Client(project, instance, database_id) as client:
+        srv = RetconMCPServer(client, auth=auth)
+
+        # Principal A cannot claim an unbound agent ID or disallowed kind.
+        for bad_args in (
+            {"agent_id": agent_b, "run_id": run_id},
+            {"agent_id": agent_a, "run_id": run_id, "kind": "RETCON"},
+            {"agent_id": agent_a, "run_id": run_id, "kind": "HUMAN"},
+        ):
+            denied = srv.registry.call_tool("begin_turn", bad_args, principal=principal_a)
+            assert denied.is_error is True
+            assert denied.structured_content["error"] == "FORBIDDEN_AGENT"
+            assert denied.structured_content["stop"] is True
+
+        # Principal A begins a turn as its bound agent, inserts a row, sends two handoffs, and commits.
+        beg1 = srv.registry.call_tool(
+            "begin_turn",
+            {"agent_id": agent_a, "run_id": run_id},
+            principal=principal_a,
+        )
+        assert not beg1.is_error, beg1.structured_content
+        tid1 = beg1.structured_content["turn_id"]
+
+        assert not srv.registry.call_tool(
+            "insert_Entities",
+            {"turn_id": tid1, "row": {"EntityId": eid, "Label": "Initial"}},
+            principal=principal_a,
+        ).is_error
+        ho_a_res = srv.registry.call_tool(
+            "send_handoff",
+            {"turn_id": tid1, "to_agent": agent_a, "payload": {"for": "a"}},
+            principal=principal_a,
+        )
+        assert not ho_a_res.is_error
+        handoff_for_a = ho_a_res.structured_content["handoff_id"]
+        ho_b_res = srv.registry.call_tool(
+            "send_handoff",
+            {"turn_id": tid1, "to_agent": agent_b, "payload": {"for": "b"}},
+            principal=principal_a,
+        )
+        assert not ho_b_res.is_error
+        handoff_for_b = ho_b_res.structured_content["handoff_id"]
+
+        com1 = srv.registry.call_tool("commit_turn", {"turn_id": tid1}, principal=principal_a)
+        assert not com1.is_error, com1.structured_content
+        step_id_a = com1.structured_content["step_id"]
+
+        # Lineage AgentId must match principal A's bound agent ID.
+        step_rows = _query_all(
+            database,
+            "SELECT AgentId, Kind FROM retcon.AgentSteps WHERE StepId = @sid",
+            {"sid": step_id_a},
+            {"sid": param_types.STRING},
+        )
+        assert step_rows == [[agent_a, "AGENT"]]
+
+        # Principal A cannot consume a handoff addressed to principal B's agent.
+        steal_ho = srv.registry.call_tool(
+            "begin_turn",
+            {"agent_id": agent_a, "handoff_id": handoff_for_b},
+            principal=principal_a,
+        )
+        assert steal_ho.is_error is True
+        assert steal_ho.structured_content["error"] == "FORBIDDEN_AGENT"
+        assert steal_ho.structured_content["stop"] is True
+
+        # Principal A starts a second turn; principal B cannot read, stage, commit, or abort it.
+        beg2 = srv.registry.call_tool(
+            "begin_turn",
+            {"agent_id": agent_a, "run_id": run_id},
+            principal=principal_a,
+        )
+        assert not beg2.is_error
+        tid2 = beg2.structured_content["turn_id"]
+
+        read_a = srv.registry.call_tool(
+            "get_Entities",
+            {"turn_id": tid2, "key": {"EntityId": eid}},
+            principal=principal_a,
+        )
+        assert not read_a.is_error and read_a.structured_content["found"] is True
+
+        for tool, args in (
+            ("get_Entities", {"turn_id": tid2, "key": {"EntityId": eid}}),
+            ("update_Entities", {"turn_id": tid2, "row": {"EntityId": eid, "Label": "Hijack"}}),
+            ("commit_turn", {"turn_id": tid2}),
+            ("abort_turn", {"turn_id": tid2}),
+        ):
+            wrong = srv.registry.call_tool(tool, args, principal=principal_b)
+            assert wrong.is_error is True
+            assert wrong.structured_content["error"] == "UNKNOWN_TURN"
+
+        assert not srv.registry.call_tool(
+            "update_Entities",
+            {"turn_id": tid2, "row": {"EntityId": eid, "Label": "Updated-By-A"}},
+            principal=principal_a,
+        ).is_error
+        assert not srv.registry.call_tool(
+            "commit_turn",
+            {"turn_id": tid2},
+            principal=principal_a,
+        ).is_error
+
+        # Principal B cannot explicitly receive handoffs for agent_a, and unfiltered receive omits it.
+        bad_recv = srv.registry.call_tool(
+            "receive_handoffs",
+            {"to_agent": agent_a, "max_duration": "1s"},
+            principal=principal_b,
+        )
+        assert bad_recv.is_error is True
+        assert bad_recv.structured_content["error"] == "FORBIDDEN_AGENT"
+        assert bad_recv.structured_content["stop"] is True
+
+        seen_b_ids: set[str] = set()
+        for _ in range(2):
+            rec_b = srv.registry.call_tool(
+                "receive_handoffs",
+                {"max_duration": "3s", "limit": 20},
+                principal=principal_b,
+            )
+            assert not rec_b.is_error, rec_b.structured_content
+            for item in rec_b.structured_content["handoffs"]:
+                assert item["to_agent"].startswith(f"m92-b-{uid}-")
+                seen_b_ids.add(item["handoff_id"])
+            if handoff_for_b in seen_b_ids:
+                break
+        assert handoff_for_b in seen_b_ids
+        assert handoff_for_a not in seen_b_ids
+
+        # Consume both queued handoffs cleanly under their respective authorized principals.
+        for principal, agent, hid in (
+            (principal_b, agent_b, handoff_for_b),
+            (principal_a, agent_a, handoff_for_a),
+        ):
+            beg_h = srv.registry.call_tool(
+                "begin_turn",
+                {"agent_id": agent, "handoff_id": hid},
+                principal=principal,
+            )
+            assert not beg_h.is_error, beg_h.structured_content
+            com_h = srv.registry.call_tool(
+                "commit_turn",
+                {"turn_id": beg_h.structured_content["turn_id"]},
+                principal=principal,
+            )
+            assert not com_h.is_error, com_h.structured_content

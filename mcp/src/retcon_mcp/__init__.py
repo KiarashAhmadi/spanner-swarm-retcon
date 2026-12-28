@@ -1,5 +1,13 @@
-"""Retcon Spanner MCP server package (M8.1, M9.1, D25, D31)."""
+"""Retcon Spanner MCP server package (M8.1, M9.1, M9.2, D25, D30, D31)."""
 
+from retcon_mcp.auth import (
+    AUTH_MODE_CLOUD_RUN,
+    AUTH_MODE_NONE,
+    AgentBinding,
+    AuthPolicy,
+    ForbiddenAgentError,
+    UnauthenticatedError,
+)
 from retcon_mcp.schema import (
     is_vector_column,
     spanner_type_to_json_schema,
@@ -22,11 +30,16 @@ from retcon_mcp.turns import (
 )
 
 __all__ = [
+    "AUTH_MODE_CLOUD_RUN",
+    "AUTH_MODE_NONE",
     "DEFAULT_PRINCIPAL",
     "DEFAULT_TURN_TTL_SECONDS",
     "MAX_CONFLICT_RETRIES",
     "MAX_TURN_STATE_BYTES",
+    "AgentBinding",
+    "AuthPolicy",
     "EscrowPolicyInfo",
+    "ForbiddenAgentError",
     "RetconMCPServer",
     "SpannerTurnStore",
     "ToolRegistry",
@@ -34,6 +47,7 @@ __all__ = [
     "TurnMeta",
     "TurnStore",
     "TurnTooLargeError",
+    "UnauthenticatedError",
     "UnknownTurnError",
     "create_http_app",
     "evaluate_hold_rules",

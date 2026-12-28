@@ -31,6 +31,13 @@ from retcon.types import (
     format_timestamp_rfc3339_utc,
 )
 
+from retcon_mcp.auth import (
+    AUTH_MODE_NONE,
+    AuthPolicy,
+    ForbiddenAgentError,
+    UnauthenticatedError,
+    log_turn_event,
+)
 from retcon_mcp.schema import (
     coerce_key_for_table,
     coerce_row_for_table,
@@ -157,7 +164,7 @@ def _ok_result(payload: dict[str, Any]) -> mcp_types.CallToolResult:
     )
 
 
-def _error_result(
+def error_result(
     *,
     code: str,
     message: str,
@@ -252,12 +259,14 @@ class ToolRegistry:
         catalog: Catalog,
         table_policies: Mapping[str, str],
         escrow_policies: Mapping[str, EscrowPolicyInfo],
+        auth: AuthPolicy | None = None,
     ) -> None:
         self._client = client
         self._turns = turns
         self._catalog = catalog
         self._table_policies = {k: v.upper() for k, v in table_policies.items()}
         self._escrow_policies = dict(escrow_policies)
+        self._auth = auth if auth is not None else AuthPolicy(mode=AUTH_MODE_NONE)
         self._tools: list[mcp_types.Tool] = []
         self._handlers: dict[str, ToolHandler] = {}
         self._build()
@@ -371,12 +380,26 @@ class ToolRegistry:
         if not isinstance(kind, str):
             raise TypeError("kind must be a string")
 
+        self._auth.authorize_begin_turn(principal, agent_id, kind)
+        handoff = None
+        if handoff_id is not None:
+            handoff = self._turns.resolve_handoff(handoff_id)
+            self._auth.authorize_handoff_target(principal, handoff.to_agent)
+
         meta = self._turns.begin_turn(
             principal=principal,
             agent_id=agent_id,
             run_id=run_id,
-            handoff_id=handoff_id,
+            handoff=handoff,
             kind=kind,
+        )
+        log_turn_event(
+            "begin_turn",
+            principal=principal,
+            agent_id=meta.agent_id,
+            run_id=meta.run_id,
+            turn_id=meta.turn_id,
+            step_id=meta.step_id,
         )
         return {
             "turn_id": meta.turn_id,
@@ -391,6 +414,14 @@ class ToolRegistry:
         if not isinstance(turn_id, str) or not turn_id:
             raise ValueError("turn_id must be a non-empty string")
         meta, result = self._turns.commit_turn(turn_id, principal=principal)
+        log_turn_event(
+            "commit_turn",
+            principal=principal,
+            agent_id=meta.agent_id,
+            run_id=meta.run_id,
+            turn_id=meta.turn_id,
+            step_id=result.step_id,
+        )
         return {
             "turn_id": meta.turn_id,
             "step_id": result.step_id,
@@ -478,7 +509,7 @@ class ToolRegistry:
         handoff_id = self._turns.stage_op(turn_id, principal=principal, apply_fn=_apply)
         return {"handoff_id": handoff_id, "to_agent": to_agent}
 
-    def _handle_receive_handoffs(self, args: Mapping[str, Any], _principal: str) -> dict[str, Any]:
+    def _handle_receive_handoffs(self, args: Mapping[str, Any], principal: str) -> dict[str, Any]:
         to_agent = args.get("to_agent")
         if to_agent is not None and (not isinstance(to_agent, str) or not to_agent):
             raise ValueError("to_agent must be a non-empty string when provided")
@@ -487,8 +518,12 @@ class ToolRegistry:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError("limit must be a positive integer")
 
+        self._auth.authorize_receive_handoffs(principal, to_agent)
+
         received = []
         for handoff in self._client.receive_handoffs(max_duration=max_duration, to_agent=to_agent):
+            if not self._auth.allows_agent(principal, handoff.to_agent):
+                continue
             received.append(handoff)
             if len(received) >= limit:
                 break
@@ -894,7 +929,7 @@ class ToolRegistry:
         """Execute a registered tool and return a structured MCP CallToolResult."""
         handler = self._handlers.get(name)
         if handler is None:
-            return _error_result(
+            return error_result(
                 code="UNKNOWN_TOOL",
                 message=f"Unknown tool: {name!r}",
                 retryable=False,
@@ -905,64 +940,78 @@ class ToolRegistry:
         try:
             payload = handler(args, principal)
             return _ok_result(payload)
+        except UnauthenticatedError as exc:
+            return error_result(
+                code="UNAUTHENTICATED",
+                message=str(exc),
+                retryable=False,
+                stop=True,
+            )
+        except ForbiddenAgentError as exc:
+            return error_result(
+                code="FORBIDDEN_AGENT",
+                message=str(exc),
+                retryable=False,
+                stop=True,
+            )
         except QuarantinedError as exc:
-            return _error_result(
+            return error_result(
                 code="QUARANTINED",
                 message=str(exc),
                 retryable=False,
                 stop=True,
             )
         except UnboundedQueryError as exc:
-            return _error_result(
+            return error_result(
                 code="UNBOUNDED_QUERY",
                 message=str(exc),
                 retryable=False,
                 stop=False,
             )
         except HandoffConsumedError as exc:
-            return _error_result(
+            return error_result(
                 code="HANDOFF_CONSUMED",
                 message=str(exc),
                 retryable=False,
                 stop=True,
             )
         except DuplicateWriteError as exc:
-            return _error_result(
+            return error_result(
                 code="DUPLICATE_WRITE",
                 message=str(exc),
                 retryable=False,
                 stop=False,
             )
         except TransactionStateError as exc:
-            return _error_result(
+            return error_result(
                 code="TRANSACTION_STATE",
                 message=str(exc),
                 retryable=False,
                 stop=False,
             )
         except ReadOnlyTableError as exc:
-            return _error_result(
+            return error_result(
                 code="READ_ONLY_TABLE",
                 message=str(exc),
                 retryable=False,
                 stop=False,
             )
         except UnknownTurnError as exc:
-            return _error_result(
+            return error_result(
                 code="UNKNOWN_TURN",
                 message=str(exc),
                 retryable=False,
                 stop=False,
             )
         except TurnConflictError as exc:
-            return _error_result(
+            return error_result(
                 code="TURN_CONFLICT",
                 message=str(exc),
                 retryable=True,
                 stop=False,
             )
         except TurnTooLargeError as exc:
-            return _error_result(
+            return error_result(
                 code="TURN_TOO_LARGE",
                 message=str(exc),
                 retryable=False,
@@ -970,13 +1019,13 @@ class ToolRegistry:
             )
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, (ValueError, TypeError, KeyError)):
-                return _error_result(
+                return error_result(
                     code="INVALID_ARGUMENT",
                     message=str(exc),
                     retryable=False,
                     stop=False,
                 )
-            return _error_result(
+            return error_result(
                 code="INTERNAL_ERROR",
                 message=f"{type(exc).__name__}: {exc}",
                 retryable=False,

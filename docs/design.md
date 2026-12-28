@@ -18,7 +18,7 @@ Recovery proceeds in three stages:
 
 ## 2. Architecture
 
-The [Python SDK](../sdk/README.md), [Retcon Spanner MCP server](../mcp/README.md), and [Go control plane](../controlplane/README.md) communicate through a shared [Spanner schema](../schema/README.md) (D4) isolated in the `retcon` named schema (D18). Agents commit without calling the coordinator—either directly through `retcon-sdk` or via any MCP-compatible framework through `retcon-mcp` (D25). Recovery can follow those commits immediately, without waiting for a separate tracing system.
+The [Python SDK](../sdk/README.md), [Retcon Spanner MCP server](../mcp/README.md), and [Go control plane](../controlplane/README.md) communicate through a shared [Spanner schema](../schema/README.md) (D4) isolated in the `retcon` named schema (D18). In the enforced deployment model, agents reach Spanner only through `retcon-mcp` (D25, D29): agent identities hold `roles/run.invoker` on the MCP service and zero Spanner IAM, so the commit gate (I2), atomic lineage (I1), read-only table policies, and escrow hold rules (I9) cannot be bypassed. `retcon-mcp` authenticates each caller from its Cloud Run-verified ID token (preferring `X-Serverless-Authorization` over `Authorization`) and enforces per-principal agent ID and step-kind bindings as well as turn ownership (D30, I13). Direct `retcon-sdk` remains embedded inside `retcon-mcp` and is used by trusted in-process code such as the demo and test harnesses. Recovery can follow those commits immediately, without waiting for a separate tracing system.
 
 ![The SDK commits data, lineage, and queued work to Spanner. The coordinator manages recovery, the dispatcher calls external services, and the detector flags untracked writes.](images/architecture.png)
 
