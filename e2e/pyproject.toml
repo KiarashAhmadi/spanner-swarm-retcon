@@ -1,7 +1,7 @@
 [project]
 name = "retcon-e2e"
 version = "0.0.0"
-description = "Cross-component end-to-end, brownfield core-banking, MCP, PoC demo, and deployed smoke tests for Retcon."
+description = "Cross-component end-to-end, brownfield attach, MCP, PoC demo, and deployed smoke tests for Retcon."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

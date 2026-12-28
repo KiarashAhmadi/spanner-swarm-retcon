@@ -1,6 +1,6 @@
-"""M6.6 Multi-domain proof: core-banking brownfield schema E2E verification.
+"""M6.6 Multi-domain proof: brownfield attach E2E verification.
 
-Proves Retcon attaches to and recovers a pure brownfield core-banking database
+Proves Retcon attaches to and recovers a pure brownfield database from an unrelated domain
 (with zero changes to controlplane/, sdk/, or dashboard/ and zero retcon_demo
 imports) covering all 7 Spanner PK types, named schema `ledger.*`, colliding
 default-schema `Actions`, non-opted-in `LegacyAudit`, `HIDDEN` inline tracking
@@ -129,8 +129,8 @@ def _query_all(
 
 
 @pytest.mark.integration
-def test_m6_6_i1_to_i12_core_banking_brownfield_attach_and_recovery(tmp_path: Path) -> None:
-    """M6.6: Brownfield core-banking attach + live causal recovery (I1, I2, I3, I4, I5, I6, I7, I9, I10, I12)."""
+def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
+    """M6.6: Brownfield attach + live causal recovery (I1, I2, I3, I4, I5, I6, I7, I9, I10, I12)."""
     import retcon
     from google.cloud import spanner
     from google.cloud.spanner_v1 import param_types
@@ -139,7 +139,7 @@ def test_m6_6_i1_to_i12_core_banking_brownfield_attach_and_recovery(tmp_path: Pa
 
     project = _require_env("RETCON_SPANNER_PROJECT")
     instance = _require_env("RETCON_SPANNER_INSTANCE")
-    database_id = f"rt_bank_{uuid.uuid4().hex[:12]}"
+    database_id = f"rt_brownfield_{uuid.uuid4().hex[:12]}"
     assert len(database_id) <= 30
 
     repo_root = _repo_root()
@@ -154,7 +154,7 @@ def test_m6_6_i1_to_i12_core_banking_brownfield_attach_and_recovery(tmp_path: Pa
         ["go", "build", "-o", str(retcon_bin), "./cmd/retcon"], cwd=controlplane_dir, env=base_env
     )
 
-    # Create fresh throwaway DB containing ONLY e2e/schemas/core_banking.sql.
+    # Create fresh throwaway DB containing ONLY e2e/schemas/brownfield_fixture.sql.
     db_created = False
     try:
         _run_cmd(
@@ -607,7 +607,7 @@ def test_m6_6_i1_to_i12_core_banking_brownfield_attach_and_recovery(tmp_path: Pa
                     f"{coord_url}/v1/incidents",
                     json={
                         "step_id": root_step_id,
-                        "reason": "M6.6 poisoned core-banking agent",
+                        "reason": "M6.6 poisoned brownfield agent",
                         "flagged_by": "test-m6-6",
                     },
                     timeout=30.0,

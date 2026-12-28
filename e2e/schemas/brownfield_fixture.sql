@@ -1,5 +1,5 @@
--- core_banking.sql
--- Pure brownfield core-banking schema for M6.6 multi-domain E2E verification.
+-- brownfield_fixture.sql
+-- Pure brownfield fixture schema (unrelated to the demo domain) for M6.6 multi-domain E2E verification.
 -- Contains ZERO Retcon objects or tracking columns.
 
 CREATE TABLE Accounts (
