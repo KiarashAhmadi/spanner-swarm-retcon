@@ -1,4 +1,4 @@
-"""Retcon Spanner MCP server package (M8.1, M9.1, M9.2, D25, D30, D31)."""
+"""Retcon Spanner MCP server package (M8.1, M9.1–M9.3, D25, D30–D32)."""
 
 from retcon_mcp.auth import (
     AUTH_MODE_CLOUD_RUN,
@@ -8,6 +8,7 @@ from retcon_mcp.auth import (
     ForbiddenAgentError,
     UnauthenticatedError,
 )
+from retcon_mcp.queries import NamedQueryParam, NamedQuerySpec
 from retcon_mcp.schema import (
     is_vector_column,
     spanner_type_to_json_schema,
@@ -40,6 +41,8 @@ __all__ = [
     "AuthPolicy",
     "EscrowPolicyInfo",
     "ForbiddenAgentError",
+    "NamedQueryParam",
+    "NamedQuerySpec",
     "RetconMCPServer",
     "SpannerTurnStore",
     "ToolRegistry",

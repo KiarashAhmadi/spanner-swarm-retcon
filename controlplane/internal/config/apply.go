@@ -614,6 +614,50 @@ func ReadDatabaseState(
 		}
 	}
 
+	// 6. retcon.NamedQueries
+	if cols := retconCols[store.TableNamedQueries]; len(cols) > 0 {
+		iter := ro.Query(ctx, spanner.Statement{
+			SQL: `SELECT QueryName, Description, Statement, Params, Sources, MaxRows, Enabled FROM ` + store.TableNamedQueries,
+		})
+		defer iter.Stop()
+		for {
+			row, err := iter.Next()
+			if err == iterator.Done {
+				break
+			}
+			if err != nil {
+				return nil, fmt.Errorf("read %s: %w", store.TableNamedQueries, err)
+			}
+			var (
+				name, stmt      string
+				desc            spanner.NullString
+				params, sources spanner.NullJSON
+				maxRows         int64
+				enabled         bool
+			)
+			if err := row.Columns(&name, &desc, &stmt, &params, &sources, &maxRows, &enabled); err != nil {
+				return nil, fmt.Errorf("scan %s: %w", store.TableNamedQueries, err)
+			}
+			paramsStr, err := nullJSONToCanonical(params)
+			if err != nil {
+				return nil, fmt.Errorf("normalize %s.Params (%s): %w", store.TableNamedQueries, name, err)
+			}
+			sourcesStr, err := nullJSONToCanonical(sources)
+			if err != nil {
+				return nil, fmt.Errorf("normalize %s.Sources (%s): %w", store.TableNamedQueries, name, err)
+			}
+			state.NamedQueries[name] = NamedQueryRow{
+				QueryName:   name,
+				Description: nullStringVal(desc),
+				Statement:   stmt,
+				ParamsJSON:  paramsStr,
+				SourcesJSON: sourcesStr,
+				MaxRows:     maxRows,
+				Enabled:     enabled,
+			}
+		}
+	}
+
 	return snap, nil
 }
 
@@ -884,7 +928,58 @@ func buildMetadataMutations(diff *MetadataDiff) ([]*spanner.Mutation, error) {
 		muts = append(muts, spanner.Delete(store.TableGuardRules, spanner.KeySets(keys...)))
 	}
 
+	// 6. retcon.NamedQueries
+	for _, ins := range diff.QueryInserts {
+		vals, err := namedQueryMutationMap(ins)
+		if err != nil {
+			return nil, err
+		}
+		muts = append(muts, spanner.InsertMap(store.TableNamedQueries, vals))
+	}
+	for _, upd := range diff.QueryUpdates {
+		vals, err := namedQueryMutationMap(upd)
+		if err != nil {
+			return nil, err
+		}
+		muts = append(muts, spanner.UpdateMap(store.TableNamedQueries, vals))
+	}
+	if len(diff.QueryDeletes) > 0 {
+		keys := make([]spanner.KeySet, len(diff.QueryDeletes))
+		for i, k := range diff.QueryDeletes {
+			keys[i] = spanner.Key{k}
+		}
+		muts = append(muts, spanner.Delete(store.TableNamedQueries, spanner.KeySets(keys...)))
+	}
+
 	return muts, nil
+}
+
+func namedQueryMutationMap(q NamedQueryRow) (map[string]any, error) {
+	paramsRaw := strings.TrimSpace(q.ParamsJSON)
+	if paramsRaw == "" {
+		paramsRaw = "[]"
+	}
+	paramsNJ, err := canonicalToNullJSON(paramsRaw)
+	if err != nil {
+		return nil, fmt.Errorf("encode NamedQueries.Params (%s): %w", q.QueryName, err)
+	}
+	sourcesRaw := strings.TrimSpace(q.SourcesJSON)
+	if sourcesRaw == "" {
+		sourcesRaw = "[]"
+	}
+	sourcesNJ, err := canonicalToNullJSON(sourcesRaw)
+	if err != nil {
+		return nil, fmt.Errorf("encode NamedQueries.Sources (%s): %w", q.QueryName, err)
+	}
+	return map[string]any{
+		"QueryName":   q.QueryName,
+		"Description": stringToNullString(q.Description),
+		"Statement":   q.Statement,
+		"Params":      paramsNJ,
+		"Sources":     sourcesNJ,
+		"MaxRows":     q.MaxRows,
+		"Enabled":     q.Enabled,
+	}, nil
 }
 
 // FormatApplyPlan renders a human-readable dry-run / pre-apply summary for one database.

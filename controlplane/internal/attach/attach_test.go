@@ -283,7 +283,7 @@ func sampleAttachedReport() *InspectReport {
 				store.TableQuarantinedRows, store.TableReviewItems, store.TableDriftEvents, store.TableStreamPartitions,
 				store.TableTrackedTables, store.TableRowHeads,
 				store.TableTablePolicies, store.TableDriftRules, store.TableAlerts, store.TableGuardRules, store.TableGuardTriggers,
-				store.TablePendingTurns,
+				store.TablePendingTurns, store.TableNamedQueries,
 			},
 			ExistingIndexes: []string{
 				store.IndexAgentStepsByConversation, store.IndexAgentStepsByIncident, store.IndexRowWritesByRow,
@@ -463,8 +463,8 @@ func TestParseCreateTableColumns_AllEmbeddedCoreTables(t *testing.T) {
 			}
 		}
 	}
-	if tableCount != 20 {
-		t.Fatalf("expected 20 core tables in embedded schema, got %d", tableCount)
+	if tableCount != 21 {
+		t.Fatalf("expected 21 core tables in embedded schema, got %d", tableCount)
 	}
 }
 
@@ -484,9 +484,9 @@ func TestBuildUpgradePlan_M6ToM7AndIdempotent(t *testing.T) {
 		t.Fatal("M6->M7 upgrade plan should not be a noop")
 	}
 
-	// Expect exactly 12 nullable ADD COLUMN + 6 CREATE TABLE = 18 statements.
-	if len(plan.DDL) != 18 {
-		t.Fatalf("expected 18 DDL statements (12 ADD COLUMN + 6 CREATE TABLE), got %d:\n%s",
+	// Expect exactly 12 nullable ADD COLUMN + 7 CREATE TABLE = 19 statements.
+	if len(plan.DDL) != 19 {
+		t.Fatalf("expected 19 DDL statements (12 ADD COLUMN + 7 CREATE TABLE), got %d:\n%s",
 			len(plan.DDL), strings.Join(plan.DDL, "\n"))
 	}
 	joined := strings.Join(plan.DDL, "\n")
@@ -509,6 +509,7 @@ func TestBuildUpgradePlan_M6ToM7AndIdempotent(t *testing.T) {
 		"CREATE TABLE retcon.GuardRules",
 		"CREATE TABLE retcon.GuardTriggers",
 		"CREATE TABLE retcon.PendingTurns",
+		"CREATE TABLE retcon.NamedQueries",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("M6->M7 upgrade plan missing %q\nfull DDL:\n%s", want, joined)

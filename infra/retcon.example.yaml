@@ -74,6 +74,24 @@ databases:
           HAVING COUNT(*) > 5
         interval: 60s
         mode: preview
+    queries:
+      - name: customer_links
+        description: Customers linked to a customer, with both tiers.
+        sql: >-
+          SELECT c.CustomerId AS SrcCustomerId, c.Tier AS SrcTier, c.RetconStepId AS SrcStepId,
+                 d.CustomerId AS DstCustomerId, d.Tier AS DstTier, d.RetconStepId AS DstStepId,
+                 l.RetconStepId AS LinkStepId
+          FROM Customers AS c
+          JOIN CustomerLinks AS l ON l.CustomerId = c.CustomerId
+          JOIN Customers AS d ON d.CustomerId = l.LinkedCustomerId
+          WHERE c.CustomerId = @cid
+        params:
+          - {name: cid, type: STRING}
+        sources:
+          - {table: Customers, key: [SrcCustomerId], step: SrcStepId}
+          - {table: CustomerLinks, key: [SrcCustomerId, DstCustomerId], step: LinkStepId}
+          - {table: Customers, key: [DstCustomerId], step: DstStepId}
+        max_rows: 200
 
   - id: banking-ledger
     project: ${RETCON_SPANNER_PROJECT}

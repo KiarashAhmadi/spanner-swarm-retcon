@@ -35,7 +35,7 @@ Retcon requires a Cloud Spanner **Enterprise** edition instance (for Spanner Que
 
 ## Step 2: Declarative Database Onboarding (`retcon.yaml` & `retcon apply`)
 
-Start from [retcon.example.yaml](retcon.example.yaml), copy it to a git-ignored `retcon.yaml` at the repo root, and declare your target Spanner databases, tracked tables, per-table recovery policies (`MVCC_RESTORE`, `APPEND_REVERSAL`, `DELTA_RECONCILE`, `REVIEW_ALWAYS`, `READ_ONLY_TRACKED`), `_Clean` views, escrow routes, trusted legacy transaction tags, and guard SQL rules.
+Start from [retcon.example.yaml](retcon.example.yaml), copy it to a git-ignored `retcon.yaml` at the repo root, and declare your target Spanner databases, tracked tables, per-table recovery policies (`MVCC_RESTORE`, `APPEND_REVERSAL`, `DELTA_RECONCILE`, `REVIEW_ALWAYS`, `READ_ONLY_TRACKED`), `_Clean` views, escrow routes, trusted legacy transaction tags, guard SQL rules, and operator-registered named queries (`queries:`, synced to `retcon.NamedQueries` and exposed by `retcon-mcp` as `run_<name>`, D32).
 
 Preview and apply schema + metadata changes without dropping or recreating any customer database:
 

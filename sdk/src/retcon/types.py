@@ -39,6 +39,7 @@ TABLE_ALERTS = f"{SCHEMA_RETCON}.Alerts"
 TABLE_GUARD_RULES = f"{SCHEMA_RETCON}.GuardRules"
 TABLE_GUARD_TRIGGERS = f"{SCHEMA_RETCON}.GuardTriggers"
 TABLE_PENDING_TURNS = f"{SCHEMA_RETCON}.PendingTurns"
+TABLE_NAMED_QUERIES = f"{SCHEMA_RETCON}.NamedQueries"
 
 # Per-table recovery policies (retcon.TablePolicies.Policy, M7.1)
 POLICY_MVCC_RESTORE = "MVCC_RESTORE"

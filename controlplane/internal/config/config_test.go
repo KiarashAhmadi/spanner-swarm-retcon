@@ -65,6 +65,21 @@ databases:
         interval: 60s
         mode: contain
         alert_channels: [pagerduty, slack]
+    queries:
+      - name: " account_lookup "
+        description: " Look up an account by holder. "
+        sql: "SELECT AccountId, HolderName, RetconStepId FROM Accounts WHERE HolderName = @holder"
+        params:
+          - {name: holder, type: string}
+          - {name: active, type: bool, required: false}
+        sources:
+          - {table: Accounts, key: [AccountId], step: RetconStepId}
+      - name: ledger_entries
+        sql: "SELECT AccountId, PostedAt, EntryId, Delta FROM ledger.LedgerEntries"
+        sources:
+          - {table: ledger.LedgerEntries, key: [AccountId, PostedAt, EntryId]}
+        max_rows: 500
+        enabled: false
 `
 	env := mapEnv(map[string]string{
 		"RETCON_SPANNER_PROJECT":  "test-project",
@@ -99,6 +114,24 @@ databases:
 	}
 	if db.Guards[0].IntervalSeconds != 60 || db.Guards[0].Mode != GuardModeContain || db.Guards[0].Enabled == nil || !*db.Guards[0].Enabled {
 		t.Fatalf("unexpected guard normalization: %+v", db.Guards[0])
+	}
+	if len(db.Queries) != 2 {
+		t.Fatalf("queries len = %d, want 2", len(db.Queries))
+	}
+	q0 := db.Queries[0]
+	if q0.Name != "account_lookup" || q0.Description != "Look up an account by holder." ||
+		q0.MaxRows == nil || *q0.MaxRows != DefaultQueryMaxRows ||
+		q0.Enabled == nil || !*q0.Enabled ||
+		len(q0.Params) != 2 || q0.Params[0].Type != "STRING" || q0.Params[0].Required == nil || !*q0.Params[0].Required ||
+		q0.Params[1].Type != "BOOL" || q0.Params[1].Required == nil || *q0.Params[1].Required ||
+		len(q0.Sources) != 1 || q0.Sources[0].Step == nil || *q0.Sources[0].Step != "RetconStepId" {
+		t.Fatalf("unexpected query[0] normalization: %+v", q0)
+	}
+	q1 := db.Queries[1]
+	if q1.Name != "ledger_entries" || q1.Sources[0].Step != nil ||
+		q1.MaxRows == nil || *q1.MaxRows != 500 ||
+		q1.Enabled == nil || *q1.Enabled {
+		t.Fatalf("unexpected query[1] normalization: %+v", q1)
 	}
 }
 
@@ -198,6 +231,96 @@ func TestParse_RejectsUnknownKeysDuplicateKeysAndInvalidConfigs(t *testing.T) {
 			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - {id: a, project: p, instance: i, database: db1}\n---\napiVersion: retcon.dev/v1\n",
 			wantErr: "multiple YAML documents",
 		},
+		{
+			name:    "query invalid name starting with digit",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: 1bad, sql: 'SELECT 1', sources: [{table: T, key: [Id], step: RetconStepId}]}]\n",
+			wantErr: "invalid name",
+		},
+		{
+			name:    "query invalid name with hyphen",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: bad-name, sql: 'SELECT 1', sources: [{table: T, key: [Id], step: RetconStepId}]}]\n",
+			wantErr: "invalid name",
+		},
+		{
+			name:    "query name longer than 48 chars",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: " + strings.Repeat("a", 49) + ", sql: 'SELECT 1', sources: [{table: T, key: [Id], step: RetconStepId}]}]\n",
+			wantErr: "invalid name",
+		},
+		{
+			name:    "query duplicate name",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries:\n      - {name: q1, sql: 'SELECT 1', sources: [{table: T, key: [Id], step: RetconStepId}]}\n      - {name: q1, sql: 'SELECT 1', sources: [{table: T, key: [Id], step: RetconStepId}]}\n",
+			wantErr: "duplicate query name",
+		},
+		{
+			name:    "query description too long",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: q1, description: '" + strings.Repeat("x", 1025) + "', sql: 'SELECT 1', sources: [{table: T, key: [Id], step: RetconStepId}]}]\n",
+			wantErr: "description must be at most 1024",
+		},
+		{
+			name:    "query empty sql",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: q1, sql: '   ', sources: [{table: T, key: [Id], step: RetconStepId}]}]\n",
+			wantErr: "sql is required",
+		},
+		{
+			name:    "query invalid param name",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: q1, sql: 'SELECT 1', params: [{name: bad-p, type: STRING}], sources: [{table: T, key: [Id], step: RetconStepId}]}]\n",
+			wantErr: "params[0]: invalid name",
+		},
+		{
+			name:    "query duplicate param name",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: q1, sql: 'SELECT 1', params: [{name: p1, type: STRING}, {name: p1, type: INT64}], sources: [{table: T, key: [Id], step: RetconStepId}]}]\n",
+			wantErr: "duplicate param name",
+		},
+		{
+			name:    "query invalid param type",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: q1, sql: 'SELECT 1', params: [{name: p1, type: 'ARRAY<STRING>'}], sources: [{table: T, key: [Id], step: RetconStepId}]}]\n",
+			wantErr: "invalid scalar type",
+		},
+		{
+			name:    "query empty sources",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: q1, sql: 'SELECT 1', sources: []}]\n",
+			wantErr: "sources must contain at least one entry",
+		},
+		{
+			name:    "query unknown source table",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: q1, sql: 'SELECT 1', sources: [{table: Unknown, key: [Id], step: RetconStepId}]}]\n",
+			wantErr: "not declared in tables",
+		},
+		{
+			name:    "query empty source key",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: q1, sql: 'SELECT 1', sources: [{table: T, key: [], step: RetconStepId}]}]\n",
+			wantErr: "key must contain at least one column",
+		},
+		{
+			name:    "query empty key column name",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: q1, sql: 'SELECT 1', sources: [{table: T, key: ['  '], step: RetconStepId}]}]\n",
+			wantErr: "key column name must be non-empty",
+		},
+		{
+			name:    "query duplicate key column",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: q1, sql: 'SELECT 1', sources: [{table: T, key: [Id, Id], step: RetconStepId}]}]\n",
+			wantErr: "duplicate key column",
+		},
+		{
+			name:    "query inline source missing step",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: q1, sql: 'SELECT 1', sources: [{table: T, key: [Id]}]}]\n",
+			wantErr: "step is required for INLINE table",
+		},
+		{
+			name:    "query inline source blank step",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T, tracking: inline}]\n    queries: [{name: q1, sql: 'SELECT 1', sources: [{table: T, key: [Id], step: '   '}]}]\n",
+			wantErr: "step is required for INLINE table",
+		},
+		{
+			name:    "query max_rows zero",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: q1, sql: 'SELECT 1', sources: [{table: T, key: [Id], step: RetconStepId}], max_rows: 0}]\n",
+			wantErr: "max_rows must be between 1 and 1000",
+		},
+		{
+			name:    "query max_rows over 1000",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables: [{name: T}]\n    queries: [{name: q1, sql: 'SELECT 1', sources: [{table: T, key: [Id], step: RetconStepId}], max_rows: 1001}]\n",
+			wantErr: "max_rows must be between 1 and 1000",
+		},
 	}
 
 	for _, tc := range cases {
@@ -228,6 +351,9 @@ func TestExampleManifestAndRegistryJSON(t *testing.T) {
 	}
 	if cfg.Databases[0].ID != "support-swarm" || cfg.Databases[1].ID != "banking-ledger" {
 		t.Fatalf("unexpected database IDs: %s, %s", cfg.Databases[0].ID, cfg.Databases[1].ID)
+	}
+	if len(cfg.Databases[0].Queries) != 1 || cfg.Databases[0].Queries[0].Name != "customer_links" {
+		t.Fatalf("expected customer_links query in support-swarm example, got %+v", cfg.Databases[0].Queries)
 	}
 
 	raw, err := FormatRegistryJSON(cfg)
@@ -276,6 +402,22 @@ func TestI6_I9_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *t
 	desired.GuardRules["g1"] = GuardRuleRow{
 		RuleName: "g1", Query: "SELECT StepId FROM retcon.AgentSteps", IntervalSeconds: 60, Mode: GuardModeContain, Enabled: true,
 	}
+	desired.NamedQueries["q_new"] = NamedQueryRow{
+		QueryName: "q_new", Description: "New query", Statement: "SELECT Id, RetconStepId FROM Accounts",
+		ParamsJSON: `[]`, SourcesJSON: `[{"key":["Id"],"step":"RetconStepId","table":"Accounts"}]`,
+		MaxRows: 200, Enabled: true,
+	}
+	desired.NamedQueries["q_same"] = NamedQueryRow{
+		QueryName: "q_same", Description: "Unchanged", Statement: "SELECT Id, RetconStepId FROM Accounts WHERE Id = @id",
+		ParamsJSON:  `[{"name":"id","required":true,"type":"STRING"}]`,
+		SourcesJSON: `[{"key":["Id"],"step":"RetconStepId","table":"Accounts"}]`,
+		MaxRows:     100, Enabled: true,
+	}
+	desired.NamedQueries["q_mod"] = NamedQueryRow{
+		QueryName: "q_mod", Description: "Updated", Statement: "SELECT Id FROM Ledger",
+		ParamsJSON: `[]`, SourcesJSON: `[{"key":["Id"],"step":null,"table":"Ledger"}]`,
+		MaxRows: 50, Enabled: false,
+	}
 
 	// Current state has:
 	// - Ledger with differently-ordered JSON keys/spaces (must produce ZERO diff!)
@@ -308,11 +450,28 @@ func TestI6_I9_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *t
 	current.GuardRules["old-guard"] = GuardRuleRow{
 		RuleName: "old-guard", Query: "SELECT 1", IntervalSeconds: 60, Mode: GuardModePreview, Enabled: true,
 	}
+	current.NamedQueries["q_same"] = NamedQueryRow{
+		QueryName: "q_same", Description: "Unchanged", Statement: "SELECT Id, RetconStepId FROM Accounts WHERE Id = @id",
+		ParamsJSON:  `[{"type": "STRING", "name": "id", "required": true}]`,
+		SourcesJSON: `[{"table": "Accounts", "step": "RetconStepId", "key": ["Id"]}]`,
+		MaxRows:     100, Enabled: true,
+	}
+	current.NamedQueries["q_mod"] = NamedQueryRow{
+		QueryName: "q_mod", Description: "Old", Statement: "SELECT Id FROM Ledger",
+		ParamsJSON: `[]`, SourcesJSON: `[{"key":["Id"],"step":null,"table":"Ledger"}]`,
+		MaxRows: 200, Enabled: true,
+	}
+	current.NamedQueries["old_query"] = NamedQueryRow{
+		QueryName: "old_query", Statement: "SELECT 1",
+		ParamsJSON: `[]`, SourcesJSON: `[{"key":["Id"],"step":null,"table":"Ledger"}]`,
+		MaxRows: 200, Enabled: true,
+	}
 
 	// 1. Without --prune: unmanaged rows are left alone (I6).
 	diffNoPrune := DiffMetadata(current, desired, false)
 	if len(diffNoPrune.TrackedDeletes) != 0 || len(diffNoPrune.PolicyDeletes) != 0 ||
-		len(diffNoPrune.EscrowDeletes) != 0 || len(diffNoPrune.DriftDeletes) != 0 || len(diffNoPrune.GuardDeletes) != 0 {
+		len(diffNoPrune.EscrowDeletes) != 0 || len(diffNoPrune.DriftDeletes) != 0 ||
+		len(diffNoPrune.GuardDeletes) != 0 || len(diffNoPrune.QueryDeletes) != 0 {
 		t.Fatalf("prune=false must not delete unmanaged rows: %+v", diffNoPrune)
 	}
 	// Ledger JSON was semantically equal -> only Accounts should be in PolicyUpserts.
@@ -327,6 +486,11 @@ func TestI6_I9_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *t
 	if len(diffNoPrune.GuardInserts) != 0 || len(diffNoPrune.GuardUpdates) != 1 || diffNoPrune.GuardUpdates[0].RuleName != "g1" {
 		t.Fatalf("expected g1 in GuardUpdates, got inserts=%+v updates=%+v", diffNoPrune.GuardInserts, diffNoPrune.GuardUpdates)
 	}
+	// q_same JSON was semantically equal -> only q_new inserted and q_mod updated.
+	if len(diffNoPrune.QueryInserts) != 1 || diffNoPrune.QueryInserts[0].QueryName != "q_new" ||
+		len(diffNoPrune.QueryUpdates) != 1 || diffNoPrune.QueryUpdates[0].QueryName != "q_mod" {
+		t.Fatalf("unexpected query diff: inserts=%+v updates=%+v", diffNoPrune.QueryInserts, diffNoPrune.QueryUpdates)
+	}
 
 	// 2. With --prune: unmanaged rows are marked removed.
 	diffPrune := DiffMetadata(current, desired, true)
@@ -334,8 +498,9 @@ func TestI6_I9_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *t
 		!reflect.DeepEqual(diffPrune.PolicyDeletes, []string{"ExtraTable"}) ||
 		!reflect.DeepEqual(diffPrune.EscrowDeletes, []string{"legacy.action"}) ||
 		len(diffPrune.DriftDeletes) != 1 ||
-		!reflect.DeepEqual(diffPrune.GuardDeletes, []string{"old-guard"}) {
-		t.Fatalf("prune=true expected deletes across all 5 tables: %+v", diffPrune)
+		!reflect.DeepEqual(diffPrune.GuardDeletes, []string{"old-guard"}) ||
+		!reflect.DeepEqual(diffPrune.QueryDeletes, []string{"old_query"}) {
+		t.Fatalf("prune=true expected deletes across all 6 tables: %+v", diffPrune)
 	}
 
 	// 3. Matching state produces an empty diff (I12 idempotency).
@@ -472,7 +637,7 @@ databases:
 				store.TableActions, store.TableAgentSteps, store.TableAlerts,
 				store.TableDriftEvents, store.TableDriftRules,
 				store.TableEscrowPolicies, store.TableGuardRules, store.TableGuardTriggers,
-				store.TableHandoffs, store.TableIncidents, store.TablePendingTurns,
+				store.TableHandoffs, store.TableIncidents, store.TableNamedQueries, store.TablePendingTurns,
 				store.TableQuarantinedRows, store.TableReviewItems, store.TableRowHeads,
 				store.TableRowWrites, store.TableStepInputs, store.TableStepScopes,
 				store.TableStreamPartitions, store.TableTablePolicies, store.TableTrackedTables,
@@ -527,5 +692,74 @@ databases:
 	}
 	if out := FormatApplyPlan(secondPlan); !strings.Contains(out, "no changes required") {
 		t.Fatalf("expected 'no changes required' in output, got %q", out)
+	}
+}
+
+func TestParseAndMutations_NamedQueriesAllScalarTypesAndEmptyParams(t *testing.T) {
+	yamlSrc := `
+apiVersion: retcon.dev/v1
+databases:
+  - id: db
+    project: p
+    instance: i
+    database: db1
+    tables:
+      - {name: Items, tracking: sidecar}
+    queries:
+      - name: all_scalars
+        sql: "SELECT Id FROM Items WHERE Id = @s"
+        params:
+          - {name: s, type: string}
+          - {name: i, type: int64}
+          - {name: b, type: bool}
+          - {name: f64, type: float64}
+          - {name: f32, type: float32}
+          - {name: by, type: bytes}
+          - {name: d, type: date}
+          - {name: ts, type: timestamp}
+          - {name: j, type: json}
+          - {name: n, type: numeric}
+          - {name: u, type: uuid}
+        sources:
+          - {table: Items, key: [Id], step: "   "}
+        max_rows: 1
+      - name: no_params
+        sql: "SELECT Id FROM Items"
+        sources:
+          - {table: Items, key: [Id]}
+        max_rows: 1000
+`
+	cfg, err := Parse([]byte(yamlSrc), mapEnv(nil))
+	if err != nil {
+		t.Fatalf("Parse all scalar types: %v", err)
+	}
+	if cfg.Databases[0].Queries[0].Sources[0].Step != nil {
+		t.Fatalf("expected blank sidecar step to normalize to nil, got %v", *cfg.Databases[0].Queries[0].Sources[0].Step)
+	}
+	desired, err := DesiredMetadata(&cfg.Databases[0])
+	if err != nil {
+		t.Fatalf("DesiredMetadata: %v", err)
+	}
+	noParams := desired.NamedQueries["no_params"]
+	if noParams.ParamsJSON != "[]" {
+		t.Fatalf("empty params JSON = %q, want []", noParams.ParamsJSON)
+	}
+	if noParams.SourcesJSON != `[{"key":["Id"],"step":null,"table":"Items"}]` {
+		t.Fatalf("sources JSON = %q", noParams.SourcesJSON)
+	}
+	diff := DiffMetadata(NewMetadataState(), desired, false)
+	muts, err := buildMetadataMutations(diff)
+	if err != nil {
+		t.Fatalf("buildMetadataMutations: %v", err)
+	}
+	if len(muts) == 0 {
+		t.Fatal("expected non-empty mutations")
+	}
+	vals, err := namedQueryMutationMap(noParams)
+	if err != nil {
+		t.Fatalf("namedQueryMutationMap: %v", err)
+	}
+	if desc, ok := vals["Description"]; !ok || desc == nil {
+		t.Fatalf("missing Description in mutation map: %+v", vals)
 	}
 }

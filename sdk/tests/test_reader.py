@@ -781,3 +781,85 @@ def test_M6_5_sidecar_reads_rowheads_at_snapshot_ts_and_early_quarantine() -> No
     with pytest.raises(QuarantinedError):
         reader.get("SidecarItems", "s1")
     assert len(reader.reads) == reads_before
+
+
+def test_M9_3_I11_sql_max_rows_enforcement() -> None:
+    """M9.3 (I11): turn.sql(..., max_rows=...) enforces cap before snapshot/lineage mutation."""
+    snap_ts = normalize_timestamp(datetime.datetime(2026, 12, 28, 12, 0, 0, tzinfo=datetime.UTC))
+    catalog = _sample_catalog()
+    yielded_count = 0
+
+    class _CountingResultSet(_FakeResultSet):
+        def __iter__(self):
+            nonlocal yielded_count
+            for row in self._rows:
+                yielded_count += 1
+                yield row
+
+    class _CountingSnapshot(_FakeSnapshot):
+        def execute_sql(
+            self,
+            sql: str,
+            params: dict[str, Any] | None = None,
+            param_types: dict[str, Any] | None = None,
+        ) -> _FakeResultSet:
+            self._db.calls.append(("sql", self.read_timestamp, sql, params, param_types))
+            rows, fields = self._db.on_sql(sql, params or {}, self.read_timestamp)
+            if "retcon.QuarantinedRows" in sql or "retcon.AgentSteps" in sql:
+                return _FakeResultSet(rows, fields, self._db.first_read_ts)
+            return _CountingResultSet(rows, fields, self._db.first_read_ts)
+
+    class _CountingDatabase(_FakeDatabase):
+        def snapshot(self, read_timestamp: datetime.datetime | None = None) -> _FakeSnapshot:
+            return _CountingSnapshot(self, read_timestamp)
+
+    db = _CountingDatabase(snap_ts)
+    current_rows: list[list[Any]] = []
+
+    def handle_sql(
+        sql: str, params: dict[str, Any], read_ts: datetime.datetime | None
+    ) -> tuple[list[list[Any]], list[str]]:
+        if "retcon.QuarantinedRows" in sql or "retcon.AgentSteps" in sql:
+            return [], ["Kind", "Id"]
+        return list(current_rows), ["EntityId", "Label", "RetconStepId"]
+
+    db._sql_handler = handle_sql
+    client = Client("p", "i", "d", spanner_database=db, catalog=catalog)
+    stmt = "SELECT EntityId, Label, RetconStepId FROM Entities"
+    sources = [RowSource("Entities", key=["EntityId"])]
+
+    # Invalid max_rows values raise ValueError without touching Spanner.
+    turn_bad = client.agent("a-bad").turn()
+    for bad in (0, -1, -100, True, False, 1.5, "10"):
+        with pytest.raises(ValueError, match="max_rows must be a positive integer"):
+            turn_bad.sql(stmt, sources=sources, max_rows=bad)  # type: ignore[arg-type]
+    assert db.calls == []
+
+    # Exceeding max_rows on first read raises UnboundedQueryError before capturing snapshot_ts
+    # or recording reads, checked_rows, or scopes, and stops streaming at max_rows + 1.
+    current_rows = [[f"e{i}", f"L{i}", "step-1"] for i in range(10)]
+    turn_over = client.agent("a-over").turn()
+    yielded_count = 0
+    with pytest.raises(UnboundedQueryError, match="max_rows=3"):
+        turn_over.sql(stmt, sources=sources, max_rows=3)
+    assert yielded_count == 4
+    assert turn_over.snapshot_ts is None
+    assert turn_over._reader.reads == ()
+    assert turn_over._reader.checked_rows == frozenset()
+    assert turn_over._reader.scopes == ()
+    assert db.open_snapshots == 0
+
+    # At limit succeeds and records lineage and row_limit.
+    current_rows = [[f"e{i}", f"L{i}", "step-1"] for i in range(3)]
+    turn_ok = client.agent("a-ok").turn()
+    rows_exact = turn_ok.sql(stmt, sources=sources, max_rows=3)
+    assert len(rows_exact) == 3
+    assert turn_ok.snapshot_ts == snap_ts
+    assert len(turn_ok._reader.reads) == 3
+    assert turn_ok._reader.scopes[0].row_limit == 3
+
+    # Within limit succeeds.
+    current_rows = [["e0", "L0", "step-1"], ["e1", "L1", "step-2"]]
+    rows_under = turn_ok.sql(stmt, sources=sources, max_rows=5)
+    assert len(rows_under) == 2
+    assert turn_ok._reader.scopes[1].row_limit == 5

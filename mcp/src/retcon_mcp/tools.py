@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -37,6 +37,12 @@ from retcon_mcp.auth import (
     ForbiddenAgentError,
     UnauthenticatedError,
     log_turn_event,
+)
+from retcon_mcp.queries import (
+    NamedQuerySpec,
+    build_named_query_input_schema,
+    coerce_named_query_params,
+    validate_named_query,
 )
 from retcon_mcp.schema import (
     coerce_key_for_table,
@@ -259,6 +265,7 @@ class ToolRegistry:
         catalog: Catalog,
         table_policies: Mapping[str, str],
         escrow_policies: Mapping[str, EscrowPolicyInfo],
+        named_queries: Sequence[NamedQuerySpec] | None = None,
         auth: AuthPolicy | None = None,
     ) -> None:
         self._client = client
@@ -266,6 +273,8 @@ class ToolRegistry:
         self._catalog = catalog
         self._table_policies = {k: v.upper() for k, v in table_policies.items()}
         self._escrow_policies = dict(escrow_policies)
+        self._named_queries_input = tuple(named_queries) if named_queries is not None else ()
+        self._named_queries: dict[str, NamedQuerySpec] = {}
         self._auth = auth if auth is not None else AuthPolicy(mode=AUTH_MODE_NONE)
         self._tools: list[mcp_types.Tool] = []
         self._handlers: dict[str, ToolHandler] = {}
@@ -278,6 +287,10 @@ class ToolRegistry:
     @property
     def escrow_policies(self) -> dict[str, EscrowPolicyInfo]:
         return dict(self._escrow_policies)
+
+    @property
+    def named_queries(self) -> dict[str, NamedQuerySpec]:
+        return dict(self._named_queries)
 
     def list_tools(self) -> list[mcp_types.Tool]:
         return list(self._tools)
@@ -305,6 +318,7 @@ class ToolRegistry:
         self._register_action_tool()
         for table_name in sorted(self._catalog.tables):
             self._register_table_tools(self._catalog.tables[table_name])
+        self._register_named_query_tools()
 
     # ------------------------------------------------------------------
     # Fixed lifecycle tools
@@ -914,6 +928,59 @@ class ToolRegistry:
             },
             handler=_handle_delete,
         )
+
+    # ------------------------------------------------------------------
+    # Operator-registered named query tools (retcon.NamedQueries, D32)
+    # ------------------------------------------------------------------
+
+    def _register_named_query_tools(self) -> None:
+        for spec in sorted(self._named_queries_input, key=lambda s: s.name):
+            if not spec.enabled:
+                continue
+            reason = validate_named_query(spec, self._catalog)
+            if reason is not None:
+                _logger.error("Skipping invalid named query %r: %s", spec.name, reason)
+                continue
+            tool_name = f"run_{spec.name}"
+            if tool_name in self._handlers:
+                _logger.error(
+                    "Skipping named query %r: tool name %r is already registered",
+                    spec.name,
+                    tool_name,
+                )
+                continue
+            description = (
+                spec.description or f"Execute operator-registered named query {spec.name!r}."
+            )
+
+            def _handle_named_query(
+                args: Mapping[str, Any],
+                principal: str,
+                *,
+                _spec: NamedQuerySpec = spec,
+            ) -> dict[str, Any]:
+                turn_id = _turn_id_arg(args)
+                coerced_params, p_types = coerce_named_query_params(_spec, args.get("params"))
+                rows = self._turns.run_read(
+                    turn_id,
+                    principal=principal,
+                    fn=lambda turn: turn.sql(
+                        _spec.statement,
+                        params=coerced_params,
+                        param_types=p_types,
+                        sources=_spec.sources,
+                        max_rows=_spec.max_rows,
+                    ),
+                )
+                return {"rows": rows, "count": len(rows)}
+
+            self._register(
+                name=tool_name,
+                description=description,
+                input_schema=build_named_query_input_schema(spec),
+                handler=_handle_named_query,
+            )
+            self._named_queries[spec.name] = spec
 
     # ------------------------------------------------------------------
     # Dispatch + structured error translation

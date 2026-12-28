@@ -1,10 +1,10 @@
-"""MCP low-level Server wiring for stdio and streamable HTTP transports (M8.1, M9.1, M9.2, D25, D30, D31)."""
+"""MCP low-level Server wiring for stdio and streamable HTTP transports (M8.1, M9.1–M9.3, D25, D30–D32)."""
 
 from __future__ import annotations
 
 import functools
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import anyio
@@ -24,6 +24,7 @@ from retcon_mcp.auth import (
     AuthPolicy,
     UnauthenticatedError,
 )
+from retcon_mcp.queries import NamedQuerySpec, load_named_queries
 from retcon_mcp.tools import (
     EscrowPolicyInfo,
     ToolRegistry,
@@ -50,6 +51,7 @@ class RetconMCPServer:
         catalog: Catalog | None = None,
         table_policies: Mapping[str, str] | None = None,
         escrow_policies: Mapping[str, EscrowPolicyInfo] | None = None,
+        named_queries: Sequence[NamedQuerySpec] | None = None,
         turn_store: TurnStore | None = None,
         turn_ttl_seconds: int = DEFAULT_TURN_TTL_SECONDS,
         auth: AuthPolicy | None = None,
@@ -64,6 +66,8 @@ class RetconMCPServer:
         self._registry_lock = threading.Lock()
         self._explicit_table_policies = table_policies is not None
         self._explicit_escrow_policies = escrow_policies is not None
+        self._explicit_named_queries = named_queries is not None
+        self._initial_named_queries = tuple(named_queries) if named_queries is not None else ()
 
         resolved_catalog = catalog if catalog is not None else client.catalog
         resolved_table_policies = (
@@ -76,6 +80,11 @@ class RetconMCPServer:
             if escrow_policies is not None
             else load_escrow_policies(client.database)
         )
+        resolved_named_queries: Sequence[NamedQuerySpec] = (
+            self._initial_named_queries
+            if self._explicit_named_queries
+            else load_named_queries(client.database)
+        )
 
         self._registry = ToolRegistry(
             client=client,
@@ -83,6 +92,7 @@ class RetconMCPServer:
             catalog=resolved_catalog,
             table_policies=resolved_table_policies,
             escrow_policies=resolved_escrow_policies,
+            named_queries=resolved_named_queries,
             auth=self._auth,
         )
 
@@ -117,16 +127,22 @@ class RetconMCPServer:
             return self._registry
 
     def refresh(self) -> ToolRegistry:
-        """Reload catalog, retcon.TablePolicies, and retcon.EscrowPolicies from Spanner."""
+        """Reload catalog, policies, and retcon.NamedQueries from Spanner."""
         catalog = self._client.refresh_catalog()
         table_policies = load_table_policies(self._client.database, catalog)
         escrow_policies = load_escrow_policies(self._client.database)
+        named_queries: Sequence[NamedQuerySpec] = (
+            self._initial_named_queries
+            if self._explicit_named_queries
+            else load_named_queries(self._client.database)
+        )
         new_registry = ToolRegistry(
             client=self._client,
             turns=self._turns,
             catalog=catalog,
             table_policies=table_policies,
             escrow_policies=escrow_policies,
+            named_queries=named_queries,
             auth=self._auth,
         )
         with self._registry_lock:

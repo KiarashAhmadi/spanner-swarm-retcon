@@ -256,6 +256,16 @@ CREATE TABLE retcon.PendingTurns (     -- in-flight MCP turn state (D31); not li
 ) PRIMARY KEY (TurnId),
   ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 1 DAY));
 
+CREATE TABLE retcon.NamedQueries (
+  QueryName STRING(48) NOT NULL,
+  Description STRING(1024),
+  Statement STRING(MAX) NOT NULL,      -- SQL or GQL; aggregates are rejected by the SDK
+  Params JSON NOT NULL,                -- [{"name","type","required"}]
+  Sources JSON NOT NULL,               -- [{"table","key":[...],"step":...}]
+  MaxRows INT64 NOT NULL,
+  Enabled BOOL NOT NULL
+) PRIMARY KEY (QueryName);
+
 -- Top-level non-interleaved queues (Spanner disallows queues in named schemas and
 -- cross-schema interleaving; kept in sync with retcon.Handoffs / retcon.Actions via
 -- transactional Send/Ack).

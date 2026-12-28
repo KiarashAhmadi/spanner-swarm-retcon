@@ -20,10 +20,26 @@ import (
 )
 
 var (
-	envPlaceholderRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
-	validDatabaseID  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
-	validSpannerDB   = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,28}[a-z0-9]$`)
-	validSQLIdent    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	envPlaceholderRe    = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
+	validDatabaseID     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	validSpannerDB      = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,28}[a-z0-9]$`)
+	validSQLIdent       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	validQueryName      = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,47}$`)
+	validQueryParamName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+
+	validQueryParamTypes = map[string]bool{
+		"STRING":    true,
+		"INT64":     true,
+		"BOOL":      true,
+		"FLOAT64":   true,
+		"FLOAT32":   true,
+		"BYTES":     true,
+		"DATE":      true,
+		"TIMESTAMP": true,
+		"JSON":      true,
+		"NUMERIC":   true,
+		"UUID":      true,
+	}
 
 	validPolicies = map[string]bool{
 		PolicyMVCCRestore:     true,
@@ -312,7 +328,7 @@ func (db *DatabaseConfig) normalizeAndValidate() error {
 	}
 
 	// Tables
-	seenTables := make(map[string]bool, len(db.Tables))
+	tableTracking := make(map[string]string, len(db.Tables))
 	for i := range db.Tables {
 		tbl := &db.Tables[i]
 		if err := tbl.normalizeAndValidate(); err != nil {
@@ -322,10 +338,10 @@ func (db *DatabaseConfig) normalizeAndValidate() error {
 			}
 			return fmt.Errorf("tables[%s]: %w", label, err)
 		}
-		if seenTables[tbl.Name] {
+		if _, dup := tableTracking[tbl.Name]; dup {
 			return fmt.Errorf("duplicate table %q", tbl.Name)
 		}
-		seenTables[tbl.Name] = true
+		tableTracking[tbl.Name] = tbl.Tracking
 	}
 
 	// Escrow
@@ -369,6 +385,23 @@ func (db *DatabaseConfig) normalizeAndValidate() error {
 			return fmt.Errorf("duplicate guard name %q", g.Name)
 		}
 		seenGuards[g.Name] = true
+	}
+
+	// Queries
+	seenQueries := make(map[string]bool, len(db.Queries))
+	for i := range db.Queries {
+		q := &db.Queries[i]
+		if err := q.normalizeAndValidate(tableTracking); err != nil {
+			label := q.Name
+			if label == "" {
+				label = fmt.Sprintf("#%d", i)
+			}
+			return fmt.Errorf("queries[%s]: %w", label, err)
+		}
+		if seenQueries[q.Name] {
+			return fmt.Errorf("duplicate query name %q", q.Name)
+		}
+		seenQueries[q.Name] = true
 	}
 
 	return nil
@@ -807,6 +840,101 @@ func (g *GuardConfig) normalizeAndValidate() error {
 	if g.Enabled == nil {
 		def := true
 		g.Enabled = &def
+	}
+	return nil
+}
+
+func (q *QueryConfig) normalizeAndValidate(tableTracking map[string]string) error {
+	q.Name = strings.TrimSpace(q.Name)
+	q.Description = strings.TrimSpace(q.Description)
+	q.SQL = strings.TrimSpace(q.SQL)
+
+	if !validQueryName.MatchString(q.Name) {
+		return fmt.Errorf("invalid name %q (must match ^[A-Za-z][A-Za-z0-9_]{0,47}$)", q.Name)
+	}
+	if len(q.Description) > 1024 {
+		return fmt.Errorf("description must be at most 1024 characters (got %d)", len(q.Description))
+	}
+	if q.SQL == "" {
+		return errors.New("sql is required")
+	}
+
+	seenParams := make(map[string]bool, len(q.Params))
+	for i := range q.Params {
+		p := &q.Params[i]
+		p.Name = strings.TrimSpace(p.Name)
+		if !validQueryParamName.MatchString(p.Name) {
+			return fmt.Errorf("params[%d]: invalid name %q (must match ^[A-Za-z_][A-Za-z0-9_]{0,63}$)", i, p.Name)
+		}
+		if seenParams[p.Name] {
+			return fmt.Errorf("duplicate param name %q", p.Name)
+		}
+		seenParams[p.Name] = true
+
+		p.Type = strings.ToUpper(strings.TrimSpace(p.Type))
+		if !validQueryParamTypes[p.Type] {
+			return fmt.Errorf("params[%s]: invalid scalar type %q", p.Name, p.Type)
+		}
+		if p.Required == nil {
+			def := true
+			p.Required = &def
+		}
+	}
+
+	if len(q.Sources) == 0 {
+		return errors.New("sources must contain at least one entry")
+	}
+	for i := range q.Sources {
+		s := &q.Sources[i]
+		s.Table = strings.TrimSpace(s.Table)
+		if s.Table == "" {
+			return fmt.Errorf("sources[%d]: table is required", i)
+		}
+		mode, ok := tableTracking[s.Table]
+		if !ok {
+			return fmt.Errorf("sources[%d]: table %q is not declared in tables", i, s.Table)
+		}
+		if len(s.Key) == 0 {
+			return fmt.Errorf("sources[%d]: key must contain at least one column", i)
+		}
+		seenKey := make(map[string]bool, len(s.Key))
+		cleanedKey := make([]string, 0, len(s.Key))
+		for _, col := range s.Key {
+			c := strings.TrimSpace(col)
+			if c == "" {
+				return fmt.Errorf("sources[%d]: key column name must be non-empty", i)
+			}
+			if seenKey[c] {
+				return fmt.Errorf("sources[%d]: duplicate key column %q", i, c)
+			}
+			seenKey[c] = true
+			cleanedKey = append(cleanedKey, c)
+		}
+		s.Key = cleanedKey
+
+		if s.Step != nil {
+			trimmed := strings.TrimSpace(*s.Step)
+			if trimmed == "" {
+				s.Step = nil
+			} else {
+				s.Step = &trimmed
+			}
+		}
+		if mode == store.TrackingModeInline && s.Step == nil {
+			return fmt.Errorf("sources[%d]: step is required for INLINE table %q", i, s.Table)
+		}
+	}
+
+	if q.MaxRows == nil {
+		def := DefaultQueryMaxRows
+		q.MaxRows = &def
+	} else if *q.MaxRows < MinQueryMaxRows || *q.MaxRows > MaxQueryMaxRows {
+		return fmt.Errorf("max_rows must be between %d and %d (got %d)", MinQueryMaxRows, MaxQueryMaxRows, *q.MaxRows)
+	}
+
+	if q.Enabled == nil {
+		def := true
+		q.Enabled = &def
 	}
 	return nil
 }

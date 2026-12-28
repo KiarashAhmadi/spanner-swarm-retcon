@@ -58,6 +58,7 @@ func TestLoadDefaultMigrations(t *testing.T) {
 		hasGuardRules    bool
 		hasGuardTriggers bool
 		hasPendingTurns  bool
+		hasNamedQueries  bool
 		hasChangeStream  bool
 		hasHandoffQueue  bool
 		hasActionQueue   bool
@@ -95,9 +96,14 @@ func TestLoadDefaultMigrations(t *testing.T) {
 			hasGuardTriggers = true
 		case strings.Contains(s, "CREATE TABLE retcon.PendingTurns"):
 			hasPendingTurns = true
+		case strings.Contains(s, "CREATE TABLE retcon.NamedQueries"):
+			hasNamedQueries = true
 		case strings.Contains(s, "CREATE CHANGE STREAM RetconChanges"):
 			if strings.Contains(s, "PendingTurns") {
 				t.Fatalf("RetconChanges must not watch retcon.PendingTurns: %q", s)
+			}
+			if strings.Contains(s, "NamedQueries") {
+				t.Fatalf("RetconChanges must not watch retcon.NamedQueries: %q", s)
 			}
 			hasChangeStream = true
 		case strings.Contains(s, "CREATE QUEUE retcon_HandoffQueue"):
@@ -109,11 +115,11 @@ func TestLoadDefaultMigrations(t *testing.T) {
 
 	if !hasAlter || !hasSchema || !hasRetconGraph || !hasTracked || !hasRowHeads ||
 		!hasTablePolicies || !hasDriftRules || !hasAlerts || !hasGuardRules || !hasGuardTriggers ||
-		!hasPendingTurns || !hasChangeStream || !hasHandoffQueue || !hasActionQueue {
-		t.Fatalf("missing expected core DDL objects: alter=%v schema=%v retconGraph=%v tracked=%v rowHeads=%v policies=%v driftRules=%v alerts=%v guardRules=%v guardTriggers=%v pendingTurns=%v changeStream=%v handoffQ=%v actionQ=%v",
+		!hasPendingTurns || !hasNamedQueries || !hasChangeStream || !hasHandoffQueue || !hasActionQueue {
+		t.Fatalf("missing expected core DDL objects: alter=%v schema=%v retconGraph=%v tracked=%v rowHeads=%v policies=%v driftRules=%v alerts=%v guardRules=%v guardTriggers=%v pendingTurns=%v namedQueries=%v changeStream=%v handoffQ=%v actionQ=%v",
 			hasAlter, hasSchema, hasRetconGraph, hasTracked, hasRowHeads,
 			hasTablePolicies, hasDriftRules, hasAlerts, hasGuardRules, hasGuardTriggers,
-			hasPendingTurns, hasChangeStream, hasHandoffQueue, hasActionQueue)
+			hasPendingTurns, hasNamedQueries, hasChangeStream, hasHandoffQueue, hasActionQueue)
 	}
 }
 

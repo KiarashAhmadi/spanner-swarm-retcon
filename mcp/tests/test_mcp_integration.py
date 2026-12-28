@@ -1136,3 +1136,244 @@ def test_m9_2_i13_caller_isolation_and_bound_agent_lineage() -> None:
                 principal=principal,
             )
             assert not com_h.is_error, com_h.structured_content
+
+
+@pytest.mark.integration
+def test_m9_3_i1_i2_i11_named_query_lineage_quarantine_and_bounds() -> None:
+    """I1, I2, I11: Named query join records all source rows, propagates quarantine, skips aggregate/disabled queries, enforces MaxRows, and enforces principal ownership."""
+    project, instance, database_id = _require_spanner_env()
+    uid = uuid.uuid4().hex[:8]
+    q_join = f"m93_join_{uid}"
+    q_limited = f"m93_lim_{uid}"
+    q_agg = f"m93_agg_{uid}"
+    q_disabled = f"m93_dis_{uid}"
+    eid = f"m93-e-{uid}"
+    a1 = f"m93-a1-{uid}"
+    a2 = f"m93-a2-{uid}"
+    r_ids = [f"m93-r{i}-{uid}" for i in range(1, 4)]
+    agent_id = f"m93-agent-{uid}"
+    run_id = f"m93-run-{uid}"
+
+    sp_client = spanner.Client(project=project)
+    database = sp_client.instance(instance).database(database_id)
+
+    def _seed_queries(txn: Any) -> None:
+        txn.insert_or_update(
+            "retcon.NamedQueries",
+            columns=[
+                "QueryName",
+                "Description",
+                "Statement",
+                "Params",
+                "Sources",
+                "MaxRows",
+                "Enabled",
+            ],
+            values=[
+                [
+                    q_join,
+                    "Join entity with owned app.Assets",
+                    (
+                        "SELECT e.EntityId AS EntId, e.Label AS EntLabel, "
+                        "e.RetconStepId AS EntStepId, a.AssetId AS AstId, "
+                        "a.Value AS AstValue, a.RetconStepId AS AstStepId "
+                        "FROM Entities AS e "
+                        "JOIN `app`.`Assets` AS a ON a.OwnerEntityId = e.EntityId "
+                        "WHERE e.EntityId = @eid "
+                        "ORDER BY a.AssetId"
+                    ),
+                    JsonObject([{"name": "eid", "type": "STRING", "required": True}]),
+                    JsonObject(
+                        [
+                            {"table": "Entities", "key": ["EntId"], "step": "EntStepId"},
+                            {"table": "app.Assets", "key": ["AstId"], "step": "AstStepId"},
+                        ]
+                    ),
+                    50,
+                    True,
+                ],
+                [
+                    q_limited,
+                    "Records capped at 2 rows",
+                    (
+                        "SELECT RecordId, Amount, RetconStepId "
+                        "FROM Records WHERE EntityId = @eid ORDER BY RecordId"
+                    ),
+                    JsonObject([{"name": "eid", "type": "STRING", "required": True}]),
+                    JsonObject([{"table": "Records", "key": ["RecordId"], "step": "RetconStepId"}]),
+                    2,
+                    True,
+                ],
+                [
+                    q_agg,
+                    "Disallowed aggregate query",
+                    "SELECT COUNT(*) AS Cnt FROM Records WHERE EntityId = @eid",
+                    JsonObject([{"name": "eid", "type": "STRING", "required": True}]),
+                    JsonObject([{"table": "Records", "key": ["RecordId"], "step": "RetconStepId"}]),
+                    50,
+                    True,
+                ],
+                [
+                    q_disabled,
+                    "Disabled query",
+                    "SELECT EntityId, RetconStepId FROM Entities WHERE EntityId = @eid",
+                    JsonObject([{"name": "eid", "type": "STRING", "required": True}]),
+                    JsonObject(
+                        [{"table": "Entities", "key": ["EntityId"], "step": "RetconStepId"}]
+                    ),
+                    50,
+                    False,
+                ],
+            ],
+        )
+
+    database.run_in_transaction(_seed_queries)
+    try:
+        with retcon.Client(project, instance, database_id) as client:
+            srv = RetconMCPServer(client)
+            tool_names = {t.name for t in srv.registry.list_tools()}
+            assert f"run_{q_join}" in tool_names
+            assert f"run_{q_limited}" in tool_names
+            assert f"run_{q_agg}" not in tool_names
+            assert f"run_{q_disabled}" not in tool_names
+
+            # Seed Entity + 3 Records in step 1, and 2 app.Assets in step 2 (separate step for I2).
+            seed_agent = client.agent(f"m93-seed-{uid}")
+            t_seed1 = seed_agent.turn()
+            t_seed1.insert("Entities", {"EntityId": eid, "Label": "Owner"})
+            for idx, rid in enumerate(r_ids, start=1):
+                t_seed1.insert("Records", {"RecordId": rid, "EntityId": eid, "Amount": idx * 10})
+            ent_step_id = t_seed1.commit().step_id
+
+            t_seed2 = seed_agent.turn()
+            t_seed2.insert(
+                "app.Assets",
+                {"AssetId": a1, "OwnerEntityId": eid, "Status": "ACTIVE", "Value": 100},
+            )
+            t_seed2.insert(
+                "app.Assets",
+                {"AssetId": a2, "OwnerEntityId": eid, "Status": "ACTIVE", "Value": 200},
+            )
+            asset_step_id = t_seed2.commit().step_id
+
+            # 1. Valid join records READ edges for every source row and SQL StepScopes with RowLimit (I1),
+            #    and rejects calls from a different principal (UNKNOWN_TURN).
+            alice = f"alice-m93-{uid}@example.com"
+            bob = f"bob-m93-{uid}@example.com"
+            beg_a = srv.registry.call_tool(
+                "begin_turn", {"agent_id": agent_id, "run_id": run_id}, principal=alice
+            )
+            assert not beg_a.is_error, beg_a.structured_content
+            tid_a = beg_a.structured_content["turn_id"]
+
+            wrong_p = srv.registry.call_tool(
+                f"run_{q_join}", {"turn_id": tid_a, "params": {"eid": eid}}, principal=bob
+            )
+            assert wrong_p.is_error is True
+            assert wrong_p.structured_content["error"] == "UNKNOWN_TURN"
+
+            join_res = srv.registry.call_tool(
+                f"run_{q_join}", {"turn_id": tid_a, "params": {"eid": eid}}, principal=alice
+            )
+            assert not join_res.is_error, join_res.structured_content
+            assert join_res.structured_content["count"] == 2
+            assert [r["AstId"] for r in join_res.structured_content["rows"]] == [a1, a2]
+
+            com_a = srv.registry.call_tool("commit_turn", {"turn_id": tid_a}, principal=alice)
+            assert not com_a.is_error, com_a.structured_content
+            step_a = com_a.structured_content["step_id"]
+
+            read_inputs = {
+                (row[0], row[1], row[2])
+                for row in _query_all(
+                    database,
+                    "SELECT TableName, RowKey, SourceStepId FROM retcon.StepInputs "
+                    "WHERE StepId = @sid AND Kind = 'READ'",
+                    {"sid": step_a},
+                    {"sid": param_types.STRING},
+                )
+            }
+            assert read_inputs == {
+                ("Entities", json.dumps([eid]), ent_step_id),
+                ("app.Assets", json.dumps([a1]), asset_step_id),
+                ("app.Assets", json.dumps([a2]), asset_step_id),
+            }
+            sql_scopes = {
+                (row[0], row[1], row[2])
+                for row in _query_all(
+                    database,
+                    "SELECT TableName, Kind, RowLimit FROM retcon.StepScopes WHERE StepId = @sid",
+                    {"sid": step_a},
+                    {"sid": param_types.STRING},
+                )
+            }
+            assert sql_scopes == {
+                ("Entities", "SQL", 50),
+                ("app.Assets", "SQL", 50),
+            }
+
+            # 2. Over-limit result (3 rows > MaxRows=2) returns UNBOUNDED_QUERY and records nothing (I11).
+            beg_b = srv.registry.call_tool(
+                "begin_turn", {"agent_id": agent_id, "run_id": run_id}, principal=alice
+            )
+            tid_b = beg_b.structured_content["turn_id"]
+            over_res = srv.registry.call_tool(
+                f"run_{q_limited}", {"turn_id": tid_b, "params": {"eid": eid}}, principal=alice
+            )
+            assert over_res.is_error is True
+            assert over_res.structured_content["error"] == "UNBOUNDED_QUERY"
+            assert over_res.structured_content["retryable"] is False
+            assert over_res.structured_content["stop"] is False
+
+            com_b = srv.registry.call_tool("commit_turn", {"turn_id": tid_b}, principal=alice)
+            assert not com_b.is_error, com_b.structured_content
+            step_b = com_b.structured_content["step_id"]
+            assert (
+                _query_all(
+                    database,
+                    "SELECT TableName FROM retcon.StepInputs WHERE StepId = @sid AND Kind = 'READ'",
+                    {"sid": step_b},
+                    {"sid": param_types.STRING},
+                )
+                == []
+            )
+            assert (
+                _query_all(
+                    database,
+                    "SELECT TableName FROM retcon.StepScopes WHERE StepId = @sid",
+                    {"sid": step_b},
+                    {"sid": param_types.STRING},
+                )
+                == []
+            )
+
+            # 3. Quarantining the joined app.Assets source step rejects commit with QUARANTINED (I2).
+            beg_c = srv.registry.call_tool(
+                "begin_turn", {"agent_id": agent_id, "run_id": run_id}, principal=alice
+            )
+            tid_c = beg_c.structured_content["turn_id"]
+            assert not srv.registry.call_tool(
+                f"run_{q_join}", {"turn_id": tid_c, "params": {"eid": eid}}, principal=alice
+            ).is_error
+
+            def _quarantine(txn: Any) -> None:
+                txn.update(
+                    "retcon.AgentSteps",
+                    columns=["StepId", "Status", "QuarantinedAt"],
+                    values=[[asset_step_id, "QUARANTINED", spanner.COMMIT_TIMESTAMP]],
+                )
+
+            database.run_in_transaction(_quarantine)
+            com_c = srv.registry.call_tool("commit_turn", {"turn_id": tid_c}, principal=alice)
+            assert com_c.is_error is True
+            assert com_c.structured_content["error"] == "QUARANTINED"
+            assert com_c.structured_content["stop"] is True
+    finally:
+
+        def _cleanup_queries(txn: Any) -> None:
+            txn.delete(
+                "retcon.NamedQueries",
+                spanner.KeySet(keys=[[q_join], [q_limited], [q_agg], [q_disabled]]),
+            )
+
+        database.run_in_transaction(_cleanup_queries)

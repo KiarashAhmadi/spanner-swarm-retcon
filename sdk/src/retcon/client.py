@@ -190,6 +190,7 @@ class Turn:
         params: Mapping[str, Any] | None = None,
         param_types: Mapping[str, Any] | None = None,
         sources: Sequence[RowSource] | None = None,
+        max_rows: int | None = None,
     ) -> list[dict[str, Any]]:
         self._ensure_open()
         return self._reader.sql(
@@ -197,6 +198,7 @@ class Turn:
             params=params,
             param_types_map=param_types,
             sources=sources,
+            max_rows=max_rows,
         )
 
     # ------------------------------------------------------------------

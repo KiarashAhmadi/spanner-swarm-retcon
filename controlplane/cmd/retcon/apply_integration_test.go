@@ -154,6 +154,25 @@ databases:
         sql: "SELECT StepId FROM retcon.AgentSteps WHERE Status = 'CLEAN'"
         interval: 60s
         mode: contain
+    queries:
+      - name: account_entries
+        description: Join an account with its sidecar ledger entries.
+        sql: >-
+          SELECT a.AccountId, a.HolderName, a.RetconStepId AS AccountStepId,
+                 e.PostedAt, e.EntryId, e.Delta
+          FROM Accounts AS a
+          JOIN ledger.LedgerEntries AS e ON e.AccountId = a.AccountId
+          WHERE a.AccountId = @aid
+        params:
+          - {name: aid, type: UUID}
+        sources:
+          - {table: Accounts, key: [AccountId], step: AccountStepId}
+          - {table: ledger.LedgerEntries, key: [AccountId, PostedAt, EntryId]}
+        max_rows: 100
+      - name: all_tags
+        sql: "SELECT TagKey, EffectiveDate, Active, Label FROM ledger.ComplianceTags"
+        sources:
+          - {table: ledger.ComplianceTags, key: [TagKey, EffectiveDate, Active]}
   - id: other-unreached
     project: ${RETCON_SPANNER_PROJECT}
     instance: ${RETCON_SPANNER_INSTANCE}
@@ -192,6 +211,8 @@ databases:
 		"+ [add] retcon.EscrowPolicies wire.transfer",
 		"+ [add] retcon.DriftRules (*, core-batch)",
 		"+ [add] retcon.GuardRules neg-balance",
+		"+ [add] retcon.NamedQueries account_entries",
+		"+ [add] retcon.NamedQueries all_tags",
 	} {
 		if !strings.Contains(dry1, want) {
 			t.Errorf("dry-run 1 output missing %q:\n%s", want, dry1)
@@ -273,6 +294,15 @@ databases:
 			"SentAt":     spanner.CommitTimestamp,
 			"CreatedAt":  spanner.CommitTimestamp,
 		}),
+		spanner.InsertMap(store.TableNamedQueries, map[string]any{
+			"QueryName":   "manual_query",
+			"Description": spanner.NullString{},
+			"Statement":   "SELECT AccountId, RetconStepId FROM Accounts",
+			"Params":      spanner.NullJSON{Value: []any{}, Valid: true},
+			"Sources":     spanner.NullJSON{Value: []any{map[string]any{"table": "Accounts", "key": []any{"AccountId"}, "step": "RetconStepId"}}, Valid: true},
+			"MaxRows":     int64(50),
+			"Enabled":     true,
+		}),
 	}); err != nil {
 		t.Fatalf("seed update scenario: %v", err)
 	}
@@ -283,6 +313,7 @@ databases:
 		1,
 	)
 	manifestV2 = strings.Replace(manifestV2, "interval: 60s", "interval: 120s", 1)
+	manifestV2 = strings.Replace(manifestV2, "max_rows: 100", "max_rows: 250", 1)
 	if err := os.WriteFile(manifestPath, []byte(manifestV2), 0o600); err != nil {
 		t.Fatalf("WriteFile v2: %v", err)
 	}
@@ -299,6 +330,12 @@ databases:
 	}
 	if strings.Contains(dryV2, "manual-tag") {
 		t.Errorf("I6: dry-run without --prune must not remove unmanaged manual-tag:\n%s", dryV2)
+	}
+	if strings.Contains(dryV2, "manual_query") {
+		t.Errorf("I6: dry-run without --prune must not remove unmanaged manual_query:\n%s", dryV2)
+	}
+	if !strings.Contains(dryV2, "~ [change] retcon.NamedQueries account_entries") {
+		t.Errorf("expected NamedQueries account_entries update in dry-run v2:\n%s", dryV2)
 	}
 
 	// Apply v2: prints notice before applying, preserves LastRunAt and manual-tag.
@@ -319,9 +356,18 @@ databases:
 		t.Fatalf("GuardRules.LastRunAt = %+v, want %v (must not be clobbered)", gotLastRun, lastRunTs)
 	}
 
-	// Verify manual-tag still exists without --prune (I6).
+	// Verify manual-tag and manual_query still exist without --prune (I6), and account_entries updated.
 	if _, err := client.Single().ReadRow(ctx, store.TableDriftRules, spanner.Key{"*", "manual-tag"}, []string{"Disposition"}); err != nil {
 		t.Fatalf("I6: unmanaged DriftRules row manual-tag should remain without --prune: %v", err)
+	}
+	if _, err := client.Single().ReadRow(ctx, store.TableNamedQueries, spanner.Key{"manual_query"}, []string{"MaxRows"}); err != nil {
+		t.Fatalf("I6: unmanaged NamedQueries row manual_query should remain without --prune: %v", err)
+	}
+	var gotMaxRows int64
+	if row, err := client.Single().ReadRow(ctx, store.TableNamedQueries, spanner.Key{"account_entries"}, []string{"MaxRows"}); err != nil {
+		t.Fatalf("read NamedQueries account_entries: %v", err)
+	} else if err := row.Columns(&gotMaxRows); err != nil || gotMaxRows != 250 {
+		t.Fatalf("NamedQueries account_entries.MaxRows = %d (err=%v), want 250", gotMaxRows, err)
 	}
 
 	// Second dry-run after v2 apply must print no changes.
@@ -342,6 +388,9 @@ databases:
 	}
 	if !strings.Contains(stdout.String(), "- [remove] retcon.DriftRules (*, manual-tag)") {
 		t.Fatalf("expected manual-tag removal with --prune:\n%s", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "- [remove] retcon.NamedQueries manual_query") {
+		t.Fatalf("expected manual_query removal with --prune:\n%s", stdout.String())
 	}
 
 	stdout.Reset()

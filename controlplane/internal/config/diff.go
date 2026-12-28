@@ -63,7 +63,30 @@ type GuardRuleRow struct {
 	Enabled         bool
 }
 
-// MetadataState holds the current or desired rows across the five metadata
+// NamedQueryRow mirrors a row in retcon.NamedQueries.
+type NamedQueryRow struct {
+	QueryName   string
+	Description string // "" for NULL
+	Statement   string
+	ParamsJSON  string // canonical JSON array
+	SourcesJSON string // canonical JSON array
+	MaxRows     int64
+	Enabled     bool
+}
+
+type queryParamJSON struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Required bool   `json:"required"`
+}
+
+type querySourceJSON struct {
+	Table string   `json:"table"`
+	Key   []string `json:"key"`
+	Step  *string  `json:"step"`
+}
+
+// MetadataState holds the current or desired rows across the six metadata
 // tables managed by `retcon apply`.
 type MetadataState struct {
 	TrackedTables  map[string]TrackedTableRow
@@ -71,6 +94,7 @@ type MetadataState struct {
 	EscrowPolicies map[string]EscrowPolicyRow
 	DriftRules     map[DriftRuleKey]DriftRuleRow
 	GuardRules     map[string]GuardRuleRow
+	NamedQueries   map[string]NamedQueryRow
 }
 
 // DriftRuleKey is the composite primary key of retcon.DriftRules.
@@ -87,6 +111,7 @@ func NewMetadataState() *MetadataState {
 		EscrowPolicies: make(map[string]EscrowPolicyRow),
 		DriftRules:     make(map[DriftRuleKey]DriftRuleRow),
 		GuardRules:     make(map[string]GuardRuleRow),
+		NamedQueries:   make(map[string]NamedQueryRow),
 	}
 }
 
@@ -116,6 +141,10 @@ type MetadataDiff struct {
 	GuardInserts []GuardRuleRow
 	GuardUpdates []GuardRuleRow
 	GuardDeletes []string
+
+	QueryInserts []NamedQueryRow
+	QueryUpdates []NamedQueryRow
+	QueryDeletes []string
 
 	// NewlyCompensatedActionTypes lists action types whose CompensationSinkType
 	// transitions from empty/NULL to non-empty.
@@ -235,6 +264,54 @@ func DesiredMetadata(db *DatabaseConfig) (*MetadataState, error) {
 			Mode:            g.Mode,
 			AlertChannels:   channels,
 			Enabled:         enabled,
+		}
+	}
+
+	for _, q := range db.Queries {
+		maxRows := DefaultQueryMaxRows
+		if q.MaxRows != nil {
+			maxRows = *q.MaxRows
+		}
+		enabled := true
+		if q.Enabled != nil {
+			enabled = *q.Enabled
+		}
+		params := make([]queryParamJSON, 0, len(q.Params))
+		for _, p := range q.Params {
+			req := true
+			if p.Required != nil {
+				req = *p.Required
+			}
+			params = append(params, queryParamJSON{
+				Name:     p.Name,
+				Type:     p.Type,
+				Required: req,
+			})
+		}
+		paramsJSON, err := canonicalJSON(params)
+		if err != nil {
+			return nil, fmt.Errorf("query %s params json: %w", q.Name, err)
+		}
+		sources := make([]querySourceJSON, 0, len(q.Sources))
+		for _, s := range q.Sources {
+			sources = append(sources, querySourceJSON{
+				Table: s.Table,
+				Key:   slices.Clone(s.Key),
+				Step:  s.Step,
+			})
+		}
+		sourcesJSON, err := canonicalJSON(sources)
+		if err != nil {
+			return nil, fmt.Errorf("query %s sources json: %w", q.Name, err)
+		}
+		st.NamedQueries[q.Name] = NamedQueryRow{
+			QueryName:   q.Name,
+			Description: q.Description,
+			Statement:   q.SQL,
+			ParamsJSON:  paramsJSON,
+			SourcesJSON: sourcesJSON,
+			MaxRows:     maxRows,
+			Enabled:     enabled,
 		}
 	}
 
@@ -440,6 +517,42 @@ func DiffMetadata(current, desired *MetadataState, prune bool) *MetadataDiff {
 		}
 	}
 
+	// 6. retcon.NamedQueries
+	for _, k := range sortedKeys(desired.NamedQueries) {
+		want := desired.NamedQueries[k]
+		cur, exists := current.NamedQueries[k]
+		if !exists {
+			diff.QueryInserts = append(diff.QueryInserts, want)
+			diff.Changes = append(diff.Changes, RowChange{
+				Table:  "retcon.NamedQueries",
+				Key:    k,
+				Op:     DiffAdd,
+				Detail: formatQuerySummary(want),
+			})
+		} else if !namedQueryEqual(cur, want) {
+			diff.QueryUpdates = append(diff.QueryUpdates, want)
+			diff.Changes = append(diff.Changes, RowChange{
+				Table:  "retcon.NamedQueries",
+				Key:    k,
+				Op:     DiffChange,
+				Detail: fmt.Sprintf("%s -> %s", formatQuerySummary(cur), formatQuerySummary(want)),
+			})
+		}
+	}
+	if prune {
+		for _, k := range sortedKeys(current.NamedQueries) {
+			if _, ok := desired.NamedQueries[k]; !ok {
+				diff.QueryDeletes = append(diff.QueryDeletes, k)
+				diff.Changes = append(diff.Changes, RowChange{
+					Table:  "retcon.NamedQueries",
+					Key:    k,
+					Op:     DiffRemove,
+					Detail: formatQuerySummary(current.NamedQueries[k]),
+				})
+			}
+		}
+	}
+
 	sort.Strings(diff.NewlyCompensatedActionTypes)
 	return diff
 }
@@ -472,6 +585,16 @@ func guardRuleEqual(a, b GuardRuleRow) bool {
 		strings.EqualFold(a.Mode, b.Mode) &&
 		a.Enabled == b.Enabled &&
 		slicesEqualSorted(a.AlertChannels, b.AlertChannels)
+}
+
+func namedQueryEqual(a, b NamedQueryRow) bool {
+	return a.QueryName == b.QueryName &&
+		strings.TrimSpace(a.Description) == strings.TrimSpace(b.Description) &&
+		strings.TrimSpace(a.Statement) == strings.TrimSpace(b.Statement) &&
+		jsonSemanticEqual(a.ParamsJSON, b.ParamsJSON) &&
+		jsonSemanticEqual(a.SourcesJSON, b.SourcesJSON) &&
+		a.MaxRows == b.MaxRows &&
+		a.Enabled == b.Enabled
 }
 
 func slicesEqualNilEmpty(a, b []string) bool {
@@ -614,6 +737,10 @@ func formatGuardSummary(g GuardRuleRow) string {
 		parts = append(parts, "channels=["+strings.Join(g.AlertChannels, ",")+"]")
 	}
 	return strings.Join(parts, " ")
+}
+
+func formatQuerySummary(q NamedQueryRow) string {
+	return fmt.Sprintf("max_rows=%d enabled=%t", q.MaxRows, q.Enabled)
 }
 
 func sortedKeys[V any](m map[string]V) []string {

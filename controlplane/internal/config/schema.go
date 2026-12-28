@@ -42,6 +42,11 @@ const (
 	// Guard modes (re-exported from store).
 	GuardModeContain = store.GuardModeContain
 	GuardModePreview = store.GuardModePreview
+
+	// Named query max_rows defaults and bounds (retcon.NamedQueries, D32).
+	DefaultQueryMaxRows int64 = 200
+	MinQueryMaxRows     int64 = 1
+	MaxQueryMaxRows     int64 = 1000
 )
 
 // Config is the top-level retcon.yaml manifest.
@@ -64,6 +69,7 @@ type DatabaseConfig struct {
 	Escrow         *EscrowConfig `yaml:"escrow,omitempty"`
 	Drift          *DriftConfig  `yaml:"drift,omitempty"`
 	Guards         []GuardConfig `yaml:"guards,omitempty"`
+	Queries        []QueryConfig `yaml:"queries,omitempty"`
 }
 
 // TableConfig declares tracking, undo policy, and optional clean view for one business table.
@@ -156,6 +162,31 @@ type GuardConfig struct {
 
 	// IntervalSeconds is computed from Interval during Parse/Validate.
 	IntervalSeconds int64 `yaml:"-"`
+}
+
+// QueryConfig declares one operator-registered named query stored in retcon.NamedQueries.
+type QueryConfig struct {
+	Name        string              `yaml:"name"`
+	Description string              `yaml:"description,omitempty"`
+	SQL         string              `yaml:"sql"`
+	Params      []QueryParamConfig  `yaml:"params,omitempty"`
+	Sources     []QuerySourceConfig `yaml:"sources"`
+	MaxRows     *int64              `yaml:"max_rows,omitempty"`
+	Enabled     *bool               `yaml:"enabled,omitempty"`
+}
+
+// QueryParamConfig declares one typed query parameter in QueryConfig.Params.
+type QueryParamConfig struct {
+	Name     string `yaml:"name"`
+	Type     string `yaml:"type"`
+	Required *bool  `yaml:"required,omitempty"`
+}
+
+// QuerySourceConfig declares one provenance source table in QueryConfig.Sources.
+type QuerySourceConfig struct {
+	Table string   `yaml:"table"`
+	Key   []string `yaml:"key"`
+	Step  *string  `yaml:"step,omitempty"`
 }
 
 // RegistryEntry matches the RETCON_REGISTRY JSON contract shared with the

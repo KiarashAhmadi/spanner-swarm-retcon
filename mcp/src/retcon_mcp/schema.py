@@ -105,7 +105,7 @@ def spanner_type_to_json_schema(spanner_type: str, *, nullable: bool = False) ->
     return schema
 
 
-def _coerce_typed_value(value: Any, spanner_type: str, col_name: str) -> Any:
+def coerce_typed_value(value: Any, spanner_type: str, col_name: str) -> Any:
     """Coerce a JSON wire value to the Python type expected by retcon-sdk."""
     if value is None:
         return None
@@ -116,7 +116,7 @@ def _coerce_typed_value(value: Any, spanner_type: str, col_name: str) -> Any:
         if not isinstance(value, list):
             raise TypeError(f"Column {col_name!r} expects an array, got {type(value).__name__}")
         inner_type = array_match.group(1).strip()
-        return [_coerce_typed_value(item, inner_type, col_name) for item in value]
+        return [coerce_typed_value(item, inner_type, col_name) for item in value]
 
     base = spanner_base_type(stripped)
     if base == "STRING":
@@ -176,7 +176,7 @@ def _coerce_typed_value(value: Any, spanner_type: str, col_name: str) -> Any:
 
 def coerce_value_for_column(value: Any, col: ColumnSchema) -> Any:
     """Coerce a JSON wire value for a specific ColumnSchema."""
-    return _coerce_typed_value(value, col.spanner_type, col.name)
+    return coerce_typed_value(value, col.spanner_type, col.name)
 
 
 def coerce_key_for_table(table: TableSchema, raw_key: Any) -> dict[str, Any]:

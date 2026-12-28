@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import itertools
 import re
 import uuid
 from collections.abc import Mapping, Sequence
@@ -856,8 +857,13 @@ class SnapshotReader:
         params: Mapping[str, Any] | None = None,
         param_types_map: Mapping[str, Any] | None = None,
         sources: Sequence[RowSource] | None = None,
+        max_rows: int | None = None,
     ) -> list[dict[str, Any]]:
         """Execute a SQL or GQL query with explicit RowSource provenance declarations."""
+        if max_rows is not None and (
+            isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1
+        ):
+            raise ValueError("max_rows must be a positive integer")
         check_sql_allowed(statement)
         if not sources:
             raise ValueError(
@@ -884,7 +890,12 @@ class SnapshotReader:
                 params=dict(params) if params is not None else None,
                 param_types=dict(param_types_map) if param_types_map is not None else None,
             )
-            raw_rows = list(results)
+            if max_rows is not None:
+                raw_rows = list(itertools.islice(results, max_rows + 1))
+                if len(raw_rows) > max_rows:
+                    raise UnboundedQueryError(f"Query exceeded max_rows={max_rows}")
+            else:
+                raw_rows = list(results)
             snapshot_ts = self._capture_snapshot_ts(results)
             field_names = [f.name for f in results.fields]
 
@@ -965,7 +976,7 @@ class SnapshotReader:
                     table=table_meta.name,
                     kind=SCOPE_SQL,
                     filters={},
-                    row_limit=None,
+                    row_limit=max_rows,
                     snapshot_ts=snapshot_ts,
                 )
             )

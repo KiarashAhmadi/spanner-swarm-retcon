@@ -292,6 +292,16 @@ CREATE TABLE retcon.PendingTurns (     -- in-flight MCP turn state (D31); not li
 ) PRIMARY KEY (TurnId),
   ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 1 DAY));
 
+CREATE TABLE retcon.NamedQueries (
+  QueryName STRING(48) NOT NULL,
+  Description STRING(1024),
+  Statement STRING(MAX) NOT NULL,      -- SQL or GQL; aggregates are rejected by the SDK
+  Params JSON NOT NULL,                -- [{"name","type","required"}]
+  Sources JSON NOT NULL,               -- [{"table","key":[...],"step":...}]
+  MaxRows INT64 NOT NULL,
+  Enabled BOOL NOT NULL
+) PRIMARY KEY (QueryName);
+
 -- Top-level non-interleaved queues (kept in sync via transactional Send/Ack).
 CREATE QUEUE retcon_HandoffQueue (
   HandoffId STRING(36) NOT NULL,
@@ -528,7 +538,7 @@ turn.get(table, key) -> dict | None
 turn.query(table, where={...}, order_by=None, limit=50) -> list[dict]
 turn.aggregate(table, "COUNT"|"SUM"|"MIN"|"MAX"|"AVG", column=None, where={...})  # filter required; reads rows (cap 1000) and computes locally so every row is recorded
 turn.vector_search(table, column, vector, k=5, where=None) -> list[dict]
-turn.sql(statement, params, param_types, sources=[RowSource(table, key=[...], step="RetconStepId")])  # SQL or GQL; aggregates/GROUP BY rejected; for INLINE sources, step is required in result fields; for SIDECAR sources, step may be None (or omitted "RetconStepId") and is resolved from retcon.RowHeads at snapshot_ts
+turn.sql(statement, params, param_types, sources=[RowSource(table, key=[...], step="RetconStepId")], max_rows=None)  # SQL or GQL; aggregates/GROUP BY rejected; for INLINE sources, step is required in result fields; for SIDECAR sources, step may be None (or omitted "RetconStepId") and is resolved from retcon.RowHeads at snapshot_ts; when max_rows is set (positive int), streams at most max_rows + 1 rows and raises UnboundedQueryError before capturing snapshot_ts or recording lineage/scopes if exceeded (I11)
 turn.think(fn, *args)  # LLM call; raises if a commit is running
 turn.insert(table, row)
 turn.update(table, row)
@@ -556,7 +566,7 @@ client.receive_handoffs(max_duration="5s", *, to_agent=None) -> Iterator[Handoff
 - Go integration tests run with `-p 1`. Because tests share one database, every test uses fresh UUIDs and asserts only on its own IDs.
 - Test names/docstrings explicitly name the invariant IDs they verify (e.g. `TestI4_...`).
 
-## 14. Retcon Spanner MCP Server (`retcon-mcp`, D25, D29, D30, D31)
+## 14. Retcon Spanner MCP Server (`retcon-mcp`, D25, D29, D30, D31, D32)
 
 Python MCP server package (`mcp/`, depending on `retcon-sdk` and the official `mcp` SDK) serving stdio (`--transport stdio`) and streamable HTTP (`--transport http`, mounted at `/mcp` with `stateless_http=True` by default, plus `GET /health` returning `200 {"status":"ok"}` on `0.0.0.0:${PORT:-8080}`). Requires `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE` explicitly; `--turn-ttl-seconds` / `RETCON_MCP_TURN_TTL_SECONDS` configures pending turn TTL (default `1800`).
 
@@ -578,8 +588,12 @@ Python MCP server package (`mcp/`, depending on `retcon-sdk` and the official `m
   - `aggregate_<S>({turn_id, op, column?, where: {...}})` -> `{op, column, value}` (non-empty `where` required in JSON Schema with `minProperties: 1` and re-enforced by the SDK, I11)
   - `vector_search_<S>({turn_id, column?, vector, k?, where?})` -> `{rows, count}` (generated only for tables with `ARRAY<FLOAT32>` or `ARRAY<FLOAT64>` columns)
   - `insert_<S>({turn_id, row})`, `update_<S>({turn_id, row})`, `delete_<S>({turn_id, key})` -> `{staged: true, op, table}` (omitted for `READ_ONLY_TRACKED` tables; SDK write rejection still enforces read-only tables on stale caches)
+- **Named queries (`retcon.NamedQueries`, D32):**
+  - Operators declare parameterized SQL or GQL queries under `queries:` per database in `retcon.yaml` (`name` matching `^[A-Za-z][A-Za-z0-9_]{0,47}$`, optional `description` up to 1024 chars, `sql`, optional scalar `params` from the 11 Spanner scalar types with `required` defaulting to `true`, non-empty `sources` referencing declared tracked tables with `step` required for `INLINE` and optional for `SIDECAR`, `max_rows` defaulting to `200` within `1..1000`, `enabled` defaulting to `true`), reconciled by `retcon apply` (dry-run, idempotent, and `--prune`).
+  - At startup (and on `refresh()` unless explicit `named_queries` were injected), `retcon-mcp` loads enabled rows from `retcon.NamedQueries` (returning an empty list with a warning if the table does not exist yet on pre-M9.3 databases) and registers each valid query as `run_<name>({turn_id, params?})` -> `{rows, count}` (`params` is required in the JSON Schema only when at least one parameter has `required: true`). Malformed rows, invalid queries (aggregates/`GROUP BY`, unknown source table, wrong PK arity, missing `INLINE` `step`, invalid names/types, or out-of-range `MaxRows`), and tool-name collisions are logged as errors and skipped without crashing server startup.
+  - Each `run_<name>` call runs through `TurnStore.run_read` (enforcing `PendingTurns.Principal` ownership) and delegates to `turn.sql(..., sources=..., max_rows=MaxRows)`, recording `READ` edges for every declared source row and `SQL` `StepScopes` with `RowLimit = MaxRows` while checking quarantine (I1, I2). Exceeding `MaxRows` returns `UNBOUNDED_QUERY` without recording lineage or capturing `snapshot_ts` (I11). No raw SQL tool is ever exposed.
 - **Handoffs & escrowed actions:**
   - `send_handoff({turn_id, to_agent, payload})` -> `{handoff_id, to_agent}`
   - `receive_handoffs({to_agent?, max_duration?, limit?})` -> `{handoffs, count}`
   - `request_action({turn_id, action_type, payload})` -> `{action_id, action_type, hold_seconds, approval_required, risk_tier}` (`action_type` carries an `enum` of configured `retcon.EscrowPolicies` types when non-empty)
-- **Structured errors:** Tool failures return `CallToolResult(is_error=True)` with JSON payload `{error, retryable, stop, message}`. `UnauthenticatedError` maps to `{"error": "UNAUTHENTICATED", "retryable": false, "stop": true, "message": "..."}`, and `ForbiddenAgentError` maps to `{"error": "FORBIDDEN_AGENT", "retryable": false, "stop": true, "message": "..."}`. `QuarantinedError` maps to `{"error": "QUARANTINED", "retryable": false, "stop": true, "message": "..."}` and deletes the `OPEN` turn row so the agent stops rather than retries. `TurnConflictError` maps to `{"error": "TURN_CONFLICT", "retryable": true, "stop": false, "message": "..."}`, and `TurnTooLargeError` maps to `{"error": "TURN_TOO_LARGE", "retryable": false, "stop": false, "message": "..."}`.
+- **Structured errors:** Tool failures return `CallToolResult(is_error=True)` with JSON payload `{error, retryable, stop, message}`. `UnauthenticatedError` maps to `{"error": "UNAUTHENTICATED", "retryable": false, "stop": true, "message": "..."}`, and `ForbiddenAgentError` maps to `{"error": "FORBIDDEN_AGENT", "retryable": false, "stop": true, "message": "..."}`. `QuarantinedError` maps to `{"error": "QUARANTINED", "retryable": false, "stop": true, "message": "..."}` and deletes the `OPEN` turn row so the agent stops rather than retries. `TurnConflictError` maps to `{"error": "TURN_CONFLICT", "retryable": true, "stop": false, "message": "..."}`, `TurnTooLargeError` maps to `{"error": "TURN_TOO_LARGE", "retryable": false, "stop": false, "message": "..."}`, and `UnboundedQueryError` (unfiltered `aggregate_<S>` or `run_<name>` exceeding `MaxRows`) maps to `{"error": "UNBOUNDED_QUERY", "retryable": false, "stop": false, "message": "..."}`.

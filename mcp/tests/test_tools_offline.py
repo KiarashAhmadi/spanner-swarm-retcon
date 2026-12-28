@@ -425,6 +425,7 @@ def test_tool_generation_schemas_policies_and_no_raw_sql() -> None:
                 hold_seconds=60,
             ),
         },
+        named_queries=(),
     )
 
     tools = {t.name: t for t in srv.registry.list_tools()}
@@ -602,6 +603,7 @@ def test_evaluate_hold_rules_and_request_action_reporting() -> None:
                 hold_rules=tuple(rules),
             )
         },
+        named_queries=(),
     )
 
     t_res = srv.registry.call_tool("begin_turn", {"agent_id": "a1"})
@@ -633,7 +635,12 @@ def test_structured_errors_quarantined_i11_and_read_only() -> None:
     q_client: Any = _FakeClient(catalog, quarantine_on_commit=True)
     q_store = _InMemoryTurnStore(q_client)
     q_srv = RetconMCPServer(
-        q_client, catalog=catalog, turn_store=q_store, table_policies={}, escrow_policies={}
+        q_client,
+        catalog=catalog,
+        turn_store=q_store,
+        table_policies={},
+        escrow_policies={},
+        named_queries=(),
     )
     turn_id = q_srv.registry.call_tool("begin_turn", {"agent_id": "a1"}).structured_content[
         "turn_id"
@@ -650,7 +657,12 @@ def test_structured_errors_quarantined_i11_and_read_only() -> None:
     ok_client: Any = _FakeClient(catalog)
     ok_store = _InMemoryTurnStore(ok_client)
     ok_srv = RetconMCPServer(
-        ok_client, catalog=catalog, turn_store=ok_store, table_policies={}, escrow_policies={}
+        ok_client,
+        catalog=catalog,
+        turn_store=ok_store,
+        table_policies={},
+        escrow_policies={},
+        named_queries=(),
     )
     tid2 = ok_srv.registry.call_tool("begin_turn", {"agent_id": "a2"}).structured_content["turn_id"]
     agg_res = ok_srv.registry.call_tool(
@@ -674,6 +686,7 @@ def test_structured_errors_quarantined_i11_and_read_only() -> None:
         turn_store=_InMemoryTurnStore(ro_client),
         table_policies={},
         escrow_policies={},
+        named_queries=(),
     )
     tid3 = ro_srv.registry.call_tool("begin_turn", {"agent_id": "a3"}).structured_content["turn_id"]
     ro_res = ro_srv.registry.call_tool(
@@ -694,6 +707,7 @@ def test_mcp_client_session_over_memory_streams_and_http_health() -> None:
         turn_store=_InMemoryTurnStore(fake_client),
         table_policies={"AuditRef": POLICY_READ_ONLY_TRACKED},
         escrow_policies={},
+        named_queries=(),
     )
 
     async def _run_memory_session() -> None:
@@ -774,7 +788,12 @@ def test_handoffs_and_cli_parser_offline(monkeypatch: pytest.MonkeyPatch) -> Non
         },
     )
     srv = RetconMCPServer(
-        fake_client, catalog=catalog, turn_store=store, table_policies={}, escrow_policies={}
+        fake_client,
+        catalog=catalog,
+        turn_store=store,
+        table_policies={},
+        escrow_policies={},
+        named_queries=(),
     )
 
     rec = srv.registry.call_tool("receive_handoffs", {"to_agent": "worker-agent", "limit": 5})
@@ -831,6 +850,7 @@ def test_turn_conflict_too_large_errors_and_principal_isolation() -> None:
         turn_store=_FailingStore(TurnConflictError("retries exhausted")),
         table_policies={},
         escrow_policies={},
+        named_queries=(),
     )
     c_res = conflict_srv.registry.call_tool(
         "insert_Entities", {"turn_id": "t1", "row": {"EntityId": "e1"}}
@@ -846,6 +866,7 @@ def test_turn_conflict_too_large_errors_and_principal_isolation() -> None:
         turn_store=_FailingStore(TurnTooLargeError("too big")),
         table_policies={},
         escrow_policies={},
+        named_queries=(),
     )
     l_res = large_srv.registry.call_tool(
         "insert_Entities", {"turn_id": "t1", "row": {"EntityId": "e1"}}
@@ -858,7 +879,12 @@ def test_turn_conflict_too_large_errors_and_principal_isolation() -> None:
     # Principal isolation on _InMemoryTurnStore via call_tool(..., principal=...).
     iso_store = _InMemoryTurnStore(fake_client)
     iso_srv = RetconMCPServer(
-        fake_client, catalog=catalog, turn_store=iso_store, table_policies={}, escrow_policies={}
+        fake_client,
+        catalog=catalog,
+        turn_store=iso_store,
+        table_policies={},
+        escrow_policies={},
+        named_queries=(),
     )
     beg = iso_srv.registry.call_tool(
         "begin_turn", {"agent_id": "a1"}, principal="alice@example.com"
