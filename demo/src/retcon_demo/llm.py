@@ -10,10 +10,13 @@ import hashlib
 import json
 import math
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
+
+_RATE_LIMIT_CODE_RE = re.compile(r"\b429\b")
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
@@ -46,6 +49,52 @@ class RefundDecision:
 class PropagationDecision:
     action_summary: str
     note: str
+
+
+@dataclass(frozen=True)
+class UsageStats:
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+@dataclass(frozen=True)
+class JsonCallResult:
+    data: dict[str, Any]
+    usage: UsageStats
+    model: str
+
+
+class RateLimitError(RuntimeError):
+    """Raised when Vertex AI Gemini responds with HTTP 429 / RESOURCE_EXHAUSTED."""
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    for attr in ("code", "status_code"):
+        if getattr(exc, attr, None) == 429:
+            return True
+    status = str(getattr(exc, "status", "") or "").upper()
+    if "RESOURCE_EXHAUSTED" in status or "TOO_MANY_REQUESTS" in status:
+        return True
+    msg = str(exc)
+    upper = msg.upper()
+    if "RESOURCE_EXHAUSTED" in upper or "TOO_MANY_REQUESTS" in upper:
+        return True
+    return bool(_RATE_LIMIT_CODE_RE.search(msg))
+
+
+def _extract_usage(response: Any) -> UsageStats:
+    meta = getattr(response, "usage_metadata", None)
+    if meta is not None:
+        prompt_tokens = getattr(meta, "prompt_token_count", 0) or 0
+        output_tokens = getattr(meta, "candidates_token_count", 0) or 0
+        return UsageStats(input_tokens=int(prompt_tokens), output_tokens=int(output_tokens))
+    embeddings = getattr(response, "embeddings", None)
+    if embeddings:
+        stats = getattr(embeddings[0], "statistics", None)
+        token_count = getattr(stats, "token_count", 0) or 0
+        if token_count:
+            return UsageStats(input_tokens=int(token_count), output_tokens=0)
+    return UsageStats()
 
 
 class LLMClient(Protocol):
@@ -199,6 +248,9 @@ class GeminiLLMClient:
         embedding_location: str | None = None,
         client: Any | None = None,
         embedding_client: Any | None = None,
+        max_attempts: int = MAX_LLM_ATTEMPTS,
+        max_output_tokens: int | None = None,
+        disable_client_retries: bool = False,
     ) -> None:
         self.project = (
             project
@@ -218,6 +270,9 @@ class GeminiLLMClient:
             or os.environ.get("RETCON_REGION")
             or "us-central1"
         )
+        self.max_attempts = max(1, int(max_attempts))
+        self.max_output_tokens = max_output_tokens
+        self.disable_client_retries = bool(disable_client_retries)
         self._lock = threading.Lock()
         self.llm_calls = 0
         self.embedding_calls = 0
@@ -228,11 +283,23 @@ class GeminiLLMClient:
             self._embedding_client = embedding_client or client
         else:
             from google import genai
+            from google.genai import types
+
+            client_kwargs: dict[str, Any] = {}
+            if (
+                self.disable_client_retries
+                and hasattr(types, "HttpOptions")
+                and hasattr(types, "HttpRetryOptions")
+            ):
+                client_kwargs["http_options"] = types.HttpOptions(
+                    retry_options=types.HttpRetryOptions(attempts=1)
+                )
 
             self._client = genai.Client(
                 vertexai=True,
                 project=self.project,
                 location=self.location,
+                **client_kwargs,
             )
             if self.embedding_location == self.location:
                 self._embedding_client = self._client
@@ -241,22 +308,103 @@ class GeminiLLMClient:
                     vertexai=True,
                     project=self.project,
                     location=self.embedding_location,
+                    **client_kwargs,
                 )
+
+    def generate_json_once(
+        self,
+        prompt: str,
+        schema: dict[str, Any],
+        *,
+        max_output_tokens: int | None = None,
+        system_instruction: str | None = None,
+    ) -> JsonCallResult:
+        """Execute a single metered structured-JSON Gemini call with no internal retries."""
+        from google.genai import types
+
+        effective_max = (
+            max_output_tokens if max_output_tokens is not None else self.max_output_tokens
+        )
+        config_kwargs: dict[str, Any] = {
+            "temperature": 0.0,
+            "response_mime_type": "application/json",
+            "response_schema": schema,
+        }
+        if effective_max is not None:
+            config_kwargs["max_output_tokens"] = int(effective_max)
+            # Thinking models (e.g. gemini-3.8-flash) can spend small max_output_tokens
+            # budgets on hidden thoughts and return response.text == None unless disabled.
+            if hasattr(types, "ThinkingConfig"):
+                config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        if system_instruction is not None:
+            config_kwargs["system_instruction"] = system_instruction
+
+        try:
+            response = self._client.models.generate_content(
+                model=self.model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+        except Exception as exc:
+            if _is_rate_limit_error(exc):
+                raise RateLimitError(f"Gemini model {self.model_name} rate limited: {exc}") from exc
+            raise
+
+        with self._lock:
+            self.llm_calls += 1
+        text = (response.text or "").strip()
+        if not text:
+            raise RuntimeError(f"Empty response from Gemini model {self.model_name}")
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise TypeError(f"Expected JSON object from Gemini, got {type(parsed)}")
+        return JsonCallResult(data=parsed, usage=_extract_usage(response), model=self.model_name)
+
+    def embed_once(self, text: str) -> tuple[list[float], UsageStats]:
+        """Execute a single metered 768-dim embedding call with no internal retries or cache."""
+        from google.genai import types
+
+        try:
+            response = self._embedding_client.models.embed_content(
+                model=self.embedding_model,
+                contents=text,
+                config=types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIMENSIONS),
+            )
+        except Exception as exc:
+            if _is_rate_limit_error(exc):
+                raise RateLimitError(
+                    f"Gemini embedding {self.embedding_model} rate limited: {exc}"
+                ) from exc
+            raise
+
+        with self._lock:
+            self.embedding_calls += 1
+        embeddings = response.embeddings
+        if not embeddings or not embeddings[0].values:
+            raise RuntimeError(f"Empty embedding from {self.embedding_model}: {response}")
+        values = [float(v) for v in embeddings[0].values]
+        if len(values) != EMBEDDING_DIMENSIONS:
+            raise RuntimeError(f"Expected {EMBEDDING_DIMENSIONS}-dim embedding, got {len(values)}")
+        return values, _extract_usage(response)
 
     def _generate_json(self, prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
         from google.genai import types
 
+        attempts = self.max_attempts
         last_err: Exception | None = None
-        for attempt in range(1, MAX_LLM_ATTEMPTS + 1):
+        for attempt in range(1, attempts + 1):
             try:
+                config_kwargs: dict[str, Any] = {
+                    "temperature": 0.0,
+                    "response_mime_type": "application/json",
+                    "response_schema": schema,
+                }
+                if self.max_output_tokens is not None:
+                    config_kwargs["max_output_tokens"] = int(self.max_output_tokens)
                 response = self._client.models.generate_content(
                     model=self.model_name,
                     contents=prompt,
-                    config=types.GenerateContentConfig(
-                        temperature=0.0,
-                        response_mime_type="application/json",
-                        response_schema=schema,
-                    ),
+                    config=types.GenerateContentConfig(**config_kwargs),
                 )
                 with self._lock:
                     self.llm_calls += 1
@@ -269,10 +417,10 @@ class GeminiLLMClient:
                 return parsed
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
-                if attempt < MAX_LLM_ATTEMPTS:
+                if attempt < attempts:
                     time.sleep(0.5 * attempt)
         raise RuntimeError(
-            f"Gemini model {self.model_name} failed after {MAX_LLM_ATTEMPTS} attempts: {last_err}"
+            f"Gemini model {self.model_name} failed after {attempts} attempts: {last_err}"
         ) from last_err
 
     def extract_tier(

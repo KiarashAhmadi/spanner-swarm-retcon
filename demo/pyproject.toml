@@ -1,16 +1,30 @@
 [project]
 name = "retcon-demo"
 version = "0.0.0"
-description = "E-commerce support swarm proof-of-concept scenario for Retcon."
+description = "E-commerce support swarm proof-of-concept scenario and Cloud Support Portal for Retcon."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "retcon-sdk",
   "google-genai>=3.12.0",
+  "mcp>=2.0.0",
+  "starlette>=0.40.0",
+  "uvicorn>=0.30.0",
+  "httpx>=0.27.0",
+  "google-auth>=2.35.0",
+  "google-cloud-tasks>=2.16.0",
+  "google-cloud-spanner>=3.72.0",
 ]
+
+[project.scripts]
+retcon-portal-controller = "retcon_demo.portal.controller:main"
+retcon-portal-worker = "retcon_demo.portal.worker:main"
+retcon-portal-sink = "retcon_demo.portal.sink:main"
+retcon-portal-bootstrap = "retcon_demo.portal.bootstrap:main"
 
 [dependency-groups]
 dev = [
+  "anyio>=4.0.0",
   "pytest",
   "ruff",
 ]
