@@ -30,3 +30,4 @@ How to work this backlog:
 ### Planned scope changes
 
 - [m11-remove-external-actions.md](m11-remove-external-actions.md) — Remove external actions, escrow, and the Dispatcher while preserving database recovery, internal handoffs, and healing replay.
+- [m12-remove-drift-detector.md](m12-remove-drift-detector.md) — Remove the drift detector and its Change Stream dependency; verify graph-based containment, MVCC repair, and healing replay without them.
