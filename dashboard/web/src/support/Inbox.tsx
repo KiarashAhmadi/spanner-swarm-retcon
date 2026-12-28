@@ -130,7 +130,9 @@ export function Inbox({
             cases.map((item) => {
               const selected = item.ticket_id === selectedCaseId;
               const isVip = !item.quarantined && (item.customer_tier ?? '').toUpperCase() === 'VIP';
-              const isAiActive = ['CLAIMED', 'COMMITTING', 'AI_ACTIVE'].includes((item.control_state ?? '').toUpperCase());
+              const isAiActive =
+                Boolean(item.active_work_id) &&
+                ['CLAIMED', 'COMMITTING', 'AI_ACTIVE'].includes((item.control_state ?? '').toUpperCase());
               const needsHuman = item.queue === 'needs-human' || item.queue === 'needs_human';
               const hasDraft = Boolean(drafts[item.ticket_id]?.body.trim());
 

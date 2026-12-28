@@ -120,7 +120,7 @@ The coordinator creates new handoffs under a `RETCON` step. Each points to its o
 - **Missing rows.** The SDK records query scopes in `retcon.StepScopes`, but containment and the commit check do not yet use them to infer dependencies on absent results (deferred in M2.4). Messages exchanged outside tracked channels are also invisible.
 - **History and retention.** The schema configures seven days of MVCC row versions (`version_retention_period = '7d'`). Expired versions route to `RETENTION_EXPIRED` human review; forensic replay (M5.3) remains deferred.
 
-Milestones **M0–M8** are complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 was withdrawn and M4.3 dropped by D28). See the [roadmap](../tasks/README.md), [decisions](decisions.md), [invariants](invariants.md), [guardrails](guardrails.md), and [contracts](contracts.md).
+Milestones **M0–M10** are complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 was withdrawn and M4.3 dropped by D28). See the [roadmap](../tasks/README.md), [decisions](decisions.md), [invariants](invariants.md), [guardrails](guardrails.md), and [contracts](contracts.md).
 
 ## 8. Support swarm acceptance checks
 
@@ -136,7 +136,7 @@ The [support swarm demo](../demo/README.md) exercises the VIP incident on real C
 
 The performance thresholds apply to this workload, not to every deployment. The [demo results](../demo/README.md) report measured latency and throughput; the [commit race tests](../e2e/tests/test_m2_2_commit_gate_race.py) exercise both transaction orders from §4; `e2e/tests/test_m6_6_brownfield_attach_e2e.py`, `e2e/tests/test_m8_1_mcp_e2e.py`, and `e2e/tests/test_deployed_m7_m8.py` cover multi-domain brownfield attach, MCP recovery, policies, coexistence, multi-sink escrow, guardrails, and multi-database isolation.
 
-## 9. Cloud Support Portal (M10, in progress)
+## 9. Cloud Support Portal (M10)
 
 To exercise Retcon interactively in a live, all-Gemini deployment without touching the M5 benchmark or existing databases, M10 adds the **Cloud Support Portal** (D33; see [m10-cloud-support-portal.md](../tasks/m10-cloud-support-portal.md)). It runs in its own isolated Spanner database (`demo/schema/support_portal.sql`, layered after `demo/schema/support_swarm.sql` with an untracked `portal` schema for operational tables) and isolated Terraform root (`infra/terraform/live/support-portal`), reusing `infra/terraform/modules/retcon` with distinct `portal-*` names and Pub/Sub topics.
 

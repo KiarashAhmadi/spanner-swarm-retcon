@@ -53,7 +53,7 @@ check-python: ## Verify Python lint, formatting, and offline tests across sdk/, 
 	cd demo && \
 		uv run ruff check . && \
 		uv run ruff format --check . && \
-		uv run pytest -q -m "not integration"
+		uv run pytest -q -m "not integration and not portal_integration"
 	cd mcp && \
 		uv run ruff check . && \
 		uv run ruff format --check . && \
@@ -61,7 +61,7 @@ check-python: ## Verify Python lint, formatting, and offline tests across sdk/, 
 	cd e2e && \
 		uv run ruff check . && \
 		uv run ruff format --check . && \
-		uv run pytest -q -m "not integration and not demo and not deployed"
+		uv run pytest -q -m "not integration and not demo and not deployed and not portal_deployed"
 
 check-dashboard: ## Verify dashboard Go proxy and React frontend (offline; requires dashboard/web/node_modules)
 	cd dashboard && \
@@ -113,10 +113,12 @@ check-integration: ## Run Go, Python, demo, and e2e integration tests in tempora
 			go test -v -p 1 -tags integration ./... && \
 			(cd ../sdk && uv run python -m pytest -q -m integration) && \
 			(cd ../mcp && uv run pytest -q -m integration) && \
-			(cd ../e2e && uv run pytest -q -m "integration and not demo and not deployed" --ignore=tests/test_multi_run_isolation.py)' && \
+			(cd ../e2e && uv run pytest -q -m "integration and not demo and not deployed and not portal_deployed" --ignore=tests/test_multi_run_isolation.py)' && \
 		go run ./internal/testdb/withdb --extra-ddl ../demo/schema/support_swarm.sql -- bash -euo pipefail -c ' \
-			(cd ../demo && uv run pytest -q -m integration) && \
-			(cd ../e2e && uv run pytest -q tests/test_multi_run_isolation.py)'
+			(cd ../demo && uv run pytest -q -m "integration and not portal_integration") && \
+			(cd ../e2e && uv run pytest -q tests/test_multi_run_isolation.py)' && \
+		go run ./internal/testdb/withdb --extra-ddl ../demo/schema/support_swarm.sql --extra-ddl ../demo/schema/support_portal.sql -- bash -euo pipefail -c ' \
+			(cd ../demo && uv run pytest -q -m portal_integration)'
 
 check-demo: ## Run M5.2 five PoC acceptance checks (real Gemini + real Spanner) in a fresh temporary DB
 	cd controlplane && \

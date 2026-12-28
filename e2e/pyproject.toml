@@ -36,4 +36,5 @@ markers = [
   "integration: tests requiring a real Cloud Spanner instance",
   "demo: full M5.2 PoC acceptance test using real Gemini and real Cloud Spanner",
   "deployed: smoke test against deployed Cloud Run services and Cloud Spanner",
+  "portal_deployed: opt-in smoke test against an isolated deployed Cloud Support Portal stack",
 ]

@@ -108,7 +108,7 @@ databases:
         sql: >-
           SELECT c.CustomerId AS SrcCustomerId, c.Tier AS SrcTier, c.RetconStepId AS SrcStepId,
                  d.CustomerId AS DstCustomerId, d.Tier AS DstTier, d.RetconStepId AS DstStepId,
-                 l.RetconStepId AS LinkStepId
+                 l.Relation AS Relation, l.RetconStepId AS LinkStepId
           FROM Customers AS c
           JOIN CustomerLinks AS l ON l.CustomerId = c.CustomerId
           JOIN Customers AS d ON d.CustomerId = l.LinkedCustomerId

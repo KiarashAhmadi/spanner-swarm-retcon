@@ -46,4 +46,5 @@ line-length = 100
 testpaths = ["tests"]
 markers = [
   "integration: tests requiring a real Cloud Spanner instance",
+  "portal_integration: M10 portal integration tests requiring support_portal.sql on real Spanner",
 ]

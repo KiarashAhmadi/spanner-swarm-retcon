@@ -870,7 +870,7 @@ class PortalStore:
 
         slots_created = self.db.run_in_transaction(_ensure_slots)
 
-        with self.db.snapshot() as snap:
+        with self.db.snapshot(multi_use=True) as snap:
             meta_rows = list(
                 snap.execute_sql("SELECT Value FROM portal.Meta WHERE Key = 'seed_version'")
             )
@@ -1034,7 +1034,7 @@ class PortalStore:
                 f"Unsupported issue {issue!r}; expected one of {sorted(ALLOWED_ISSUES)}"
             )
 
-        with self.db.snapshot() as snap:
+        with self.db.snapshot(multi_use=True) as snap:
             order_rows = list(
                 snap.execute_sql(
                     "SELECT o.OrderId, o.CustomerId, o.AmountCents, o.Currency, o.Carrier, "
@@ -1363,7 +1363,7 @@ class PortalStore:
         return work_ids, outbox
 
     def _replenish_rush_run(self, run_id: str, *, max_new: int = 20) -> list[OutboxItem]:
-        with self.db.snapshot() as snap:
+        with self.db.snapshot(multi_use=True) as snap:
             now = _utcnow()
             run_row = self._get_run_row(snap, run_id)
             if run_row is None or str(run_row[1]) != "rush" or str(run_row[2]) != "RUNNING":
@@ -2536,7 +2536,7 @@ class PortalStore:
             "LIMIT 500"
         )
 
-        with self.db.snapshot() as snap:
+        with self.db.snapshot(multi_use=True) as snap:
             rows = list(snap.execute_sql(sql, params=params, param_types=ptypes))
             pairs: list[tuple[str, str]] = []
             order_ids: list[str] = []

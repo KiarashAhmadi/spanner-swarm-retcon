@@ -170,6 +170,12 @@ Checked on the real regional Cloud Spanner Enterprise instance (`200` processing
 
 - **`ROW DELETION POLICY` on a named-schema `allow_commit_timestamp` column:** `CREATE TABLE retcon.PendingTurns (...) PRIMARY KEY (TurnId), ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 1 DAY))` (where `CreatedAt` carries `OPTIONS (allow_commit_timestamp = true)`) applies cleanly on a named-schema table via `CreateDatabase`, `UpdateDatabaseDdl` (`TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase`), and drops cleanly in `TestM6_4_AttachInspectDetachLifecycle`. Checked on the real regional Cloud Spanner Enterprise instance during `make check-integration`.
 
+### M10 (Cloud Support Portal Layered DDL & Untracked Named Schema)
+
+- **Layered DDL with two `ALTER CHANGE STREAM` statements:** Applying `schema/migrations/0001_retcon_core.sql`, `demo/schema/support_swarm.sql`, and `demo/schema/support_portal.sql` together in a single `CreateDatabase` call (via `withdb --extra-ddl ... --extra-ddl ...` and `retcon-portal-bootstrap`) succeeds cleanly, including `ALTER TABLE` additions on `Tickets`/`Orders`, four new tracked tables, `CREATE SCHEMA portal` with 10 untracked operational tables (and 7-day `ROW DELETION POLICY` on `portal.IdempotencyKeys`), and `ALTER CHANGE STREAM RetconChanges` expanding the watch list to all 10 business + 4 recovery tables. Checked on the real regional Cloud Spanner Enterprise instance (`200` PU, `europe-west1`).
+- **Untracked `portal` schema isolation:** `portal.*` tables carry no `RetconStepId` column and are absent from `retcon.TrackedTables`, so `retcon apply` (10 `_Clean` views, 25 metadata changes) and `retcon-sdk` dynamic catalog discovery ignore them automatically without affecting tracked business tables. Checked via `retcon apply -f infra/support-portal.example.yaml --apply` on a real instance.
+- **Python client multi-query snapshots:** `google-cloud-spanner` raises `ValueError: Cannot re-use single-use snapshot` whenever more than one `execute_sql` runs inside `with database.snapshot() as snap:`; multi-query read paths (including helper lookups like `_load_active_quarantines`) must use `database.snapshot(multi_use=True)`. Checked against the real instance during M10 integration testing.
+
 ## From the public docs
 
 - Queues, Spanner Graph, and vector indexes all need Enterprise or Enterprise Plus edition.
