@@ -176,7 +176,7 @@ def coerce_typed_value(
     *,
     allow_commit_timestamp: bool = False,
 ) -> Any:
-    """Coerce a JSON wire value to the Python type expected by retcon-sdk."""
+    """Coerce a JSON wire value to the Python type expected by the internal engine."""
     if value is None:
         return None
 

@@ -399,7 +399,7 @@ class Agent:
 
 
 class Client:
-    """Retcon Python SDK client backed by a Cloud Spanner database."""
+    """Internal Retcon engine client backed by a Cloud Spanner database."""
 
     def __init__(
         self,

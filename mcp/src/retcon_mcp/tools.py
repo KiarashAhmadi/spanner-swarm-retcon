@@ -569,7 +569,7 @@ class ToolRegistry:
             handler=_handle_query,
         )
 
-        # 3. aggregate_<table> (filter required in JSON Schema AND enforced by SDK; I11)
+        # 3. aggregate_<table> (filter required in JSON Schema AND enforced by engine; I11)
         def _handle_aggregate(
             args: Mapping[str, Any],
             principal: str,

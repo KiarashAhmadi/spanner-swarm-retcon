@@ -38,7 +38,7 @@ from retcon_mcp.turns import (
 
 
 class RetconMCPServer:
-    """MCP server wrapping a Retcon SDK Client with dynamic schema-driven tools."""
+    """MCP server wrapping the internal Retcon Client with dynamic schema-driven tools."""
 
     def __init__(
         self,

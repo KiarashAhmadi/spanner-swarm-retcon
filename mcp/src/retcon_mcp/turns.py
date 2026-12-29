@@ -177,7 +177,7 @@ def replay_staged_op(
     *,
     decode_commit_timestamps: bool = False,
 ) -> None:
-    """Replay a single persisted staged operation onto a resumed SDK Turn."""
+    """Replay a single persisted staged operation onto a resumed internal Turn."""
     kind = op.get("op")
     if kind == "insert":
         table_meta = catalog.get_table(str(op["table"]))
@@ -236,7 +236,7 @@ class SpannerTurnStore:
     Holds no in-process turn state or handoff cache, allowing any server instance to
     handle any tool call for a turn. Uses optimistic concurrency (`Version`) with up to
     MAX_CONFLICT_RETRIES retries and marks turns COMMITTED with State='{}' inside the
-    SDK commit transaction.
+    internal commit transaction.
     """
 
     def __init__(self, client: Client, *, ttl_seconds: int = DEFAULT_TURN_TTL_SECONDS) -> None:

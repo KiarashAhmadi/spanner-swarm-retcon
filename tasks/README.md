@@ -31,11 +31,8 @@ How to work this backlog:
 
 - [m11-remove-external-actions.md](m11-remove-external-actions.md) (complete — D34/D35) — Remove external actions, escrow, and the Dispatcher while preserving database recovery, internal handoffs, and healing replay.
 - [m12-remove-drift-detector.md](m12-remove-drift-detector.md) (complete — D36/D37) — Remove the drift detector and its Change Stream dependency; verify graph-based containment, MVCC repair, and healing replay without them.
+- [m13-fold-sdk-into-mcp.md](m13-fold-sdk-into-mcp.md) (complete — D38) — Fold `sdk/` into `mcp/` as private internals, migrate all remaining tracked callers onto `retcon-mcp`, and make `mcp/` a self-contained Cloud Build container build.
 
 ### Maintenance
 
 - [maintenance-iteration.md](maintenance-iteration.md) — Cleanup and faster iteration: reconcile active docs with D29–D37, remove proven unused symbols, add focused test targets, deterministic incremental image builds, and separate preview/incremental/full deployment flows (separate from M13).
-
-### Active scope changes
-
-- [m13-fold-sdk-into-mcp.md](m13-fold-sdk-into-mcp.md) (approved — D38, in progress) — Fold `sdk/` into `mcp/` as private internals, migrate all remaining tracked callers onto `retcon-mcp`, and make `mcp/` a self-contained Cloud Build container build.

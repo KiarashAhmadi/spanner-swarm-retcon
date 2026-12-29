@@ -206,7 +206,7 @@ Milestone M11 retires external actions, escrow policies, dynamic hold rules, app
 ### In-place cutover procedure
 
 1. **Freeze configuration and stop action producers.**
-   - Pause or drain every agent workload, `retcon-mcp` client, and trusted `retcon-sdk` caller that can call `request_action` or `turn.action()`.
+   - Pause or drain every agent workload, `retcon-mcp` client, and legacy pre-M13 direct Python caller that can call `request_action` or `turn.action()`.
    - Prevent incompatible clients from creating new staged actions during cutover (do not deploy M11 and pre-M11 `retcon-mcp` replicas concurrently against the same database).
    - Migrate any `APPEND_REVERSAL` table policy with `mode: "ACTION"` to `mode: "ROW"` or another recovery policy (`REVIEW_ALWAYS`, `MVCC_RESTORE`, etc.) via `retcon apply` (using the pre-M11 CLI) before switching versions.
    - Wait for any active incidents in `FLAGGED`, `CONTAINING`, or `RESOLVING` to reach `CONTAINED`, `REVIEW`, or `RESOLVED` on the pre-M11 coordinator.

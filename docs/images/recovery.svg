@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1100" viewBox="0 0 1400 1100" role="img" aria-labelledby="title desc">
   <title id="title">Retcon recovery flow</title>
-  <desc id="desc">A poisoned step is flagged. Retcon contains everything it affected, resolves each affected row, and can then replay legitimate work.</desc>
+  <desc id="desc">A poisoned step is flagged. Retcon contains everything it affected so retcon-mcp rejects dependent commits, resolves each affected row, and can then replay legitimate work.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="15" markerHeight="15" markerUnits="userSpaceOnUse" orient="auto">
       <path d="M0 0 L10 5 L0 10 Z" fill="#3c4043"/>
@@ -52,7 +52,7 @@
   <text class="l" x="700" y="474" text-anchor="middle">finds nothing new</text>
 
   <path class="a" d="M110 510 V580"/>
-  <text class="l" x="128" y="552">Contained: commits that depend on the poison are rejected</text>
+  <text class="l" x="128" y="552">Contained: retcon-mcp rejects commits that depend on the poison</text>
 
   <!-- Resolve -->
   <rect class="retcon" x="60" y="582" width="1280" height="266" rx="14"/>

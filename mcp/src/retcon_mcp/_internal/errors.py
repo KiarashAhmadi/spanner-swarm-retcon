@@ -1,10 +1,10 @@
-"""Exception types raised by the Retcon Python SDK."""
+"""Exception types raised by the internal Retcon engine."""
 
 from __future__ import annotations
 
 
 class RetconError(Exception):
-    """Base class for all Retcon SDK errors."""
+    """Base class for all internal Retcon engine errors."""
 
 
 class QuarantinedError(RetconError):

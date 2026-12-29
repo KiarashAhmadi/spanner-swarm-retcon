@@ -1,6 +1,6 @@
 # Retcon Spanner MCP Server (`retcon-mcp`)
 
-Model Context Protocol (MCP) server exposing any Retcon-attached Cloud Spanner database to MCP-compatible agent frameworks (ADK, LangGraph, CrewAI, or non-Python agents) and — under [D38](../docs/decisions.md) (M13) — serving as the sole tracked-access gateway for all callers, including trusted `IMPORT` and `HUMAN` backends (D25, D31, D38). The underlying Python engine lives privately under `mcp/src/retcon_mcp/_internal/` (never re-exported; the standalone `retcon-sdk` package was removed in M13.5 per D38). In-flight turn state is persisted in `retcon.PendingTurns` (no in-process turn state or handoff cache), and the streamable HTTP transport defaults to stateless (`stateless_http=True`) so successive calls for a turn can land on different instances.
+Model Context Protocol (MCP) server exposing any Retcon-attached Cloud Spanner database to MCP-compatible agent frameworks (ADK, LangGraph, CrewAI, or non-Python agents) and — under [D38](../docs/decisions.md) (M13) — serving as the sole tracked-access gateway for all callers, including trusted `IMPORT` and `HUMAN` backends (D25, D31, D38). The underlying Python engine lives privately under `mcp/src/retcon_mcp/_internal/` (never re-exported; see [D38](../docs/decisions.md)). In-flight turn state is persisted in `retcon.PendingTurns` (no in-process turn state or handoff cache), and the streamable HTTP transport defaults to stateless (`stateless_http=True`) so successive calls for a turn can land on different instances.
 
 ## Tools
 
@@ -8,7 +8,7 @@ All tools are generated dynamically from `INFORMATION_SCHEMA`, `retcon.TrackedTa
 
 - **Turn lifecycle:** `begin_turn`, `commit_turn`, `abort_turn`
 - **Reads (per table):** `get_<table>`, `query_<table>`, `aggregate_<table>` (requires a non-empty `where` filter, I11), `vector_search_<table>` (tables with a vector column)
-- **Writes (per writable table):** `insert_<table>`, `update_<table>`, `delete_<table>` (omitted for `READ_ONLY_TRACKED` tables)
+- **Writes (per writable table):** `insert_<table>`, `update_<table>`, `delete_<table>` (omitted for `READ_ONLY_TRACKED` tables). Writable non-key `TIMESTAMP` columns with `OPTIONS (allow_commit_timestamp = true)` accept the write-only marker `{"$commit_timestamp": true}` to record the exact transaction commit timestamp (see [docs/contracts.md](../docs/contracts.md) §14.1).
 - **Named queries (operator-registered, D32):** `run_<name>({turn_id, params?})` generated for each valid enabled row in `retcon.NamedQueries` (managed via `queries:` in `retcon.yaml`). Runs via `turn.sql(..., max_rows=MaxRows)` so every declared source row is recorded in lineage and checked for quarantine (`I1`, `I2`); invalid, malformed, or colliding entries are logged as errors and skipped without crashing startup.
 - **Handoffs:** `send_handoff`, `receive_handoffs`
 
@@ -24,6 +24,7 @@ Tool failures return `CallToolResult(is_error=True)` with JSON payload `{"error"
 - `READ_ONLY_TABLE` — returned if a stale tool cache attempts to write to a `READ_ONLY_TRACKED` table and is rejected by the internal engine's `ReadOnlyTableError`.
 - `UNBOUNDED_QUERY` — returned when `aggregate_<table>` is invoked without a non-empty `where` filter or when `run_<name>` exceeds its configured `MaxRows` (`I11`).
 - `TURN_CONFLICT` (`retryable: true`, `stop: false`) — returned when concurrent updates to the same `turn_id` exhaust the 3 optimistic-concurrency retries.
+- `TRANSIENT_ERROR` (`retryable: true`, `stop: false`) — returned on transient Cloud Spanner errors (`Aborted`, `DeadlineExceeded`, `ServiceUnavailable`) so callers can safely retry idempotent reads or `commit_turn` without releasing reservations; permanent Spanner errors remain `INTERNAL_ERROR` (`retryable: false`).
 - `TURN_TOO_LARGE` (`retryable: false`, `stop: false`) — returned when serialized pending turn state would exceed the 4 MiB UTF-8 limit.
 - `LEGACY_ACTION_TURN` (`retryable: false`, `stop: true`) — returned when a persisted `OPEN` turn in `retcon.PendingTurns` contains a legacy staged external action from an older `retcon-mcp` (D34); nothing is read, staged, or committed and the row remains `OPEN` until the caller explicitly invokes `abort_turn`.
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1400" height="936" viewBox="0 0 1400 936" role="img" aria-labelledby="title desc">
   <title id="title">Retcon architecture</title>
-  <desc id="desc">Agents use the Retcon SDK and operators or guardrails use the Coordinator. Both work against one Cloud Spanner database with no Change Stream or drift detector.</desc>
+  <desc id="desc">Agents and trusted callers use retcon-mcp as the single tracked gateway, and operators or guardrails use the Coordinator. Both work against one Cloud Spanner database with no Change Stream or drift detector.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="15" markerHeight="15" markerUnits="userSpaceOnUse" orient="auto">
       <path d="M0 0 L10 5 L0 10 Z" fill="#3c4043"/>
@@ -23,24 +23,24 @@
 
   <!-- Who starts work -->
   <rect class="outside" x="60" y="40" width="580" height="104" rx="14"/>
-  <text class="h" x="84" y="84">Agent swarm</text>
-  <text class="p" x="84" y="120">Many LLM agents working in parallel</text>
+  <text class="h" x="84" y="84">Agents &amp; trusted callers</text>
+  <text class="p" x="84" y="120">LLM agents and workers (zero Spanner IAM)</text>
 
   <rect class="outside" x="760" y="40" width="580" height="104" rx="14"/>
   <text class="h" x="784" y="84">Operator or guardrail</text>
   <text class="p" x="784" y="120">Decides that a step is poisoned</text>
 
   <path class="a" d="M110 144 V214"/>
-  <text class="l" x="128" y="186">Read, think, commit</text>
+  <text class="l" x="128" y="186">MCP tools (HTTP + OIDC, or stdio)</text>
   <path class="a" d="M810 144 V214"/>
   <text class="l" x="828" y="186">Flag, preview, resolve, replay</text>
 
   <!-- Retcon entry points -->
   <rect class="retcon" x="60" y="216" width="580" height="140" rx="14"/>
-  <text class="h" x="84" y="260">Retcon SDK</text>
-  <text class="tag" x="616" y="259" text-anchor="end">Python library</text>
-  <text class="p" x="84" y="299">Records lineage for every turn and rejects</text>
-  <text class="p" x="84" y="330">commits that depend on quarantined data</text>
+  <text class="h" x="84" y="260">retcon-mcp</text>
+  <text class="tag" x="616" y="259" text-anchor="end">Python, Cloud Run service</text>
+  <text class="p" x="84" y="299">Single tracked gateway. Verifies caller identity,</text>
+  <text class="p" x="84" y="330">records lineage, and gates every commit</text>
 
   <rect class="retcon" x="760" y="216" width="580" height="140" rx="14"/>
   <text class="h" x="784" y="260">Coordinator</text>
@@ -52,8 +52,8 @@
   <text class="l" x="128" y="400">One transaction: data,</text>
   <text class="l" x="128" y="428">lineage, queued handoffs</text>
   <path class="a" d="M410 460 V358"/>
-  <text class="l" x="428" y="400">Snapshot reads,</text>
-  <text class="l" x="428" y="428">handoffs</text>
+  <text class="l" x="428" y="400">Snapshot reads, durable</text>
+  <text class="l" x="428" y="428">turns, handoffs</text>
 
   <path class="a" d="M810 356 V458"/>
   <text class="l" x="828" y="400">Quarantine, cancel,</text>
@@ -83,9 +83,9 @@
   <text class="p" x="939" y="640">human reviews, alerts</text>
 
   <rect class="part" x="84" y="692" width="606" height="140" rx="10"/>
-  <text class="h2" x="104" y="733">Queue</text>
-  <text class="p" x="104" y="771">Internal handoffs between agents,</text>
-  <text class="p" x="104" y="802">cancelled atomically on quarantine</text>
+  <text class="h2" x="104" y="733">Queue &amp; pending turns</text>
+  <text class="p" x="104" y="771">Internal handoffs (cancelled on quarantine)</text>
+  <text class="p" x="104" y="802">and durable in-flight turn state</text>
 
   <rect class="part" x="710" y="692" width="606" height="140" rx="10"/>
   <text class="h2" x="730" y="733">Guardrails &amp; policies</text>
