@@ -19,7 +19,6 @@ import '@xyflow/react/dist/style.css';
 import { api } from '../api/client';
 import {
   tableNameOf,
-  type ActionRecord,
   type HandoffRecord,
   type LineageDirection,
   type LineageNode,
@@ -38,7 +37,6 @@ import {
 } from '../utils/format';
 import { Icon } from '../components/Icon';
 import {
-  actionStatusTone,
   Badge,
   EmptyState,
   ErrorBanner,
@@ -50,8 +48,7 @@ import {
 type SelectedEntity =
   | { kind: 'step'; data: LineageNode }
   | { kind: 'row'; data: LineageRow }
-  | { kind: 'handoff'; data: HandoffRecord }
-  | { kind: 'action'; data: ActionRecord };
+  | { kind: 'handoff'; data: HandoffRecord };
 
 interface StepNodeData extends Record<string, unknown> {
   step: LineageNode;
@@ -59,7 +56,7 @@ interface StepNodeData extends Record<string, unknown> {
 }
 
 interface AuxNodeData extends Record<string, unknown> {
-  entityKind: 'row' | 'handoff' | 'action';
+  entityKind: 'row' | 'handoff';
   title: string;
   subtitle: string;
   badge: string;
@@ -99,7 +96,7 @@ function StepFlowNode({ data, selected }: NodeProps<Node<StepNodeData>>) {
 }
 
 function AuxFlowNode({ data, selected }: NodeProps<Node<AuxNodeData>>) {
-  const icon = data.entityKind === 'row' ? 'table_rows' : data.entityKind === 'handoff' ? 'send' : 'bolt';
+  const icon = data.entityKind === 'row' ? 'table_rows' : 'send';
   return (
     <div className={`rf-aux-node ${data.quarantined ? 'quarantined' : ''} ${selected ? 'selected' : ''}`}>
       <Handle type="target" position={Position.Left} style={{ background: 'var(--md-outline)' }} />
@@ -142,7 +139,6 @@ function buildLayout(
   graph: LineageResponse,
   showRows: boolean,
   showHandoffs: boolean,
-  showActions: boolean,
   theme: 'dark' | 'light',
 ): { nodes: Node[]; edges: Edge[] } {
   const g = new dagre.graphlib.Graph();
@@ -240,35 +236,6 @@ function buildLayout(
     });
   }
 
-  if (showActions) {
-    graph.actions.forEach((a) => {
-      const id = `action:${a.action_id}`;
-      const src = `step:${a.step_id}`;
-      if (!g.hasNode(src)) return;
-      g.setNode(id, { width: 200, height: 58 });
-      g.setEdge(src, id);
-      nodes.push({
-        id,
-        type: 'auxNode',
-        position: { x: 0, y: 0 },
-        data: {
-          entityKind: 'action',
-          title: a.action_type,
-          subtitle: shortId(a.action_id),
-          badge: a.status,
-          quarantined: a.status === 'COMPENSATION_REQUIRED',
-          entity: { kind: 'action', data: a },
-        },
-      });
-      edges.push({
-        id: `ae:${id}`,
-        source: src,
-        target: id,
-        style: { stroke: '#fdd663', strokeDasharray: '4 4', strokeWidth: 1.2 },
-      });
-    });
-  }
-
   dagre.layout(g);
 
   for (const n of nodes) {
@@ -297,7 +264,6 @@ function LineageInner() {
   const [inputStep, setInputStep] = useState(stepParam);
   const [showRows, setShowRows] = useState(false);
   const [showHandoffs, setShowHandoffs] = useState(false);
-  const [showActions, setShowActions] = useState(false);
   const [selected, setSelected] = useState<SelectedEntity | null>(null);
 
   useEffect(() => {
@@ -323,8 +289,8 @@ function LineageInner() {
 
   const layout = useMemo(() => {
     if (!data) return { nodes: [], edges: [] };
-    return buildLayout(data, showRows, showHandoffs, showActions, theme);
-  }, [data, showRows, showHandoffs, showActions, theme]);
+    return buildLayout(data, showRows, showHandoffs, theme);
+  }, [data, showRows, showHandoffs, theme]);
 
   const hasSelected = Boolean(selected);
 
@@ -341,7 +307,7 @@ function LineageInner() {
         if (inner !== undefined) window.cancelAnimationFrame(inner);
       };
     }
-  }, [layout.nodes.length, stepParam, direction, maxDepth, hasSelected, showRows, showHandoffs, showActions, rf]);
+  }, [layout.nodes.length, stepParam, direction, maxDepth, hasSelected, showRows, showHandoffs, rf]);
 
   const updateParams = (patch: Record<string, string | number>) => {
     const sp = new URLSearchParams(params);
@@ -429,14 +395,6 @@ function LineageInner() {
             onClick={() => setShowHandoffs((v) => !v)}
           >
             Handoffs ({data?.handoffs.length ?? 0})
-          </button>
-          <button
-            type="button"
-            className={`chip ${showActions ? 'selected' : ''}`}
-            aria-pressed={showActions}
-            onClick={() => setShowActions((v) => !v)}
-          >
-            Actions ({data?.actions.length ?? 0})
           </button>
         </div>
 
@@ -658,31 +616,6 @@ function LineageInner() {
                     <IdChip id={selected.data.consumed_by_step_id} to={`/steps/${encodeURIComponent(selected.data.consumed_by_step_id)}`} />
                   </div>
                 )}
-                {selected.data.payload !== undefined && (
-                  <pre className="code-block">{formatPrettyJson(selected.data.payload)}</pre>
-                )}
-              </div>
-            )}
-
-            {selected.kind === 'action' && (
-              <div className="stack-col">
-                <Badge tone={actionStatusTone(selected.data.status)}>{selected.data.status}</Badge>
-                <div>
-                  <div className="meta-item-label">Action type</div>
-                  <div className="mono">{selected.data.action_type}</div>
-                </div>
-                <div>
-                  <div className="meta-item-label">Action ID</div>
-                  <IdChip id={selected.data.action_id} full />
-                </div>
-                <div>
-                  <div className="meta-item-label">Step</div>
-                  <IdChip id={selected.data.step_id} to={`/steps/${encodeURIComponent(selected.data.step_id)}`} />
-                </div>
-                <div>
-                  <div className="meta-item-label">Hold until</div>
-                  <div className="mono">{formatTimestamp(selected.data.hold_until)}</div>
-                </div>
                 {selected.data.payload !== undefined && (
                   <pre className="code-block">{formatPrettyJson(selected.data.payload)}</pre>
                 )}

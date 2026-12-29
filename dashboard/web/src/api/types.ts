@@ -19,9 +19,6 @@ export type InputKind = 'READ' | 'TURN' | 'HANDOFF';
 export type EdgeKind = 'READ' | 'TURN' | 'HANDOFF' | 'ROW_CARRY';
 export type ScopeKind = 'GET' | 'QUERY' | 'AGGREGATE' | 'VECTOR' | 'SQL';
 export type HandoffStatus = 'QUEUED' | 'CONSUMED' | 'CANCELLED';
-export type ActionStatus = 'PENDING' | 'SENDING' | 'SENT' | 'CANCELLED' | 'COMPENSATION_REQUIRED';
-export type ApprovalStatus = 'REQUIRED' | 'APPROVED' | 'REJECTED';
-export type ApprovalDecision = 'approve' | 'reject';
 export type TablePolicyKind =
   | 'MVCC_RESTORE'
   | 'APPEND_REVERSAL'
@@ -74,30 +71,6 @@ export interface DatabaseEntry {
 
 export interface DatabasesListResponse {
   databases: DatabaseEntry[];
-}
-
-export interface ActionRecord {
-  action_id: string;
-  step_id: string;
-  action_type: string;
-  payload?: unknown;
-  status: ActionStatus;
-  approval_status?: ApprovalStatus | string | null;
-  approved_by?: string | null;
-  approved_at?: string | null;
-  compensation_status?: string | null;
-  compensation_sent_at?: string | null;
-  hold_until?: string;
-  sending_at?: string | null;
-  sent_at?: string | null;
-  incident_id?: string | null;
-  created_at?: string;
-}
-
-export interface ActionsListResponse {
-  actions: ActionRecord[];
-  has_more: boolean;
-  next_offset: number;
 }
 
 export interface TablePolicy {
@@ -170,12 +143,10 @@ export interface OverviewResponse {
   incidents_by_phase: Record<string, number>;
   open_reviews: number;
   open_alerts?: number;
-  actions_by_status: Record<string, number>;
   active_quarantined_rows: number;
   total_drift_events: number;
   total_steps: number;
   quarantined_steps: number;
-  compensation_actions: ActionRecord[];
   recent_drift: DriftEvent[];
   partitions: StreamPartition[];
 }
@@ -223,14 +194,6 @@ export interface RowPlan {
   after_image?: Record<string, unknown> | null;
 }
 
-export interface ActionPreview {
-  action_id: string;
-  step_id: string;
-  action_type: string;
-  current_status: ActionStatus | string;
-  planned_outcome: string;
-}
-
 export interface HandoffPreview {
   handoff_id: string;
   step_id: string;
@@ -248,15 +211,12 @@ export interface PlanSummary {
   deletes_to_reinsert: number;
   noop_rows: number;
   reviews_required: number;
-  actions_to_cancel: number;
-  actions_to_compensate: number;
 }
 
 export interface PreviewResult {
   step_id: string;
   steps: string[];
   rows: RowPlan[];
-  actions: ActionPreview[];
   handoffs: HandoffPreview[];
   summary: PlanSummary;
 }
@@ -372,7 +332,6 @@ export interface StepDetailResponse {
   scopes: StepScope[];
   writes: RowWrite[];
   handoffs: HandoffRecord[];
-  actions: ActionRecord[];
 }
 
 export interface LineageNode {
@@ -419,7 +378,6 @@ export interface LineageResponse {
   edges: LineageEdge[];
   rows: LineageRow[];
   handoffs: HandoffRecord[];
-  actions: ActionRecord[];
 }
 
 export interface TableColumn {

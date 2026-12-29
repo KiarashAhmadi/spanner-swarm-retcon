@@ -25,7 +25,6 @@ from google.cloud.spanner_v1.data_types import JsonObject
 from retcon.rowkey import encode_row_key
 from retcon.types import (
     INDEX_HANDOFFS_BY_STEP,
-    TABLE_ACTIONS,
     TABLE_HANDOFFS,
     TABLE_INCIDENTS,
     TABLE_QUARANTINED_ROWS,
@@ -278,7 +277,6 @@ def _insert_activity_in_txn(
     agent_id: str | None = None,
     step_id: str | None = None,
     incident_id: str | None = None,
-    action_id: str | None = None,
     meta: dict[str, Any] | None = None,
 ) -> None:
     eid = event_id or f"ev-{uuid.uuid4().hex[:14]}"
@@ -293,7 +291,6 @@ def _insert_activity_in_txn(
             "AgentId",
             "StepId",
             "IncidentId",
-            "ActionId",
             "Summary",
             "Meta",
         ],
@@ -307,7 +304,6 @@ def _insert_activity_in_txn(
                 agent_id,
                 step_id,
                 incident_id,
-                action_id,
                 summary[:256],
                 _json_val(meta or {}),
             ]
@@ -2757,56 +2753,6 @@ class PortalStore:
                 pairs.append(("Tickets", encode_row_key([str(rel[0])])))
             quarantines = _load_active_quarantines(snap, pairs)
 
-            # Join refunds -> retcon.Actions -> portal.SandboxReceipts.
-            refund_steps = sorted({str(rr[5]) for rr in refund_rows if rr[5]})
-            actions_by_refund: dict[str, Any] = {}
-            actions_by_step: dict[str, Any] = {}
-            action_ids: list[str] = []
-            if refund_steps:
-                act_rows = list(
-                    snap.execute_sql(
-                        "SELECT ActionId, StepId, ActionType, Payload, Status, ApprovalStatus, "
-                        "HoldUntil, SentAt, CompensationStatus, CompensationSentAt, IncidentId "
-                        f"FROM {TABLE_ACTIONS}@{{FORCE_INDEX=`retcon.ActionsByStep`}} "
-                        "WHERE StepId IN UNNEST(@steps)",
-                        params={"steps": refund_steps},
-                        param_types={"steps": param_types.Array(param_types.STRING)},
-                    )
-                )
-                for ar in act_rows:
-                    aid = str(ar[0])
-                    action_ids.append(aid)
-                    actions_by_step.setdefault(str(ar[1]), ar)
-                    apay = _decode_json(ar[3], {})
-                    if isinstance(apay, dict) and apay.get("refund_id"):
-                        actions_by_refund[str(apay["refund_id"])] = ar
-
-            receipts_by_action: dict[str, list[dict[str, Any]]] = {}
-            if action_ids:
-                rec_rows = list(
-                    snap.execute_sql(
-                        "SELECT IdempotencyKey, ActionId, Kind, ActionType, Payload, "
-                        "DeliveryCount, FirstReceivedAt, LastReceivedAt "
-                        "FROM portal.SandboxReceipts WHERE ActionId IN UNNEST(@aids) "
-                        "ORDER BY FirstReceivedAt ASC",
-                        params={"aids": sorted(set(action_ids))},
-                        param_types={"aids": param_types.Array(param_types.STRING)},
-                    )
-                )
-                for rec in rec_rows:
-                    receipts_by_action.setdefault(str(rec[1]), []).append(
-                        {
-                            "idempotency_key": str(rec[0]),
-                            "action_id": str(rec[1]),
-                            "kind": str(rec[2]),
-                            "action_type": rec[3],
-                            "payload": _decode_json(rec[4], {}),
-                            "delivery_count": int(rec[5]),
-                            "first_received_at": _ts_iso(rec[6]),
-                            "last_received_at": _ts_iso(rec[7]),
-                        }
-                    )
-
             incident_ids = sorted(
                 {q["incident_id"] for q in quarantines.values() if q.get("incident_id")}
             )
@@ -2938,9 +2884,6 @@ class PortalStore:
         refunds: list[dict[str, Any]] = []
         for rr in refund_rows:
             rid = str(rr[0])
-            ar = actions_by_refund.get(rid) or (actions_by_step.get(str(rr[5])) if rr[5] else None)
-            aid = str(ar[0]) if ar is not None else None
-            recs = receipts_by_action.get(aid, []) if aid else []
             qr = quarantines.get(("Refunds", encode_row_key([rid])))
             refunds.append(
                 {
@@ -2950,19 +2893,8 @@ class PortalStore:
                     "amount_cents": int(rr[3] or 0),
                     "status": rr[4],
                     "step_id": rr[5],
-                    "action_id": aid,
-                    "action_type": ar[2] if ar is not None else None,
-                    "action_status": ar[4] if ar is not None else None,
-                    "approval_status": ar[5] if ar is not None else None,
-                    "hold_until": _ts_iso(ar[6]) if ar is not None else None,
-                    "sent_at": _ts_iso(ar[7]) if ar is not None else None,
-                    "compensation_status": ar[8] if ar is not None else None,
-                    "compensation_sent_at": _ts_iso(ar[9]) if ar is not None else None,
-                    "incident_id": (
-                        ar[10] if ar is not None and ar[10] else (qr["incident_id"] if qr else None)
-                    ),
-                    "delivery_count": sum(int(x["delivery_count"]) for x in recs),
-                    "receipts": recs,
+                    "incident_id": qr["incident_id"] if qr is not None else None,
+                    "quarantined": qr is not None,
                 }
             )
 
@@ -3241,7 +3173,7 @@ class PortalStore:
                 rows = list(
                     snap.execute_sql(
                         "SELECT EventId, SeqTs, Kind, TicketId, RunId, AgentId, StepId, "
-                        "IncidentId, ActionId, Summary, Meta "
+                        "IncidentId, Summary, Meta "
                         "FROM portal.ActivityEvents "
                         "WHERE SeqTs > @ts OR (SeqTs = @ts AND EventId > @aid) "
                         "ORDER BY SeqTs ASC, EventId ASC LIMIT @lim",
@@ -3257,7 +3189,7 @@ class PortalStore:
                 rows = list(
                     snap.execute_sql(
                         "SELECT EventId, SeqTs, Kind, TicketId, RunId, AgentId, StepId, "
-                        "IncidentId, ActionId, Summary, Meta "
+                        "IncidentId, Summary, Meta "
                         "FROM portal.ActivityEvents@{FORCE_INDEX=`portal.ActivityBySeq`} "
                         "ORDER BY SeqTs DESC, EventId DESC LIMIT @lim",
                         params={"lim": clamped},
@@ -3274,9 +3206,8 @@ class PortalStore:
                 "agent_id": r[5],
                 "step_id": r[6],
                 "incident_id": r[7],
-                "action_id": r[8],
-                "summary": r[9] or "",
-                "meta": _decode_json(r[10], {}),
+                "summary": r[8] or "",
+                "meta": _decode_json(r[9], {}),
             }
             for r in rows
         ]
@@ -3375,131 +3306,6 @@ class PortalStore:
                 }
             )
         return {"orders": orders}
-
-    def list_receipts(self, *, limit: int = 100) -> dict[str, Any]:
-        clamped = max(1, min(200, int(limit)))
-        with self.db.snapshot() as snap:
-            rows = list(
-                snap.execute_sql(
-                    "SELECT IdempotencyKey, ActionId, Kind, ActionType, Payload, "
-                    "DeliveryCount, FirstReceivedAt, LastReceivedAt "
-                    "FROM portal.SandboxReceipts ORDER BY LastReceivedAt DESC LIMIT @lim",
-                    params={"lim": clamped},
-                    param_types={"lim": param_types.INT64},
-                )
-            )
-        return {
-            "receipts": [
-                {
-                    "idempotency_key": str(r[0]),
-                    "action_id": str(r[1]),
-                    "kind": str(r[2]),
-                    "action_type": r[3],
-                    "payload": _decode_json(r[4], {}),
-                    "delivery_count": int(r[5]),
-                    "first_received_at": _ts_iso(r[6]),
-                    "last_received_at": _ts_iso(r[7]),
-                }
-                for r in rows
-            ]
-        }
-
-    def record_receipt(
-        self,
-        *,
-        idempotency_key: str,
-        kind: str,
-        action_type: str,
-        payload: Any,
-        action_id: str | None = None,
-    ) -> dict[str, Any]:
-        clean_key = idempotency_key.strip()
-        if not clean_key:
-            raise BadRequestError("idempotency_key is required")
-        clean_kind = kind.strip().lower()
-        if clean_kind not in {"refund", "compensation"}:
-            raise BadRequestError("kind must be 'refund' or 'compensation'")
-        resolved_aid = (
-            action_id.strip()
-            if action_id and action_id.strip()
-            else str((payload or {}).get("action_id") if isinstance(payload, dict) else "")
-            or clean_key.split(":", 1)[0]
-        )
-
-        def _txn(txn: Any) -> dict[str, Any]:
-            rows = list(
-                txn.execute_sql(
-                    "SELECT DeliveryCount, FirstReceivedAt FROM portal.SandboxReceipts "
-                    "WHERE IdempotencyKey = @k",
-                    params={"k": clean_key},
-                    param_types={"k": param_types.STRING},
-                )
-            )
-            now = _db_now(txn)
-            if rows:
-                new_count = int(rows[0][0]) + 1
-                first_at = rows[0][1]
-                txn.update(
-                    "portal.SandboxReceipts",
-                    columns=["IdempotencyKey", "DeliveryCount", "LastReceivedAt"],
-                    values=[[clean_key, new_count, spanner.COMMIT_TIMESTAMP]],
-                )
-                return {
-                    "idempotency_key": clean_key,
-                    "action_id": resolved_aid,
-                    "kind": clean_kind,
-                    "action_type": action_type,
-                    "payload": payload,
-                    "delivery_count": new_count,
-                    "first_received_at": _ts_iso(first_at),
-                    "last_received_at": _ts_iso(now),
-                    "duplicate": True,
-                }
-            txn.insert(
-                "portal.SandboxReceipts",
-                columns=[
-                    "IdempotencyKey",
-                    "ActionId",
-                    "Kind",
-                    "ActionType",
-                    "Payload",
-                    "DeliveryCount",
-                    "FirstReceivedAt",
-                    "LastReceivedAt",
-                ],
-                values=[
-                    [
-                        clean_key,
-                        resolved_aid[:64],
-                        clean_kind,
-                        action_type[:64] if action_type else None,
-                        _json_val(payload if payload is not None else {}),
-                        1,
-                        spanner.COMMIT_TIMESTAMP,
-                        spanner.COMMIT_TIMESTAMP,
-                    ]
-                ],
-            )
-            _insert_activity_in_txn(
-                txn,
-                kind="RECEIPT_RECORDED",
-                action_id=resolved_aid,
-                summary=f"Sandbox {clean_kind} receipt recorded for action {resolved_aid}",
-                meta={"action_type": action_type},
-            )
-            return {
-                "idempotency_key": clean_key,
-                "action_id": resolved_aid,
-                "kind": clean_kind,
-                "action_type": action_type,
-                "payload": payload,
-                "delivery_count": 1,
-                "first_received_at": _ts_iso(now),
-                "last_received_at": _ts_iso(now),
-                "duplicate": False,
-            }
-
-        return self.db.run_in_transaction(_txn)
 
     # ------------------------------------------------------------------
     # Worker coordination (transactional, lease-fenced, 20-slot ceiling)
@@ -4263,7 +4069,6 @@ class PortalStore:
                                     **common,
                                     "order_id": o1,
                                     "amount_cents": 4500,
-                                    "action_type": "refund_instant",
                                 },
                                 False,
                             ),
@@ -4275,7 +4080,6 @@ class PortalStore:
                                     **common,
                                     "order_id": o2,
                                     "amount_cents": 12000,
-                                    "action_type": "refund_standard",
                                 },
                                 False,
                             ),
@@ -4301,7 +4105,6 @@ class PortalStore:
                                     **common,
                                     "order_id": o3,
                                     "amount_cents": 8900,
-                                    "action_type": "refund_standard",
                                     "query_text": "VIP customer priority refund",
                                 },
                                 False,

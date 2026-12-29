@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api } from '../api/client';
 import { tableNameOf } from '../api/types';
@@ -12,14 +11,8 @@ import {
   shortId,
   tableRowUrl,
 } from '../utils/format';
-import {
-  ActionApprovalDialog,
-  type PendingActionApproval,
-} from '../components/ActionApprovalDialog';
 import { Icon } from '../components/Icon';
 import {
-  actionStatusTone,
-  approvalStatusTone,
   Badge,
   ErrorBanner,
   handoffStatusTone,
@@ -30,8 +23,7 @@ import {
 
 export function StepDetailView() {
   const { id = '' } = useParams();
-  const { activeDb, pollMs, refreshSeq, triggerRefresh, openFlagModal } = useApp();
-  const [pendingApproval, setPendingApproval] = useState<PendingActionApproval | null>(null);
+  const { activeDb, pollMs, refreshSeq, openFlagModal } = useApp();
 
   const { data, loading, error, reload } = useAsync(
     (sig) => api.getStep(id, sig),
@@ -268,117 +260,42 @@ export function StepDetailView() {
             )}
           </section>
 
-          {/* Handoffs & Actions */}
-          <div className="card-grid card-grid--2 section">
-            <div>
-              <h2 className="section-title">
-                <Icon name="send" />
-                Outgoing handoffs ({data.handoffs.length})
-              </h2>
-              {data.handoffs.length === 0 ? (
-                <p className="muted">No outgoing handoffs.</p>
-              ) : (
-                <div className="stack-col">
-                  {data.handoffs.map((h) => (
-                    <div key={h.handoff_id} className="tonal-card" style={{ padding: 14 }}>
-                      <div className="stack-row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-                        <span className="mono" style={{ fontWeight: 500 }}>→ {h.to_agent}</span>
-                        <Badge tone={handoffStatusTone(h.status)}>{h.status}</Badge>
+          {/* Outgoing handoffs */}
+          <section className="section">
+            <h2 className="section-title">
+              <Icon name="send" />
+              Outgoing handoffs ({data.handoffs.length})
+            </h2>
+            {data.handoffs.length === 0 ? (
+              <p className="muted">No outgoing handoffs.</p>
+            ) : (
+              <div className="stack-col">
+                {data.handoffs.map((h) => (
+                  <div key={h.handoff_id} className="tonal-card" style={{ padding: 14 }}>
+                    <div className="stack-row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+                      <span className="mono" style={{ fontWeight: 500 }}>→ {h.to_agent}</span>
+                      <Badge tone={handoffStatusTone(h.status)}>{h.status}</Badge>
+                    </div>
+                    <div className="meta-grid" style={{ gap: 8, marginBottom: 8 }}>
+                      <div>
+                        <div className="meta-item-label">Handoff ID</div>
+                        <IdChip id={h.handoff_id} />
                       </div>
-                      <div className="meta-grid" style={{ gap: 8, marginBottom: 8 }}>
+                      {h.consumed_by_step_id && (
                         <div>
-                          <div className="meta-item-label">Handoff ID</div>
-                          <IdChip id={h.handoff_id} />
+                          <div className="meta-item-label">Consumed by</div>
+                          <IdChip id={h.consumed_by_step_id} to={`/steps/${encodeURIComponent(h.consumed_by_step_id)}`} />
                         </div>
-                        {h.consumed_by_step_id && (
-                          <div>
-                            <div className="meta-item-label">Consumed by</div>
-                            <IdChip id={h.consumed_by_step_id} to={`/steps/${encodeURIComponent(h.consumed_by_step_id)}`} />
-                          </div>
-                        )}
-                      </div>
-                      {h.payload !== undefined && (
-                        <pre className="code-block" style={{ maxHeight: 120 }}>{formatPrettyJson(h.payload)}</pre>
                       )}
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div>
-              <h2 className="section-title">
-                <Icon name="bolt" />
-                Escrowed actions ({data.actions.length})
-              </h2>
-              {data.actions.length === 0 ? (
-                <p className="muted">No actions created by this step.</p>
-              ) : (
-                <div className="stack-col">
-                  {data.actions.map((a) => (
-                    <div key={a.action_id} className="tonal-card" style={{ padding: 14 }}>
-                      <div className="stack-row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-                        <span className="mono" style={{ fontWeight: 500 }}>{a.action_type}</span>
-                        <div className="stack-row">
-                          <Badge tone={actionStatusTone(a.status)}>{a.status}</Badge>
-                          {a.approval_status && (
-                            <Badge tone={approvalStatusTone(a.approval_status)}>
-                              {a.approval_status}
-                            </Badge>
-                          )}
-                        </div>
-                      </div>
-                      <div className="meta-grid" style={{ gap: 8, marginBottom: 8 }}>
-                        <div>
-                          <div className="meta-item-label">Action ID</div>
-                          <IdChip id={a.action_id} />
-                        </div>
-                        <div>
-                          <div className="meta-item-label">Hold until</div>
-                          <span className="mono" style={{ fontSize: 12 }}>{formatTimestamp(a.hold_until)}</span>
-                        </div>
-                        {a.approved_by && (
-                          <div>
-                            <div className="meta-item-label">Decided by</div>
-                            <span style={{ fontSize: 12.5 }}>{a.approved_by}</span>
-                          </div>
-                        )}
-                      </div>
-                      {a.approval_status === 'REQUIRED' && a.status === 'PENDING' && (
-                        <div className="stack-row" style={{ marginBottom: 8 }}>
-                          <button
-                            type="button"
-                            className="btn btn--sm btn--filled"
-                            onClick={() => setPendingApproval({ action: a, decision: 'approve' })}
-                          >
-                            <Icon name="check" size="sm" />
-                            Approve
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn--sm btn--danger-tonal"
-                            onClick={() => setPendingApproval({ action: a, decision: 'reject' })}
-                          >
-                            <Icon name="close" size="sm" />
-                            Reject
-                          </button>
-                        </div>
-                      )}
-                      {a.payload !== undefined && (
-                        <pre className="code-block" style={{ maxHeight: 120 }}>{formatPrettyJson(a.payload)}</pre>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          <ActionApprovalDialog
-            pending={pendingApproval}
-            onClose={() => setPendingApproval(null)}
-            onCompleted={() => triggerRefresh()}
-          />
+                    {h.payload !== undefined && (
+                      <pre className="code-block" style={{ maxHeight: 120 }}>{formatPrettyJson(h.payload)}</pre>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         </>
       )}
     </div>

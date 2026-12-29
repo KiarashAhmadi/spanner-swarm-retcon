@@ -1,6 +1,6 @@
-"""Metered Gemini wrapper and ordinary store-support agent roles (M10, I1, I3, I9, I11, I13).
+"""Metered Gemini wrapper and ordinary store-support agent roles (M10, I1, I3, I11, I13).
 
-All business data reads, writes, handoffs, and escrowed actions flow strictly
+All business data reads, writes, and handoffs flow strictly
 through ``MCPClient``. Every single Gemini or embedding call must reserve an
 attempt with the controller before invoking the model and records usage
 immediately afterward with zero silent retries.
@@ -903,10 +903,8 @@ async def _run_specialist(
     cited_facts = sanitize_cited_facts(data.get("cited_facts"))
 
     refund_id: str | None = None
-    action_id: str | None = None
     if action == "issue_refund" and refund_cents > 0 and order is not None:
         refund_id = new_row_id("ref")
-        currency = truncate_text(order.get("Currency") or "USD", 8).upper() or "USD"
         await mcp.insert_row(
             turn_id,
             "Refunds",
@@ -915,22 +913,9 @@ async def _run_specialist(
                 "OrderId": order_id,
                 "CustomerId": customer_id,
                 "AmountCents": refund_cents,
-                "Status": "PENDING_ESCROW",
+                "Status": "PENDING_REVIEW",
             },
         )
-        act = await mcp.request_action(
-            turn_id,
-            action_type="refund_standard",
-            payload={
-                "refund_id": refund_id,
-                "order_id": order_id,
-                "customer_id": customer_id,
-                "ticket_id": claim.ticket_id,
-                "amount_cents": refund_cents,
-                "currency": currency,
-            },
-        )
-        action_id = str(act.get("action_id") or "") or None
 
     await mcp.insert_row(
         turn_id,
@@ -997,7 +982,6 @@ async def _run_specialist(
             "refund_clamped": refund_clamped,
             "refund_invalid": refund_invalid,
             "refund_id": refund_id,
-            "action_id": action_id,
             "model": getattr(result, "model", DEFAULT_GEMINI_MODEL),
         },
     )

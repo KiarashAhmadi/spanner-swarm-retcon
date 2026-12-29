@@ -312,7 +312,6 @@ func TestSupportServerAllowlistAndHeaderStripping(t *testing.T) {
 		{http.MethodGet, "/api/desk/activity?limit=50"},
 		{http.MethodGet, "/api/desk/runs"},
 		{http.MethodGet, "/api/desk/orders"},
-		{http.MethodGet, "/api/desk/receipts"},
 	}
 
 	for _, rt := range staffRoutes {
@@ -364,6 +363,20 @@ func TestSupportServerAllowlistAndHeaderStripping(t *testing.T) {
 		if got := last.Header.Get("Idempotency-Key"); got != "idem-123" {
 			t.Errorf("%s %s Idempotency-Key = %q, want idem-123", rt.method, rt.path, got)
 		}
+	}
+
+	// Removed receipts route must return 404 without forwarding upstream.
+	before := cap.count()
+	req := httptest.NewRequest(http.MethodGet, "https://portal.example.test/api/desk/receipts", nil)
+	req.Host = "portal.example.test"
+	req.Header.Set(iapJWTHeader, "tok-staff")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("GET /api/desk/receipts status = %d, want 404", rec.Code)
+	}
+	if cap.count() != before {
+		t.Errorf("GET /api/desk/receipts unexpectedly forwarded to upstream")
 	}
 }
 

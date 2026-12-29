@@ -29,9 +29,9 @@ class DemoAcceptanceMetrics:
     healthy_other_errors: int
     quarantined_healthy_steps: int
     mid_thought_rejected: bool
-    cancelled_actions: int
-    compensation_actions: int
-    payment_server_requests: int
+    deleted_refund_rows: int
+    merged_refund_rows: int
+    refund_note_preserved: bool
     restored_rows: int
     retcon_written_rows: int
     open_review_items: int
@@ -66,9 +66,9 @@ def format_metrics_report(m: DemoAcceptanceMetrics) -> str:
         ),
         f"Check 2 - Mid-thought:     rejected={m.mid_thought_rejected} [True]",
         (
-            f"Check 3 - Escrow actions:  {m.cancelled_actions} CANCELLED (retcon_ActionQueue + retcon_HandoffQueue deleted), "
-            f"{m.compensation_actions} COMPENSATION_REQUIRED, "
-            f"{m.payment_server_requests} external payment POST(s)"
+            f"Check 3 - Refund rows:     {m.deleted_refund_rows} deleted, "
+            f"{m.merged_refund_rows} merged, "
+            f"refund_note_preserved={m.refund_note_preserved}"
         ),
         (
             f"Check 4 - Surgical undo:   {m.restored_rows} poisoned rows restored/removed "

@@ -1,8 +1,5 @@
 import type {
-  ActionRecord,
-  ActionsListResponse,
   AlertsListResponse,
-  ApprovalDecision,
   DatabasesListResponse,
   HealthResponse,
   Incident,
@@ -211,17 +208,6 @@ export function createApiClient(dbOverride?: string | null) {
       params: { kind?: string; limit?: number; offset?: number } = {},
       signal?: AbortSignal,
     ) => request<AlertsListResponse>(dbPath(`/alerts${qs(params)}`), { signal }),
-
-    listActions: (
-      params: { approval_status?: string; status?: string; limit?: number; offset?: number } = {},
-      signal?: AbortSignal,
-    ) => request<ActionsListResponse>(dbPath(`/actions${qs(params)}`), { signal }),
-
-    decideActionApproval: (id: string, body: { decision: ApprovalDecision }) =>
-      request<ActionRecord>(dbPath(`/actions/${encodeURIComponent(id)}/approval`), {
-        method: 'POST',
-        body: JSON.stringify(body),
-      }),
   };
 }
 

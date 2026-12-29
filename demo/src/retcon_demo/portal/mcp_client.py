@@ -1,7 +1,7 @@
 """Stateless Streamable HTTP client for ``retcon-mcp`` (M10, D29–D32, I1, I2, I13).
 
 Workers have zero Cloud Spanner IAM and reach all business data, lineage,
-handoffs, and escrowed actions exclusively through this client.
+and handoffs exclusively through this client.
 """
 
 from __future__ import annotations
@@ -263,14 +263,6 @@ class MCPClient(Protocol):
         turn_id: str,
         *,
         to_agent: str,
-        payload: Any,
-    ) -> dict[str, Any]: ...
-
-    async def request_action(
-        self,
-        turn_id: str,
-        *,
-        action_type: str,
         payload: Any,
     ) -> dict[str, Any]: ...
 
@@ -717,18 +709,5 @@ class StreamableHTTPMCPClient:
         return await self.call_tool(
             "send_handoff",
             {"turn_id": turn_id, "to_agent": to_agent, "payload": payload},
-            retry_conflicts=True,
-        )
-
-    async def request_action(
-        self,
-        turn_id: str,
-        *,
-        action_type: str,
-        payload: Any,
-    ) -> dict[str, Any]:
-        return await self.call_tool(
-            "request_action",
-            {"turn_id": turn_id, "action_type": action_type, "payload": payload},
             retry_conflicts=True,
         )

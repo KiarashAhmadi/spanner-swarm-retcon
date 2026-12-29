@@ -10,7 +10,6 @@ import type {
   PortalMe,
   PortalRun,
   QueueFilter,
-  SandboxReceipt,
 } from './types';
 
 export class PortalApiError extends Error {
@@ -321,10 +320,5 @@ export const portalApi = {
   listOrders: async (): Promise<OrderCatalogEntry[]> => {
     const raw = await request<unknown>('/api/desk/orders');
     return extractArray<OrderCatalogEntry>(raw, 'orders');
-  },
-
-  listReceipts: async (): Promise<SandboxReceipt[]> => {
-    const raw = await request<unknown>('/api/desk/receipts');
-    return extractArray<SandboxReceipt>(raw, 'receipts');
   },
 };

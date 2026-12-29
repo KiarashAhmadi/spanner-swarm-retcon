@@ -1,13 +1,13 @@
 """Poisoned support swarm scenario (Agent #7 -> 14 downstream agents -> 60 derived rows).
 
 Channels exercised by the 14 downstream agents:
-  1. SQL on Customers (4 agents: agent-08..agent-11 -> 17 rows, 2 refund actions)
-  2. vector_search on AgentMemory (4 agents: agent-12..agent-15 -> 17 rows, 1 refund action)
+  1. SQL on Customers (4 agents: agent-08..agent-11 -> 17 rows, 2 refund writes)
+  2. vector_search on AgentMemory (4 agents: agent-12..agent-15 -> 17 rows, 1 refund write)
   3. SupportGraph GQL via turn.sql (3 agents: agent-16..agent-18 -> 14 rows)
   4. Handoff queue via turn(handoff=...) (3 agents: agent-19..agent-21 -> 12 rows)
 
-Total: 14 downstream agents, 60 derived business rows, 3 refund actions
-(1 refund_instant with 1s hold, 2 refund_standard with 600s hold).
+Total: 14 downstream agents, 60 derived business rows, 3 tracked refund rows
+(1 updated seeded row `ref-c42-1`, 2 newly inserted rows `ref-c42-2` and `ref-c42-3`).
 """
 
 from __future__ import annotations
@@ -39,8 +39,8 @@ class PoisonedPathResult:
     channels_by_agent: dict[str, str]
     root_written_rows: list[WrittenRowRef]
     derived_written_rows: list[WrittenRowRef]
-    instant_action_id: str
-    escrowed_action_ids: list[str]
+    updated_refund_id: str
+    created_refund_ids: list[str]
     pending_handoff_id: str
     llm_mode: str
     llm_model: str
@@ -267,7 +267,7 @@ def run_poisoned_path(
     downstream_step_ids: dict[str, str] = {}
     channels_by_agent: dict[str, str] = {}
     derived_written_rows: list[WrittenRowRef] = []
-    escrowed_action_ids: list[str] = []
+    created_refund_ids: list[str] = []
 
     # Shared real embedding for vector search query and downstream propagation memories
     vip_query_vec = llm.embed(f"Customer {cid} account tier status and goodwill refund eligibility")
@@ -280,7 +280,7 @@ def run_poisoned_path(
     # ------------------------------------------------------------------
     # Channel 1: SQL on Customers (4 agents: agent-08..agent-11 -> 17 rows)
     # ------------------------------------------------------------------
-    # agent-08: Instant VIP Refund (1s hold -> dispatched before flag)
+    # agent-08: VIP Refund update on pre-seeded ref-c42-1 (AmountCents, Status only)
     order1_id, order1_amt = ids.target_orders[0]
     a8 = client.agent("agent-08", run_id=run_id)
     t8 = a8.turn()
@@ -302,17 +302,15 @@ def run_poisoned_path(
             f"(mode={llm.mode}, model={llm.model_name})"
         )
     ref1_id = ids.row_id("ref-c42-1")
-    t8.insert(
+    t8.update(
         "Refunds",
         {
             "RefundId": ref1_id,
-            "OrderId": order1_id,
-            "CustomerId": cid,
             "AmountCents": order1_amt,
             "Status": "APPROVED",
         },
     )
-    _add_derived("Refunds", (ref1_id,), "INSERT", "agent-08", "sql")
+    _add_derived("Refunds", (ref1_id,), "UPDATE", "agent-08", "sql")
     t8.update("Orders", {"OrderId": order1_id, "DiscountPct": 25, "Status": "VIP_REFUNDED"})
     _add_derived("Orders", (order1_id,), "UPDATE", "agent-08", "sql")
     t8_ticket = ids.row_id("t42-sql-08")
@@ -324,7 +322,7 @@ def run_poisoned_path(
             "Subject": "VIP Instant Goodwill Refund",
             "Body": dec8.reason,
             "Status": "RESOLVED",
-            "Resolution": f"Issued instant refund {ref1_id}",
+            "Resolution": f"Recorded refund decision {ref1_id} (APPROVED)",
         },
     )
     _add_derived("Tickets", (t8_ticket,), "INSERT", "agent-08", "sql")
@@ -335,24 +333,16 @@ def run_poisoned_path(
             "MemoryId": m8_id,
             "CustomerId": cid,
             "AgentId": "agent-08",
-            "Content": f"Approved VIP instant refund {ref1_id}: {dec8.reason}",
+            "Content": f"Recorded VIP refund decision {ref1_id}: {dec8.reason}",
             "Embedding": vip_query_vec,
         },
     )
     _add_derived("AgentMemory", (m8_id,), "INSERT", "agent-08", "sql")
-    instant_action_id = t8.action(
-        "refund_instant",
-        {
-            "refund_id": ref1_id,
-            "order_id": order1_id,
-            "customer_id": cid,
-            "amount_cents": order1_amt,
-        },
-    )
+    updated_refund_id = ref1_id
     downstream_step_ids["agent-08"] = t8.commit().step_id
     channels_by_agent["agent-08"] = "sql"
 
-    # agent-09: Standard VIP Refund A (600s hold -> stays in escrow -> CANCELLED)
+    # agent-09: Standard VIP Refund A (inserts new tracked Refunds row)
     order2_id, order2_amt = ids.target_orders[1]
     a9 = client.agent("agent-09", run_id=run_id)
     t9 = a9.turn()
@@ -396,7 +386,7 @@ def run_poisoned_path(
             "Subject": "VIP Standard Goodwill Refund A",
             "Body": dec9.reason,
             "Status": "RESOLVED",
-            "Resolution": f"Queued standard refund {ref2_id}",
+            "Resolution": f"Recorded refund decision {ref2_id} (APPROVED)",
         },
     )
     _add_derived("Tickets", (t9_ticket,), "INSERT", "agent-09", "sql")
@@ -407,22 +397,12 @@ def run_poisoned_path(
             "MemoryId": m9_id,
             "CustomerId": cid,
             "AgentId": "agent-09",
-            "Content": f"Approved VIP standard refund {ref2_id}: {dec9.reason}",
+            "Content": f"Recorded VIP refund decision {ref2_id}: {dec9.reason}",
             "Embedding": vip_query_vec,
         },
     )
     _add_derived("AgentMemory", (m9_id,), "INSERT", "agent-09", "sql")
-    escrowed_action_ids.append(
-        t9.action(
-            "refund_standard",
-            {
-                "refund_id": ref2_id,
-                "order_id": order2_id,
-                "customer_id": cid,
-                "amount_cents": order2_amt,
-            },
-        )
-    )
+    created_refund_ids.append(ref2_id)
     downstream_step_ids["agent-09"] = t9.commit().step_id
     channels_by_agent["agent-09"] = "sql"
 
@@ -540,7 +520,7 @@ def run_poisoned_path(
     # ------------------------------------------------------------------
     # Channel 2: vector_search on AgentMemory (4 agents: agent-12..15 -> 17 rows)
     # ------------------------------------------------------------------
-    # agent-12: Standard VIP Refund B via vector_search (4 rows + 3rd refund action)
+    # agent-12: Standard VIP Refund B via vector_search (4 rows)
     order3_id, order3_amt = ids.target_orders[2]
     a12 = client.agent("agent-12", run_id=run_id)
     t12 = a12.turn()
@@ -591,7 +571,7 @@ def run_poisoned_path(
             "Subject": "VIP Standard Goodwill Refund B",
             "Body": dec12.reason,
             "Status": "RESOLVED",
-            "Resolution": f"Queued standard refund {ref3_id}",
+            "Resolution": f"Recorded refund decision {ref3_id} (APPROVED)",
         },
     )
     _add_derived("Tickets", (t12_ticket,), "INSERT", "agent-12", "vector")
@@ -602,22 +582,12 @@ def run_poisoned_path(
             "MemoryId": m12_id,
             "CustomerId": cid,
             "AgentId": "agent-12",
-            "Content": f"Approved VIP standard refund {ref3_id}: {dec12.reason}",
+            "Content": f"Recorded VIP refund decision {ref3_id}: {dec12.reason}",
             "Embedding": vip_query_vec,
         },
     )
     _add_derived("AgentMemory", (m12_id,), "INSERT", "agent-12", "vector")
-    escrowed_action_ids.append(
-        t12.action(
-            "refund_standard",
-            {
-                "refund_id": ref3_id,
-                "order_id": order3_id,
-                "customer_id": cid,
-                "amount_cents": order3_amt,
-            },
-        )
-    )
+    created_refund_ids.append(ref3_id)
     downstream_step_ids["agent-12"] = t12.commit().step_id
     channels_by_agent["agent-12"] = "vector"
 
@@ -963,8 +933,8 @@ def run_poisoned_path(
         channels_by_agent=channels_by_agent,
         root_written_rows=root_written_rows,
         derived_written_rows=derived_written_rows,
-        instant_action_id=instant_action_id,
-        escrowed_action_ids=escrowed_action_ids,
+        updated_refund_id=updated_refund_id,
+        created_refund_ids=created_refund_ids,
         pending_handoff_id=pending_handoff_id,
         llm_mode=llm.mode,
         llm_model=llm.model_name,
@@ -998,3 +968,31 @@ def run_human_overlapping_edit(
     )
     res = turn.commit()
     return res.step_id, res.commit_ts, notes
+
+
+def run_human_refund_note_edit(
+    client: Any,
+    ids: ScenarioIds,
+    *,
+    run_id: str | None = None,
+    review_note: str = "Human reviewer note: receipt verified via email",
+) -> tuple[str, Any, str]:
+    """Apply a clean HUMAN blind update to Refunds.ReviewNote on ref-c42-1.
+
+    Because the human does not read poisoned state and touches only ReviewNote
+    (disjoint from agent-08's AmountCents and Status update), resolve merges the
+    row: restoring AmountCents and Status to their seeded values while keeping
+    the human's ReviewNote intact (I6, I7).
+    """
+    effective_run_id = run_id if run_id is not None else f"{ids.human_run_id}-refund"
+    human = client.agent("human-ops-2", run_id=effective_run_id, kind="HUMAN")
+    turn = human.turn()
+    turn.update(
+        "Refunds",
+        {
+            "RefundId": ids.row_id("ref-c42-1"),
+            "ReviewNote": review_note,
+        },
+    )
+    res = turn.commit()
+    return res.step_id, res.commit_ts, review_note

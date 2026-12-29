@@ -226,17 +226,6 @@ CREATE TABLE portal.IdempotencyKeys (
 ) PRIMARY KEY (KeyHash),
   ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 7 DAY));
 
-CREATE TABLE portal.SandboxReceipts (
-  IdempotencyKey STRING(128) NOT NULL,
-  ActionId STRING(64) NOT NULL,
-  Kind STRING(24) NOT NULL,
-  ActionType STRING(64),
-  Payload JSON,
-  DeliveryCount INT64 NOT NULL,
-  FirstReceivedAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
-  LastReceivedAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)
-) PRIMARY KEY (IdempotencyKey);
-
 CREATE TABLE portal.ActivityEvents (
   EventId STRING(64) NOT NULL,
   SeqTs TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
@@ -246,7 +235,6 @@ CREATE TABLE portal.ActivityEvents (
   AgentId STRING(64),
   StepId STRING(36),
   IncidentId STRING(36),
-  ActionId STRING(64),
   Summary STRING(256),
   Meta JSON
 ) PRIMARY KEY (EventId);

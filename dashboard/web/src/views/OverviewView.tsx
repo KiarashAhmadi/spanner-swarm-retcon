@@ -10,30 +10,21 @@ import {
   formatRelative,
   formatRowKey,
   formatTimestamp,
-  lineageUrl,
   shortId,
   tableRowUrl,
 } from '../utils/format';
-import {
-  ActionApprovalDialog,
-  type PendingActionApproval,
-} from '../components/ActionApprovalDialog';
 import { ConfirmDialog } from '../components/Dialog';
 import { Icon } from '../components/Icon';
 import {
-  actionStatusTone,
-  approvalStatusTone,
   Badge,
   EmptyState,
   ErrorBanner,
-  IdChip,
   phaseTone,
   SkeletonRows,
 } from '../components/Primitives';
 import { useToast } from '../components/Toast';
 
 const PHASES = ['FLAGGED', 'CONTAINING', 'CONTAINED', 'RESOLVING', 'REVIEW', 'RESOLVED'] as const;
-const ACTION_STATUSES = ['PENDING', 'SENDING', 'SENT', 'CANCELLED', 'COMPENSATION_REQUIRED'] as const;
 
 export function OverviewView() {
   const { activeDb, pollMs, refreshSeq, triggerRefresh, openFlagModal } = useApp();
@@ -42,22 +33,10 @@ export function OverviewView() {
     pollMs,
     refreshKey: refreshSeq,
   });
-  const pendingActionsState = useAsync(
-    (sig) => api.listActions({ approval_status: 'REQUIRED', limit: 25 }, sig),
-    [activeDb],
-    { pollMs, refreshKey: refreshSeq },
-  );
 
-  const [approvalsExpanded, setApprovalsExpanded] = useState(true);
-  const [pendingApproval, setPendingApproval] = useState<PendingActionApproval | null>(null);
-  const [compExpanded, setCompExpanded] = useState(false);
   const [driftExpanded, setDriftExpanded] = useState(false);
   const [resumeOpen, setResumeOpen] = useState(false);
   const [resuming, setResuming] = useState(false);
-
-  const pendingApprovals = (pendingActionsState.data?.actions ?? []).filter(
-    (a) => a.approval_status === 'REQUIRED' && a.status === 'PENDING',
-  );
 
   const activeIncidents = data
     ? (data.incidents_by_phase.FLAGGED ?? 0) +
@@ -66,8 +45,6 @@ export function OverviewView() {
       (data.incidents_by_phase.RESOLVING ?? 0) +
       (data.incidents_by_phase.REVIEW ?? 0)
     : 0;
-
-  const compCount = data ? (data.actions_by_status.COMPENSATION_REQUIRED ?? data.compensation_actions.length) : 0;
 
   const handleResume = async () => {
     setResuming(true);
@@ -155,153 +132,7 @@ export function OverviewView() {
 
       {error && <ErrorBanner message={error} onRetry={reload} />}
 
-      {/* Expandable panel for gated actions awaiting human approval */}
-      {pendingApprovals.length > 0 && (
-        <div className="alert-panel alert-panel--warning" data-testid="overview-approvals-alert">
-          <button
-            type="button"
-            className="alert-panel-trigger"
-            aria-expanded={approvalsExpanded}
-            onClick={() => setApprovalsExpanded((v) => !v)}
-          >
-            <span className="stack-row">
-              <Icon name="verified_user" filled />
-              <span>
-                {formatNumber(pendingApprovals.length)} gated action{pendingApprovals.length === 1 ? '' : 's'} awaiting approval
-              </span>
-              <Badge tone="warning">APPROVAL REQUIRED</Badge>
-            </span>
-            <Icon name={approvalsExpanded ? 'expand_less' : 'expand_more'} />
-          </button>
-          {approvalsExpanded && (
-            <div className="alert-panel-body">
-              <div className="table-wrap" style={{ marginTop: 12 }}>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Action</th>
-                      <th>Type</th>
-                      <th>Step</th>
-                      <th>Approval</th>
-                      <th>Hold until</th>
-                      <th>Decision</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {pendingApprovals.map((a) => (
-                      <tr key={a.action_id}>
-                        <td><IdChip id={a.action_id} /></td>
-                        <td className="mono">{a.action_type}</td>
-                        <td>
-                          <IdChip id={a.step_id} to={`/steps/${encodeURIComponent(a.step_id)}`} />
-                        </td>
-                        <td>
-                          <Badge tone={approvalStatusTone(a.approval_status ?? 'REQUIRED')}>
-                            {a.approval_status ?? 'REQUIRED'}
-                          </Badge>
-                        </td>
-                        <td className="mono muted" title={formatTimestamp(a.hold_until)}>
-                          {formatTimestamp(a.hold_until)}
-                        </td>
-                        <td>
-                          <div className="stack-row">
-                            <button
-                              type="button"
-                              className="btn btn--sm btn--filled"
-                              onClick={() => setPendingApproval({ action: a, decision: 'approve' })}
-                            >
-                              <Icon name="check" size="sm" />
-                              Approve
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn--sm btn--danger-tonal"
-                              onClick={() => setPendingApproval({ action: a, decision: 'reject' })}
-                            >
-                              <Icon name="close" size="sm" />
-                              Reject
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <div style={{ marginTop: 10, textAlign: 'right' }}>
-                <Link to="/actions" className="btn btn--sm btn--text">
-                  View all escrow actions
-                </Link>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Compact inline expandable alert panels for compensation actions and drift events */}
-      {data && (compCount > 0 || data.compensation_actions.length > 0) && (
-        <div className="alert-panel alert-panel--error" data-testid="overview-comp-alert">
-          <button
-            type="button"
-            className="alert-panel-trigger"
-            aria-expanded={compExpanded}
-            onClick={() => setCompExpanded((v) => !v)}
-          >
-            <span className="stack-row">
-              <Icon name="warning" filled />
-              <span>
-                {formatNumber(compCount)} action{compCount === 1 ? '' : 's'} requiring compensation
-              </span>
-              <Badge tone="error">COMPENSATION_REQUIRED</Badge>
-            </span>
-            <Icon name={compExpanded ? 'expand_less' : 'expand_more'} />
-          </button>
-          {compExpanded && (
-            <div className="alert-panel-body">
-              <div className="table-wrap" style={{ marginTop: 12 }}>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Action</th>
-                      <th>Type</th>
-                      <th>Step</th>
-                      <th>Incident</th>
-                      <th>Sent / created</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.compensation_actions.map((a) => (
-                      <tr key={a.action_id}>
-                        <td><IdChip id={a.action_id} /></td>
-                        <td className="mono">{a.action_type}</td>
-                        <td>
-                          <div className="stack-row">
-                            <IdChip id={a.step_id} to={`/steps/${encodeURIComponent(a.step_id)}`} />
-                            <Link to={lineageUrl(a.step_id)} title="Open in lineage" aria-label="Open step in lineage">
-                              <Icon name="account_tree" size="sm" />
-                            </Link>
-                          </div>
-                        </td>
-                        <td>
-                          {a.incident_id ? (
-                            <IdChip id={a.incident_id} to={`/incidents/${encodeURIComponent(a.incident_id)}`} />
-                          ) : (
-                            <span className="muted">—</span>
-                          )}
-                        </td>
-                        <td className="mono muted" title={formatTimestamp(a.sent_at ?? a.created_at)}>
-                          {formatRelative(a.sent_at ?? a.created_at)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
+      {/* Compact inline expandable alert panel for drift events */}
       {data && data.recent_drift.length > 0 && (
         <div className="alert-panel alert-panel--warning" data-testid="overview-drift-alert">
           <button
@@ -458,44 +289,22 @@ export function OverviewView() {
         </div>
       </div>
 
-      {/* Incidents by phase & Actions by status strips */}
-      <div className="card-grid card-grid--2">
-        <div className="tonal-card">
-          <div className="tonal-card-header">
-            <h2 className="tonal-card-title">Incidents by phase</h2>
-            <Link to="/incidents" className="btn btn--sm btn--text">View all</Link>
-          </div>
-          <div className="breakdown-strip">
-            {PHASES.map((phase) => {
-              const count = data?.incidents_by_phase[phase] ?? 0;
-              return (
-                <Link key={phase} to={`/incidents?phase=${phase}`} className="breakdown-pill">
-                  <Badge tone={phaseTone(phase)} dot>{phase}</Badge>
-                  <span className="breakdown-count">{formatNumber(count)}</span>
-                </Link>
-              );
-            })}
-          </div>
+      {/* Incidents by phase strip */}
+      <div className="tonal-card">
+        <div className="tonal-card-header">
+          <h2 className="tonal-card-title">Incidents by phase</h2>
+          <Link to="/incidents" className="btn btn--sm btn--text">View all</Link>
         </div>
-
-        <div className="tonal-card">
-          <div className="tonal-card-header">
-            <h2 className="tonal-card-title">Escrow actions by status</h2>
-            <span className="muted" style={{ fontSize: 12 }}>
-              {data ? formatTimestamp(data.as_of) : ''}
-            </span>
-          </div>
-          <div className="breakdown-strip">
-            {ACTION_STATUSES.map((status) => {
-              const count = data?.actions_by_status[status] ?? 0;
-              return (
-                <div key={status} className="breakdown-pill">
-                  <Badge tone={actionStatusTone(status)}>{status.replace('_', ' ')}</Badge>
-                  <span className="breakdown-count">{formatNumber(count)}</span>
-                </div>
-              );
-            })}
-          </div>
+        <div className="breakdown-strip">
+          {PHASES.map((phase) => {
+            const count = data?.incidents_by_phase[phase] ?? 0;
+            return (
+              <Link key={phase} to={`/incidents?phase=${phase}`} className="breakdown-pill">
+                <Badge tone={phaseTone(phase)} dot>{phase}</Badge>
+                <span className="breakdown-count">{formatNumber(count)}</span>
+              </Link>
+            );
+          })}
         </div>
       </div>
 
@@ -567,12 +376,6 @@ export function OverviewView() {
             ? `Calls POST /api/db/${activeDb}/resume to idempotently continue every incident currently in FLAGGED, CONTAINING, or RESOLVING in ${activeDb}.`
             : 'Calls POST /api/resume to idempotently continue every incident currently in FLAGGED, CONTAINING, or RESOLVING.'
         }
-      />
-
-      <ActionApprovalDialog
-        pending={pendingApproval}
-        onClose={() => setPendingApproval(null)}
-        onCompleted={() => triggerRefresh()}
       />
     </div>
   );

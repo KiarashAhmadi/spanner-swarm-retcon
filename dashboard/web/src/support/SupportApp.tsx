@@ -21,7 +21,6 @@ import type {
   PortalMe,
   PortalRun,
   QueueFilter,
-  SandboxReceipt,
 } from './types';
 
 type NavTab = 'inbox' | 'agents' | 'runs';
@@ -146,7 +145,6 @@ function SupportDeskShell({ theme, onToggleTheme }: { theme: ThemeMode; onToggle
   const [activity, setActivity] = useState<ActivityEvent[]>([]);
   const [runs, setRuns] = useState<PortalRun[]>([]);
   const [runsBudget, setRunsBudget] = useState<BudgetSnapshot | null>(null);
-  const [receipts, setReceipts] = useState<SandboxReceipt[]>([]);
 
   const [stale, setStale] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -258,10 +256,9 @@ function SupportDeskShell({ theme, onToggleTheme }: { theme: ThemeMode; onToggle
         }
       } else if (nav === 'runs') {
         try {
-          const [rn, rc] = await Promise.all([portalApi.listRuns(true), portalApi.listReceipts()]);
+          const rn = await portalApi.listRuns(true);
           setRuns(rn.runs);
           if (rn.budget) setRunsBudget(rn.budget);
-          setReceipts(rc);
         } catch {
           ok = false;
         }
@@ -347,19 +344,8 @@ function SupportDeskShell({ theme, onToggleTheme }: { theme: ThemeMode; onToggle
   const needsClock = useMemo(() => {
     if (activeRun) return true;
     if (nav === 'agents' && (agents?.slots?.some((s) => Boolean(s.work_id)) ?? false)) return true;
-    if (
-      nav === 'inbox' &&
-      detail?.refunds?.some(
-        (r) =>
-          r.hold_until &&
-          ['PENDING', 'HELD'].includes((r.action_status ?? r.status ?? '').toUpperCase()) &&
-          Date.parse(r.hold_until) > nowMs,
-      )
-    ) {
-      return true;
-    }
     return false;
-  }, [activeRun, nav, agents, detail, nowMs]);
+  }, [activeRun, nav, agents]);
 
   useEffect(() => {
     if (!needsClock) return;
@@ -612,7 +598,6 @@ function SupportDeskShell({ theme, onToggleTheme }: { theme: ThemeMode; onToggle
               loadingDetail={loadingDetail}
               drafts={drafts}
               onDraftChange={(tid, next) => setDrafts((prev) => ({ ...prev, [tid]: next }))}
-              nowMs={nowMs}
               onMutated={handleMutated}
               onError={handleError}
               onNewCase={() => setNewCaseOpen(true)}
@@ -633,7 +618,6 @@ function SupportDeskShell({ theme, onToggleTheme }: { theme: ThemeMode; onToggle
               overview={overview}
               runs={runs}
               runsBudget={runsBudget}
-              receipts={receipts}
               nowMs={nowMs}
               onMutated={handleMutated}
               onError={handleError}

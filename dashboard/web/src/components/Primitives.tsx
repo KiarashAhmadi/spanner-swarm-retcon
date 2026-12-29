@@ -27,25 +27,6 @@ export function stepStatusTone(status: string): Tone {
   return status === 'QUARANTINED' ? 'error' : 'success';
 }
 
-export function actionStatusTone(status: string): Tone {
-  switch (status) {
-    case 'SENT':
-      return 'success';
-    case 'PENDING':
-      return 'secondary';
-    case 'SENDING':
-      return 'warning';
-    case 'CANCELLED':
-    case 'CANCEL':
-      return 'neutral';
-    case 'COMPENSATION_REQUIRED':
-    case 'COMPENSATE':
-      return 'error';
-    default:
-      return 'neutral';
-  }
-}
-
 export function handoffStatusTone(status: string): Tone {
   switch (status) {
     case 'CONSUMED':
@@ -103,19 +84,6 @@ export function severityTone(severity: string): Tone {
       return 'warning';
     case 'LOW':
       return 'secondary';
-    default:
-      return 'neutral';
-  }
-}
-
-export function approvalStatusTone(status: string): Tone {
-  switch (status.toUpperCase()) {
-    case 'REQUIRED':
-      return 'warning';
-    case 'APPROVED':
-      return 'success';
-    case 'REJECTED':
-      return 'error';
     default:
       return 'neutral';
   }

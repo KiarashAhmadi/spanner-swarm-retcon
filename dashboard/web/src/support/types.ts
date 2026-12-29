@@ -175,17 +175,6 @@ export interface CaseMessage {
   incident_id?: string | null;
 }
 
-export interface SandboxReceipt {
-  idempotency_key: string;
-  action_id: string;
-  kind: string;
-  action_type: string | null;
-  payload: Record<string, unknown> | null;
-  delivery_count: number;
-  first_received_at: string | null;
-  last_received_at: string | null;
-}
-
 export interface RefundRecord {
   refund_id: string;
   order_id: string | null;
@@ -193,17 +182,8 @@ export interface RefundRecord {
   amount_cents: number;
   status: string;
   step_id: string | null;
-  action_id: string | null;
-  action_type: string | null;
-  action_status: string | null;
-  approval_status?: string | null;
-  hold_until: string | null;
-  sent_at?: string | null;
-  compensation_status?: string | null;
-  compensation_sent_at?: string | null;
   incident_id?: string | null;
-  delivery_count: number;
-  receipts: SandboxReceipt[];
+  quarantined: boolean;
 }
 
 export interface CaseControl {
@@ -317,7 +297,6 @@ export interface ActivityEvent {
   agent_id: string | null;
   step_id: string | null;
   incident_id: string | null;
-  action_id: string | null;
   summary: string;
   meta: Record<string, unknown> | null;
 }

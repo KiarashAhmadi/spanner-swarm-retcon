@@ -270,7 +270,7 @@ func matchSupportRoute(method, inPath string) (*matchedSupportRoute, []string) {
 	switch len(segs) {
 	case 1:
 		switch segs[0] {
-		case "overview", "agents", "activity", "orders", "receipts":
+		case "overview", "agents", "activity", "orders":
 			return check([]string{http.MethodGet}, false)
 		case "cases":
 			return check([]string{http.MethodGet, http.MethodPost}, false)

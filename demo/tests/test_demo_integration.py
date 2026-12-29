@@ -16,9 +16,12 @@ import pytest
 from retcon_demo import (
     DOWNSTREAM_AGENT_COUNT,
     EXPECTED_DERIVED_ROWS,
+    SEEDED_REFUND_AMOUNT_CENTS,
+    SEEDED_REFUND_STATUS,
     HealthyTrafficRunner,
     ScenarioIds,
     ScriptedLLMClient,
+    run_human_refund_note_edit,
     run_poisoned_path,
     seed_scenario,
 )
@@ -42,6 +45,15 @@ def test_m5_1_support_swarm_scenario_on_spanner() -> None:
     llm = ScriptedLLMClient()
 
     seed = seed_scenario(client, llm, ids=ids, healthy_agents=4, run_id=f"{prefix}seed")
+    ref1_id = ids.row_id("ref-c42-1")
+    assert seed.pre_poison_rows[("Refunds", (ref1_id,))] == {
+        "RefundId": ref1_id,
+        "OrderId": ids.target_orders[0][0],
+        "CustomerId": ids.target_customer,
+        "AmountCents": SEEDED_REFUND_AMOUNT_CENTS,
+        "Status": SEEDED_REFUND_STATUS,
+        "ReviewNote": None,
+    }
     healthy = HealthyTrafficRunner(
         client,
         seed.healthy_customer_ids,
@@ -58,14 +70,19 @@ def test_m5_1_support_swarm_scenario_on_spanner() -> None:
 
     assert len(res.downstream_step_ids) == DOWNSTREAM_AGENT_COUNT
     assert len(res.derived_written_rows) == EXPECTED_DERIVED_ROWS
-    assert len(res.escrowed_action_ids) == 2
+    assert res.updated_refund_id == ref1_id
+    assert res.created_refund_ids == [ids.row_id("ref-c42-2"), ids.row_id("ref-c42-3")]
     assert healthy.quarantined_errors == []
     assert healthy.other_errors == []
     assert len(healthy.commits) > 0
 
+    note_step_id, _, review_note = run_human_refund_note_edit(
+        client, ids, run_id=f"{prefix}human-refund"
+    )
+
     sp_client = spanner.Client(project=project)
     database = sp_client.instance(instance).database(database_id)
-    with database.snapshot() as snap:
+    with database.snapshot(multi_use=True) as snap:
         step_rows = list(
             snap.execute_sql(
                 "SELECT COUNT(*) FROM retcon.AgentSteps WHERE StepId IN UNNEST(@ids)",
@@ -73,4 +90,20 @@ def test_m5_1_support_swarm_scenario_on_spanner() -> None:
                 param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
             )
         )
+        human_rows = list(
+            snap.execute_sql(
+                "SELECT Kind FROM retcon.AgentSteps WHERE StepId = @sid",
+                params={"sid": note_step_id},
+                param_types={"sid": spanner.param_types.STRING},
+            )
+        )
+        ref_rows = list(
+            snap.execute_sql(
+                "SELECT AmountCents, Status, ReviewNote FROM Refunds WHERE RefundId = @rid",
+                params={"rid": ref1_id},
+                param_types={"rid": spanner.param_types.STRING},
+            )
+        )
     assert step_rows[0][0] == 1 + DOWNSTREAM_AGENT_COUNT
+    assert human_rows == [["HUMAN"]]
+    assert ref_rows == [[ids.target_orders[0][1], "APPROVED", review_note]]

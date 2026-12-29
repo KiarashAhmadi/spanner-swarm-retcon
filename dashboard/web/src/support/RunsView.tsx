@@ -8,14 +8,13 @@ import {
   formatUtc,
   portalApi,
 } from './api';
-import type { BudgetSnapshot, DeskOverview, PortalMe, PortalRun, SandboxReceipt } from './types';
+import type { BudgetSnapshot, DeskOverview, PortalMe, PortalRun } from './types';
 
 interface RunsViewProps {
   me: PortalMe | null;
   overview: DeskOverview | null;
   runs: PortalRun[];
   runsBudget: BudgetSnapshot | null;
-  receipts: SandboxReceipt[];
   nowMs: number;
   onMutated: (toastTitle?: string) => void;
   onError: (msg: string) => void;
@@ -74,7 +73,7 @@ function getTotalWork(run: PortalRun): number {
   );
 }
 
-export function RunsView({ me, overview, runs, runsBudget, receipts, nowMs, onMutated, onError }: RunsViewProps) {
+export function RunsView({ me, overview, runs, runsBudget, nowMs, onMutated, onError }: RunsViewProps) {
   const isSupervisor = me?.role === 'supervisor';
   const [durationMin, setDurationMin] = useState(5);
   const [rushState, setRushState] = useState<ActionPillState>('idle');
@@ -157,7 +156,7 @@ export function RunsView({ me, overview, runs, runsBudget, receipts, nowMs, onMu
         {!isSupervisor && (
           <div className="sp-alert sp-alert--info" role="status" data-testid="staff-readonly-notice">
             <Icon name="lock" size="sm" />
-            <span>Starting, stopping, or archiving runs requires the supervisor role. You can inspect live status and receipts below.</span>
+            <span>Starting, stopping, or archiving runs requires the supervisor role. You can inspect live status below.</span>
           </div>
         )}
 
@@ -463,57 +462,6 @@ export function RunsView({ me, overview, runs, runsBudget, receipts, nowMs, onMu
                       </tr>
                     );
                   })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-
-        {/* Sandbox receipts summary */}
-        <section className="sp-card">
-          <div className="sp-card-head">
-            <div>
-              <h2 className="sp-card-title">Sandbox receipts</h2>
-              <span className="sp-micro sp-muted">
-                Recorded by the escrow HTTP sink. Undo cancels held actions and issues compensations for already-sent refunds.
-              </span>
-            </div>
-            <span className="sp-micro sp-muted tabular">{receipts.length} recorded</span>
-          </div>
-          {receipts.length === 0 ? (
-            <p className="sp-small sp-muted">No sandbox receipts delivered yet.</p>
-          ) : (
-            <div className="sp-table-wrap">
-              <table className="sp-table" data-testid="receipts-table">
-                <thead>
-                  <tr>
-                    <th>Action ID</th>
-                    <th>Kind</th>
-                    <th>Type</th>
-                    <th>Deliveries</th>
-                    <th>First received</th>
-                    <th>Last received</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {receipts.slice(0, 30).map((rc) => (
-                    <tr key={rc.idempotency_key}>
-                      <td className="mono sp-micro">{rc.action_id}</td>
-                      <td>
-                        <span className={`badge ${rc.kind === 'compensation' ? 'badge--secondary' : 'badge--success'}`}>
-                          {rc.kind === 'compensation' ? 'Compensation' : 'Refund'}
-                        </span>
-                      </td>
-                      <td className="mono sp-micro sp-muted">{rc.action_type ?? '—'}</td>
-                      <td className="mono tabular sp-micro">{rc.delivery_count}×</td>
-                      <td className="sp-micro sp-muted tabular" title={formatUtc(rc.first_received_at)}>
-                        {formatShortTime(rc.first_received_at)}
-                      </td>
-                      <td className="sp-micro sp-muted tabular" title={formatUtc(rc.last_received_at)}>
-                        {formatShortTime(rc.last_received_at)}
-                      </td>
-                    </tr>
-                  ))}
                 </tbody>
               </table>
             </div>

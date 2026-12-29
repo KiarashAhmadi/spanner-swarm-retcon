@@ -137,15 +137,12 @@ const DETAIL_101: CaseDetail = {
     {
       refund_id: 'ref-1',
       order_id: 'ord-501',
+      customer_id: 'cust-1',
       amount_cents: 1800,
-      status: 'PENDING',
-      action_id: 'act-refund-1',
-      action_type: 'refund_standard',
-      action_status: 'PENDING',
-      hold_until: '2099-01-01T00:00:00Z',
+      status: 'PENDING_REVIEW',
       step_id: 'step-ref-1',
-      delivery_count: 0,
-      receipts: [],
+      incident_id: null,
+      quarantined: false,
     },
   ],
   related_cases: [],
@@ -216,7 +213,18 @@ const DETAIL_VIP: CaseDetail = {
       step_id: 'step-root-7',
     },
   ],
-  refunds: [],
+  refunds: [
+    {
+      refund_id: 'ref-vip-q',
+      order_id: null,
+      customer_id: 'cust-42',
+      amount_cents: 99900,
+      status: 'APPROVED',
+      step_id: 'step-root-7',
+      incident_id: 'inc-9999',
+      quarantined: true,
+    },
+  ],
   related_cases: [],
   work_items: [],
   control: {
@@ -409,7 +417,6 @@ function installMockFetch(role: 'staff' | 'supervisor' = 'supervisor') {
     if (url.startsWith('/api/desk/runs')) {
       return jsonResp({ as_of: SAMPLE_OVERVIEW.as_of, runs: SAMPLE_RUNS, budget: SAMPLE_OVERVIEW.budget });
     }
-    if (url === '/api/desk/receipts') return jsonResp({ receipts: [] });
     if (url === '/api/desk/agents') {
       return jsonResp({
         as_of: SAMPLE_OVERVIEW.as_of,
@@ -500,6 +507,19 @@ describe('SupportApp', () => {
     expect(container.textContent).toContain('Maya Lin');
     expect(container.textContent).not.toContain('POISONED SUBJECT SHOULD NEVER SHOW');
 
+    // Refund inspector shows tracked database refund records without delivery/escrow claims.
+    const refundsSection = container.querySelector('[data-testid="inspector-refunds"]')!;
+    expect(refundsSection.textContent).toContain('Refund records');
+    expect(refundsSection.textContent).toContain(
+      'Tracked refund decisions in Spanner. Retcon repairs database records; external payments are handled separately.',
+    );
+    expect(refundsSection.textContent).toContain('ref-1');
+    expect(refundsSection.textContent).toContain('$18.00');
+    expect(refundsSection.textContent).toContain('Pending review');
+    expect(refundsSection.textContent).not.toContain('Sandbox');
+    expect(refundsSection.textContent).not.toContain('Delivered');
+    expect(refundsSection.textContent).not.toContain('Compensation');
+
     // Deep link in thread includes ?db=support-portal
     const retconBtn = container.querySelector<HTMLAnchorElement>('[data-testid="btn-open-retcon"]');
     expect(retconBtn?.getAttribute('href')).toBe(
@@ -541,6 +561,14 @@ describe('SupportApp', () => {
     expect(container.querySelector('[data-testid="msg-quarantined-m-poison"]')).not.toBeNull();
     expect(container.textContent).toContain('Restricted — under Retcon investigation');
     expect(container.textContent).not.toContain('SECRET INJECTED TEXT MUST BE HIDDEN');
+
+    const quarantinedRefund = container.querySelector('[data-testid="refund-quarantined-ref-vip-q"]')!;
+    expect(quarantinedRefund.textContent).toContain('Under review (quarantined)');
+    expect(quarantinedRefund.textContent).toContain('ref-vip-q');
+    expect(quarantinedRefund.textContent).not.toContain('$999.00');
+    expect(quarantinedRefund.querySelector<HTMLAnchorElement>('a')?.getAttribute('href')).toBe(
+      'https://retcon-ops.example.test/incidents/inc-9999?db=support-portal',
+    );
   });
 
   it('sends Idempotency-Key and version field on take over and add note', async () => {
@@ -609,7 +637,7 @@ describe('SupportApp', () => {
   });
 
   it('enables supervisor run controls for supervisor and displays budget ceilings', async () => {
-    installMockFetch('supervisor');
+    const { calls } = installMockFetch('supervisor');
     await act(async () => {
       root.render(<SupportApp />);
     });
@@ -625,6 +653,10 @@ describe('SupportApp', () => {
     expect(container.querySelector<HTMLButtonElement>('[data-testid="start-rush-pill-button"]')?.disabled).toBe(false);
     expect(container.querySelector<HTMLButtonElement>('[data-testid="btn-start-vip"]')?.disabled).toBe(false);
     expect(container.textContent).toContain('458 attempts remaining today');
+    expect(container.textContent).not.toContain('Sandbox receipts');
+    expect(container.textContent).not.toContain('Compensation');
+    expect(container.querySelector('[data-testid="receipts-table"]')).toBeNull();
+    expect(calls.some((c) => c.url.includes('/receipts'))).toBe(false);
   });
 
   it('creates a new synthetic case through NewCaseDialog', async () => {

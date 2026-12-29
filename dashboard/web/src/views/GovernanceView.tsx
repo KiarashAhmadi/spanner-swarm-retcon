@@ -9,17 +9,10 @@ import {
   formatRelative,
   formatRowKey,
   formatTimestamp,
-  lineageUrl,
   tableRowUrl,
 } from '../utils/format';
-import {
-  ActionApprovalDialog,
-  type PendingActionApproval,
-} from '../components/ActionApprovalDialog';
 import { Icon } from '../components/Icon';
 import {
-  actionStatusTone,
-  approvalStatusTone,
   Badge,
   EmptyState,
   ErrorBanner,
@@ -30,61 +23,31 @@ import {
   SkeletonRows,
 } from '../components/Primitives';
 
-type GovernanceTab = 'approvals' | 'alerts' | 'policies';
+type GovernanceTab = 'alerts' | 'policies';
 
 const LIMIT = 50;
 const ALERT_KINDS = ['', 'QUARANTINED_ROW_MUTATED_EXTERNALLY', 'GUARD_BREACH'] as const;
-const APPROVAL_STATUSES = ['REQUIRED', '', 'APPROVED', 'REJECTED'] as const;
-const ACTION_STATUSES = ['', 'PENDING', 'SENDING', 'SENT', 'CANCELLED', 'COMPENSATION_REQUIRED'] as const;
 
 function defaultTabForPath(pathname: string): GovernanceTab {
-  if (pathname.startsWith('/alerts')) return 'alerts';
-  if (pathname.startsWith('/actions')) return 'approvals';
   if (pathname.startsWith('/policies')) return 'policies';
-  return 'approvals';
+  return 'alerts';
 }
 
 export function GovernanceView() {
   const { pathname } = useLocation();
   const [params, setParams] = useSearchParams();
-  const { activeDb, pollMs, refreshSeq, triggerRefresh } = useApp();
+  const { activeDb, pollMs, refreshSeq } = useApp();
 
   const tabParam = params.get('tab');
   const activeTab: GovernanceTab =
-    tabParam === 'approvals' || tabParam === 'alerts' || tabParam === 'policies'
+    tabParam === 'alerts' || tabParam === 'policies'
       ? tabParam
       : defaultTabForPath(pathname);
 
-  const approvalStatus = params.get('approval_status') ?? (params.has('approval_status') ? '' : 'REQUIRED');
-  const actionStatus = params.get('status') ?? '';
   const alertKind = params.get('kind') ?? '';
   const offset = Math.max(0, Number(params.get('offset') ?? '0') || 0);
 
-  const [pendingApproval, setPendingApproval] = useState<PendingActionApproval | null>(null);
-  const [expandedActionIds, setExpandedActionIds] = useState<Record<string, boolean>>({});
   const [expandedAlertIds, setExpandedAlertIds] = useState<Record<string, boolean>>({});
-
-  // Always load pending approvals count so the Approvals tab badge stays live.
-  const requiredCountState = useAsync(
-    (sig) => api.listActions({ approval_status: 'REQUIRED', limit: 25 }, sig),
-    [activeDb],
-    { pollMs, refreshKey: refreshSeq },
-  );
-
-  const actionsState = useAsync(
-    (sig) =>
-      api.listActions(
-        {
-          approval_status: approvalStatus || undefined,
-          status: actionStatus || undefined,
-          limit: LIMIT,
-          offset,
-        },
-        sig,
-      ),
-    [activeDb, approvalStatus, actionStatus, offset],
-    { enabled: activeTab === 'approvals', pollMs, refreshKey: refreshSeq },
-  );
 
   const alertsState = useAsync(
     (sig) =>
@@ -121,15 +84,13 @@ export function GovernanceView() {
     setParams(sp);
   };
 
-  const pendingCount = requiredCountState.data?.actions.length ?? 0;
-
   return (
     <div data-testid="governance-view">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Policies, alerts & approvals</h1>
+          <h1 className="page-title">Policies &amp; alerts</h1>
           <p className="page-subtitle">
-            Approve or reject held escrow actions, inspect read-only guard and quarantine alerts, and review per-table recovery policies
+            Inspect read-only guard and quarantine alerts and review per-table recovery policies
             {activeDb ? (
               <>
                 {' '}
@@ -148,13 +109,6 @@ export function GovernanceView() {
           onChange={switchTab}
           options={[
             {
-              value: 'approvals',
-              label: 'Approvals',
-              icon: 'verified_user',
-              badge: pendingCount,
-              testId: 'gov-tab-approvals',
-            },
-            {
               value: 'alerts',
               label: 'Alerts',
               icon: 'notifications_active',
@@ -169,185 +123,6 @@ export function GovernanceView() {
           ]}
         />
       </div>
-
-      {/* Action Approvals tab */}
-      {activeTab === 'approvals' && (
-        <section data-testid="governance-approvals-section">
-          <div className="filter-bar" role="group" aria-label="Filter actions by approval status">
-            {APPROVAL_STATUSES.map((st) => (
-              <button
-                key={st || 'ALL'}
-                type="button"
-                className={`chip ${approvalStatus === st ? 'selected' : ''}`}
-                aria-pressed={approvalStatus === st}
-                onClick={() => updateParam('approval_status', st)}
-                data-testid={`approval-chip-${st || 'ALL'}`}
-              >
-                {approvalStatus === st && <Icon name="check" size="sm" />}
-                <span>{st === 'REQUIRED' ? 'Awaiting approval' : st || 'All approval states'}</span>
-              </button>
-            ))}
-
-            <select
-              className="field-select"
-              aria-label="Filter by action status"
-              value={actionStatus}
-              onChange={(e) => updateParam('status', e.target.value || null)}
-            >
-              {ACTION_STATUSES.map((st) => (
-                <option key={st || 'ALL'} value={st}>
-                  {st || 'All action statuses'}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {actionsState.error && <ErrorBanner message={actionsState.error} onRetry={actionsState.reload} />}
-
-          {actionsState.loading && !actionsState.data ? (
-            <SkeletonRows rows={5} cols={7} />
-          ) : !actionsState.data || actionsState.data.actions.length === 0 ? (
-            <div className="tonal-card">
-              <EmptyState
-                icon="verified_user"
-                title={
-                  approvalStatus === 'REQUIRED'
-                    ? 'No actions awaiting approval'
-                    : 'No matching escrow actions'
-                }
-                description="Escrow actions gated by dynamic hold rules (require_approval) appear here until an operator approves or rejects them."
-              />
-            </div>
-          ) : (
-            <>
-              <div className="table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Action</th>
-                      <th>Type</th>
-                      <th>Status</th>
-                      <th>Approval</th>
-                      <th>Step</th>
-                      <th>Hold until</th>
-                      <th>Decision</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {actionsState.data.actions.map((a) => {
-                      const canDecide = a.approval_status === 'REQUIRED' && a.status === 'PENDING';
-                      const expanded = Boolean(expandedActionIds[a.action_id]);
-                      return (
-                        <tr key={a.action_id} data-testid={`action-row-${a.action_id}`}>
-                          <td>
-                            <div className="stack-col" style={{ gap: 4 }}>
-                              <IdChip id={a.action_id} />
-                              {a.payload !== undefined && (
-                                <button
-                                  type="button"
-                                  className="btn btn--text btn--sm detail-toggle"
-                                  onClick={() =>
-                                    setExpandedActionIds((prev) => ({
-                                      ...prev,
-                                      [a.action_id]: !prev[a.action_id],
-                                    }))
-                                  }
-                                >
-                                  <Icon name={expanded ? 'expand_less' : 'code'} size="sm" />
-                                  {expanded ? 'Hide payload' : 'Payload'}
-                                </button>
-                              )}
-                              {expanded && (
-                                <pre className="code-block" style={{ maxHeight: 140, maxWidth: 320 }}>
-                                  {formatPrettyJson(a.payload)}
-                                </pre>
-                              )}
-                            </div>
-                          </td>
-                          <td className="mono" style={{ fontWeight: 500 }}>{a.action_type}</td>
-                          <td>
-                            <Badge tone={actionStatusTone(a.status)}>{a.status}</Badge>
-                          </td>
-                          <td>
-                            {a.approval_status ? (
-                              <div className="stack-col" style={{ gap: 2 }}>
-                                <Badge tone={approvalStatusTone(a.approval_status)}>
-                                  {a.approval_status}
-                                </Badge>
-                                {a.approved_by && (
-                                  <span className="muted" style={{ fontSize: 11.5 }}>
-                                    by {a.approved_by}
-                                  </span>
-                                )}
-                              </div>
-                            ) : (
-                              <span className="muted">—</span>
-                            )}
-                          </td>
-                          <td>
-                            <div className="stack-row">
-                              <IdChip id={a.step_id} to={`/steps/${encodeURIComponent(a.step_id)}`} />
-                              <Link
-                                to={lineageUrl(a.step_id)}
-                                title="Open step in lineage"
-                                aria-label="Open step in lineage"
-                              >
-                                <Icon name="account_tree" size="sm" />
-                              </Link>
-                            </div>
-                          </td>
-                          <td className="mono muted" title={formatTimestamp(a.hold_until)}>
-                            {formatTimestamp(a.hold_until)}
-                          </td>
-                          <td>
-                            {canDecide ? (
-                              <div className="stack-row">
-                                <button
-                                  type="button"
-                                  className="btn btn--sm btn--filled"
-                                  data-testid={`approve-action-${a.action_id}`}
-                                  onClick={() => setPendingApproval({ action: a, decision: 'approve' })}
-                                >
-                                  <Icon name="check" size="sm" />
-                                  Approve
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn--sm btn--danger-tonal"
-                                  data-testid={`reject-action-${a.action_id}`}
-                                  onClick={() => setPendingApproval({ action: a, decision: 'reject' })}
-                                >
-                                  <Icon name="close" size="sm" />
-                                  Reject
-                                </button>
-                              </div>
-                            ) : a.approved_by ? (
-                              <span className="muted" style={{ fontSize: 12.5 }}>
-                                {a.approval_status ?? 'Decided'} ({a.approved_by})
-                              </span>
-                            ) : (
-                              <span className="muted">—</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-              <PaginationBar
-                offset={offset}
-                count={actionsState.data.actions.length}
-                limit={LIMIT}
-                hasMore={actionsState.data.has_more}
-                loading={actionsState.loading}
-                onPrev={() => updateParam('offset', String(Math.max(0, offset - LIMIT)))}
-                onNext={() => updateParam('offset', String(actionsState.data!.next_offset))}
-              />
-            </>
-          )}
-        </section>
-      )}
 
       {/* Read-only Alerts tab */}
       {activeTab === 'alerts' && (
@@ -557,12 +332,6 @@ export function GovernanceView() {
           )}
         </section>
       )}
-
-      <ActionApprovalDialog
-        pending={pendingApproval}
-        onClose={() => setPendingApproval(null)}
-        onCompleted={() => triggerRefresh()}
-      />
     </div>
   );
 }

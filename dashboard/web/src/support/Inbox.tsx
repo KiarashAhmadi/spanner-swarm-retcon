@@ -29,7 +29,6 @@ interface InboxProps {
   loadingDetail: boolean;
   drafts: Record<string, DraftNote>;
   onDraftChange: (ticketId: string, next: DraftNote) => void;
-  nowMs: number;
   onMutated: (toastTitle?: string) => void;
   onError: (msg: string) => void;
   onNewCase: () => void;
@@ -52,7 +51,6 @@ export function Inbox({
   loadingDetail,
   drafts,
   onDraftChange,
-  nowMs,
   onMutated,
   onError,
   onNewCase,
@@ -228,7 +226,6 @@ export function Inbox({
               detail={detail}
               dashboardUrl={me?.dashboard_url ?? ''}
               databaseId={me?.database_id ?? 'support-portal'}
-              nowMs={nowMs}
               onSelectCase={(id) => {
                 handleSelect(id);
                 setInspectorOpen(false);

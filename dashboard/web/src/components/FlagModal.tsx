@@ -7,7 +7,6 @@ import { formatNumber, formatRowKey, shortId } from '../utils/format';
 import { ConfirmDialog, Dialog } from './Dialog';
 import { Icon } from './Icon';
 import {
-  actionStatusTone,
   Badge,
   ErrorBanner,
   handoffStatusTone,
@@ -18,7 +17,7 @@ import { useToast } from './Toast';
 /**
  * Flag & contain modal:
  * - Opens on Dry-Run Preview first (POST /api/preview, read-only, I12).
- * - Displays summary counts, planned row actions, actions to cancel/compensate, and handoffs.
+ * - Displays summary counts, planned row actions, and handoffs.
  * - Provides a "Contain immediately" escape hatch (requires reason + confirmation dialog).
  * - Confirming containment calls POST /api/incidents (proxy stamps flagged_by server-side).
  */
@@ -235,16 +234,6 @@ export function FlagModal() {
                   {formatNumber(preview.summary.reviews_required)}
                 </div>
               </div>
-              <div className="tonal-card" style={{ padding: 12 }}>
-                <div className="kpi-label">Cancel actions</div>
-                <div className="kpi-value" style={{ fontSize: 22 }}>{formatNumber(preview.summary.actions_to_cancel)}</div>
-              </div>
-              <div className="tonal-card" style={{ padding: 12 }}>
-                <div className="kpi-label">Compensate</div>
-                <div className="kpi-value" style={{ fontSize: 22, color: preview.summary.actions_to_compensate > 0 ? 'var(--md-error)' : undefined }}>
-                  {formatNumber(preview.summary.actions_to_compensate)}
-                </div>
-              </div>
             </div>
 
             {preview.rows.length > 0 && (
@@ -280,34 +269,6 @@ export function FlagModal() {
                               ? `conflict: ${r.conflict_columns.join(', ')}`
                               : r.poison_columns?.join(', ') || '—'}
                           </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-
-            {preview.actions.length > 0 && (
-              <div>
-                <div className="section-title" style={{ fontSize: 14 }}>
-                  Actions ({preview.actions.length})
-                </div>
-                <div className="table-wrap" style={{ maxHeight: 160, overflowY: 'auto' }}>
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Action</th>
-                        <th>Current</th>
-                        <th>Planned</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {preview.actions.map((a) => (
-                        <tr key={a.action_id}>
-                          <td className="mono">{a.action_type}</td>
-                          <td><Badge tone={actionStatusTone(a.current_status)}>{a.current_status}</Badge></td>
-                          <td><Badge tone={actionStatusTone(a.planned_outcome)}>{a.planned_outcome}</Badge></td>
                         </tr>
                       ))}
                     </tbody>
@@ -360,7 +321,7 @@ export function FlagModal() {
         description={
           immediateMode
             ? `This skips inspecting the dry-run plan and immediately quarantines the causal cone starting at ${shortId(stepId)}.`
-            : `This will quarantine ${preview?.steps.length ?? 0} step(s), ${preview?.rows.length ?? 0} affected row(s), cancel ${preview?.summary.actions_to_cancel ?? 0} pending action(s), and mark ${preview?.summary.actions_to_compensate ?? 0} sent action(s) for compensation.`
+            : `This will quarantine ${preview?.steps.length ?? 0} step(s) and ${preview?.rows.length ?? 0} affected row(s).`
         }
       >
         {showConfirmReason && (

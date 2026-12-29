@@ -2,7 +2,6 @@ import { Icon } from '../components/Icon';
 import {
   dashboardIncidentUrl,
   dashboardStepUrl,
-  formatCountdown,
   formatCurrency,
   formatRoleLabel,
   formatShortTime,
@@ -15,46 +14,37 @@ interface OrderInspectorProps {
   detail: CaseDetail;
   dashboardUrl: string;
   databaseId: string;
-  nowMs: number;
   onSelectCase: (ticketId: string) => void;
   onCloseMobile?: () => void;
 }
 
-function refundStatusMeta(r: RefundRecord, nowMs: number): {
+function refundStatusMeta(r: RefundRecord): {
   label: string;
   tone: 'neutral' | 'primary' | 'secondary' | 'success' | 'warning' | 'error';
-  countdown?: string;
 } {
-  const actionStatus = (r.action_status ?? r.status ?? '').toUpperCase();
-  const compStatus = (r.compensation_status ?? '').toUpperCase();
-  const hasCompReceipt = r.receipts?.some((rc) => rc.kind === 'compensation' && rc.delivery_count > 0);
-
-  if (r.compensation_sent_at || hasCompReceipt || compStatus === 'SENT' || compStatus === 'DELIVERED') {
-    return { label: 'Compensation delivered', tone: 'secondary' };
+  if (r.quarantined) {
+    return { label: 'Under review (quarantined)', tone: 'error' };
   }
-  if (compStatus === 'REQUIRED' || compStatus === 'PENDING') {
-    return { label: 'Compensation required', tone: 'error' };
-  }
-  switch (actionStatus) {
-    case 'COMPENSATION_DELIVERED':
-      return { label: 'Compensation delivered', tone: 'secondary' };
-    case 'COMPENSATION_REQUIRED':
-      return { label: 'Compensation required', tone: 'error' };
-    case 'CANCELLED':
-      return { label: 'Cancelled', tone: 'neutral' };
-    case 'SENT':
-      return { label: 'Sent', tone: 'success' };
+  switch ((r.status ?? '').toUpperCase()) {
+    case 'APPROVED':
+      return { label: 'Recorded (approved)', tone: 'success' };
+    case 'PENDING_REVIEW':
     case 'PENDING':
-    case 'HELD': {
-      if (r.hold_until && Date.parse(r.hold_until) > nowMs) {
-        return { label: 'Held', tone: 'warning', countdown: formatCountdown(r.hold_until, nowMs) };
-      }
-      return { label: 'Held', tone: 'warning' };
-    }
-    case 'SENDING':
-      return { label: 'Sending', tone: 'warning' };
-    default:
+    case 'REVIEW':
+      return { label: 'Pending review', tone: 'warning' };
+    case 'CANCELLED':
+    case 'CANCELED':
+      return { label: 'Cancelled', tone: 'neutral' };
+    case 'DENIED':
+      return { label: 'Denied', tone: 'error' };
+    case 'REJECTED':
+      return { label: 'Rejected', tone: 'error' };
+    case 'FAILED':
+      return { label: 'Failed', tone: 'error' };
+    case 'REQUESTED':
       return { label: 'Requested', tone: 'primary' };
+    default:
+      return { label: 'Recorded', tone: 'neutral' };
   }
 }
 
@@ -83,7 +73,6 @@ export function OrderInspector({
   detail,
   dashboardUrl,
   databaseId,
-  nowMs,
   onSelectCase,
   onCloseMobile,
 }: OrderInspectorProps) {
@@ -236,40 +225,51 @@ export function OrderInspector({
         </section>
       )}
 
-      {/* Sandbox refunds & receipts */}
+      {/* Refund records */}
       <section className="sp-insp-card" data-testid="inspector-refunds">
-        <h3 className="sp-section-title">Sandbox refunds &amp; receipts</h3>
-        <p className="sp-escrow-note">
-          <Icon name="info" size="sm" />
-          <span>Undo cancels held refunds, and does not reverse already-sent money — a compensation is dispatched instead.</span>
+        <h3 className="sp-section-title">Refund records</h3>
+        <p className="sp-muted sp-micro" style={{ margin: 0, lineHeight: 1.38 }}>
+          Tracked refund decisions in Spanner. Retcon repairs database records; external payments are handled separately.
         </p>
         {refunds.length === 0 ? (
-          <p className="sp-muted sp-small" style={{ marginBottom: 0 }}>No refunds requested on this order.</p>
+          <p className="sp-muted sp-small" style={{ marginBottom: 0 }}>No refund records on this order.</p>
         ) : (
           <ul className="sp-refund-list">
             {refunds.map((r) => {
-              const meta = refundStatusMeta(r, nowMs);
+              const meta = refundStatusMeta(r);
               const stepUrl = dashboardStepUrl(dashboardUrl, databaseId, r.step_id);
+              const refundIncUrl = dashboardIncidentUrl(dashboardUrl, databaseId, r.incident_id);
               return (
-                <li key={r.refund_id} className="sp-refund-row">
+                <li
+                  key={r.refund_id}
+                  className="sp-refund-row"
+                  data-testid={r.quarantined ? `refund-quarantined-${r.refund_id}` : `refund-row-${r.refund_id}`}
+                >
                   <div className="sp-refund-top">
-                    <strong className="tabular">{formatCurrency(r.amount_cents, currency)}</strong>
-                    <span className={`badge badge--${meta.tone} badge--dot`}>
-                      {meta.label}
-                      {meta.countdown ? ` · ${meta.countdown}` : ''}
-                    </span>
+                    {r.quarantined ? (
+                      <span className="sp-small sp-muted">Restricted refund record</span>
+                    ) : (
+                      <strong className="tabular">{formatCurrency(r.amount_cents, currency)}</strong>
+                    )}
+                    <span className={`badge badge--${meta.tone} badge--dot`}>{meta.label}</span>
                   </div>
                   <div className="sp-refund-sub mono sp-micro sp-muted">
-                    <span>{r.action_id ?? r.refund_id}</span>
-                    {typeof r.delivery_count === 'number' && r.delivery_count > 0 && (
-                      <span className="tabular">Delivered {r.delivery_count}×</span>
-                    )}
+                    <span>{r.refund_id}</span>
                   </div>
-                  {stepUrl && (
-                    <a className="sp-inline-link sp-micro" href={stepUrl} target="_blank" rel="noreferrer">
-                      Open step in Retcon
-                      <Icon name="open_in_new" size="sm" />
-                    </a>
+                  {r.quarantined ? (
+                    refundIncUrl && (
+                      <a className="sp-inline-link sp-micro" href={refundIncUrl} target="_blank" rel="noreferrer">
+                        Open incident
+                        <Icon name="open_in_new" size="sm" />
+                      </a>
+                    )
+                  ) : (
+                    stepUrl && (
+                      <a className="sp-inline-link sp-micro" href={stepUrl} target="_blank" rel="noreferrer">
+                        Open step in Retcon
+                        <Icon name="open_in_new" size="sm" />
+                      </a>
+                    )
                   )}
                 </li>
               );

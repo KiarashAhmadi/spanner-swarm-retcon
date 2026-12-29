@@ -19,7 +19,7 @@ function mockFetchOk(payload: unknown = {}) {
   return fn;
 }
 
-describe('API client multi-database prefixing and isolation (I6, I9, I12)', () => {
+describe('API client multi-database prefixing and isolation (I6, I12)', () => {
   afterEach(() => {
     setActiveDatabase(null);
     vi.unstubAllGlobals();
@@ -63,7 +63,6 @@ describe('API client multi-database prefixing and isolation (I6, I9, I12)', () =
     await api.listTables();
     await api.listPolicies();
     await api.listAlerts({ kind: 'GUARD_BREACH', limit: 10, offset: 5 });
-    await api.listActions({ approval_status: 'REQUIRED', status: 'PENDING', limit: 50 });
     await api.previewStep('step-1');
 
     setActiveDatabase('brownfield-db');
@@ -84,7 +83,6 @@ describe('API client multi-database prefixing and isolation (I6, I9, I12)', () =
       '/api/db/support-swarm/tables',
       '/api/db/support-swarm/policies',
       '/api/db/support-swarm/alerts?kind=GUARD_BREACH&limit=10&offset=5',
-      '/api/db/support-swarm/actions?approval_status=REQUIRED&status=PENDING&limit=50',
       '/api/db/support-swarm/preview',
       '/api/db/brownfield-db/overview',
       '/api/db/brownfield-db/policies',
@@ -113,28 +111,6 @@ describe('API client multi-database prefixing and isolation (I6, I9, I12)', () =
       '/api/db/brownfield-db/lineage/step-7?direction=forward&max_depth=5',
       '/api/policies',
     ]);
-  });
-
-  it('I9: decideActionApproval posts decision without client-supplied decided_by on prefixed and unprefixed routes', async () => {
-    const fetchMock = mockFetchOk({ action_id: 'act-1', approval_status: 'APPROVED' });
-
-    setActiveDatabase('brownfield-db');
-    await api.decideActionApproval('act-1', { decision: 'approve' });
-
-    setActiveDatabase(null);
-    await api.decideActionApproval('act/2', { decision: 'reject' });
-
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/db/brownfield-db/actions/act-1/approval');
-    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
-      method: 'POST',
-      body: JSON.stringify({ decision: 'approve' }),
-    });
-    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/actions/act%2F2/approval');
-    expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({
-      method: 'POST',
-      body: JSON.stringify({ decision: 'reject' }),
-    });
   });
 
   it('I6/I12: resolveDatabaseSelection prioritizes URL param, then stored DB, then registry default', () => {

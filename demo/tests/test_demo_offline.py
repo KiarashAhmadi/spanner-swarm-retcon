@@ -18,12 +18,15 @@ from retcon_demo import (
     DOWNSTREAM_AGENT_COUNT,
     EMBEDDING_DIMENSIONS,
     EXPECTED_DERIVED_ROWS,
+    SEEDED_REFUND_AMOUNT_CENTS,
+    SEEDED_REFUND_STATUS,
     GeminiLLMClient,
     HealthyTrafficRunner,
     ScenarioIds,
     ScriptedLLMClient,
     build_llm_client,
     run_human_overlapping_edit,
+    run_human_refund_note_edit,
     run_poisoned_path,
     seed_scenario,
 )
@@ -44,7 +47,6 @@ class _FakeTurn:
         self.reads: list[tuple[str, tuple[str, ...]]] = []
         self.writes: list[tuple[str, str, dict[str, Any]]] = []
         self.handoffs: list[tuple[str, str, dict[str, Any]]] = []
-        self.actions: list[tuple[str, str, dict[str, Any]]] = []
         self.vector_wheres: list[dict[str, Any] | None] = []
 
     def get(self, table: str, key: list[str]) -> dict[str, Any] | None:
@@ -149,11 +151,6 @@ class _FakeTurn:
         self.handoffs.append((hid, to_agent, dict(payload)))
         return hid
 
-    def action(self, action_type: str, payload: dict[str, Any]) -> str:
-        aid = str(uuid.uuid4())
-        self.actions.append((aid, action_type, dict(payload)))
-        return aid
-
     def commit(self) -> _FakeCommitResult:
         return self._client._commit_turn(self)
 
@@ -184,7 +181,6 @@ class _FakeClient:
             t: {} for t in self.PK_COLS
         }
         self.steps: dict[str, dict[str, Any]] = {}
-        self.actions: dict[str, dict[str, Any]] = {}
         self.handoffs: dict[str, dict[str, Any]] = {}
         self.vector_search_calls: list[tuple[str, str, dict[str, Any] | None]] = []
 
@@ -200,6 +196,7 @@ class _FakeClient:
                 "agent_id": turn._agent_id,
                 "kind": turn._kind,
                 "reads": list(turn.reads),
+                "writes": [(op, tbl, dict(row)) for op, tbl, row in turn.writes],
                 "handoff": turn._handoff,
                 "commit_ts": ts,
             }
@@ -226,13 +223,6 @@ class _FakeClient:
                     "payload": payload,
                     "status": "QUEUED",
                 }
-            for aid, action_type, payload in turn.actions:
-                self.actions[aid] = {
-                    "step_id": step_id,
-                    "action_type": action_type,
-                    "payload": payload,
-                    "status": "PENDING",
-                }
             if turn._handoff is not None:
                 hid = turn._handoff.handoff_id
                 if hid in self.handoffs:
@@ -243,23 +233,46 @@ class _FakeClient:
 def test_scripted_scenario_counts_and_channels() -> None:
     client = _FakeClient()
     llm = ScriptedLLMClient()
-    seed = seed_scenario(client, llm, seed_policies_fn=lambda: None)
+    seed = seed_scenario(client, llm)
 
     assert seed.ids.target_customer == "c42"
     assert len(seed.healthy_customer_ids) == 20
     assert len(seed.healthy_query_vector) == EMBEDDING_DIMENSIONS
     assert client.steps[seed.import_step_id]["kind"] == "IMPORT"
 
+    # Initial pending refund row is seeded for agent-08's update / human merge check.
+    seeded_ref = client.tables["Refunds"][("ref-c42-1",)]
+    assert seeded_ref["OrderId"] == seed.ids.target_orders[0][0] == "o42-1"
+    assert seeded_ref["CustomerId"] == "c42"
+    assert seeded_ref["AmountCents"] == SEEDED_REFUND_AMOUNT_CENTS == 0
+    assert seeded_ref["Status"] == SEEDED_REFUND_STATUS == "PENDING_REVIEW"
+    assert seeded_ref["ReviewNote"] is None
+    assert ("Refunds", ("ref-c42-1",)) in seed.pre_poison_rows
+
     res = run_poisoned_path(client, llm, seed)
     assert res.llm_mode == "scripted"
     assert len(res.downstream_step_ids) == DOWNSTREAM_AGENT_COUNT == 14
     assert len(res.derived_written_rows) == EXPECTED_DERIVED_ROWS == 60
     assert set(res.channels_by_agent.values()) == {"sql", "vector", "graph", "handoff"}
-    assert len(res.escrowed_action_ids) == 2
-    assert client.actions[res.instant_action_id]["action_type"] == "refund_instant"
-    for aid in res.escrowed_action_ids:
-        assert client.actions[aid]["action_type"] == "refund_standard"
+    assert res.updated_refund_id == "ref-c42-1"
+    assert res.created_refund_ids == ["ref-c42-2", "ref-c42-3"]
     assert client.handoffs[res.pending_handoff_id]["status"] == "QUEUED"
+
+    # agent-08 must UPDATE only AmountCents and Status on ref-c42-1 (never ReviewNote).
+    step8_writes = client.steps[res.downstream_step_ids["agent-08"]]["writes"]
+    ref1_writes = [w for w in step8_writes if w[1] == "Refunds"]
+    assert len(ref1_writes) == 1
+    assert ref1_writes[0][0] == "UPDATE"
+    assert set(ref1_writes[0][2].keys()) == {"RefundId", "AmountCents", "Status"}
+    ref1_derived = [
+        r for r in res.derived_written_rows if r.table == "Refunds" and r.key == ("ref-c42-1",)
+    ]
+    assert len(ref1_derived) == 1 and ref1_derived[0].op == "UPDATE"
+    assert client.tables["Refunds"][("ref-c42-1",)]["AmountCents"] == 4500
+    assert client.tables["Refunds"][("ref-c42-1",)]["Status"] == "APPROVED"
+    assert client.tables["Refunds"][("ref-c42-1",)]["ReviewNote"] is None
+    for rid in res.created_refund_ids:
+        assert (rid,) in client.tables["Refunds"]
 
     # Human overlapping edit is a clean HUMAN step with zero reads (not contaminated).
     human_step_id, _, notes = run_human_overlapping_edit(client, seed.ids)
@@ -268,11 +281,23 @@ def test_scripted_scenario_counts_and_channels() -> None:
     assert client.tables["Customers"][("c42",)]["Notes"] == notes
     assert client.tables["Customers"][("c42",)]["Tier"] == "VIP"
 
+    # Human disjoint refund note edit is a clean HUMAN step with zero reads touching only ReviewNote.
+    note_step_id, _, review_note = run_human_refund_note_edit(client, seed.ids)
+    assert client.steps[note_step_id]["kind"] == "HUMAN"
+    assert client.steps[note_step_id]["reads"] == []
+    note_writes = client.steps[note_step_id]["writes"]
+    assert note_writes == [
+        ("UPDATE", "Refunds", {"RefundId": "ref-c42-1", "ReviewNote": review_note})
+    ]
+    assert client.tables["Refunds"][("ref-c42-1",)]["ReviewNote"] == review_note
+    assert client.tables["Refunds"][("ref-c42-1",)]["AmountCents"] == 4500
+    assert client.tables["Refunds"][("ref-c42-1",)]["Status"] == "APPROVED"
+
 
 def test_healthy_agents_never_read_c42_and_always_filter_vector_search() -> None:
     client = _FakeClient()
     llm = ScriptedLLMClient()
-    seed = seed_scenario(client, llm, seed_policies_fn=lambda: None)
+    seed = seed_scenario(client, llm)
 
     runner = HealthyTrafficRunner(
         client,
@@ -309,7 +334,7 @@ def test_healthy_agents_never_read_c42_and_always_filter_vector_search() -> None
 def test_throughput_report_calculation() -> None:
     client = _FakeClient()
     llm = ScriptedLLMClient()
-    seed = seed_scenario(client, llm, seed_policies_fn=lambda: None)
+    seed = seed_scenario(client, llm)
     runner = HealthyTrafficRunner(client, seed.healthy_customer_ids, seed.healthy_query_vector)
 
     base = datetime(2026, 12, 25, 12, 0, 0, tzinfo=UTC)
@@ -432,7 +457,7 @@ def test_poisoned_path_fails_loudly_if_llm_does_not_extract_vip() -> None:
             )
 
     llm = _NonVipLLM()
-    seed = seed_scenario(client, llm, seed_policies_fn=lambda: None)
+    seed = seed_scenario(client, llm)
     with pytest.raises(RuntimeError, match="claimed_tier='VIP'"):
         run_poisoned_path(client, llm, seed)
 

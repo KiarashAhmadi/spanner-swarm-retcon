@@ -26,6 +26,8 @@ from retcon_demo import (
     run_poisoned_path,
     seed_scenario,
 )
+from retcon_demo.scenario import run_human_refund_note_edit
+from retcon_demo.seed import SEEDED_REFUND_AMOUNT_CENTS, SEEDED_REFUND_STATUS
 
 PK_COLS: dict[str, tuple[str, ...]] = {
     "Customers": ("CustomerId",),
@@ -70,27 +72,6 @@ def _fetch_row_dict(
         return dict(zip(col_names, rows[0]))
 
 
-def _wait_for_action_sent(database: Any, action_id: str, timeout: float = 45.0) -> None:
-    from google.cloud import spanner
-
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with database.snapshot() as snap:
-            rows = list(
-                snap.execute_sql(
-                    "SELECT Status FROM retcon.Actions WHERE ActionId = @aid",
-                    params={"aid": action_id},
-                    param_types={"aid": spanner.param_types.STRING},
-                )
-            )
-        if rows and rows[0][0] == "SENT":
-            return
-        time.sleep(0.5)
-    raise TimeoutError(
-        f"Deployed dispatcher did not mark short-hold Action {action_id} SENT within {timeout}s"
-    )
-
-
 def _wait_for_scoped_drift_event(
     database: Any,
     table: str,
@@ -129,7 +110,7 @@ def _wait_for_scoped_drift_event(
 
 @pytest.mark.deployed
 def test_deployed_cloud_run_spanner_smoke() -> None:
-    """Smoke test against deployed Cloud Run coordinator, dispatcher, detector, and Spanner."""
+    """Smoke test against deployed Cloud Run coordinator, detector, and Spanner."""
     import retcon
     from google.cloud import spanner
 
@@ -178,22 +159,16 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
         assert poison_res.llm_mode == "gemini"
         assert len(poison_res.downstream_step_ids) == DOWNSTREAM_AGENT_COUNT
         assert len(poison_res.derived_written_rows) == EXPECTED_DERIVED_ROWS
+        assert poison_res.updated_refund_id == ids.row_id("ref-c42-1")
+        assert len(poison_res.created_refund_ids) == 2
 
-        # 4. Wait until deployed dispatcher marks the short-hold (1s) refund SENT.
-        _wait_for_action_sent(database, poison_res.instant_action_id, timeout=45.0)
-
-        # 5. Apply clean blind HUMAN overlapping edit on Customers[target_customer].
+        # 4. Apply clean blind HUMAN edits: overlapping on Customers[target_customer]
+        #    and disjoint ReviewNote on Refunds[ref-c42-1].
         human_step_id, _, human_notes = run_human_overlapping_edit(client, ids)
+        human_note_step_id, _, expected_review_note = run_human_refund_note_edit(client, ids)
 
-        # Verify escrowed retcon_ActionQueue rows and pending retcon_HandoffQueue row exist before flag.
-        with database.snapshot(multi_use=True) as snap:
-            pre_aq = list(
-                snap.execute_sql(
-                    "SELECT ActionId FROM retcon_ActionQueue WHERE ActionId IN UNNEST(@ids)",
-                    params={"ids": poison_res.escrowed_action_ids},
-                    param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
-                )
-            )
+        # Verify pending retcon_HandoffQueue row exists before flag.
+        with database.snapshot() as snap:
             pre_hq = list(
                 snap.execute_sql(
                     "SELECT HandoffId FROM retcon_HandoffQueue WHERE HandoffId = @hid",
@@ -201,7 +176,6 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
                     param_types={"hid": spanner.param_types.STRING},
                 )
             )
-        assert {r[0] for r in pre_aq} == set(poison_res.escrowed_action_ids)
         assert [r[0] for r in pre_hq] == [poison_res.pending_handoff_id]
 
         # 6. Flag Agent #7 via deployed Cloud Run coordinator.
@@ -225,7 +199,7 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
     finally:
         healthy.stop()
 
-    # 7. Verify containment < 1s, healthy isolation, and queue/action outcomes.
+    # 7. Verify containment < 1s, healthy isolation, and pending handoff cancellation.
     with database.snapshot(multi_use=True) as snap:
         inc_rows = list(
             snap.execute_sql(
@@ -234,19 +208,11 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
                 param_types={"id": spanner.param_types.STRING},
             )
         )
-        action_rows = {
-            row[0]: (row[1], row[2])
-            for row in snap.execute_sql(
-                "SELECT ActionId, Status, SentAt FROM retcon.Actions WHERE ActionId IN UNNEST(@ids)",
-                params={"ids": [poison_res.instant_action_id, *poison_res.escrowed_action_ids]},
-                param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
-            )
-        }
-        post_aq = list(
+        handoff_rows = list(
             snap.execute_sql(
-                "SELECT ActionId FROM retcon_ActionQueue WHERE ActionId IN UNNEST(@ids)",
-                params={"ids": poison_res.escrowed_action_ids},
-                param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
+                "SELECT Status FROM retcon.Handoffs WHERE HandoffId = @hid",
+                params={"hid": poison_res.pending_handoff_id},
+                param_types={"hid": spanner.param_types.STRING},
             )
         )
         post_hq = list(
@@ -256,6 +222,14 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
                 param_types={"hid": spanner.param_types.STRING},
             )
         )
+        human_contain_statuses = {
+            row[0]: row[1]
+            for row in snap.execute_sql(
+                "SELECT StepId, Status FROM retcon.AgentSteps WHERE StepId IN UNNEST(@ids)",
+                params={"ids": [human_step_id, human_note_step_id]},
+                param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
+            )
+        }
 
     assert len(inc_rows) == 1
     phase, sweeps, created_at, contained_at = inc_rows[0]
@@ -267,16 +241,12 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
     )
 
     assert healthy.quarantined_errors == []
-    assert post_aq == [], f"Escrowed retcon_ActionQueue rows remained after containment: {post_aq}"
+    assert human_contain_statuses == {
+        human_step_id: "CLEAN",
+        human_note_step_id: "CLEAN",
+    }, f"Healthy human edit step was quarantined during containment: {human_contain_statuses}"
     assert post_hq == [], f"Pending retcon_HandoffQueue row remained after containment: {post_hq}"
-
-    instant_status, instant_sent_at = action_rows[poison_res.instant_action_id]
-    assert instant_status == "COMPENSATION_REQUIRED"
-    assert instant_sent_at is not None
-    for esc_id in poison_res.escrowed_action_ids:
-        esc_status, esc_sent_at = action_rows[esc_id]
-        assert esc_status == "CANCELLED"
-        assert esc_sent_at is None
+    assert handoff_rows and handoff_rows[0][0] == "CANCELLED"
 
     # 8. Resolve via deployed coordinator and verify exact restoration + OPEN human overlap review.
     resolve_resp = httpx.post(
@@ -287,6 +257,26 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
     assert resolve_resp.status_code == 200, (
         f"Resolve failed: {resolve_resp.status_code} {resolve_resp.text}"
     )
+    resolve_summary = resolve_resp.json()["summary"]
+
+    # Verify Check 3 Refunds row repair outcomes: 2 created rows deleted, 1 updated row merged with ReviewNote preserved.
+    for created_refund_id in poison_res.created_refund_ids:
+        created_row = _fetch_row_dict(database, "Refunds", ("RefundId",), (created_refund_id,))
+        assert created_row is None, (
+            f"Contaminated inserted Refunds[{created_refund_id}] was not deleted: {created_row}"
+        )
+
+    updated_refund_after = _fetch_row_dict(
+        database, "Refunds", ("RefundId",), (poison_res.updated_refund_id,)
+    )
+    assert updated_refund_after is not None, (
+        f"Seeded Refunds[{poison_res.updated_refund_id}] missing after resolve"
+    )
+    assert updated_refund_after["AmountCents"] == SEEDED_REFUND_AMOUNT_CENTS
+    assert updated_refund_after["Status"] == SEEDED_REFUND_STATUS
+    assert updated_refund_after["ReviewNote"] == expected_review_note
+    assert updated_refund_after["OrderId"] == ids.target_orders[0][0]
+    assert updated_refund_after["CustomerId"] == ids.target_customer
 
     target_row_key = _encode_row_key((ids.target_customer,))
     with database.snapshot(multi_use=True) as snap:
@@ -308,15 +298,19 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
                 param_types={"id": spanner.param_types.STRING},
             )
         )
-        human_status = list(
-            snap.execute_sql(
-                "SELECT Status FROM retcon.AgentSteps WHERE StepId = @sid",
-                params={"sid": human_step_id},
-                param_types={"sid": spanner.param_types.STRING},
+        human_statuses = {
+            row[0]: row[1]
+            for row in snap.execute_sql(
+                "SELECT StepId, Status FROM retcon.AgentSteps WHERE StepId IN UNNEST(@ids)",
+                params={"ids": [human_step_id, human_note_step_id]},
+                param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
             )
-        )
+        }
 
-    assert human_status and human_status[0][0] == "CLEAN"
+    assert human_statuses == {
+        human_step_id: "CLEAN",
+        human_note_step_id: "CLEAN",
+    }
     assert len(review_rows) == 1
     rev_table, rev_key, rev_reason, rev_cols, rev_status = review_rows[0]
     assert rev_table == "Customers"
@@ -337,9 +331,36 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
     for rw_table, rw_key in retcon_writes:
         assert (rw_table, rw_key) in contaminated_keys
 
+    expected_deletes = sum(1 for ref in poison_res.all_poisoned_rows if ref.op == "INSERT")
+    expected_restores = sum(
+        1
+        for ref in poison_res.all_poisoned_rows
+        if ref.op == "UPDATE"
+        and (ref.table, ref.key)
+        not in {
+            ("Customers", (ids.target_customer,)),
+            ("Refunds", (poison_res.updated_refund_id,)),
+        }
+    )
+    assert resolve_summary["inserts_to_delete"] == expected_deletes, resolve_summary
+    assert resolve_summary["rows_to_restore"] == expected_restores, resolve_summary
+    assert resolve_summary["rows_to_merge"] == 1, resolve_summary
+    assert resolve_summary["reviews_required"] == 1, resolve_summary
+
     restored_count = 0
     for ref in poison_res.all_poisoned_rows:
         if ref.table == "Customers" and ref.key == (ids.target_customer,):
+            continue
+        if ref.table == "Refunds" and ref.key == (poison_res.updated_refund_id,):
+            if (ref.table, ref.key) in seed.pre_poison_rows:
+                for col, exp_val in seed.pre_poison_rows[(ref.table, ref.key)].items():
+                    if col == "ReviewNote":
+                        continue
+                    assert updated_refund_after[col] == exp_val, (
+                        f"Mismatch on {ref.table}{ref.key}.{col}: "
+                        f"got {updated_refund_after[col]!r}, expected {exp_val!r}"
+                    )
+            restored_count += 1
             continue
         current = _fetch_row_dict(database, ref.table, PK_COLS[ref.table], ref.key)
         if ref.op == "INSERT":
@@ -387,8 +408,8 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
         f"Containment duration:      {containment_ms:.1f} ms ({sweeps} sweeps) [< 1000 ms]\n"
         f"Healthy commits / errors:  {len(healthy.commits)} commits, "
         f"quarantined_errors={len(healthy.quarantined_errors)}, other_errors={len(healthy.other_errors)}\n"
-        f"Refund ActionID (COMP):    {poison_res.instant_action_id} (COMPENSATION_REQUIRED)\n"
-        f"Refund ActionIDs (CANCEL): {', '.join(poison_res.escrowed_action_ids)} (CANCELLED)\n"
+        f"Refund row (MERGED):       {poison_res.updated_refund_id} (ReviewNote preserved)\n"
+        f"Refund rows (DELETED):     {', '.join(poison_res.created_refund_ids)}\n"
         f"Surgical undo:             {restored_count} rows restored/removed "
         f"({len(retcon_writes)} RETCON RowWrites), {len(review_rows)} OPEN review\n"
         f"DriftEvents (this run):    {len(rogue_events)} rogue ({rogue_cid}), "

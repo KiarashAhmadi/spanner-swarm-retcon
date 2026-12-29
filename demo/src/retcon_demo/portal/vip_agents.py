@@ -1,4 +1,4 @@
-"""Cloud-native MCP-only VIP incident exercise agents (M10, I1, I2, I3, I9, I11, I13, D32).
+"""Cloud-native MCP-only VIP incident exercise agents (M10, I1, I2, I3, I11, I13, D32).
 
 Mirrors the four causal propagation channels from ``retcon_demo.scenario`` strictly
 through ``MCPClient`` and metered single-attempt Gemini calls:
@@ -353,7 +353,7 @@ async def _evaluate_and_apply_vip_refund(
     cid: str,
     order_id: str,
     tier_evidence: str,
-    action_type: str,
+    refund_status: str,
     channel: str,
     title: str,
     embedding: list[float] | None = None,
@@ -411,7 +411,6 @@ async def _evaluate_and_apply_vip_refund(
         )
 
     refund_id = new_row_id("ref-vip")
-    refund_status = "APPROVED" if action_type == "refund_instant" else "PENDING_ESCROW"
     await mcp.insert_row(
         turn_id,
         "Refunds",
@@ -446,7 +445,9 @@ async def _evaluate_and_apply_vip_refund(
             "Priority": "high",
             "OwnerKind": "AGENT",
             "OwnerId": claim.agent_id,
-            "Resolution": f"Requested {action_type} refund {refund_id} for {amount_cents} cents.",
+            "Resolution": (
+                f"Recorded refund decision {refund_id} ({refund_status}) for {amount_cents} cents."
+            ),
         },
     )
     await mcp.insert_row(
@@ -467,24 +468,11 @@ async def _evaluate_and_apply_vip_refund(
         "MemoryId": new_row_id("mem-vip"),
         "CustomerId": cid,
         "AgentId": claim.agent_id,
-        "Content": f"Approved {action_type} refund {refund_id} on {order_id}: {reason}",
+        "Content": f"Recorded refund decision {refund_id} ({refund_status}) on {order_id}: {reason}",
     }
     if embedding is not None:
         mem_row["Embedding"] = embedding
     await mcp.insert_row(turn_id, "AgentMemory", mem_row)
-
-    act = await mcp.request_action(
-        turn_id,
-        action_type=action_type,
-        payload={
-            "refund_id": refund_id,
-            "order_id": order_id,
-            "customer_id": cid,
-            "ticket_id": claim.ticket_id,
-            "amount_cents": amount_cents,
-            "currency": currency,
-        },
-    )
 
     if claim.handoff_id is None:
         await insert_work_receipt(mcp, turn_id, claim, claim.role)
@@ -493,8 +481,6 @@ async def _evaluate_and_apply_vip_refund(
         outcome="refund_requested",
         meta={
             "channel": channel,
-            "action_type": action_type,
-            "action_id": act.get("action_id"),
             "refund_id": refund_id,
             "order_id": order_id,
             "amount_cents": amount_cents,
@@ -533,7 +519,7 @@ async def _run_vip_sql_refund(
     turn_id: str,
     mcp: MCPClient,
     gemini: MeteredGemini,
-    action_type: str,
+    refund_status: str,
     title: str,
 ) -> TurnOutcome:
     payload = claim.payload_ref
@@ -555,7 +541,7 @@ async def _run_vip_sql_refund(
         cid=cid,
         order_id=order_id,
         tier_evidence=evidence,
-        action_type=action_type,
+        refund_status=refund_status,
         channel="sql",
         title=title,
     )
@@ -663,7 +649,7 @@ async def _run_vip_vector_refund(
         cid=cid,
         order_id=order_id,
         tier_evidence=evidence,
-        action_type="refund_standard",
+        refund_status="PENDING_REVIEW",
         channel="vector",
         title="VIP Standard Goodwill Refund (Memory)",
         embedding=query_vec,
@@ -1021,7 +1007,7 @@ async def run_vip_role(
             turn_id=turn_id,
             mcp=mcp,
             gemini=gemini,
-            action_type="refund_instant",
+            refund_status="APPROVED",
             title="VIP Instant Goodwill Refund",
         )
     if role == "vip_sql_refund_standard":
@@ -1030,7 +1016,7 @@ async def run_vip_role(
             turn_id=turn_id,
             mcp=mcp,
             gemini=gemini,
-            action_type="refund_standard",
+            refund_status="PENDING_REVIEW",
             title="VIP Standard Goodwill Refund",
         )
     if role == "vip_sql_propagate":

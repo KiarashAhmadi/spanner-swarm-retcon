@@ -36,8 +36,7 @@ function activeNavKey(pathname: string): NavKey {
   if (
     pathname.startsWith('/governance') ||
     pathname.startsWith('/policies') ||
-    pathname.startsWith('/alerts') ||
-    pathname.startsWith('/actions')
+    pathname.startsWith('/alerts')
   ) {
     return 'governance';
   }
@@ -151,7 +150,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
   const trimmed = query.trim();
   const isFlush = pathname === '/lineage' || pathname.startsWith('/lens-check');
 
-  const runQuickAction = (action: 'flag' | 'lineage' | 'step' | 'incident' | 'table' | 'approvals' | 'alerts') => {
+  const runQuickAction = (action: 'flag' | 'lineage' | 'step' | 'incident' | 'table' | 'alerts') => {
     setSearchOpen(false);
     setQuery('');
     if (action === 'flag') openFlagModal(trimmed);
@@ -159,7 +158,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
     else if (action === 'step') navigate(trimmed ? `/steps/${encodeURIComponent(trimmed)}` : '/steps');
     else if (action === 'incident') navigate(trimmed ? `/incidents/${encodeURIComponent(trimmed)}` : '/incidents');
     else if (action === 'table') navigate(trimmed ? `/tables?table=${encodeURIComponent(trimmed)}` : '/tables');
-    else if (action === 'approvals') navigate('/actions');
     else if (action === 'alerts') navigate('/alerts');
   };
 
@@ -513,14 +511,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
             >
               <Icon name="table_chart" size="sm" />
               <span>{trimmed ? `Open table ${trimmed}` : 'Browse business tables'}</span>
-            </button>
-            <button
-              type="button"
-              className="search-popover-item"
-              onClick={() => runQuickAction('approvals')}
-            >
-              <Icon name="verified_user" size="sm" />
-              <span>Review gated action approvals</span>
             </button>
             <button
               type="button"

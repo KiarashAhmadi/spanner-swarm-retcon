@@ -20,7 +20,7 @@ async function flush() {
   }
 }
 
-describe('Dashboard database selector, governance views, and action approval UI (I6, I9, I12)', () => {
+describe('Dashboard database selector and governance views (I6, I12)', () => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -59,14 +59,13 @@ describe('Dashboard database selector, governance views, and action approval UI 
     vi.unstubAllGlobals();
   });
 
-  it('I6/I9/I12: switches databases in Shell, persists selection, renders policies/alerts, and approves gated actions', async () => {
-    const requests: Array<{ url: string; method: string; body?: string }> = [];
+  it('I6/I12: switches databases in Shell, persists selection, and renders read-only alerts and policies', async () => {
+    const requests: Array<{ url: string; method: string }> = [];
 
     const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? 'GET';
-      const body = typeof init?.body === 'string' ? init.body : undefined;
-      requests.push({ url, method, body });
+      requests.push({ url, method });
 
       const respond = (data: unknown) => ({
         ok: true,
@@ -95,66 +94,32 @@ describe('Dashboard database selector, governance views, and action approval UI 
           incidents_by_phase: {},
           open_reviews: 0,
           open_alerts: 1,
-          actions_by_status: { PENDING: 1 },
           active_quarantined_rows: 0,
           total_drift_events: 0,
           total_steps: 5,
           quarantined_steps: 0,
-          compensation_actions: [],
           recent_drift: [],
           partitions: [],
         });
       }
-      if (url.includes('/actions/act-42/approval') && method === 'POST') {
-        return respond({
-          action_id: 'act-42',
-          step_id: 'step-9',
-          action_type: 'refund.issue',
-          status: 'PENDING',
-          approval_status: 'APPROVED',
-          approved_by: 'ops@example.com',
-          hold_until: '2026-12-28T01:00:00Z',
-          created_at: '2026-12-27T01:00:00Z',
-          payload: { amount: 1500 },
-        });
-      }
-      if (url.includes('/actions')) {
+      if (url.includes('/alerts')) {
         const isSecondary = url.startsWith('/api/db/brownfield-db/');
         return respond({
-          actions: isSecondary
+          alerts: isSecondary
             ? [
                 {
-                  action_id: 'act-42',
-                  step_id: 'step-9',
-                  action_type: 'refund.issue',
-                  status: 'PENDING',
-                  approval_status: 'REQUIRED',
-                  approved_by: null,
-                  hold_until: '2026-12-28T01:00:00Z',
+                  alert_id: 'al-1',
+                  kind: 'QUARANTINED_ROW_MUTATED_EXTERNALLY',
+                  severity: 'HIGH',
+                  table: 'AccountBalances',
+                  row_key: '["acct-1"]',
+                  transaction_tag: 'erp-sync',
+                  source: 'detector',
+                  detail: { mod_type: 'UPDATE' },
                   created_at: '2026-12-27T01:00:00Z',
-                  payload: { amount: 1500 },
                 },
               ]
             : [],
-          has_more: false,
-          next_offset: 0,
-        });
-      }
-      if (url.includes('/alerts')) {
-        return respond({
-          alerts: [
-            {
-              alert_id: 'al-1',
-              kind: 'QUARANTINED_ROW_MUTATED_EXTERNALLY',
-              severity: 'HIGH',
-              table: 'AccountBalances',
-              row_key: '["acct-1"]',
-              transaction_tag: 'erp-sync',
-              source: 'detector',
-              detail: { mod_type: 'UPDATE' },
-              created_at: '2026-12-27T01:00:00Z',
-            },
-          ],
           has_more: false,
           next_offset: 0,
         });
@@ -192,7 +157,6 @@ describe('Dashboard database selector, governance views, and action approval UI 
                   <Route path="/governance" element={<GovernanceView />} />
                   <Route path="/policies" element={<GovernanceView />} />
                   <Route path="/alerts" element={<GovernanceView />} />
-                  <Route path="/actions" element={<GovernanceView />} />
                 </Routes>
               </Shell>
             </AppProvider>
@@ -208,6 +172,11 @@ describe('Dashboard database selector, governance views, and action approval UI 
     expect(dbBtn?.textContent).toContain('support-swarm');
     expect(window.localStorage.getItem(DB_STORAGE_KEY)).toBe('support-swarm');
 
+    // Default tab is Alerts and no Approvals tab or /actions calls exist.
+    expect(container.querySelector('[data-testid="gov-tab-approvals"]')).toBeNull();
+    expect(container.querySelector('[data-testid="governance-alerts-section"]')).not.toBeNull();
+    expect(container.textContent).toContain('Policies & alerts');
+
     // Open database selector menu and switch to brownfield-db.
     await act(async () => {
       dbBtn!.click();
@@ -221,63 +190,10 @@ describe('Dashboard database selector, governance views, and action approval UI 
     await flush();
 
     expect(window.localStorage.getItem(DB_STORAGE_KEY)).toBe('brownfield-db');
-    expect(requests.some((r) => r.url.startsWith('/api/db/brownfield-db/actions'))).toBe(true);
+    expect(requests.some((r) => r.url.startsWith('/api/db/brownfield-db/alerts'))).toBe(true);
+    expect(requests.some((r) => r.url.includes('/actions'))).toBe(false);
 
-    // Gated action from brownfield-db renders with Approve button.
-    const approveBtn = container.querySelector('[data-testid="approve-action-act-42"]') as HTMLButtonElement | null;
-    expect(approveBtn).not.toBeNull();
-
-    await act(async () => {
-      approveBtn!.click();
-    });
-    await flush();
-
-    // Confirm approval inside the Liquid Glass dialog.
-    const confirmBtn = document.querySelector(
-      '[data-testid="action-approval-dialog-confirm"]',
-    ) as HTMLButtonElement | null;
-    expect(confirmBtn).not.toBeNull();
-    await act(async () => {
-      confirmBtn!.click();
-    });
-    await flush();
-
-    const approvalCall = requests.find(
-      (r) => r.url === '/api/db/brownfield-db/actions/act-42/approval' && r.method === 'POST',
-    );
-    expect(approvalCall).toBeDefined();
-    expect(approvalCall?.body).toBe(JSON.stringify({ decision: 'approve' }));
-
-    // Reject button also opens confirmation dialog and POSTs {decision: "reject"} without decided_by.
-    const rejectBtn = container.querySelector('[data-testid="reject-action-act-42"]') as HTMLButtonElement | null;
-    expect(rejectBtn).not.toBeNull();
-    await act(async () => {
-      rejectBtn!.click();
-    });
-    await flush();
-    const rejectConfirmBtn = document.querySelector(
-      '[data-testid="action-approval-dialog-confirm"]',
-    ) as HTMLButtonElement | null;
-    expect(rejectConfirmBtn).not.toBeNull();
-    await act(async () => {
-      rejectConfirmBtn!.click();
-    });
-    await flush();
-    const rejectCall = requests.find(
-      (r) =>
-        r.url === '/api/db/brownfield-db/actions/act-42/approval' &&
-        r.method === 'POST' &&
-        r.body === JSON.stringify({ decision: 'reject' }),
-    );
-    expect(rejectCall).toBeDefined();
-
-    // Switch to Alerts tab and verify read-only alert rendering.
-    const alertsTab = container.querySelector('[data-testid="gov-tab-alerts"]') as HTMLButtonElement | null;
-    expect(alertsTab).not.toBeNull();
-    await act(async () => {
-      alertsTab!.click();
-    });
-    await flush();
+    // Read-only alert from brownfield-db renders cleanly.
     expect(container.querySelector('[data-testid="alert-row-al-1"]')).not.toBeNull();
     expect(container.textContent).toContain('QUARANTINED_ROW_MUTATED_EXTERNALLY');
     expect(container.textContent).toContain('erp-sync');
@@ -289,6 +205,7 @@ describe('Dashboard database selector, governance views, and action approval UI 
       policiesTab!.click();
     });
     await flush();
+    expect(requests.some((r) => r.url.startsWith('/api/db/brownfield-db/policies'))).toBe(true);
     expect(container.querySelector('[data-testid="policy-row-LedgerEntries"]')).not.toBeNull();
     expect(container.textContent).toContain('APPEND_REVERSAL');
     expect(container.textContent).toContain('DELTA_RECONCILE');

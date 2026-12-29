@@ -19,7 +19,6 @@ dependencies = [
 [project.scripts]
 retcon-portal-controller = "retcon_demo.portal.controller:main"
 retcon-portal-worker = "retcon_demo.portal.worker:main"
-retcon-portal-sink = "retcon_demo.portal.sink:main"
 retcon-portal-bootstrap = "retcon_demo.portal.bootstrap:main"
 
 [dependency-groups]

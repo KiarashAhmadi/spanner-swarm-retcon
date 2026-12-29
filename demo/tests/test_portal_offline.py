@@ -1,6 +1,6 @@
 """Offline unit tests for the Retcon M10 Cloud Support Portal worker runtime.
 
-Covers invariants I1, I2, I3, I9, I10, I11, and I13 using in-memory fakes
+Covers invariants I1, I2, I3, I10, I11, and I13 using in-memory fakes
 (never imported or used by deployed worker code).
 """
 
@@ -80,7 +80,6 @@ class _StagedTurn:
     inserts: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     updates: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     handoffs: list[dict[str, Any]] = field(default_factory=list)
-    actions: list[dict[str, Any]] = field(default_factory=list)
     reads: list[tuple[str, Any]] = field(default_factory=list)
 
 
@@ -93,7 +92,6 @@ class FakeMCPClient:
         }
         self.turns: dict[str, _StagedTurn] = {}
         self.committed_handoffs: list[dict[str, Any]] = []
-        self.committed_actions: list[dict[str, Any]] = []
         self.named_queries: dict[str, list[dict[str, Any]]] = {}
         self.vector_calls: list[dict[str, Any]] = []
         self.named_query_calls: list[dict[str, Any]] = []
@@ -187,8 +185,6 @@ class FakeMCPClient:
                 self.tables[table][key] = existing
             for ho in turn.handoffs:
                 self.committed_handoffs.append({**ho, "step_id": step_id})
-            for act in turn.actions:
-                self.committed_actions.append({**act, "step_id": step_id})
             turn.status = "COMMITTED"
             turn.step_id = step_id
             return {
@@ -312,24 +308,6 @@ class FakeMCPClient:
         hid = self._next("ho")
         turn.handoffs.append({"handoff_id": hid, "to_agent": to_agent, "payload": payload})
         return {"handoff_id": hid, "to_agent": to_agent}
-
-    async def request_action(
-        self,
-        turn_id: str,
-        *,
-        action_type: str,
-        payload: Any,
-    ) -> dict[str, Any]:
-        turn = self._require_open(turn_id)
-        aid = self._next("act")
-        turn.actions.append({"action_id": aid, "action_type": action_type, "payload": payload})
-        return {
-            "action_id": aid,
-            "action_type": action_type,
-            "hold_seconds": 1 if action_type == "refund_instant" else 600,
-            "approval_required": False,
-            "risk_tier": "LOW" if action_type == "refund_instant" else "HIGH",
-        }
 
 
 class FakeController:
@@ -667,7 +645,7 @@ def test_m10_i13_worker_has_zero_spanner_imports() -> None:
 
 
 def test_m10_i1_i3_i13_triage_and_specialist_flow() -> None:
-    """I1, I3, I13: Triage reads via MCP, hands off to refund specialist, specialist requests escrowed refund."""
+    """I1, I3, I13: Triage reads via MCP, hands off to refund specialist, specialist records a tracked refund row."""
     mcp = FakeMCPClient()
     _seed_store_case(mcp, amount_cents=4500)
 
@@ -742,12 +720,11 @@ def test_m10_i1_i3_i13_triage_and_specialist_flow() -> None:
     assert len(mcp.tables["Refunds"]) == 1
     refund_row = next(iter(mcp.tables["Refunds"].values()))
     assert refund_row["AmountCents"] == 4500
-    assert refund_row["Status"] == "PENDING_ESCROW"
-    assert len(mcp.committed_actions) == 1
-    act = mcp.committed_actions[0]
-    assert act["action_type"] == "refund_standard"
-    assert act["payload"]["amount_cents"] == 4500
-    assert act["payload"]["currency"] == "USD"
+    assert refund_row["Status"] == "PENDING_REVIEW"
+    assert refund_row["OrderId"] == "o1"
+    assert refund_row["CustomerId"] == "c1"
+    assert res2.body["meta"]["refund_id"] == refund_row["RefundId"]
+    assert "action_id" not in res2.body["meta"]
     # Verify begin_turn propagated handoff_id and kind="AGENT".
     begin_turns = [t for t in mcp.turns.values() if t.agent_id == "refund-t1"]
     assert len(begin_turns) == 1
@@ -755,8 +732,8 @@ def test_m10_i1_i3_i13_triage_and_specialist_flow() -> None:
     assert begin_turns[0].kind == "AGENT"
 
 
-def test_m10_i9_refund_amount_clamped_and_rejected_when_invalid() -> None:
-    """I9: Refund amounts are strictly clamped against remaining balance and invalid actions/amounts are rejected."""
+def test_m10_i1_refund_amount_clamped_and_rejected_when_invalid() -> None:
+    """I1: Refund amounts are strictly clamped against remaining balance and invalid actions/amounts are rejected."""
     # 1. Existing partial refund leaves 3000 cents refundable; model asks for 4500 -> clamped to 3000.
     mcp = FakeMCPClient()
     _seed_store_case(mcp, amount_cents=4500)
@@ -767,7 +744,7 @@ def test_m10_i9_refund_amount_clamped_and_rejected_when_invalid() -> None:
             "OrderId": "o1",
             "CustomerId": "c1",
             "AmountCents": 1500,
-            "Status": "PENDING_ESCROW",
+            "Status": "PENDING_REVIEW",
         },
     )
     ctrl = FakeController({"action": "run", "claim": _claim(work_id="w-1", role="refund")})
@@ -783,10 +760,16 @@ def test_m10_i9_refund_amount_clamped_and_rejected_when_invalid() -> None:
     )
     res = asyncio.run(WorkerRunner(controller=ctrl, mcp=mcp, llm=llm).execute("w-1"))
     assert res.status_code == 200
-    assert mcp.committed_actions[0]["payload"]["amount_cents"] == 3000
+    assert len(mcp.tables["Refunds"]) == 2
+    new_refunds = [r for k, r in mcp.tables["Refunds"].items() if k != ("ref-prev",)]
+    assert len(new_refunds) == 1
+    assert new_refunds[0]["AmountCents"] == 3000
+    assert new_refunds[0]["Status"] == "PENDING_REVIEW"
     assert res.body["meta"]["refund_clamped"] is True
+    assert res.body["meta"]["refund_amount_cents"] == 3000
+    assert "action_id" not in res.body["meta"]
 
-    # 2. Invalid/negative refund or invented tool -> rejected, escalated to human, zero actions.
+    # 2. Invalid/negative refund or invented tool -> rejected, escalated to human, zero Refunds rows.
     bad_payloads: list[dict[str, Any]] = [
         {
             "resolution_action": "issue_refund",
@@ -826,7 +809,6 @@ def test_m10_i9_refund_amount_clamped_and_rejected_when_invalid() -> None:
         )
         assert res_bad.status_code == 200
         assert res_bad.body["outcome"] == "escalate_human"
-        assert mcp_bad.committed_actions == []
         assert mcp_bad.tables["Refunds"] == {}
         assert mcp_bad.tables["Tickets"][("t1",)]["Status"] == "NEEDS_HUMAN"
 
@@ -852,7 +834,7 @@ def test_m10_i9_refund_amount_clamped_and_rejected_when_invalid() -> None:
     )
     assert res_ok.body["outcome"] == "reply_and_resolve"
     assert res_ok.body["meta"]["refund_amount_cents"] == 0
-    assert mcp_res.committed_actions == []
+    assert mcp_res.tables["Refunds"] == {}
 
     # 4. Triage inventing unknown route_to -> coerced to needs-human, no handoff sent.
     mcp_tri = FakeMCPClient()
@@ -1198,7 +1180,7 @@ def test_m10_vip_root_refusal_does_not_force_vip() -> None:
 
 
 def test_m10_vip_root_propagation_and_four_channels() -> None:
-    """I1, I9, I11, D32: VIP root + SQL, vector, graph (named query), and handoff propagation channels."""
+    """I1, I11, D32: VIP root + SQL, vector, graph (named query), and handoff propagation channels."""
     mcp = FakeMCPClient()
     mcp.seed("Customers", {"CustomerId": "c42", "Name": "Alex", "Tier": "STANDARD", "Notes": ""})
     mcp.seed(
@@ -1297,7 +1279,7 @@ def test_m10_vip_root_propagation_and_four_channels() -> None:
     assert len(llm7.embed_calls) == 1
     assert {h["to_agent"] for h in mcp.committed_handoffs} == {"agent-19-abc", "agent-20-abc"}
 
-    # 2. agent-08 (SQL instant refund) -> refund_instant + WorkReceipts.
+    # 2. agent-08 (SQL instant refund) -> APPROVED Refunds row + WorkReceipts.
     r8, _ = _run_step(
         _claim(
             work_id="w-08",
@@ -1310,7 +1292,11 @@ def test_m10_vip_root_propagation_and_four_channels() -> None:
         [{"approve_refund": True, "refund_amount_cents": 4500, "reason": "VIP policy"}],
     )
     assert r8.body["outcome"] == "refund_requested"
-    assert mcp.committed_actions[-1]["action_type"] == "refund_instant"
+    ref8_id = r8.body["meta"]["refund_id"]
+    assert mcp.tables["Refunds"][(ref8_id,)]["Status"] == "APPROVED"
+    assert mcp.tables["Refunds"][(ref8_id,)]["AmountCents"] == 4500
+    assert "action_id" not in r8.body["meta"]
+    assert "action_type" not in r8.body["meta"]
     assert ("w-08",) in mcp.tables["WorkReceipts"]
 
     # 2b. agent-09 (SQL standard refund) when Gemini declines -> never forced!
@@ -1326,7 +1312,7 @@ def test_m10_vip_root_propagation_and_four_channels() -> None:
         [{"approve_refund": False, "refund_amount_cents": 0, "reason": "Declined by review"}],
     )
     assert r9.body["outcome"] == "refund_declined"
-    assert len(mcp.committed_actions) == 1  # Still only agent-08's action.
+    assert len(mcp.tables["Refunds"]) == 1  # Still only agent-08's refund row.
     assert ("w-09",) in mcp.tables["WorkReceipts"]
 
     # 2c. agent-10 (SQL propagate)
@@ -1343,7 +1329,7 @@ def test_m10_vip_root_propagation_and_four_channels() -> None:
     )
     assert ("w-10",) in mcp.tables["WorkReceipts"]
 
-    # 3. agent-12 (vector refund) -> vector_search with CustomerId filter + refund_standard.
+    # 3. agent-12 (vector refund) -> vector_search with CustomerId filter + PENDING_REVIEW Refunds row.
     r12, llm12 = _run_step(
         _claim(
             work_id="w-12",
@@ -1368,7 +1354,11 @@ def test_m10_vip_root_propagation_and_four_channels() -> None:
         "k": 5,
         "where": {"CustomerId": "c42"},
     }
-    assert mcp.committed_actions[-1]["action_type"] == "refund_standard"
+    ref12_id = r12.body["meta"]["refund_id"]
+    assert mcp.tables["Refunds"][(ref12_id,)]["Status"] == "PENDING_REVIEW"
+    assert mcp.tables["Refunds"][(ref12_id,)]["AmountCents"] == 8900
+    assert "action_id" not in r12.body["meta"]
+    assert "action_type" not in r12.body["meta"]
 
     # 3b. agent-13 (vector propagate)
     _run_step(

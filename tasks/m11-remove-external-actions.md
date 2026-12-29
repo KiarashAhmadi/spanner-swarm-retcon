@@ -12,7 +12,7 @@ Retcon recovers **agent state in Spanner**. Applications own external business e
   - **Scope:** Record the new boundary and identify superseded escrow decisions. Specify how to stop producers, inventory outstanding approvals, `PENDING`, `SENDING`, and uncompensated actions, reconcile uncertain deliveries with the application owner, and stop dispatchers before switching versions. Cover durable turns containing actions, active incidents, `ACTION` reversal policies, audit retention, rollback, and incompatible clients. Keep I9 in force until its feature is removed.
   - **Done when:** The runbook distinguishes fresh installs from upgrades, lists verifiable stop/go checks and a rollback point, and blocks cutover on unresolved work. No implicit send, retry, cancellation, or destruction of historical records is authorized.
 
-- [ ] **M11.2 Move demos and operator views to database state**
+- [x] **M11.2 Move demos and operator views to database state**
   - **Needs:** M11.1
   - **Files:** `demo/`, `dashboard/`, `e2e/`, `docs/invariants.md`, `infra/support-portal.example.yaml`, `Makefile`
   - **Scope:** Model refund decisions as tracked rows only. Remove action requests, payment mocks, portal sink and delivery receipts, approval controls, action lists, and compensation metrics from both apps and their tests. Preserve portal `WorkReceipts`, worker deduplication, handoffs, incident links, and conflict review. Replace delivery-based acceptance checks with assertions about the affected rows and independent edits.

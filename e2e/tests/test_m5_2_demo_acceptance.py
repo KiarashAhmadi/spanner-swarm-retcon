@@ -5,8 +5,10 @@ Verifies all five checks from docs/design.md §8:
      healthy commits/s from flag to 2s after containment >= 80% of 10s baseline,
      and 0 healthy steps quarantined.
   2. An agent paused mid-thought gets QuarantinedError on commit (I2).
-  3. Two escrowed refunds are CANCELLED and never received by the fake payment server;
-     one already-sent refund is COMPENSATION_REQUIRED (I4, I9).
+  3. The two newly inserted contaminated Refunds rows are deleted and the seeded
+     Refunds row is merged back to its pre-poison amount and status while an
+     independent healthy human ReviewNote edit survives; the pending contaminated
+     handoff is cancelled and removed from retcon_HandoffQueue (I4, I6, I7).
   4. Every poisoned cone row equals its exact pre-poison value after resolve, EXCEPT
      a human's overlapping edit on a poisoned row, which stays untouched with an OPEN
      ReviewItems entry (I6, I7).
@@ -37,11 +39,12 @@ from retcon_demo import (
     run_poisoned_path,
     seed_scenario,
 )
+from retcon_demo.scenario import run_human_refund_note_edit
+from retcon_demo.seed import SEEDED_REFUND_AMOUNT_CENTS, SEEDED_REFUND_STATUS
 
 from retcon_e2e import (
     ControlPlaneStack,
     DemoAcceptanceMetrics,
-    FakePaymentServer,
     format_metrics_report,
 )
 
@@ -97,25 +100,6 @@ def _wait_for_detector_ready(database: Any, timeout: float = 30.0) -> None:
     raise TimeoutError("Drift detector did not register a RUNNING partition in StreamPartitions")
 
 
-def _wait_for_action_sent(database: Any, action_id: str, timeout: float = 25.0) -> None:
-    from google.cloud import spanner
-
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with database.snapshot() as snap:
-            rows = list(
-                snap.execute_sql(
-                    "SELECT Status FROM retcon.Actions WHERE ActionId = @aid",
-                    params={"aid": action_id},
-                    param_types={"aid": spanner.param_types.STRING},
-                )
-            )
-        if rows and rows[0][0] == "SENT":
-            return
-        time.sleep(0.25)
-    raise TimeoutError(f"Action {action_id} did not transition to SENT within {timeout}s")
-
-
 def _wait_for_drift_event(
     database: Any,
     table: str,
@@ -148,7 +132,7 @@ def _wait_for_drift_event(
 def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
     spanner_env: SpannerEnv,
 ) -> None:
-    """M5.2: Automated verification of all five PoC acceptance checks (I2, I4, I5, I6, I7, I9)."""
+    """M5.2: Automated verification of all five PoC acceptance checks (I2, I4, I5, I6, I7)."""
     import retcon
     from google.cloud import spanner
 
@@ -163,23 +147,19 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
 
     ids = ScenarioIds()
 
-    with (
-        FakePaymentServer() as payment_server,
-        ControlPlaneStack(
-            project=spanner_env.project,
-            instance=spanner_env.instance,
-            database=spanner_env.database,
-        ) as stack,
-    ):
+    with ControlPlaneStack(
+        project=spanner_env.project,
+        instance=spanner_env.instance,
+        database=spanner_env.database,
+    ) as stack:
         coord_url = stack.start_coordinator()
-        stack.start_dispatcher(http_url=payment_server.url)
         stack.start_detector()
 
         # Wait until detector is actively reading RetconChanges so it observes EVERY write
         # (seed IMPORT, healthy agents, poisoned agents, human edit, RETCON undo, and rogue write).
         _wait_for_detector_ready(database)
 
-        # 1. Seed initial customers, links, orders, tickets, memories, and EscrowPolicies.
+        # 1. Seed initial customers, links, orders, tickets, refunds, and memories.
         seed = seed_scenario(client, llm, ids=ids)
 
         # 2. Start 20 healthy background agents.
@@ -193,20 +173,20 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
         healthy.start()
 
         try:
-            # 3. Run the poisoned path with real Gemini (Agent #7 -> 14 downstream -> 60 derived rows, 3 refunds).
+            # 3. Run the poisoned path with real Gemini (Agent #7 -> 14 downstream -> 60 derived rows, 3 refund writes).
             poison_res = run_poisoned_path(client, llm, seed)
             assert poison_res.llm_mode == "gemini"
             assert poison_res.llm_calls >= 4
             assert poison_res.embedding_calls >= 1
             assert len(poison_res.downstream_step_ids) == DOWNSTREAM_AGENT_COUNT
             assert len(poison_res.derived_written_rows) == EXPECTED_DERIVED_ROWS
+            assert poison_res.updated_refund_id == ids.row_id("ref-c42-1")
+            assert len(poison_res.created_refund_ids) == 2
 
-            # 4. Wait until the instant (1s hold) refund is dispatched to FakePaymentServer & marked SENT.
-            payment_server.wait_for_key(poison_res.instant_action_id, timeout=25.0)
-            _wait_for_action_sent(database, poison_res.instant_action_id, timeout=25.0)
-
-            # 5. Apply a clean HUMAN overlapping edit on Customers[c42] Notes (I7).
+            # 4. Apply a clean HUMAN overlapping edit on Customers[c42] Notes (Check #4, I7)
+            #    and a clean HUMAN disjoint ReviewNote edit on Refunds[ref-c42-1] (Check #3, I7).
             human_step_id, _, human_notes = run_human_overlapping_edit(client, ids)
+            human_note_step_id, _, expected_review_note = run_human_refund_note_edit(client, ids)
 
             # 6. Collect a clean 10.5s steady-state healthy baseline window right before flagging
             #    so [CreatedAt - 10s, CreatedAt) is an apples-to-apples comparison against
@@ -250,15 +230,8 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             mid_thread.start()
             assert mid_read_done.wait(timeout=15.0)
 
-            # 7b. Verify escrowed retcon_ActionQueue rows & pending retcon_HandoffQueue row EXIST right before flag (Check #3).
-            with database.snapshot(multi_use=True) as snap:
-                pre_aq = list(
-                    snap.execute_sql(
-                        "SELECT ActionId FROM retcon_ActionQueue WHERE ActionId IN UNNEST(@ids)",
-                        params={"ids": poison_res.escrowed_action_ids},
-                        param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
-                    )
-                )
+            # 7b. Verify pending retcon_HandoffQueue row exists right before flag (I4).
+            with database.snapshot() as snap:
                 pre_hq = list(
                     snap.execute_sql(
                         "SELECT HandoffId FROM retcon_HandoffQueue WHERE HandoffId = @hid",
@@ -266,9 +239,6 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
                         param_types={"hid": spanner.param_types.STRING},
                     )
                 )
-            assert {r[0] for r in pre_aq} == set(poison_res.escrowed_action_ids), (
-                f"Expected both escrowed retcon_ActionQueue rows before flag, got {pre_aq}"
-            )
             assert [r[0] for r in pre_hq] == [poison_res.pending_handoff_id], (
                 f"Expected pending retcon_HandoffQueue row before flag, got {pre_hq}"
             )
@@ -353,10 +323,22 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
                     param_types={"id": spanner.param_types.STRING},
                 )
             )
+            human_contain_rows = {
+                row[0]: row[1]
+                for row in snap.execute_sql(
+                    "SELECT StepId, Status FROM retcon.AgentSteps WHERE StepId IN UNNEST(@ids)",
+                    params={"ids": [human_step_id, human_note_step_id]},
+                    param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
+                )
+            }
         quarantined_healthy_steps = int(q_healthy_rows[0][0])
         quarantined_poison_steps = int(q_poison_rows[0][0])
         assert quarantined_healthy_steps == 0
         assert quarantined_poison_steps == 1 + DOWNSTREAM_AGENT_COUNT
+        assert human_contain_rows == {
+            human_step_id: "CLEAN",
+            human_note_step_id: "CLEAN",
+        }, f"Healthy human edit step was quarantined during containment: {human_contain_rows}"
 
         # ------------------------------------------------------------------
         # CHECK 2: Mid-thought agent rejected with QuarantinedError (I2)
@@ -369,30 +351,13 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             f"Expected mid-thought agent to get QuarantinedError, got {mid_outcome!r}"
         )
 
-        # ------------------------------------------------------------------
-        # CHECK 3: 2 escrowed refunds CANCELLED & never sent; 1 already-sent -> COMPENSATION_REQUIRED
-        # ------------------------------------------------------------------
+        # Verify pending contaminated handoff was cancelled and deleted from retcon_HandoffQueue (I4).
         with database.snapshot(multi_use=True) as snap:
-            action_rows = {
-                row[0]: (row[1], row[2])
-                for row in snap.execute_sql(
-                    "SELECT ActionId, Status, SentAt FROM retcon.Actions WHERE ActionId IN UNNEST(@ids)",
-                    params={"ids": [poison_res.instant_action_id, *poison_res.escrowed_action_ids]},
-                    param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
-                )
-            }
             handoff_rows = list(
                 snap.execute_sql(
                     "SELECT Status FROM retcon.Handoffs WHERE HandoffId = @hid",
                     params={"hid": poison_res.pending_handoff_id},
                     param_types={"hid": spanner.param_types.STRING},
-                )
-            )
-            post_aq = list(
-                snap.execute_sql(
-                    "SELECT ActionId FROM retcon_ActionQueue WHERE ActionId IN UNNEST(@ids)",
-                    params={"ids": poison_res.escrowed_action_ids},
-                    param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
                 )
             )
             post_hq = list(
@@ -403,34 +368,12 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
                 )
             )
 
-        assert post_aq == [], (
-            f"Escrowed retcon_ActionQueue rows not deleted by containment: {post_aq}"
-        )
         assert post_hq == [], (
             f"Pending retcon_HandoffQueue row not deleted by containment: {post_hq}"
         )
-
-        instant_status, instant_sent_at = action_rows[poison_res.instant_action_id]
-        assert instant_status == "COMPENSATION_REQUIRED"
-        assert instant_sent_at is not None
-
-        for esc_id in poison_res.escrowed_action_ids:
-            esc_status, esc_sent_at = action_rows[esc_id]
-            assert esc_status == "CANCELLED", f"Escrowed action {esc_id} had status {esc_status}"
-            assert esc_sent_at is None
-
-        received_keys = set(payment_server.idempotency_keys())
-        assert poison_res.instant_action_id in received_keys
-        for esc_id in poison_res.escrowed_action_ids:
-            assert esc_id not in received_keys, (
-                f"Escrowed action {esc_id} leaked to payment server!"
-            )
-        assert received_keys == {poison_res.instant_action_id}
         assert handoff_rows and handoff_rows[0][0] == "CANCELLED"
 
-        # ------------------------------------------------------------------
-        # CHECK 4: Surgical undo restores every poisoned row EXCEPT human's overlapping edit -> OPEN ReviewItem
-        # ------------------------------------------------------------------
+        # Resolve the contained incident before verifying Check #3 (Refunds) and Check #4 (surgical undo).
         resolve_resp = httpx.post(
             f"{coord_url}/v1/incidents/{incident_id}/resolve",
             timeout=60.0,
@@ -438,7 +381,46 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
         assert resolve_resp.status_code == 200, (
             f"Resolve failed: {resolve_resp.text}\n{stack.dump_logs()}"
         )
+        resolve_summary = resolve_resp.json()["summary"]
 
+        # ------------------------------------------------------------------
+        # CHECK 3: 2 created Refunds rows deleted; 1 seeded Refunds row merged with healthy ReviewNote preserved (I6, I7)
+        # ------------------------------------------------------------------
+        deleted_refund_rows = 0
+        for created_refund_id in poison_res.created_refund_ids:
+            created_row = _fetch_row_dict(database, "Refunds", ("RefundId",), (created_refund_id,))
+            assert created_row is None, (
+                f"Contaminated inserted Refunds[{created_refund_id}] was not deleted: {created_row}"
+            )
+            deleted_refund_rows += 1
+        assert deleted_refund_rows == 2
+
+        updated_refund_after = _fetch_row_dict(
+            database, "Refunds", ("RefundId",), (poison_res.updated_refund_id,)
+        )
+        assert updated_refund_after is not None, (
+            f"Seeded Refunds[{poison_res.updated_refund_id}] missing after resolve"
+        )
+        assert updated_refund_after["AmountCents"] == SEEDED_REFUND_AMOUNT_CENTS, (
+            f"Expected merged AmountCents={SEEDED_REFUND_AMOUNT_CENTS}, "
+            f"got {updated_refund_after['AmountCents']!r}"
+        )
+        assert updated_refund_after["Status"] == SEEDED_REFUND_STATUS, (
+            f"Expected merged Status={SEEDED_REFUND_STATUS!r}, "
+            f"got {updated_refund_after['Status']!r}"
+        )
+        assert updated_refund_after["ReviewNote"] == expected_review_note, (
+            f"Expected healthy ReviewNote={expected_review_note!r} to survive merge, "
+            f"got {updated_refund_after['ReviewNote']!r}"
+        )
+        assert updated_refund_after["OrderId"] == ids.target_orders[0][0]
+        assert updated_refund_after["CustomerId"] == ids.target_customer
+        merged_refund_rows = 1
+        refund_note_preserved = updated_refund_after["ReviewNote"] == expected_review_note
+
+        # ------------------------------------------------------------------
+        # CHECK 4: Surgical undo restores every poisoned row EXCEPT human's overlapping edit -> OPEN ReviewItem
+        # ------------------------------------------------------------------
         with database.snapshot(multi_use=True) as snap:
             review_rows = list(
                 snap.execute_sql(
@@ -448,15 +430,19 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
                     param_types={"id": spanner.param_types.STRING},
                 )
             )
-            human_step_status = list(
-                snap.execute_sql(
-                    "SELECT Status FROM retcon.AgentSteps WHERE StepId = @sid",
-                    params={"sid": human_step_id},
-                    param_types={"sid": spanner.param_types.STRING},
+            human_step_statuses = {
+                row[0]: row[1]
+                for row in snap.execute_sql(
+                    "SELECT StepId, Status FROM retcon.AgentSteps WHERE StepId IN UNNEST(@ids)",
+                    params={"ids": [human_step_id, human_note_step_id]},
+                    param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
                 )
-            )
+            }
 
-        assert human_step_status and human_step_status[0][0] == "CLEAN"
+        assert human_step_statuses == {
+            human_step_id: "CLEAN",
+            human_note_step_id: "CLEAN",
+        }
         assert len(review_rows) == 1, f"Expected 1 ReviewItem, got {review_rows}"
         rev_table, rev_key, rev_reason, rev_cols, rev_status = review_rows[0]
         assert rev_table == "Customers"
@@ -494,10 +480,38 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
                 rw_table == "Customers" and rw_key == _encode_row_key((ids.target_customer,))
             ), "RETCON step modified Customers[c42] despite OPEN human overlap review (violates I7)"
 
-        # Verify every OTHER poisoned cone row equals its exact pre-poison state!
+        # Verify coordinator resolve summary reflects MERGE on Refunds[ref-c42-1] instead of DELETE.
+        expected_deletes = sum(1 for ref in poison_res.all_poisoned_rows if ref.op == "INSERT")
+        expected_restores = sum(
+            1
+            for ref in poison_res.all_poisoned_rows
+            if ref.op == "UPDATE"
+            and (ref.table, ref.key)
+            not in {
+                ("Customers", (ids.target_customer,)),
+                ("Refunds", (poison_res.updated_refund_id,)),
+            }
+        )
+        assert resolve_summary["inserts_to_delete"] == expected_deletes, resolve_summary
+        assert resolve_summary["rows_to_restore"] == expected_restores, resolve_summary
+        assert resolve_summary["rows_to_merge"] == 1, resolve_summary
+        assert resolve_summary["reviews_required"] == 1, resolve_summary
+
+        # Verify every OTHER poisoned cone row equals its exact pre-poison state (or merged state for ref-c42-1)!
         restored_count = 0
         for ref in poison_res.all_poisoned_rows:
             if ref.table == "Customers" and ref.key == (ids.target_customer,):
+                continue
+            if ref.table == "Refunds" and ref.key == (poison_res.updated_refund_id,):
+                if (ref.table, ref.key) in seed.pre_poison_rows:
+                    for col, exp_val in seed.pre_poison_rows[(ref.table, ref.key)].items():
+                        if col == "ReviewNote":
+                            continue
+                        assert updated_refund_after[col] == exp_val, (
+                            f"Mismatch on {ref.table}{ref.key}.{col}: "
+                            f"got {updated_refund_after[col]!r}, expected {exp_val!r}"
+                        )
+                restored_count += 1
                 continue
             current = _fetch_row_dict(database, ref.table, PK_COLS[ref.table], ref.key)
             if ref.op == "INSERT":
@@ -566,9 +580,9 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             healthy_other_errors=throughput.other_errors,
             quarantined_healthy_steps=quarantined_healthy_steps,
             mid_thought_rejected=True,
-            cancelled_actions=len(poison_res.escrowed_action_ids),
-            compensation_actions=1,
-            payment_server_requests=len(payment_server.requests()),
+            deleted_refund_rows=deleted_refund_rows,
+            merged_refund_rows=merged_refund_rows,
+            refund_note_preserved=refund_note_preserved,
             restored_rows=restored_count,
             retcon_written_rows=len(retcon_write_rows),
             open_review_items=len(review_rows),

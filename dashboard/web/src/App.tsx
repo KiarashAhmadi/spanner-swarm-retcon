@@ -30,7 +30,6 @@ function AppRoutes() {
       <Route path="/governance" element={<GovernanceView />} />
       <Route path="/policies" element={<GovernanceView />} />
       <Route path="/alerts" element={<GovernanceView />} />
-      <Route path="/actions" element={<GovernanceView />} />
       <Route path="/lens-check" element={<LensCheckView />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

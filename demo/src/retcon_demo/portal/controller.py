@@ -6,7 +6,6 @@ Exposes:
   require ``X-Retcon-Portal-Role: supervisor``)
 - ``/internal/work/{work_id}/*`` (authenticated via worker OIDC SA)
 - ``POST /internal/reconcile`` (authenticated via scheduler OIDC SA)
-- ``POST /internal/receipts`` (authenticated via sink OIDC SA)
 
 Dispatches newly created ``portal.TaskOutbox`` entries to Cloud Tasks (or a
 no-op enqueuer when ``PORTAL_TASKS_QUEUE`` is unset) immediately after commit.
@@ -449,14 +448,6 @@ def create_controller_app(
         data = await _run_sync(portal_store.list_orders, limit=limit)
         return JSONResponse(data)
 
-    async def desk_list_receipts(request: Request) -> JSONResponse:
-        _, _, err = _check_staff(request)
-        if err:
-            return err
-        limit = _parse_int_param(request.query_params.get("limit"), 100)
-        data = await _run_sync(portal_store.list_receipts, limit=limit)
-        return JSONResponse(data)
-
     # ------------------------------------------------------------------
     # Supervisor-only run routes
     # ------------------------------------------------------------------
@@ -733,7 +724,7 @@ def create_controller_app(
             return _error_response(400, str(exc), "BAD_REQUEST")
 
     # ------------------------------------------------------------------
-    # Scheduler & sink internal routes
+    # Scheduler internal routes
     # ------------------------------------------------------------------
 
     async def internal_reconcile(request: Request) -> JSONResponse:
@@ -744,26 +735,6 @@ def create_controller_app(
         dispatched = await asyncio.to_thread(flush_outbox, portal_store, task_enqueuer, outbox)
         summary["dispatched_outbox"] = dispatched
         return JSONResponse(summary)
-
-    async def internal_receipts(request: Request) -> JSONResponse:
-        err = _check_auth(request, config.allowed_sink_sas)
-        if err:
-            return err
-        try:
-            body = await _read_json_body(request, required=True)
-            data = await _run_sync(
-                portal_store.record_receipt,
-                idempotency_key=str(body.get("idempotency_key") or ""),
-                action_id=str(body.get("action_id") or "") or None,
-                kind=str(body.get("kind") or ""),
-                action_type=str(body.get("action_type") or ""),
-                payload=body.get("payload"),
-            )
-            return JSONResponse(data)
-        except ValueError as exc:
-            return _error_response(400, str(exc), "BAD_REQUEST")
-        except PortalError as exc:
-            return _error_response(exc.status_code, str(exc), exc.code)
 
     return Starlette(
         routes=[
@@ -781,7 +752,6 @@ def create_controller_app(
             Route("/api/desk/activity", desk_list_activity, methods=["GET"]),
             Route("/api/desk/runs", desk_list_runs, methods=["GET"]),
             Route("/api/desk/orders", desk_list_orders, methods=["GET"]),
-            Route("/api/desk/receipts", desk_list_receipts, methods=["GET"]),
             # Supervisor-only run controls
             Route("/api/desk/runs", desk_start_run, methods=["POST"]),
             Route("/api/desk/runs/{run_id}/stop", desk_stop_run, methods=["POST"]),
@@ -808,9 +778,8 @@ def create_controller_app(
             Route("/internal/work/{work_id}/finish", internal_finish, methods=["POST"]),
             Route("/internal/work/{work_id}/fail", internal_fail, methods=["POST"]),
             Route("/internal/work/{work_id}/quarantined", internal_quarantined, methods=["POST"]),
-            # Scheduler & sink internal
+            # Scheduler internal
             Route("/internal/reconcile", internal_reconcile, methods=["POST"]),
-            Route("/internal/receipts", internal_receipts, methods=["POST"]),
         ],
         lifespan=lifespan,
     )

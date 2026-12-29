@@ -53,6 +53,7 @@ CREATE TABLE Refunds (
   CustomerId STRING(64),
   AmountCents INT64,
   Status STRING(32),
+  ReviewNote STRING(512),
   RetconStepId STRING(36),
   RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (RefundId);

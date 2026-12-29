@@ -4,7 +4,7 @@ Requires a temporary database initialized with ``0001_retcon_core.sql``,
 ``demo/schema/support_swarm.sql``, and ``demo/schema/support_portal.sql``
 (created and dropped by ``controlplane/internal/testdb/withdb``).
 
-Covers invariants I1, I2, I6, I7, I8, I9, I10, I12, and I13 without an emulator.
+Covers invariants I1, I2, I6, I7, I8, I10, I12, and I13 without an emulator.
 """
 
 from __future__ import annotations
@@ -265,10 +265,10 @@ def test_m10_i8_concurrency_20_slots_run_race_and_budget_caps(
 
 
 @pytest.mark.portal_integration
-def test_m10_i2_i7_i9_vip_seed_overlap_quarantine_masking_and_receipts(
+def test_m10_i2_i7_vip_seed_overlap_and_quarantine_masking(
     portal_store: PortalStore,
 ) -> None:
-    """Verify VIP run seed, blind HUMAN overlap (I7), quarantine masking, and receipt dedup (I9)."""
+    """Verify VIP run seed, blind HUMAN overlap (I7), and quarantine masking."""
     vip_res, outbox, vip_status = portal_store.start_run(
         mode="vip",
         duration_seconds=None,
@@ -356,34 +356,6 @@ def test_m10_i2_i7_i9_vip_seed_overlap_quarantine_masking_and_receipts(
         match = next(c for c in listed["cases"] if c["ticket_id"] == email_tid)
         assert match["quarantined"] is True
         assert match["subject"] == "Restricted — under Retcon investigation"
-
-        # Sandbox receipt deduplication (primary + compensation, I9).
-        act_id = f"act-{uuid.uuid4().hex[:10]}"
-        r1 = portal_store.record_receipt(
-            idempotency_key=act_id,
-            kind="refund",
-            action_type="refund_instant",
-            payload={"action_id": act_id},
-        )
-        r2 = portal_store.record_receipt(
-            idempotency_key=act_id,
-            kind="refund",
-            action_type="refund_instant",
-            payload={"action_id": act_id},
-        )
-        rc = portal_store.record_receipt(
-            idempotency_key=f"{act_id}:compensation",
-            kind="compensation",
-            action_type="refund_instant",
-            payload={"action_id": act_id},
-        )
-        assert r1["delivery_count"] == 1
-        assert r2["delivery_count"] == 2
-        assert rc["delivery_count"] == 1
-        assert rc["kind"] == "compensation"
-        receipts = portal_store.list_receipts()["receipts"]
-        keys = {r["idempotency_key"] for r in receipts}
-        assert act_id in keys and f"{act_id}:compensation" in keys
     finally:
         portal_store.stop_run(run_id, actor="sup@example.test")
         portal_store.archive_run(run_id, archived=True)
@@ -397,3 +369,6 @@ def test_m10_i2_i7_i9_vip_seed_overlap_quarantine_masking_and_receipts(
     cfg = portal_store.config
     app = create_controller_app(cfg, store=portal_store, enqueuer=NoopTaskEnqueuer())
     assert app is not None
+    route_paths = {getattr(r, "path", "") for r in app.routes}
+    assert "/api/desk/receipts" not in route_paths
+    assert "/internal/receipts" not in route_paths

@@ -80,7 +80,6 @@ class ControllerConfig:
     allowed_web_sas: frozenset[str] = frozenset()
     allowed_worker_sas: frozenset[str] = frozenset()
     allowed_scheduler_sas: frozenset[str] = frozenset()
-    allowed_sink_sas: frozenset[str] = frozenset()
     tasks_queue: str = ""
     tasks_sa: str = ""
     worker_url: str = ""
@@ -110,7 +109,6 @@ class ControllerConfig:
             allowed_web_sas=_env_emails(source, "PORTAL_ALLOWED_WEB_SA"),
             allowed_worker_sas=_env_emails(source, "PORTAL_ALLOWED_WORKER_SA"),
             allowed_scheduler_sas=_env_emails(source, "PORTAL_ALLOWED_SCHEDULER_SA"),
-            allowed_sink_sas=_env_emails(source, "PORTAL_ALLOWED_SINK_SA"),
             tasks_queue=_env_str(source, "PORTAL_TASKS_QUEUE"),
             tasks_sa=_env_str(source, "PORTAL_TASKS_SA"),
             worker_url=_env_str(source, "PORTAL_WORKER_URL").rstrip("/"),
@@ -177,26 +175,4 @@ class WorkerConfig:
             max_output_tokens=_env_int(source, "PORTAL_MAX_OUTPUT_TOKENS", 512, minimum=64),
             database_id=_env_str(source, "PORTAL_DATABASE_ID", "support-portal"),
             dashboard_url=_env_str(source, "PORTAL_DASHBOARD_URL").rstrip("/"),
-        )
-
-
-@dataclass(frozen=True)
-class SinkConfig:
-    """Configuration for the HTTP sandbox refund/compensation sink (zero Spanner IAM)."""
-
-    controller_url: str
-    host: str = "0.0.0.0"
-    port: int = 8080
-    auth_mode: str = "cloud-run"
-    allowed_dispatcher_sas: frozenset[str] = frozenset()
-
-    @classmethod
-    def from_env(cls, env: Mapping[str, str] | None = None) -> SinkConfig:
-        source = os.environ if env is None else env
-        return cls(
-            controller_url=_env_required(source, "PORTAL_CONTROLLER_URL").rstrip("/"),
-            host=_env_str(source, "HOST", "0.0.0.0"),
-            port=_env_int(source, "PORT", 8080, minimum=1),
-            auth_mode=_validate_auth_mode(_env_str(source, "PORTAL_AUTH_MODE", "cloud-run")),
-            allowed_dispatcher_sas=_env_emails(source, "PORTAL_ALLOWED_DISPATCHER_SA"),
         )

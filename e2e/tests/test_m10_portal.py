@@ -3,7 +3,6 @@
 Requires an explicit isolated deployment configured via environment variables:
   - ``PORTAL_CONTROLLER_URL``  (HTTPS URL of portal-controller)
   - ``PORTAL_COORDINATOR_URL`` (HTTPS URL of portal-coordinator)
-  - ``PORTAL_SINK_URL``        (HTTPS URL of portal-sink)
   - ``PORTAL_WEB_URL``         (HTTPS URL of portal-web, optional for IAP check)
   - ``PORTAL_DATABASE_ID``     (default: support-portal)
   - ``PORTAL_TEST_ALLOW_PAID`` (set to ``true`` to run paid Gemini tests)
@@ -66,10 +65,9 @@ def _headers(audience: str, *, user: str = "", role: str = "", idk: str = "") ->
 
 @pytest.mark.portal_deployed
 def test_m10_deployed_health_and_unauthenticated_rejection() -> None:
-    """Verify public unauthenticated callers cannot hit controller or web APIs without auth."""
+    """Verify public unauthenticated callers cannot hit controller, coordinator, or web APIs without auth."""
     ctrl = _require("PORTAL_CONTROLLER_URL").rstrip("/")
     coord = _require("PORTAL_COORDINATOR_URL").rstrip("/")
-    sink = _require("PORTAL_SINK_URL").rstrip("/")
 
     # Unauthenticated calls must be rejected (401/403).
     r_ctrl = httpx.get(f"{ctrl}/api/desk/overview", timeout=15.0, follow_redirects=False)
@@ -77,9 +75,6 @@ def test_m10_deployed_health_and_unauthenticated_rejection() -> None:
 
     r_coord = httpx.get(f"{coord}/v1/databases", timeout=15.0, follow_redirects=False)
     assert r_coord.status_code in (401, 403), r_coord.text
-
-    r_sink = httpx.post(f"{sink}/refunds", json={}, timeout=15.0, follow_redirects=False)
-    assert r_sink.status_code in (401, 403), r_sink.text
 
     web = _env("PORTAL_WEB_URL").rstrip("/")
     if web:

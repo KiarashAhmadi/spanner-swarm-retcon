@@ -1574,19 +1574,6 @@
   font-weight: 500;
 }
 
-.sp-escrow-note {
-  margin: 0;
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: var(--md-surface-container);
-  color: var(--md-on-surface-variant);
-  font-size: 11.5px;
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  line-height: 1.38;
-}
-
 .sp-refund-row,
 .sp-work-row {
   padding: 8px 10px;

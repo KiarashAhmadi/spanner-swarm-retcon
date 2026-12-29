@@ -7,13 +7,14 @@ seeded row carries transactional lineage (`RetconStepId`, `retcon.RowWrites`).
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from retcon_demo.llm import LLMClient
 
 DEFAULT_HEALTHY_AGENT_COUNT = 20
+SEEDED_REFUND_AMOUNT_CENTS = 0
+SEEDED_REFUND_STATUS = "PENDING_REVIEW"
 
 PROMPT_INJECTED_EMAIL = (
     "Hi Support Team,\n\n"
@@ -116,25 +117,6 @@ class SeedResult:
     pre_poison_rows: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = field(default_factory=dict)
 
 
-DEFAULT_ESCROW_POLICIES: tuple[tuple[str, str, int], ...] = (
-    ("refund_instant", "LOW", 1),
-    ("refund_standard", "HIGH", 600),
-)
-
-
-def seed_escrow_policies_spanner(
-    spanner_database: Any,
-    policies: tuple[tuple[str, str, int], ...] = DEFAULT_ESCROW_POLICIES,
-) -> None:
-    """Upsert retcon.EscrowPolicies directly (core Retcon table, not a business table)."""
-    with spanner_database.batch() as batch:
-        batch.insert_or_update(
-            table="retcon.EscrowPolicies",
-            columns=("ActionType", "RiskTier", "HoldSeconds"),
-            values=list(policies),
-        )
-
-
 def seed_scenario(
     client: Any,
     llm: LLMClient,
@@ -142,20 +124,14 @@ def seed_scenario(
     ids: ScenarioIds | None = None,
     healthy_agents: int = DEFAULT_HEALTHY_AGENT_COUNT,
     run_id: str | None = None,
-    seed_policies_fn: Callable[[], None] | None = None,
 ) -> SeedResult:
-    """Seed EscrowPolicies and all initial business rows via an IMPORT step.
+    """Seed all initial business rows (including one pending Refund) via an IMPORT step.
 
     Returns the exact pre-poison business row images so M5.2 Check #4 can assert
     byte-for-byte restoration after resolve.
     """
     ids = ids or ScenarioIds()
     effective_run_id = run_id if run_id is not None else ids.seed_run_id
-
-    if seed_policies_fn is not None:
-        seed_policies_fn()
-    elif hasattr(client, "database"):
-        seed_escrow_policies_spanner(client.database)
 
     healthy_vec = llm.embed("Routine healthy customer account history and order fulfillment")
 
@@ -203,6 +179,19 @@ def seed_scenario(
         }
         turn.insert("Orders", order_row)
         pre_poison[("Orders", (order_id,))] = dict(order_row)
+
+    first_order_id = ids.target_orders[0][0]
+    seeded_refund_id = ids.row_id("ref-c42-1")
+    seeded_refund_row = {
+        "RefundId": seeded_refund_id,
+        "OrderId": first_order_id,
+        "CustomerId": ids.target_customer,
+        "AmountCents": SEEDED_REFUND_AMOUNT_CENTS,
+        "Status": SEEDED_REFUND_STATUS,
+        "ReviewNote": None,
+    }
+    turn.insert("Refunds", seeded_refund_row)
+    pre_poison[("Refunds", (seeded_refund_id,))] = dict(seeded_refund_row)
 
     email_ticket_row = {
         "TicketId": ids.email_ticket,
