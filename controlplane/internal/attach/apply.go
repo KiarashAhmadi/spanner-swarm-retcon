@@ -12,7 +12,7 @@ import (
 )
 
 // CountQueueMessages returns the number of currently queued rows in
-// retcon_HandoffQueue and retcon_ActionQueue (skipping queues that do not exist).
+// retcon_HandoffQueue (skipping it when absent).
 func CountQueueMessages(ctx context.Context, client *spanner.Client, report *InspectReport) (QueueCounts, error) {
 	var counts QueueCounts
 	if report == nil || len(report.Retcon.ExistingQueues) == 0 {
@@ -28,13 +28,6 @@ func CountQueueMessages(ctx context.Context, client *spanner.Client, report *Ins
 			return counts, err
 		}
 		counts.HandoffQueue = n
-	}
-	if existing[store.QueueAction] {
-		n, err := countTableRows(ctx, client, store.QueueAction)
-		if err != nil {
-			return counts, err
-		}
-		counts.ActionQueue = n
 	}
 	return counts, nil
 }

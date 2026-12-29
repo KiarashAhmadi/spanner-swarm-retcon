@@ -176,6 +176,13 @@ Checked on the real regional Cloud Spanner Enterprise instance (`200` processing
 - **Untracked `portal` schema isolation:** `portal.*` tables carry no `RetconStepId` column and are absent from `retcon.TrackedTables`, so `retcon apply` (10 `_Clean` views, 25 metadata changes) and `retcon-sdk` dynamic catalog discovery ignore them automatically without affecting tracked business tables. Checked via `retcon apply -f infra/support-portal.example.yaml --apply` on a real instance.
 - **Python client multi-query snapshots:** `google-cloud-spanner` raises `ValueError: Cannot re-use single-use snapshot` whenever more than one `execute_sql` runs inside `with database.snapshot() as snap:`; multi-query read paths (including helper lookups like `_load_active_quarantines`) must use `database.snapshot(multi_use=True)`. Checked against the real instance during M10 integration testing.
 
+### M11.5 (Retiring Action Objects)
+
+Checked on the real `200` PU Cloud Spanner Enterprise instance on `2026-12-29`:
+
+- **Single-batch retirement DDL:** `ALTER CHANGE STREAM RetconChanges SET FOR ...` (dropping `retcon.Actions`), `CREATE OR REPLACE PROPERTY GRAPH retcon.RetconGraph ...` (in named schema `retcon`, omitting the `Action` node and `QueuedAction` edge), `DROP QUEUE retcon_ActionQueue`, `DROP INDEX retcon.ActionsByStep`, `DROP INDEX retcon.ActionsByStatus`, `DROP TABLE retcon.Actions`, and `DROP TABLE retcon.EscrowPolicies` all succeed together in a single `UpdateDatabaseDdl` batch.
+- **Property graph metadata in `INFORMATION_SCHEMA`:** `INFORMATION_SCHEMA.PROPERTY_GRAPHS` exposes `PROPERTY_GRAPH_METADATA_JSON` (`JSON`) containing `nodeTables[].{baseTableName, labelNames}` and `edgeTables[].{baseTableName, labelNames}` (with `baseTableName` formatted as `"retcon.Actions"`).
+
 ## From the public docs
 
 - Queues, Spanner Graph, and vector indexes all need Enterprise or Enterprise Plus edition.

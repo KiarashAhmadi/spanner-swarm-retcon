@@ -89,4 +89,4 @@ CREATE PROPERTY GRAPH SupportGraph
 -- Watch all demo business tables and recovery tables; never watch retcon.StreamPartitions or retcon.DriftEvents.
 ALTER CHANGE STREAM RetconChanges
   SET FOR Customers, CustomerLinks, Tickets, Orders, Refunds, AgentMemory,
-          retcon.Incidents, retcon.Actions, retcon.ReviewItems, retcon.QuarantinedRows;
+          retcon.Incidents, retcon.ReviewItems, retcon.QuarantinedRows;

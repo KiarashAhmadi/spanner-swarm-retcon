@@ -433,8 +433,8 @@ func TestContainmentQueryPlans_NoFullTableScan(t *testing.T) {
 
 	// Sanity-check that our full-scan detector actually flags a known full table scan.
 	probePlan, err := client.Single().AnalyzeQuery(ctx, spanner.Statement{
-		SQL:    `SELECT ActionId FROM retcon.Actions WHERE ActionType = @t`,
-		Params: map[string]any{"t": "dispatch_webhook"},
+		SQL:    `SELECT HandoffId FROM retcon.Handoffs WHERE ToAgent = @t`,
+		Params: map[string]any{"t": "worker-agent"},
 	})
 	if err != nil {
 		t.Fatalf("AnalyzeQuery(probe) error: %v", err)

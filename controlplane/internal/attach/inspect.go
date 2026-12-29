@@ -39,8 +39,7 @@ const (
 )
 
 // legacyCoreRawNames are default-schema table names that strongly indicate a
-// pre-M6.1 un-namespaced Retcon installation (excluding generic "Actions",
-// which is reported in IsolatedSameNameTables instead).
+// pre-M6.1 un-namespaced Retcon installation.
 var legacyCoreRawNames = map[string]bool{
 	"AgentSteps":       true,
 	"RowWrites":        true,
@@ -59,9 +58,7 @@ var legacyCoreRawNames = map[string]bool{
 
 // isolatedSameNameCoreRawNames are core table raw names that commonly appear in
 // customer schemas and coexist cleanly with retcon.<Name>.
-var isolatedSameNameCoreRawNames = map[string]bool{
-	"Actions": true,
-}
+var isolatedSameNameCoreRawNames = map[string]bool{}
 
 // PKColumnInfo describes one primary-key column in an InspectReport.
 type PKColumnInfo struct {
@@ -95,6 +92,45 @@ type CoreColumnInfo struct {
 	Nullable    bool   `json:"nullable"`
 }
 
+// LegacyActionObjects describes pre-M11.5 external-action schema objects still
+// present in a database (D35).
+type LegacyActionObjects struct {
+	Tables         []string `json:"tables,omitempty"`
+	Indexes        []string `json:"indexes,omitempty"`
+	Queues         []string `json:"queues,omitempty"`
+	GraphHasAction bool     `json:"graph_has_action,omitempty"`
+	ChangeStreams  []string `json:"change_streams,omitempty"`
+}
+
+// Any reports whether at least one legacy external-action schema object exists.
+func (l *LegacyActionObjects) Any() bool {
+	return l != nil && (len(l.Tables) > 0 || len(l.Indexes) > 0 || len(l.Queues) > 0 || l.GraphHasAction || len(l.ChangeStreams) > 0)
+}
+
+// Summary returns a concise, deterministic description of present legacy objects.
+func (l *LegacyActionObjects) Summary() string {
+	if !l.Any() {
+		return ""
+	}
+	var parts []string
+	if len(l.Tables) > 0 {
+		parts = append(parts, "tables: "+strings.Join(l.Tables, ", "))
+	}
+	if len(l.Indexes) > 0 {
+		parts = append(parts, "indexes: "+strings.Join(l.Indexes, ", "))
+	}
+	if len(l.Queues) > 0 {
+		parts = append(parts, "queues: "+strings.Join(l.Queues, ", "))
+	}
+	if l.GraphHasAction {
+		parts = append(parts, "property graph: "+store.GraphRetcon+" (Action/QueuedAction)")
+	}
+	if len(l.ChangeStreams) > 0 {
+		parts = append(parts, "change streams: "+strings.Join(l.ChangeStreams, ", "))
+	}
+	return strings.Join(parts, "; ")
+}
+
 // RetconStatus summarizes the current state of Retcon objects in a database.
 type RetconStatus struct {
 	SchemaExists           bool                                 `json:"schema_exists"`
@@ -109,6 +145,20 @@ type RetconStatus struct {
 	WatchedTables          []string                             `json:"watched_tables"`
 	LegacyCollisions       []string                             `json:"legacy_collisions,omitempty"`
 	IsolatedSameNameTables []string                             `json:"isolated_same_name_tables,omitempty"`
+	LegacyActionObjects    *LegacyActionObjects                 `json:"legacy_action_objects,omitempty"`
+}
+
+// HasLegacyActionObjects reports whether the database still contains any
+// pre-M11.5 external-action schema objects (D35).
+func (r *RetconStatus) HasLegacyActionObjects() bool {
+	return r != nil && r.LegacyActionObjects.Any()
+}
+
+func (r *RetconStatus) ensureLegacyActionObjects() *LegacyActionObjects {
+	if r.LegacyActionObjects == nil {
+		r.LegacyActionObjects = &LegacyActionObjects{}
+	}
+	return r.LegacyActionObjects
 }
 
 // InspectReport captures everything needed to inspect a target Spanner database
@@ -357,8 +407,11 @@ func inspectTablesAndColumns(ctx context.Context, ro *spanner.ReadOnlyTransactio
 		canonical := store.CanonicalTableName(schema, name)
 
 		if tableType == "QUEUE" {
-			if canonical == store.QueueHandoff || canonical == store.QueueAction {
+			if canonical == store.QueueHandoff {
 				report.Retcon.ExistingQueues = append(report.Retcon.ExistingQueues, canonical)
+			} else if canonical == legacyQueueAction {
+				legacy := report.Retcon.ensureLegacyActionObjects()
+				legacy.Queues = append(legacy.Queues, canonical)
 			}
 			continue
 		}
@@ -368,6 +421,10 @@ func inspectTablesAndColumns(ctx context.Context, ro *spanner.ReadOnlyTransactio
 
 		if schema == store.SchemaRetcon {
 			report.Retcon.ExistingTables = append(report.Retcon.ExistingTables, canonical)
+			if canonical == legacyTableActions || canonical == legacyTableEscrowPolicies {
+				legacy := report.Retcon.ensureLegacyActionObjects()
+				legacy.Tables = append(legacy.Tables, canonical)
+			}
 			if canonical == store.TableTrackedTables {
 				hasTrackedTablesTable = true
 			}
@@ -403,6 +460,10 @@ func inspectTablesAndColumns(ctx context.Context, ro *spanner.ReadOnlyTransactio
 	sort.Strings(report.Retcon.ExistingQueues)
 	sort.Strings(report.Retcon.LegacyCollisions)
 	sort.Strings(report.Retcon.IsolatedSameNameTables)
+	if report.Retcon.LegacyActionObjects != nil {
+		sort.Strings(report.Retcon.LegacyActionObjects.Tables)
+		sort.Strings(report.Retcon.LegacyActionObjects.Queues)
+	}
 	if len(report.Retcon.LegacyCollisions) > 0 {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("default-schema legacy Retcon-named table(s) detected: %s", strings.Join(report.Retcon.LegacyCollisions, ", ")))
 	}
@@ -694,6 +755,9 @@ func inspectRetconIndexes(ctx context.Context, ro *spanner.ReadOnlyTransaction, 
 		row, err := iter.Next()
 		if err == iterator.Done {
 			sort.Strings(report.Retcon.ExistingIndexes)
+			if report.Retcon.LegacyActionObjects != nil {
+				sort.Strings(report.Retcon.LegacyActionObjects.Indexes)
+			}
 			return nil
 		}
 		if err != nil {
@@ -703,13 +767,18 @@ func inspectRetconIndexes(ctx context.Context, ro *spanner.ReadOnlyTransaction, 
 		if err := row.Columns(&schema, &idxName); err != nil {
 			return fmt.Errorf("scan retcon index: %w", err)
 		}
-		report.Retcon.ExistingIndexes = append(report.Retcon.ExistingIndexes, store.CanonicalTableName(schema, idxName))
+		canonical := store.CanonicalTableName(schema, idxName)
+		report.Retcon.ExistingIndexes = append(report.Retcon.ExistingIndexes, canonical)
+		if canonical == legacyIndexActionsByStep || canonical == legacyIndexActionsByStatus {
+			legacy := report.Retcon.ensureLegacyActionObjects()
+			legacy.Indexes = append(legacy.Indexes, canonical)
+		}
 	}
 }
 
 func inspectPropertyGraphs(ctx context.Context, ro *spanner.ReadOnlyTransaction, report *InspectReport) error {
 	iter := ro.Query(ctx, spanner.Statement{
-		SQL: `SELECT PROPERTY_GRAPH_SCHEMA, PROPERTY_GRAPH_NAME
+		SQL: `SELECT PROPERTY_GRAPH_SCHEMA, PROPERTY_GRAPH_NAME, PROPERTY_GRAPH_METADATA_JSON
 		      FROM INFORMATION_SCHEMA.PROPERTY_GRAPHS
 		      WHERE PROPERTY_GRAPH_SCHEMA = 'retcon'`,
 	})
@@ -723,11 +792,19 @@ func inspectPropertyGraphs(ctx context.Context, ro *spanner.ReadOnlyTransaction,
 			return fmt.Errorf("inspect property graphs: %w", err)
 		}
 		var schema, name string
-		if err := row.Columns(&schema, &name); err != nil {
+		var metaJSON spanner.NullJSON
+		if err := row.Columns(&schema, &name, &metaJSON); err != nil {
 			return fmt.Errorf("scan property graph: %w", err)
 		}
 		if store.CanonicalTableName(schema, name) == store.GraphRetcon {
 			report.Retcon.GraphExists = true
+			hasAction, err := graphMetadataHasAction(metaJSON)
+			if err != nil {
+				return fmt.Errorf("decode %s metadata: %w", store.GraphRetcon, err)
+			}
+			if hasAction {
+				report.Retcon.ensureLegacyActionObjects().GraphHasAction = true
+			}
 		}
 	}
 }
@@ -737,36 +814,64 @@ func inspectChangeStreams(ctx context.Context, ro *spanner.ReadOnlyTransaction, 
 		SQL:    `SELECT CHANGE_STREAM_NAME FROM INFORMATION_SCHEMA.CHANGE_STREAMS WHERE CHANGE_STREAM_NAME = @stream`,
 		Params: map[string]any{"stream": report.Retcon.StreamName},
 	})
-	defer streamIter.Stop()
-	if _, err := streamIter.Next(); err == iterator.Done {
-		return nil
-	} else if err != nil {
+	_, err := streamIter.Next()
+	streamIter.Stop()
+	if err != nil && err != iterator.Done {
 		return fmt.Errorf("inspect change streams: %w", err)
 	}
-	report.Retcon.StreamExists = true
+	if err == nil {
+		report.Retcon.StreamExists = true
+		wtIter := ro.Query(ctx, spanner.Statement{
+			SQL: `SELECT TABLE_SCHEMA, TABLE_NAME
+			      FROM INFORMATION_SCHEMA.CHANGE_STREAM_TABLES
+			      WHERE CHANGE_STREAM_NAME = @stream
+			      ORDER BY TABLE_SCHEMA, TABLE_NAME`,
+			Params: map[string]any{"stream": report.Retcon.StreamName},
+		})
+		for {
+			row, wErr := wtIter.Next()
+			if wErr == iterator.Done {
+				break
+			}
+			if wErr != nil {
+				wtIter.Stop()
+				return fmt.Errorf("inspect change stream tables: %w", wErr)
+			}
+			var schema, name string
+			if cErr := row.Columns(&schema, &name); cErr != nil {
+				wtIter.Stop()
+				return fmt.Errorf("scan change stream table: %w", cErr)
+			}
+			report.Retcon.WatchedTables = append(report.Retcon.WatchedTables, store.CanonicalTableName(schema, name))
+		}
+		wtIter.Stop()
+		sort.Strings(report.Retcon.WatchedTables)
+	}
 
-	wtIter := ro.Query(ctx, spanner.Statement{
-		SQL: `SELECT TABLE_SCHEMA, TABLE_NAME
+	// Discover ALL change streams watching retcon.Actions regardless of stream name.
+	actIter := ro.Query(ctx, spanner.Statement{
+		SQL: `SELECT DISTINCT CHANGE_STREAM_NAME
 		      FROM INFORMATION_SCHEMA.CHANGE_STREAM_TABLES
-		      WHERE CHANGE_STREAM_NAME = @stream
-		      ORDER BY TABLE_SCHEMA, TABLE_NAME`,
-		Params: map[string]any{"stream": report.Retcon.StreamName},
+		      WHERE TABLE_SCHEMA = 'retcon' AND TABLE_NAME = 'Actions'
+		      ORDER BY CHANGE_STREAM_NAME`,
 	})
-	defer wtIter.Stop()
+	defer actIter.Stop()
 	for {
-		row, err := wtIter.Next()
-		if err == iterator.Done {
-			sort.Strings(report.Retcon.WatchedTables)
+		row, aErr := actIter.Next()
+		if aErr == iterator.Done {
+			if report.Retcon.LegacyActionObjects != nil {
+				sort.Strings(report.Retcon.LegacyActionObjects.ChangeStreams)
+			}
 			return nil
 		}
-		if err != nil {
-			return fmt.Errorf("inspect change stream tables: %w", err)
+		if aErr != nil {
+			return fmt.Errorf("inspect change streams watching %s: %w", legacyTableActions, aErr)
 		}
-		var schema, name string
-		if err := row.Columns(&schema, &name); err != nil {
-			return fmt.Errorf("scan change stream table: %w", err)
+		var streamName string
+		if cErr := row.Columns(&streamName); cErr != nil {
+			return fmt.Errorf("scan legacy change stream name: %w", cErr)
 		}
-		report.Retcon.WatchedTables = append(report.Retcon.WatchedTables, store.CanonicalTableName(schema, name))
+		report.Retcon.ensureLegacyActionObjects().ChangeStreams = append(report.Retcon.ensureLegacyActionObjects().ChangeStreams, streamName)
 	}
 }
 

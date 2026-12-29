@@ -124,7 +124,7 @@ func TestUpgradeArgsAndSubcommandDispatch(t *testing.T) {
 	if code := run([]string{"--help"}, baseEnv, &stdout, &stderr); code != 0 {
 		t.Fatalf("run(--help) = %d, want 0", code)
 	}
-	for _, cmd := range []string{"inspect", "attach", "detach", "upgrade"} {
+	for _, cmd := range []string{"inspect", "attach", "detach", "upgrade", "retire-actions"} {
 		if !strings.Contains(stdout.String(), cmd) {
 			t.Errorf("help output missing subcommand %q:\n%s", cmd, stdout.String())
 		}
@@ -146,5 +146,54 @@ func TestUpgradeArgsAndSubcommandDispatch(t *testing.T) {
 	}
 	if stdout.String() != "hook-ok" || !reflect.DeepEqual(gotArgs, []string{"--flag=1"}) {
 		t.Fatalf("test-hook got out=%q args=%v", stdout.String(), gotArgs)
+	}
+}
+
+func TestRetireActionsArgsAndDispatch(t *testing.T) {
+	baseEnv := envMap(map[string]string{
+		"RETCON_SPANNER_PROJECT":  "proj-env",
+		"RETCON_SPANNER_INSTANCE": "inst-env",
+		"RETCON_DATABASE":         "db-env",
+	})
+
+	// Default dry-run.
+	cfg, err := parseRetireActionsArgs(nil, baseEnv)
+	if err != nil {
+		t.Fatalf("parseRetireActionsArgs default: %v", err)
+	}
+	if !cfg.dryRun || cfg.apply || cfg.ackFile != "" || cfg.project != "proj-env" || cfg.instance != "inst-env" || cfg.database != "db-env" {
+		t.Fatalf("unexpected default retire-actions cfg: %+v", cfg)
+	}
+
+	// Explicit --apply and --ack-file.
+	cfg, err = parseRetireActionsArgs([]string{"--database=other-db", "--apply", "--ack-file=/tmp/ack.json"}, baseEnv)
+	if err != nil {
+		t.Fatalf("parseRetireActionsArgs --apply: %v", err)
+	}
+	if !cfg.apply || cfg.dryRun || cfg.database != "other-db" || cfg.ackFile != "/tmp/ack.json" {
+		t.Fatalf("unexpected --apply retire-actions cfg: %+v", cfg)
+	}
+
+	// Mutual exclusion of --dry-run=true and --apply=true.
+	if _, err := parseRetireActionsArgs([]string{"--dry-run=true", "--apply=true"}, baseEnv); err == nil {
+		t.Fatal("expected error when both --dry-run=true and --apply=true are passed")
+	}
+
+	// Unexpected positional arg rejected.
+	if _, err := parseRetireActionsArgs([]string{"extra"}, baseEnv); err == nil {
+		t.Fatal("expected error for unexpected positional argument")
+	}
+
+	// Missing env vars exits 2 via dispatch.
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"retire-actions"}, envMap(nil), &stdout, &stderr); code != 2 {
+		t.Fatalf("run(retire-actions) without env = %d, want 2 (stderr=%q)", code, stderr.String())
+	}
+
+	// Unreadable --ack-file exits 1 before contacting Spanner.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"retire-actions", "--ack-file=/nonexistent/retcon-ack.json"}, baseEnv, &stdout, &stderr); code != 1 {
+		t.Fatalf("run(retire-actions) bad ack-file = %d, want 1 (stderr=%q)", code, stderr.String())
 	}
 }

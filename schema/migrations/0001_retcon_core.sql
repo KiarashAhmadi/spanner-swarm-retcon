@@ -1,12 +1,11 @@
 -- 0001_retcon_core.sql
--- Core Retcon lineage, quarantine, escrow, review, drift, queue, property graph,
+-- Core Retcon lineage, quarantine, review, drift, queue, property graph,
 -- and change stream schema.
 --
 -- Core tables, indexes, and the property graph live inside the `retcon` named schema.
--- Queues (`retcon_HandoffQueue`, `retcon_ActionQueue`) and the change stream
--- (`RetconChanges`) remain at top level because Cloud Spanner does not currently
--- support queues or change streams inside named schemas, nor cross-schema interleaving
--- (see docs/spanner-notes.md and D18).
+-- The queue (`retcon_HandoffQueue`) and the change stream (`RetconChanges`) remain at
+-- top level because Cloud Spanner does not currently support queues or change streams
+-- inside named schemas, nor cross-schema interleaving (see docs/spanner-notes.md and D18).
 
 ALTER DATABASE `${DATABASE}` SET OPTIONS (version_retention_period = '7d');
 
@@ -78,39 +77,6 @@ CREATE TABLE retcon.Handoffs (
 CREATE INDEX retcon.HandoffsByStep ON retcon.Handoffs(StepId);
 CREATE NULL_FILTERED INDEX retcon.HandoffsByConsumer ON retcon.Handoffs(ConsumedByStepId);
 CREATE UNIQUE NULL_FILTERED INDEX retcon.HandoffsByReplayOf ON retcon.Handoffs(ReplayOf);
-
-CREATE TABLE retcon.EscrowPolicies (
-  ActionType STRING(64) NOT NULL,
-  RiskTier STRING(16) NOT NULL,        -- LOW | MEDIUM | HIGH
-  HoldSeconds INT64 NOT NULL,
-  SinkType STRING(16),
-  SinkConfig JSON,
-  CompensationSinkType STRING(16),
-  CompensationSinkConfig JSON,
-  HoldRules JSON
-) PRIMARY KEY (ActionType);
-
-CREATE TABLE retcon.Actions (
-  ActionId STRING(36) NOT NULL,        -- also the idempotency key
-  StepId STRING(36) NOT NULL,
-  ActionType STRING(64) NOT NULL,
-  Payload JSON NOT NULL,
-  Status STRING(24) NOT NULL,          -- PENDING | SENDING | SENT | CANCELLED | COMPENSATION_REQUIRED
-  HoldUntil TIMESTAMP NOT NULL,
-  SendingAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
-  SentAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
-  IncidentId STRING(36),
-  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
-  ApprovalStatus STRING(16),
-  ApprovedBy STRING(128),
-  ApprovedAt TIMESTAMP,
-  CompensationStatus STRING(16),
-  CompensationSentAt TIMESTAMP,
-  CompensationSendingAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)
-) PRIMARY KEY (ActionId);
-
-CREATE INDEX retcon.ActionsByStep ON retcon.Actions(StepId);
-CREATE INDEX retcon.ActionsByStatus ON retcon.Actions(Status, SendingAt);
 
 CREATE TABLE retcon.Incidents (
   IncidentId STRING(36) NOT NULL,
@@ -266,25 +232,19 @@ CREATE TABLE retcon.NamedQueries (
   Enabled BOOL NOT NULL
 ) PRIMARY KEY (QueryName);
 
--- Top-level non-interleaved queues (Spanner disallows queues in named schemas and
--- cross-schema interleaving; kept in sync with retcon.Handoffs / retcon.Actions via
--- transactional Send/Ack).
+-- Top-level non-interleaved queue (Spanner disallows queues in named schemas and
+-- cross-schema interleaving; kept in sync with retcon.Handoffs via transactional
+-- Send/Ack).
 CREATE QUEUE retcon_HandoffQueue (
   HandoffId STRING(36) NOT NULL,
   Payload JSON NOT NULL                -- {"to_agent": "..."} only
 ) PRIMARY KEY (HandoffId);
 
-CREATE QUEUE retcon_ActionQueue (
-  ActionId STRING(36) NOT NULL,
-  Payload JSON NOT NULL                -- {"action_type": "..."} only
-) PRIMARY KEY (ActionId);
-
 CREATE PROPERTY GRAPH retcon.RetconGraph
   NODE TABLES (
     retcon.AgentSteps KEY (StepId) LABEL Step PROPERTIES (StepId, AgentId, RunId, Kind, Status, IncidentId, CommitTs),
     retcon.RowWrites AS WrittenRows KEY (StepId, TableName, RowKey) LABEL WrittenRow PROPERTIES (TableName, RowKey, Op, CommitTs),
-    retcon.Handoffs KEY (HandoffId) LABEL Handoff PROPERTIES (HandoffId, ToAgent, Status),
-    retcon.Actions KEY (ActionId) LABEL Action PROPERTIES (ActionId, ActionType, Status)
+    retcon.Handoffs KEY (HandoffId) LABEL Handoff PROPERTIES (HandoffId, ToAgent, Status)
   )
   EDGE TABLES (
     retcon.StepInputs AS Fed KEY (SourceStepId, StepId, Kind, TableName, RowKey)
@@ -298,18 +258,14 @@ CREATE PROPERTY GRAPH retcon.RetconGraph
     retcon.Handoffs AS SentHandoff KEY (HandoffId)
       SOURCE KEY (StepId) REFERENCES AgentSteps (StepId)
       DESTINATION KEY (HandoffId) REFERENCES Handoffs (HandoffId)
-      LABEL SentHandoff NO PROPERTIES,
-    retcon.Actions AS QueuedAction KEY (ActionId)
-      SOURCE KEY (StepId) REFERENCES AgentSteps (StepId)
-      DESTINATION KEY (ActionId) REFERENCES Actions (ActionId)
-      LABEL QueuedAction NO PROPERTIES
+      LABEL SentHandoff NO PROPERTIES
   );
 
 -- Top-level change stream (Spanner disallows change streams in named schemas).
 -- Watches core recovery tables by default; attach/fixture DDL expands this list with
 -- opted-in business tables. Never watch retcon.StreamPartitions or retcon.DriftEvents.
 CREATE CHANGE STREAM RetconChanges
-  FOR retcon.Incidents, retcon.Actions, retcon.ReviewItems, retcon.QuarantinedRows
+  FOR retcon.Incidents, retcon.ReviewItems, retcon.QuarantinedRows
   OPTIONS (
     retention_period = '7d',
     value_capture_type = 'NEW_ROW_AND_OLD_VALUES'

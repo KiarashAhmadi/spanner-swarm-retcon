@@ -266,7 +266,6 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
             report = json.loads(inspect_res.stdout)
             assert report["dialect"] == "GOOGLE_STANDARD_SQL"
             assert report["retcon"]["schema_exists"] is False
-            assert "Actions" in report["retcon"]["isolated_same_name_tables"]
 
             tables_by_name = {t["name"]: t for t in report["tables"]}
             assert set(tables_by_name) == {

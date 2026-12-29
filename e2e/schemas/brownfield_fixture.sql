@@ -31,7 +31,7 @@ CREATE TABLE Transfers (
 CREATE INDEX TransfersByFrom ON Transfers(FromAccountId);
 CREATE INDEX TransfersByTo ON Transfers(ToAccountId);
 
--- Colliding customer default-schema table (must coexist untouched with retcon.Actions).
+-- Untracked customer default-schema table (must remain completely untouched).
 CREATE TABLE Actions (
   ActionId STRING(64) NOT NULL,
   Description STRING(256)

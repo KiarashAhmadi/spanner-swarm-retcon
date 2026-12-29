@@ -3,6 +3,8 @@ package attach
 import (
 	"fmt"
 	"strings"
+
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
 // FormatInspectReport renders an InspectReport as a concise human-readable summary.
@@ -32,6 +34,27 @@ func FormatInspectReport(report *InspectReport) string {
 	}
 	if len(report.Retcon.LegacyCollisions) > 0 {
 		fmt.Fprintf(&b, "  legacy collisions: %s\n", strings.Join(report.Retcon.LegacyCollisions, ", "))
+	}
+
+	if report.Retcon.HasLegacyActionObjects() {
+		leg := report.Retcon.LegacyActionObjects
+		b.WriteString("\nLegacy action objects:\n")
+		if len(leg.Tables) > 0 {
+			fmt.Fprintf(&b, "  tables: %s\n", strings.Join(leg.Tables, ", "))
+		}
+		if len(leg.Indexes) > 0 {
+			fmt.Fprintf(&b, "  indexes: %s\n", strings.Join(leg.Indexes, ", "))
+		}
+		if len(leg.Queues) > 0 {
+			fmt.Fprintf(&b, "  queues: %s\n", strings.Join(leg.Queues, ", "))
+		}
+		if leg.GraphHasAction {
+			fmt.Fprintf(&b, "  property graph: %s (Action/QueuedAction)\n", store.GraphRetcon)
+		}
+		if len(leg.ChangeStreams) > 0 {
+			fmt.Fprintf(&b, "  change streams watching %s: %s\n", legacyTableActions, strings.Join(leg.ChangeStreams, ", "))
+		}
+		b.WriteString("  action: run 'retcon retire-actions' to inspect and drop them\n")
 	}
 
 	fmt.Fprintf(&b, "\nCustomer tables (%d):\n", len(report.Tables))

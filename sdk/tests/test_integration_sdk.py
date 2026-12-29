@@ -688,11 +688,10 @@ def test_I1_I2_named_schema_table_and_catalog_exclusions(retcon_client: Client) 
         "Actions",
         "UntrackedNotes",
         TABLE_AGENT_STEPS,
-        "retcon.Actions",
+        TABLE_HANDOFFS,
         TABLE_REVIEW_ITEMS,
         TABLE_TRACKED_TABLES,
         QUEUE_HANDOFF,
-        "retcon_ActionQueue",
     ):
         assert excluded not in catalog
 
@@ -707,7 +706,7 @@ def test_I1_I2_named_schema_table_and_catalog_exclusions(retcon_client: Client) 
     assert entities_meta.raw_name == "Entities"
     assert entities_meta.tracking_mode == TRACKING_MODE_INLINE
 
-    # Default-schema Actions table coexists cleanly with retcon.Actions without colliding.
+    # Untracked default-schema Actions table remains untouched by Retcon.
     cust_action_id = _uid("cust-act")
 
     def _insert_untracked_action(txn: spanner.transaction.Transaction) -> None:
@@ -775,14 +774,14 @@ def test_I1_I2_named_schema_table_and_catalog_exclusions(retcon_client: Client) 
         }
         assert (res1.step_id, "app.Assets", encode_row_key([a1])) in inputs2
         assert (res1.step_id, "app.Assets", encode_row_key([a2])) in inputs2
-        retcon_action_rows = list(
+        cust_action_rows = list(
             snap.execute_sql(
-                "SELECT ActionId FROM retcon.Actions WHERE ActionId = @aid",
+                "SELECT Note FROM Actions WHERE ActionId = @aid",
                 params={"aid": cust_action_id},
                 param_types={"aid": param_types.STRING},
             )
         )
-        assert retcon_action_rows == []
+        assert cust_action_rows == [["customer"]]
 
     # Quarantining res2 blocks reads of app.Assets[a1] (D8/I2).
     _quarantine_step_and_rows(

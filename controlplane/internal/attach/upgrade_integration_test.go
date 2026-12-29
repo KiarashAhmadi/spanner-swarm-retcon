@@ -35,7 +35,7 @@ type schemaIndexSnapshot struct {
 	IsNullFlt bool
 }
 
-func snapshotRetconSchema(t *testing.T, ctx context.Context, client *spanner.Client) ([]string, []schemaColumnSnapshot, []schemaIndexSnapshot) {
+func snapshotRetconSchema(t *testing.T, ctx context.Context, client *spanner.Client) ([]string, []schemaColumnSnapshot, []schemaIndexSnapshot, []string) {
 	t.Helper()
 
 	var tables []string
@@ -91,7 +91,24 @@ func snapshotRetconSchema(t *testing.T, ctx context.Context, client *spanner.Cli
 		t.Fatalf("query retcon indexes: %v", err)
 	}
 
-	return tables, cols, idxs
+	var queues []string
+	qIter := client.Single().Query(ctx, spanner.Statement{
+		SQL: `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+		      WHERE TABLE_SCHEMA = '' AND TABLE_TYPE = 'QUEUE' AND TABLE_NAME LIKE 'retcon_%'
+		      ORDER BY TABLE_NAME`,
+	})
+	if err := qIter.Do(func(r *spanner.Row) error {
+		var name string
+		if err := r.Columns(&name); err != nil {
+			return err
+		}
+		queues = append(queues, name)
+		return nil
+	}); err != nil {
+		t.Fatalf("query retcon queues: %v", err)
+	}
+
+	return tables, cols, idxs, queues
 }
 
 // TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase verifies D20 / I6 / I8:
@@ -147,10 +164,10 @@ func TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase(t *testing.T) {
 		spanner.Insert(store.TableAgentSteps,
 			[]string{"StepId", "AgentId", "RunId", "TurnSeq", "Kind", "CommitTs", "Status"},
 			[]any{"s-upg-1", "agent-upg", "run-upg", int64(1), store.StepKindAgent, spanner.CommitTimestamp, store.StepStatusClean}),
-		spanner.Insert(store.TableEscrowPolicies,
+		spanner.Insert("retcon.EscrowPolicies",
 			[]string{"ActionType", "RiskTier", "HoldSeconds"},
 			[]any{"refund.issue", "HIGH", int64(900)}),
-		spanner.Insert(store.TableActions,
+		spanner.Insert("retcon.Actions",
 			[]string{"ActionId", "StepId", "ActionType", "Payload", "Status", "HoldUntil", "CreatedAt"},
 			[]any{"a-upg-1", "s-upg-1", "refund.issue", spanner.NullJSON{Value: map[string]any{"amount": 25}, Valid: true}, "PENDING", now.Add(time.Hour), spanner.CommitTimestamp}),
 		spanner.Insert(store.TableDriftEvents,
@@ -165,16 +182,31 @@ func TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inspect(m6 before): %v", err)
 	}
+	if !repBefore.Retcon.HasLegacyActionObjects() {
+		t.Fatalf("expected M6 report to detect legacy action objects: %+v", repBefore.Retcon)
+	}
 	plan, err := attach.BuildUpgradePlan(repBefore, attach.UpgradeOptions{DatabaseID: m6DB})
 	if err != nil {
 		t.Fatalf("BuildUpgradePlan(m6): %v", err)
 	}
-	if plan.IsNoop() || len(plan.DDL) != 19 {
-		t.Fatalf("expected 19 additive upgrade statements, got %d:\n%s", len(plan.DDL), strings.Join(plan.DDL, "\n"))
+	// M6 -> current additive upgrade adds 1 column (DriftEvents.TransactionTag) + 7 tables = 8 statements,
+	// leaving legacy retcon.Actions and retcon.EscrowPolicies untouched with a warning (D35).
+	if plan.IsNoop() || len(plan.DDL) != 8 {
+		t.Fatalf("expected 8 additive upgrade statements, got %d:\n%s", len(plan.DDL), strings.Join(plan.DDL, "\n"))
+	}
+	hasLegacyWarn := false
+	for _, w := range plan.Warnings {
+		if strings.Contains(w, "legacy external-action objects detected") {
+			hasLegacyWarn = true
+			break
+		}
+	}
+	if !hasLegacyWarn {
+		t.Fatalf("expected legacy action warning in upgrade plan, got %v", plan.Warnings)
 	}
 	joinedDDL := strings.Join(plan.DDL, "\n")
-	if !strings.Contains(joinedDDL, "ALTER TABLE retcon.Actions ADD COLUMN CompensationSendingAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)") {
-		t.Fatalf("upgrade plan missing nullable ADD COLUMN CompensationSendingAt:\n%s", joinedDDL)
+	if !strings.Contains(joinedDDL, "ALTER TABLE retcon.DriftEvents ADD COLUMN TransactionTag STRING(64)") {
+		t.Fatalf("upgrade plan missing nullable ADD COLUMN TransactionTag:\n%s", joinedDDL)
 	}
 	for _, stmt := range plan.DDL {
 		up := strings.ToUpper(strings.TrimSpace(stmt))
@@ -188,15 +220,17 @@ func TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase(t *testing.T) {
 		t.Fatalf("ApplyUpgrade(m6): %v", err)
 	}
 
-	// 3. Verify existing rows survived intact with NULL in new columns and RetconGraph works.
-	actRow, err := m6Client.Single().ReadRow(ctx, store.TableActions, spanner.Key{"a-upg-1"}, []string{"ActionId", "ApprovalStatus", "CompensationStatus"})
+	// 3. Verify legacy action rows survived untouched and RetconGraph still works.
+	actRow, err := m6Client.Single().ReadRow(ctx, "retcon.Actions", spanner.Key{"a-upg-1"}, []string{"ActionId", "Status"})
 	if err != nil {
 		t.Fatalf("read upgraded retcon.Actions row: %v", err)
 	}
-	var gotAID string
-	var gotApproval, gotComp spanner.NullString
-	if err := actRow.Columns(&gotAID, &gotApproval, &gotComp); err != nil || gotAID != "a-upg-1" || gotApproval.Valid || gotComp.Valid {
-		t.Fatalf("upgraded retcon.Actions row = (%q, %v, %v, err=%v)", gotAID, gotApproval, gotComp, err)
+	var gotAID, gotStatus string
+	if err := actRow.Columns(&gotAID, &gotStatus); err != nil || gotAID != "a-upg-1" || gotStatus != "PENDING" {
+		t.Fatalf("upgraded retcon.Actions row = (%q, %q, err=%v)", gotAID, gotStatus, err)
+	}
+	if _, err := m6Client.Single().ReadRow(ctx, "retcon.EscrowPolicies", spanner.Key{"refund.issue"}, []string{"RiskTier"}); err != nil {
+		t.Fatalf("read upgraded retcon.EscrowPolicies row: %v", err)
 	}
 	gIter := m6Client.Single().Query(ctx, spanner.Statement{
 		SQL: `GRAPH ` + store.GraphRetcon + ` MATCH (s:Step {StepId: 's-upg-1'})-[:QueuedAction]->(a:Action) RETURN a.ActionId`,
@@ -211,7 +245,7 @@ func TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase(t *testing.T) {
 		t.Fatalf("RetconGraph query returned (%q, %v), want a-upg-1", graphAID, err)
 	}
 
-	// 4. Re-inspect and assert a second upgrade plan is empty.
+	// 4. Re-inspect: second upgrade plan is empty; attach and detach refuse while legacy objects exist.
 	repAfter, err := attach.Inspect(ctx, project, instance, m6DB)
 	if err != nil {
 		t.Fatalf("Inspect(m6 after): %v", err)
@@ -223,12 +257,54 @@ func TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase(t *testing.T) {
 	if !plan2.IsNoop() {
 		t.Fatalf("expected second upgrade plan to be empty, got:\n%s", strings.Join(plan2.DDL, "\n"))
 	}
+	if _, err := attach.BuildAttachPlan(repAfter, attach.AttachOptions{DatabaseID: m6DB, AllTables: true}); err == nil || !strings.Contains(err.Error(), "database contains legacy external-action objects") {
+		t.Fatalf("expected BuildAttachPlan refusal before retiring actions, got %v", err)
+	}
+	if _, err := attach.BuildDetachPlan(repAfter, attach.DetachOptions{All: true}, attach.QueueCounts{}); err == nil || !strings.Contains(err.Error(), "database contains legacy external-action objects") {
+		t.Fatalf("expected BuildDetachPlan refusal before retiring actions, got %v", err)
+	}
 
-	upgTables, upgCols, upgIdxs := snapshotRetconSchema(t, ctx, m6Client)
+	// 5. retire-actions is blocked by the seeded PENDING action on the M6 schema (no ApprovalStatus/CompensationSentAt columns).
+	blockedPlan, err := attach.ApplyRetireActions(ctx, project, instance, m6DB, nil)
+	if err == nil || blockedPlan == nil || !blockedPlan.Blocked {
+		t.Fatalf("expected ApplyRetireActions without ack to be blocked, got plan=%+v err=%v", blockedPlan, err)
+	}
+
+	// Retire with an exact acknowledgment covering a-upg-1.
+	ack := &attach.RetireActionsAck{
+		AcknowledgedBy: "operator@example.com",
+		Note:           "Reconciled seeded M6 test action prior to retiring action storage",
+		Actions: []attach.ActionAckEntry{
+			{
+				ActionID:       "a-upg-1",
+				ReconciledWith: "payments-owner@example.com",
+				Note:           "Confirmed never dispatched",
+			},
+		},
+	}
+	retirePlan, err := attach.ApplyRetireActions(ctx, project, instance, m6DB, ack)
+	if err != nil || retirePlan.Blocked || retirePlan.IsNoop() {
+		t.Fatalf("ApplyRetireActions(with ack) failed: plan=%+v err=%v", retirePlan, err)
+	}
+	repRetired, err := attach.Inspect(ctx, project, instance, m6DB)
+	if err != nil {
+		t.Fatalf("Inspect(m6 retired): %v", err)
+	}
+	if repRetired.Retcon.HasLegacyActionObjects() {
+		t.Fatalf("expected no legacy action objects after retire-actions, got %+v", repRetired.Retcon.LegacyActionObjects)
+	}
+	if _, err := m6Client.Single().ReadRow(ctx, store.TableAgentSteps, spanner.Key{"s-upg-1"}, []string{"Status"}); err != nil {
+		t.Fatalf("AgentSteps row lost after retire-actions: %v", err)
+	}
+	if _, err := m6Client.Single().ReadRow(ctx, store.TableDriftEvents, spanner.Key{"SampleTable", `["k1"]`, now}, []string{"ModType"}); err != nil {
+		t.Fatalf("DriftEvents row lost after retire-actions: %v", err)
+	}
+
+	upgTables, upgCols, upgIdxs, upgQueues := snapshotRetconSchema(t, ctx, m6Client)
 	m6Client.Close()
 	dropM6()
 
-	// 5. Create a fresh M7 database and assert exact INFORMATION_SCHEMA parity.
+	// 6. Create a fresh database and assert exact INFORMATION_SCHEMA parity.
 	freshDB := randomAttachDBID(t)
 	t.Cleanup(func() {
 		dropCtx, dropCancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -248,7 +324,7 @@ func TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase(t *testing.T) {
 	}
 	defer freshClient.Close()
 
-	freshTables, freshCols, freshIdxs := snapshotRetconSchema(t, ctx, freshClient)
+	freshTables, freshCols, freshIdxs, freshQueues := snapshotRetconSchema(t, ctx, freshClient)
 
 	if !reflect.DeepEqual(upgTables, freshTables) {
 		t.Fatalf("retcon tables mismatch:\nupgraded: %v\nfresh:    %v", upgTables, freshTables)
@@ -258,5 +334,8 @@ func TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase(t *testing.T) {
 	}
 	if !reflect.DeepEqual(upgIdxs, freshIdxs) {
 		t.Fatalf("retcon indexes mismatch:\nupgraded: %+v\nfresh:    %+v", upgIdxs, freshIdxs)
+	}
+	if !reflect.DeepEqual(upgQueues, freshQueues) {
+		t.Fatalf("retcon queues mismatch:\nupgraded: %v\nfresh:    %v", upgQueues, freshQueues)
 	}
 }

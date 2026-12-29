@@ -634,43 +634,33 @@ databases:
 		Retcon: attach.RetconStatus{
 			SchemaExists: true,
 			ExistingTables: []string{
-				store.TableActions, store.TableAgentSteps, store.TableAlerts,
+				store.TableAgentSteps, store.TableAlerts,
 				store.TableDriftEvents, store.TableDriftRules,
-				store.TableEscrowPolicies, store.TableGuardRules, store.TableGuardTriggers,
+				store.TableGuardRules, store.TableGuardTriggers,
 				store.TableHandoffs, store.TableIncidents, store.TableNamedQueries, store.TablePendingTurns,
 				store.TableQuarantinedRows, store.TableReviewItems, store.TableRowHeads,
 				store.TableRowWrites, store.TableStepInputs, store.TableStepScopes,
 				store.TableStreamPartitions, store.TableTablePolicies, store.TableTrackedTables,
 			},
 			ExistingColumns: map[string][]string{
-				store.TableActions: {
-					"ActionId", "StepId", "ActionType", "Payload", "Status",
-					"HoldUntil", "SendingAt", "SentAt", "IncidentId", "CreatedAt",
-					"ApprovalStatus", "ApprovedBy", "ApprovedAt", "CompensationStatus", "CompensationSentAt", "CompensationSendingAt",
-				},
-				store.TableEscrowPolicies: {
-					"ActionType", "RiskTier", "HoldSeconds",
-					"SinkType", "SinkConfig", "CompensationSinkType", "CompensationSinkConfig", "HoldRules",
-				},
 				store.TableDriftEvents: {
 					"TableName", "RowKey", "CommitTs", "ModType", "ServerTransactionId", "TransactionTag", "DetectedAt",
 				},
 			},
 			ExistingIndexes: []string{
-				store.IndexActionsByStatus, store.IndexActionsByStep,
 				store.IndexAgentStepsByConversation, store.IndexAgentStepsByIncident,
 				store.IndexHandoffsByConsumer, store.IndexHandoffsByReplayOf,
 				store.IndexHandoffsByStep, store.IndexIncidentsByStep,
 				store.IndexQuarantinedRowsByIncident, store.IndexRowWritesByRow,
 				store.IndexStepInputsByRow, store.IndexStepInputsByStep,
 			},
-			ExistingQueues: []string{store.QueueAction, store.QueueHandoff},
+			ExistingQueues: []string{store.QueueHandoff},
 			GraphExists:    true,
 			StreamName:     store.DefaultChangeStream,
 			StreamExists:   true,
 			WatchedTables: []string{
 				"Accounts", "ledger.LedgerEntries",
-				store.TableActions, store.TableIncidents, store.TableQuarantinedRows, store.TableReviewItems,
+				store.TableIncidents, store.TableQuarantinedRows, store.TableReviewItems,
 			},
 		},
 	}
@@ -692,6 +682,44 @@ databases:
 	}
 	if out := FormatApplyPlan(secondPlan); !strings.Contains(out, "no changes required") {
 		t.Fatalf("expected 'no changes required' in output, got %q", out)
+	}
+}
+
+func TestBuildApplyPlan_RefusesLegacyActionObjects(t *testing.T) {
+	yamlSrc := `
+apiVersion: retcon.dev/v1
+databases:
+  - id: legacy-db
+    project: proj
+    instance: inst
+    database: legacy-db
+    tables:
+      - {name: Accounts, tracking: inline}
+`
+	cfg, err := Parse([]byte(yamlSrc), mapEnv(nil))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	report := &attach.InspectReport{
+		Project:  "proj",
+		Instance: "inst",
+		Database: "legacy-db",
+		Dialect:  attach.DialectGoogleSQL,
+		Retcon: attach.RetconStatus{
+			SchemaExists: true,
+			StreamName:   store.DefaultChangeStream,
+			LegacyActionObjects: &attach.LegacyActionObjects{
+				Tables: []string{"retcon.Actions", "retcon.EscrowPolicies"},
+				Queues: []string{"retcon_ActionQueue"},
+			},
+		},
+	}
+	if _, err := BuildApplyPlan(report, nil, &cfg.Databases[0], false); err == nil {
+		t.Fatal("expected BuildApplyPlan to refuse database with legacy action objects")
+	} else if !strings.Contains(err.Error(), "database contains legacy external-action objects") ||
+		!strings.Contains(err.Error(), "retcon retire-actions") ||
+		!strings.Contains(err.Error(), `infra/README.md, "Removing external actions (M11 cutover runbook)"`) {
+		t.Fatalf("unexpected refusal error: %v", err)
 	}
 }
 

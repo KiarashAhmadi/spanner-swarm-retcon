@@ -4,10 +4,10 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
 
 - Core migrations live in `migrations/` (`0001_<name>.sql`, ...) and are applied in lexical order in a single create-database operation (optionally alongside workload DDL passed via `migrate.CreateDatabaseWithExtraDDL` / `withdb --extra-ddl`).
 - Statements are `;`-separated with `--` line comments; `${DATABASE}` is substituted with the target database ID by the migration loader.
-- Shared golden test vectors live in [rowkey_vectors.json](rowkey_vectors.json) (7 PK types) and [hold_rule_vectors.json](hold_rule_vectors.json) (dynamic escrow `HoldRules` evaluation) and are verified by both Go and Python unit tests.
+- Shared golden test vectors live in [rowkey_vectors.json](rowkey_vectors.json) (7 PK types) and are verified by both Go and Python unit tests.
 - Any migration added or changed here must update this README and affected Go and Python code in the same commit.
 
-> **Planned scope change (M11.5, [D34, D35](../docs/decisions.md)):** `retcon.EscrowPolicies`, `retcon.Actions`, `retcon.ActionsByStep`, `retcon.ActionsByStatus`, `retcon_ActionQueue`, the `Action` node / `QueuedAction` edge in `retcon.RetconGraph`, the `retcon.Actions` change-stream entry, and `hold_rule_vectors.json` will be removed from fresh installs in M11.5 and dropped from existing databases only via the explicit `retcon retire-actions --apply` command (see [infra/README.md](../infra/README.md#removing-external-actions-m11-cutover-runbook)). `retcon upgrade` stays additive and never drops them.
+> **Upgrading pre-M11.5 databases:** Fresh installs omit the retired external-action objects ([D34, D35](../docs/decisions.md)). Existing databases keep them until dropped explicitly via `retcon retire-actions --apply` (see [infra/README.md](../infra/README.md#removing-external-actions-m11-cutover-runbook)); `retcon upgrade` stays additive and never drops them.
 
 ## Row Key Encoding (`rowkey_vectors.json`)
 
@@ -18,7 +18,7 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
 ## Namespace & Canonical Table Names (D18)
 
 - Core Retcon tables, indexes, and the property graph live inside the `retcon` named schema (`CREATE SCHEMA retcon`).
-- Queues (`retcon_HandoffQueue`, `retcon_ActionQueue`, non-interleaved) and the change stream (`RetconChanges`) remain at top level because Cloud Spanner does not currently support queues or change streams inside named schemas, nor cross-schema interleaving (see [docs/spanner-notes.md](../docs/spanner-notes.md)).
+- The queue (`retcon_HandoffQueue`, non-interleaved) and the change stream (`RetconChanges`) remain at top level because Cloud Spanner does not currently support queues or change streams inside named schemas, nor cross-schema interleaving (see [docs/spanner-notes.md](../docs/spanner-notes.md)).
 - `TableName` columns are `STRING(260) NOT NULL` to store canonical `schema.table` names (`name` for default schema `''`, `schema.name` for named schemas).
 - `FORCE_INDEX` hints targeting named-schema indexes must wrap the entire `schema.index` name in a single pair of backticks: ``@{FORCE_INDEX=`retcon.RowWritesByRow`}``.
 
@@ -27,7 +27,7 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
 ### Database Options & Schema
 
 - **`ALTER DATABASE` (`version_retention_period = '7d'`)**: Retains 7 days of MVCC version history for surgical pre-image undo.
-- **`CREATE SCHEMA retcon`**: Isolates all core Retcon metadata objects from customer tables (e.g. a default-schema customer table named `Actions` coexists cleanly with `retcon.Actions`).
+- **`CREATE SCHEMA retcon`**: Isolates all core Retcon metadata objects from customer tables (e.g. a default-schema customer table named `Incidents` coexists cleanly with `retcon.Incidents`).
 
 ### Tables, Indexes, and Queues
 
@@ -45,11 +45,6 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
   - `retcon.HandoffsByConsumer` (`NULL_FILTERED` on `(ConsumedByStepId)`): Finds handoffs consumed by contaminated steps for healing replay.
   - `retcon.HandoffsByReplayOf` (`UNIQUE NULL_FILTERED` on `(ReplayOf)`): Makes healing replay idempotent.
 - **`retcon_HandoffQueue`** (top-level non-interleaved `CREATE QUEUE`): Spanner queue carrying lightweight delivery metadata (`{"to_agent": "..."}`) for `retcon.Handoffs`. Received via `RECEIVE_retcon_HandoffQueue(...)`; kept in sync transactionally via `Send`/`Ack`.
-- **`retcon.EscrowPolicies`**: Hold windows, sink routing, compensation routing, and dynamic hold rules per external action type (`ActionType`, `RiskTier`, `HoldSeconds`, `SinkType`, `SinkConfig`, `CompensationSinkType`, `CompensationSinkConfig`, `HoldRules`). `RiskTier` is `LOW`, `MEDIUM`, or `HIGH`.
-- **`retcon.Actions`**: Durable external side-effect requests (`ActionId`, `StepId`, `ActionType`, `Payload`, `Status`, `HoldUntil`, `SendingAt`, `SentAt`, `IncidentId`, `CreatedAt`, `ApprovalStatus`, `ApprovedBy`, `ApprovedAt`, `CompensationStatus`, `CompensationSentAt`, `CompensationSendingAt`). `ActionId` also serves as the external idempotency key. `Status` is `PENDING`, `SENDING`, `SENT`, `CANCELLED`, or `COMPENSATION_REQUIRED`.
-  - `retcon.ActionsByStep` (`(StepId)`): Finds actions produced by a step during containment.
-  - `retcon.ActionsByStatus` (`(Status, SendingAt)`): Supports crash recovery scans for actions stuck in `SENDING`.
-- **`retcon_ActionQueue`** (top-level non-interleaved `CREATE QUEUE`): Spanner queue carrying lightweight dispatch metadata (`{"action_type": "..."}`) with delivery delayed until `HoldUntil`. Received via `RECEIVE_retcon_ActionQueue(...)`; kept in sync transactionally via `Send`/`Ack`.
 - **`retcon.Incidents`**: Recovery incident state machine (`IncidentId`, `FlaggedStepId`, `Reason`, `FlaggedBy`, `Phase`, `Sweeps`, `CreatedAt`, `ContainedAt`, `ResolvedAt`). `Phase` is `FLAGGED`, `CONTAINING`, `CONTAINED`, `RESOLVING`, `REVIEW`, or `RESOLVED`.
   - `retcon.IncidentsByStep` (`UNIQUE` on `(FlaggedStepId)`): Ensures flagging the same step twice is idempotent.
 - **`retcon.QuarantinedRows`**: Active/historical poison intervals `[PoisonTs, RestoredTs)` per `(TableName, RowKey, IncidentId)`.
@@ -69,8 +64,8 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
 
 ### Property Graph
 
-- **`retcon.RetconGraph`**: Property graph over `retcon.AgentSteps` (`Step`), `retcon.RowWrites` (`WrittenRow`), `retcon.Handoffs` (`Handoff`), and `retcon.Actions` (`Action`) connected by `retcon.StepInputs` (`Fed`), `retcon.RowWrites` (`Wrote`), `retcon.Handoffs` (`SentHandoff`), and `retcon.Actions` (`QueuedAction`).
+- **`retcon.RetconGraph`**: Property graph over `retcon.AgentSteps` (`Step`), `retcon.RowWrites` (`WrittenRow`), and `retcon.Handoffs` (`Handoff`) connected by `retcon.StepInputs` (`Fed`), `retcon.RowWrites` (`Wrote`), and `retcon.Handoffs` (`SentHandoff`).
 
 ### Change Stream
 
-- **`RetconChanges`** (top-level `CREATE CHANGE STREAM`, read via `READ_RetconChanges(...)`): Watches core recovery tables (`retcon.Incidents`, `retcon.Actions`, `retcon.ReviewItems`, `retcon.QuarantinedRows`) with `retention_period = '7d'` and `value_capture_type = 'NEW_ROW_AND_OLD_VALUES'`. Workload attach or fixture DDL expands the watch list with `ALTER CHANGE STREAM RetconChanges SET FOR ...` to include tracked business tables. Intentionally excludes `retcon.StreamPartitions` and `retcon.DriftEvents` to prevent a self-feeding loop.
+- **`RetconChanges`** (top-level `CREATE CHANGE STREAM`, read via `READ_RetconChanges(...)`): Watches core recovery tables (`retcon.Incidents`, `retcon.ReviewItems`, `retcon.QuarantinedRows`) with `retention_period = '7d'` and `value_capture_type = 'NEW_ROW_AND_OLD_VALUES'`. Workload attach or fixture DDL expands the watch list with `ALTER CHANGE STREAM RetconChanges SET FOR ...` to include tracked business tables. Intentionally excludes `retcon.StreamPartitions` and `retcon.DriftEvents` to prevent a self-feeding loop.

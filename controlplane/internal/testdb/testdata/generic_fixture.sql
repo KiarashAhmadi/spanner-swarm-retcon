@@ -72,8 +72,7 @@ CREATE TABLE app.Assets (
   RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (AssetId);
 
--- Untracked default-schema table sharing the unqualified name `Actions` to prove
--- zero collision with `retcon.Actions`.
+-- Untracked default-schema customer table (must never appear in the catalog).
 CREATE TABLE Actions (
   ActionId STRING(64) NOT NULL,
   Note STRING(128)
@@ -211,4 +210,4 @@ ALTER CHANGE STREAM RetconChanges
   SET FOR Entities, EntityLinks, Records, Embeddings, app.Assets, TypedItems, BinaryKeys,
           AParents, ZChildrenNoAction, ZChildrenCascade, ATargets, ZFkRefs, ZFkRefsCascade,
           TreeNodes, app.ScopedParents, app.ScopedChildren, SidecarItems,
-          retcon.Incidents, retcon.Actions, retcon.ReviewItems, retcon.QuarantinedRows;
+          retcon.Incidents, retcon.ReviewItems, retcon.QuarantinedRows;

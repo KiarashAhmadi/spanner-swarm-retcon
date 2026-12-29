@@ -2,7 +2,7 @@
 
 Binding shared contract across the Go control plane (`controlplane/`), operator dashboard (`dashboard/`), Python agent SDK (`sdk/`), schema (`schema/`), demo (`demo/`), and end-to-end tests (`e2e/`). Do not deviate without agreement across all affected components.
 
-> **Scope change in progress (M11, [D34, D35](decisions.md)):** External actions, escrow, hold rules, action approvals, compensation delivery, `APPEND_REVERSAL` `mode: "ACTION"`, and the Dispatcher have been removed from runtime components in M11.2–M11.4. §3 below remains unchanged until M11.5 drops the unused schema objects, and M11.6 completes final E2E and documentation cleanup. During transition, see [infra/README.md — Removing external actions](../infra/README.md#removing-external-actions-m11-cutover-runbook) for compatibility, stop/go checks, and rollback rules.
+> **Scope change in progress (M11, [D34, D35](decisions.md)):** External actions, escrow, hold rules, action approvals, compensation delivery, `APPEND_REVERSAL` `mode: "ACTION"`, the Dispatcher, and their unused schema objects have been removed in M11.2–M11.5; only M11.6 final E2E and documentation cleanup remains. During transition on existing databases, see [infra/README.md — Removing external actions](../infra/README.md#removing-external-actions-m11-cutover-runbook) for compatibility, stop/go checks, `retcon retire-actions`, and rollback rules.
 
 ## 1. Row Key Encoding
 
@@ -49,8 +49,8 @@ Binding shared contract across the Go control plane (`controlplane/`), operator 
 - Statements are `;`-separated with `--` line comments; `${DATABASE}` is replaced by the migration loader with the target database ID.
 - Migrations are applied together in a single create-database call (optionally with extra workload DDL files via `migrate.CreateDatabaseWithExtraDDL` / `withdb --extra-ddl`) so tables, indexes, queues, property graphs, and change streams are created in one operation.
 - **Namespace & fallback policy (D18, verified in `docs/spanner-notes.md`):**
-  - Core tables, indexes, and the property graph live inside the `retcon` named schema (`CREATE SCHEMA retcon`). A customer's default-schema table named `Actions` coexists cleanly with `retcon.Actions`.
-  - Queues (`retcon_HandoffQueue`, `retcon_ActionQueue`, non-interleaved) and the change stream (`RetconChanges`) remain at top level because Cloud Spanner does not currently support queues or change streams inside named schemas, nor cross-schema interleaving.
+  - Core tables, indexes, and the property graph live inside the `retcon` named schema (`CREATE SCHEMA retcon`). A customer's default-schema table named `Incidents` coexists cleanly with `retcon.Incidents`.
+  - The queue (`retcon_HandoffQueue`, non-interleaved) and the change stream (`RetconChanges`) remain at top level because Cloud Spanner does not currently support queues or change streams inside named schemas, nor cross-schema interleaving.
   - `TableName` columns are `STRING(260) NOT NULL` to fit `schema.table` (`128 + 1 + 128`).
   - `FORCE_INDEX` hints for named-schema indexes **must** wrap the entire qualified name in a single pair of backticks: ``@{FORCE_INDEX=`retcon.RowWritesByRow`}`` (keep `<col> IS NOT NULL` predicates on `NULL_FILTERED` indexes).
 
@@ -123,37 +123,6 @@ CREATE TABLE retcon.Handoffs (
 CREATE INDEX retcon.HandoffsByStep ON retcon.Handoffs(StepId);
 CREATE NULL_FILTERED INDEX retcon.HandoffsByConsumer ON retcon.Handoffs(ConsumedByStepId);
 CREATE UNIQUE NULL_FILTERED INDEX retcon.HandoffsByReplayOf ON retcon.Handoffs(ReplayOf);
-
-CREATE TABLE retcon.EscrowPolicies (
-  ActionType STRING(64) NOT NULL,
-  RiskTier STRING(16) NOT NULL,        -- LOW | MEDIUM | HIGH
-  HoldSeconds INT64 NOT NULL,
-  SinkType STRING(16),
-  SinkConfig JSON,
-  CompensationSinkType STRING(16),
-  CompensationSinkConfig JSON,
-  HoldRules JSON
-) PRIMARY KEY (ActionType);
-CREATE TABLE retcon.Actions (
-  ActionId STRING(36) NOT NULL,        -- also the idempotency key
-  StepId STRING(36) NOT NULL,
-  ActionType STRING(64) NOT NULL,
-  Payload JSON NOT NULL,
-  Status STRING(24) NOT NULL,          -- PENDING | SENDING | SENT | CANCELLED | COMPENSATION_REQUIRED
-  HoldUntil TIMESTAMP NOT NULL,
-  SendingAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
-  SentAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
-  IncidentId STRING(36),
-  CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
-  ApprovalStatus STRING(16),
-  ApprovedBy STRING(128),
-  ApprovedAt TIMESTAMP,
-  CompensationStatus STRING(16),
-  CompensationSentAt TIMESTAMP,
-  CompensationSendingAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)
-) PRIMARY KEY (ActionId);
-CREATE INDEX retcon.ActionsByStep ON retcon.Actions(StepId);
-CREATE INDEX retcon.ActionsByStatus ON retcon.Actions(Status, SendingAt);
 
 CREATE TABLE retcon.Incidents (
   IncidentId STRING(36) NOT NULL,
@@ -304,22 +273,17 @@ CREATE TABLE retcon.NamedQueries (
   Enabled BOOL NOT NULL
 ) PRIMARY KEY (QueryName);
 
--- Top-level non-interleaved queues (kept in sync via transactional Send/Ack).
+-- Top-level non-interleaved queue (kept in sync via transactional Send/Ack).
 CREATE QUEUE retcon_HandoffQueue (
   HandoffId STRING(36) NOT NULL,
   Payload JSON NOT NULL                -- {"to_agent": "..."} only
 ) PRIMARY KEY (HandoffId);
-CREATE QUEUE retcon_ActionQueue (
-  ActionId STRING(36) NOT NULL,
-  Payload JSON NOT NULL                -- {"action_type": "..."} only
-) PRIMARY KEY (ActionId);
 
 CREATE PROPERTY GRAPH retcon.RetconGraph
   NODE TABLES (
     retcon.AgentSteps KEY (StepId) LABEL Step PROPERTIES (StepId, AgentId, RunId, Kind, Status, IncidentId, CommitTs),
     retcon.RowWrites AS WrittenRows KEY (StepId, TableName, RowKey) LABEL WrittenRow PROPERTIES (TableName, RowKey, Op, CommitTs),
-    retcon.Handoffs KEY (HandoffId) LABEL Handoff PROPERTIES (HandoffId, ToAgent, Status),
-    retcon.Actions KEY (ActionId) LABEL Action PROPERTIES (ActionId, ActionType, Status)
+    retcon.Handoffs KEY (HandoffId) LABEL Handoff PROPERTIES (HandoffId, ToAgent, Status)
   )
   EDGE TABLES (
     retcon.StepInputs AS Fed KEY (SourceStepId, StepId, Kind, TableName, RowKey)
@@ -333,16 +297,12 @@ CREATE PROPERTY GRAPH retcon.RetconGraph
     retcon.Handoffs AS SentHandoff KEY (HandoffId)
       SOURCE KEY (StepId) REFERENCES AgentSteps (StepId)
       DESTINATION KEY (HandoffId) REFERENCES Handoffs (HandoffId)
-      LABEL SentHandoff NO PROPERTIES,
-    retcon.Actions AS QueuedAction KEY (ActionId)
-      SOURCE KEY (StepId) REFERENCES AgentSteps (StepId)
-      DESTINATION KEY (ActionId) REFERENCES Actions (ActionId)
-      LABEL QueuedAction NO PROPERTIES
+      LABEL SentHandoff NO PROPERTIES
   );
 
 -- Top-level change stream; workload attach/fixture DDL extends it with tracked business tables.
 CREATE CHANGE STREAM RetconChanges
-  FOR retcon.Incidents, retcon.Actions, retcon.ReviewItems, retcon.QuarantinedRows
+  FOR retcon.Incidents, retcon.ReviewItems, retcon.QuarantinedRows
   OPTIONS (
     retention_period = '7d',
     value_capture_type = 'NEW_ROW_AND_OLD_VALUES'
@@ -351,8 +311,8 @@ CREATE CHANGE STREAM RetconChanges
 
 ### Demo & Test Fixture Schemas (Outside `schema/`)
 
-- **`demo/schema/support_swarm.sql`**: E-commerce demo business tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory` with `ARRAY<FLOAT32>(vector_length=>768)` exact KNN via `COSINE_DISTANCE`), `CustomerId` indexes, `SupportGraph`, and `ALTER CHANGE STREAM RetconChanges SET FOR Customers, CustomerLinks, Tickets, Orders, Refunds, AgentMemory, retcon.Incidents, retcon.Actions, retcon.ReviewItems, retcon.QuarantinedRows;`. Never watch `retcon.StreamPartitions` or `retcon.DriftEvents` (prevents a self-feeding loop).
-- **`controlplane/internal/testdb/testdata/generic_fixture.sql`**: Neutral domain-agnostic fixture used by non-demo Go, Python SDK, and core E2E integration tests (`Entities`, `EntityLinks`, `Records`, `Embeddings`, `EntityGraph`, customer named schema `app.Assets`, untracked collision-proof default-schema `Actions`, untracked `UntrackedNotes`, and `ALTER CHANGE STREAM RetconChanges SET FOR ...`).
+- **`demo/schema/support_swarm.sql`**: E-commerce demo business tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory` with `ARRAY<FLOAT32>(vector_length=>768)` exact KNN via `COSINE_DISTANCE`), `CustomerId` indexes, `SupportGraph`, and `ALTER CHANGE STREAM RetconChanges SET FOR Customers, CustomerLinks, Tickets, Orders, Refunds, AgentMemory, retcon.Incidents, retcon.ReviewItems, retcon.QuarantinedRows;`. Never watch `retcon.StreamPartitions` or `retcon.DriftEvents` (prevents a self-feeding loop).
+- **`controlplane/internal/testdb/testdata/generic_fixture.sql`**: Neutral domain-agnostic fixture used by non-demo Go, Python SDK, and core E2E integration tests (`Entities`, `EntityLinks`, `Records`, `Embeddings`, `EntityGraph`, customer named schema `app.Assets`, untracked default-schema `Actions`, untracked `UntrackedNotes`, and `ALTER CHANGE STREAM RetconChanges SET FOR ...`).
 
 ## 4. Contamination Semantics
 
@@ -393,7 +353,7 @@ All containment operations are idempotent; no leases or locks between coordinato
 
 ## 7. External Actions (Removed in M11.4, D34)
 
-External actions, the escrow dispatcher, dynamic hold rules, approval gating, multi-sink routing, and the compensation sweeper were removed in M11.4 per [D34](decisions.md), and invariant I9 was retired without renumbering (see [invariants.md](invariants.md)). Retcon recovers tracked agent state in Cloud Spanner only; applications own any external side effects and their compensation. The legacy schema tables and queue in §3 remain until M11.5 drops them.
+External actions, the escrow dispatcher, dynamic hold rules, approval gating, multi-sink routing, and the compensation sweeper were removed in M11.4 per [D34](decisions.md), and invariant I9 was retired without renumbering (see [invariants.md](invariants.md)). Retcon recovers tracked agent state in Cloud Spanner only; applications own any external side effects and their compensation. The unused schema tables, indexes, queue, graph elements, and change-stream entry were removed from fresh installs in M11.5 (D35); existing databases drop them only via `retcon retire-actions --apply`.
 
 ## 8. Surgical Undo & Review (D7, D9, I6, I7, I12)
 
@@ -459,9 +419,9 @@ For a `RESOLVED` incident:
 ## 11. Go Packages & Coordinator HTTP API
 
 Packages under `controlplane/`:
-- `internal/store`: centralized core object names & canonical table-name helpers (`names.go`: `SchemaRetcon`, `Table*`, `Index*`, `GraphRetcon`, `QueueHandoff`, `QueueAction`, `DefaultChangeStream`, `CanonicalTableName`, `SplitTableName`, `IsValidTableName`, `QuoteTableName`, `IsRetconTable`), status/kind/tracking-mode constants, `RowKey`, `ParseRowKey`, `LoadCatalog(ctx, client) (map[string]Table, error)`, `RetconStep(stepID, runID string, writes []Write) []*spanner.Mutation`.
+- `internal/store`: centralized core object names & canonical table-name helpers (`names.go`: `SchemaRetcon`, `Table*`, `Index*`, `GraphRetcon`, `QueueHandoff`, `DefaultChangeStream`, `CanonicalTableName`, `SplitTableName`, `IsValidTableName`, `QuoteTableName`, `IsRetconTable`), status/kind/tracking-mode constants, `RowKey`, `ParseRowKey`, `LoadCatalog(ctx, client) (map[string]Table, error)`, `RetconStep(stepID, runID string, writes []Write) []*spanner.Mutation`.
 - `internal/migrate` & `cmd/migrate`: embeds a byte-for-byte copy of `schema/migrations/0001_retcon_core.sql` (`core_schema.sql` / `CoreSchemaSQL`, verified by `TestEmbeddedCoreSchemaMatchesMigration`) so container builds (`controlplane/Dockerfile`, whose build context is `controlplane/`) stay self-contained; exports `EmbeddedCoreStatements`, `LoadDDLPaths`, `CreateDatabaseWithExtraDDL`, `CreateDatabaseRaw`, and `UpdateDatabaseDDL`.
-- `internal/attach` & `cmd/retcon`: onboarding, upgrade, clean-view, and declarative configuration CLI (`inspect [--json]`, `attach --tables=... | --all-tables [--mode=inline|sidecar] [--hidden-columns=auto|true|false] [--retention=7d] [--stream=RetconChanges] [--dry-run | --apply]`, `detach [--tables=... | --all] [--drop-columns] [--force] [--dry-run | --apply]`, `upgrade [--dry-run | --apply]`, `views --tables=... | --all-tracked [--dry-run | --apply]`, `apply -f <retcon.yaml> [--database=<id>] [--dry-run | --apply] [--prune]`, `registry -f <retcon.yaml>`). `attach`, `detach`, `upgrade`, `views`, and `apply` default to `--dry-run`; `--apply` executes DDL via `UpdateDatabaseDdl` and transactional metadata updates without recreating the database or touching customer rows. `upgrade` diffs the embedded declarative core schema against `INFORMATION_SCHEMA` and only emits additive `CREATE TABLE`, `CREATE INDEX`, and nullable `ALTER TABLE ... ADD COLUMN` statements (refusing any other schema difference, D20). Packaged at `/usr/local/bin/retcon` alongside `coordinator`, `detector`, and `guard`.
+- `internal/attach` & `cmd/retcon`: onboarding, upgrade, clean-view, and declarative configuration CLI (`inspect [--json]`, `attach --tables=... | --all-tables [--mode=inline|sidecar] [--hidden-columns=auto|true|false] [--retention=7d] [--stream=RetconChanges] [--dry-run | --apply]`, `detach [--tables=... | --all] [--drop-columns] [--force] [--dry-run | --apply]`, `upgrade [--dry-run | --apply]`, `retire-actions [--ack-file=<path>] [--dry-run | --apply]`, `views --tables=... | --all-tracked [--dry-run | --apply]`, `apply -f <retcon.yaml> [--database=<id>] [--dry-run | --apply] [--prune]`, `registry -f <retcon.yaml>`). `attach`, `detach`, `upgrade`, `retire-actions`, `views`, and `apply` default to `--dry-run`; `--apply` executes DDL via `UpdateDatabaseDdl` and transactional metadata updates without recreating the database or touching customer rows. `upgrade` diffs the embedded declarative core schema against `INFORMATION_SCHEMA` and only emits additive `CREATE TABLE`, `CREATE INDEX`, and nullable `ALTER TABLE ... ADD COLUMN` statements (refusing any other schema difference, D20). Packaged at `/usr/local/bin/retcon` alongside `coordinator`, `detector`, and `guard`.
 - `internal/config`: strict declarative `retcon.yaml` (`apiVersion: retcon.dev/v1`) parser (env placeholder interpolation `${VAR}` / `${VAR:-default}` inside string scalar values, unknown-key and duplicate-key rejection, full schema validation), `RETCON_REGISTRY` JSON exporter (`[{"id","project","instance","database","service_account"}]`), and idempotent planner/applier reconciling DDL (attach/upgrade + optional `<Table>_Clean` views) and metadata rows across `retcon.TrackedTables`, `retcon.TablePolicies`, `retcon.DriftRules`, and `retcon.GuardRules` (leaving absent rows untouched unless `--prune` and preserving `GuardRules.LastRunAt`). Example manifest: `infra/retcon.example.yaml`.
 - `internal/testdb`: `Client(t)`, `Commit(t, StepSpec)` fixture matching SDK writes, neutral fixture `testdata/generic_fixture.sql`, and `cmd` `internal/testdb/withdb` (supporting repeatable `--extra-ddl <path>`).
 - `internal/lineage`: `BlastRadius(ctx, txn *spanner.ReadOnlyTransaction, stepID, incidentID string) (*Cone, error)` returning `Cone` (`Steps`, `Rows` with contaminated commit times, `Handoffs`).

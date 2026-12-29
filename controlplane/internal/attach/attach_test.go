@@ -78,8 +78,7 @@ func samplePlainReport() *InspectReport {
 			},
 		},
 		Retcon: RetconStatus{
-			StreamName:             store.DefaultChangeStream,
-			IsolatedSameNameTables: []string{"Actions"},
+			StreamName: store.DefaultChangeStream,
 		},
 	}
 }
@@ -103,7 +102,6 @@ func TestBuildAttachPlan_FreshInlineSidecarIdempotentAndValidation(t *testing.T)
 		"CREATE SCHEMA retcon",
 		"CREATE TABLE retcon.AgentSteps",
 		"CREATE QUEUE retcon_HandoffQueue",
-		"CREATE QUEUE retcon_ActionQueue",
 		"CREATE PROPERTY GRAPH retcon.RetconGraph",
 		"ALTER TABLE `PrimaryItems` ADD COLUMN RetconStepId STRING(36) HIDDEN",
 		"ALTER TABLE `PrimaryItems` ADD COLUMN RetconCommitTs TIMESTAMP HIDDEN OPTIONS (allow_commit_timestamp = true)",
@@ -111,13 +109,17 @@ func TestBuildAttachPlan_FreshInlineSidecarIdempotentAndValidation(t *testing.T)
 		"CREATE CHANGE STREAM RetconChanges",
 		"ext.SubItems",
 		"PrimaryItems",
-		"retcon.Actions",
 		"retcon.Incidents",
 		"retcon.QuarantinedRows",
 		"retcon.ReviewItems",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("fresh attach DDL missing %q\nfull DDL:\n%s", want, joined)
+		}
+	}
+	for _, forbidden := range []string{"retcon_ActionQueue", "retcon.Actions", "retcon.EscrowPolicies"} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("fresh attach DDL unexpectedly contains legacy object %q\nfull DDL:\n%s", forbidden, joined)
 		}
 	}
 	wantUpserts := []TrackedTableUpsert{
@@ -279,7 +281,7 @@ func sampleAttachedReport() *InspectReport {
 			SchemaExists: true,
 			ExistingTables: []string{
 				store.TableAgentSteps, store.TableRowWrites, store.TableStepInputs, store.TableStepScopes,
-				store.TableHandoffs, store.TableEscrowPolicies, store.TableActions, store.TableIncidents,
+				store.TableHandoffs, store.TableIncidents,
 				store.TableQuarantinedRows, store.TableReviewItems, store.TableDriftEvents, store.TableStreamPartitions,
 				store.TableTrackedTables, store.TableRowHeads,
 				store.TableTablePolicies, store.TableDriftRules, store.TableAlerts, store.TableGuardRules, store.TableGuardTriggers,
@@ -288,14 +290,14 @@ func sampleAttachedReport() *InspectReport {
 			ExistingIndexes: []string{
 				store.IndexAgentStepsByConversation, store.IndexAgentStepsByIncident, store.IndexRowWritesByRow,
 				store.IndexStepInputsByRow, store.IndexStepInputsByStep, store.IndexHandoffsByStep,
-				store.IndexHandoffsByConsumer, store.IndexHandoffsByReplayOf, store.IndexActionsByStep,
-				store.IndexActionsByStatus, store.IndexIncidentsByStep, store.IndexQuarantinedRowsByIncident,
+				store.IndexHandoffsByConsumer, store.IndexHandoffsByReplayOf,
+				store.IndexIncidentsByStep, store.IndexQuarantinedRowsByIncident,
 			},
-			ExistingQueues: []string{store.QueueHandoff, store.QueueAction},
+			ExistingQueues: []string{store.QueueHandoff},
 			GraphExists:    true,
 			StreamName:     store.DefaultChangeStream,
 			StreamExists:   true,
-			WatchedTables:  []string{"PrimaryItems", store.TableActions, store.TableIncidents, store.TableQuarantinedRows, store.TableReviewItems},
+			WatchedTables:  []string{"PrimaryItems", store.TableIncidents, store.TableQuarantinedRows, store.TableReviewItems},
 		},
 	}
 }
@@ -333,14 +335,11 @@ func TestBuildDetachPlan_AndFormatting(t *testing.T) {
 		t.Fatalf("expected ALTER CHANGE STREAM (%d) before DROP COLUMN (%d) in %v", idxStream, idxDrop, planTbl.DDL)
 	}
 
-	// 2. Full detach refuses non-empty queues unless Force=true.
-	if _, err := BuildDetachPlan(rep, DetachOptions{All: true}, QueueCounts{ActionQueue: 1}); err == nil {
-		t.Fatal("expected error for full detach with non-empty ActionQueue and Force=false")
-	}
+	// 2. Full detach refuses non-empty handoff queue unless Force=true.
 	if _, err := BuildDetachPlan(rep, DetachOptions{All: true}, QueueCounts{HandoffQueue: 2}); err == nil {
 		t.Fatal("expected error for full detach with non-empty HandoffQueue and Force=false")
 	}
-	planForce, err := BuildDetachPlan(rep, DetachOptions{All: true, Force: true}, QueueCounts{ActionQueue: 1})
+	planForce, err := BuildDetachPlan(rep, DetachOptions{All: true, Force: true}, QueueCounts{HandoffQueue: 2})
 	if err != nil {
 		t.Fatalf("BuildDetachPlan full force: %v", err)
 	}
@@ -359,8 +358,8 @@ func TestBuildDetachPlan_AndFormatting(t *testing.T) {
 	}
 	pStream := posOf("DROP CHANGE STREAM RetconChanges")
 	pGraph := posOf("DROP PROPERTY GRAPH retcon.RetconGraph")
-	pQueue := posOf("DROP QUEUE retcon_ActionQueue")
-	pIdx := posOf("DROP INDEX retcon.ActionsByStep")
+	pQueue := posOf("DROP QUEUE retcon_HandoffQueue")
+	pIdx := posOf("DROP INDEX retcon.HandoffsByStep")
 	pChild := posOf("DROP TABLE retcon.RowWrites")
 	pParent := posOf("DROP TABLE retcon.AgentSteps")
 	pSchema := posOf("DROP SCHEMA retcon")
@@ -413,6 +412,10 @@ func reportFromCoreStatements(t *testing.T, stmts []string) *InspectReport {
 			rep.Retcon.SchemaExists = true
 		case "TABLE":
 			rep.Retcon.ExistingTables = append(rep.Retcon.ExistingTables, name)
+			if name == legacyTableActions || name == legacyTableEscrowPolicies {
+				leg := rep.Retcon.ensureLegacyActionObjects()
+				leg.Tables = append(leg.Tables, name)
+			}
 			cols, err := parseCreateTableColumns(stmt)
 			if err != nil {
 				t.Fatalf("parseCreateTableColumns(%s): %v", name, err)
@@ -429,10 +432,27 @@ func reportFromCoreStatements(t *testing.T, stmts []string) *InspectReport {
 			rep.Retcon.ExistingColumnDefs[name] = defs
 		case "INDEX":
 			rep.Retcon.ExistingIndexes = append(rep.Retcon.ExistingIndexes, name)
+			if name == legacyIndexActionsByStep || name == legacyIndexActionsByStatus {
+				leg := rep.Retcon.ensureLegacyActionObjects()
+				leg.Indexes = append(leg.Indexes, name)
+			}
 		case "QUEUE":
-			rep.Retcon.ExistingQueues = append(rep.Retcon.ExistingQueues, name)
+			if name == store.QueueHandoff {
+				rep.Retcon.ExistingQueues = append(rep.Retcon.ExistingQueues, name)
+			} else if name == legacyQueueAction {
+				leg := rep.Retcon.ensureLegacyActionObjects()
+				leg.Queues = append(leg.Queues, name)
+			}
 		case "PROPERTY_GRAPH":
 			rep.Retcon.GraphExists = true
+			if strings.Contains(stmt, legacyTableActions) || strings.Contains(stmt, "QueuedAction") {
+				rep.Retcon.ensureLegacyActionObjects().GraphHasAction = true
+			}
+		case "CHANGE_STREAM":
+			if strings.Contains(stmt, legacyTableActions) {
+				leg := rep.Retcon.ensureLegacyActionObjects()
+				leg.ChangeStreams = append(leg.ChangeStreams, name)
+			}
 		}
 	}
 	return rep
@@ -463,8 +483,8 @@ func TestParseCreateTableColumns_AllEmbeddedCoreTables(t *testing.T) {
 			}
 		}
 	}
-	if tableCount != 21 {
-		t.Fatalf("expected 21 core tables in embedded schema, got %d", tableCount)
+	if tableCount != 19 {
+		t.Fatalf("expected 19 core tables in embedded schema, got %d", tableCount)
 	}
 }
 
@@ -484,24 +504,14 @@ func TestBuildUpgradePlan_M6ToM7AndIdempotent(t *testing.T) {
 		t.Fatal("M6->M7 upgrade plan should not be a noop")
 	}
 
-	// Expect exactly 12 nullable ADD COLUMN + 7 CREATE TABLE = 19 statements.
-	if len(plan.DDL) != 19 {
-		t.Fatalf("expected 19 DDL statements (12 ADD COLUMN + 7 CREATE TABLE), got %d:\n%s",
+	// Expect exactly 1 nullable ADD COLUMN (DriftEvents.TransactionTag) + 7 CREATE TABLE = 8 statements.
+	// Legacy action tables (retcon.Actions, retcon.EscrowPolicies) are left untouched with a warning (D35).
+	if len(plan.DDL) != 8 {
+		t.Fatalf("expected 8 DDL statements (1 ADD COLUMN + 7 CREATE TABLE), got %d:\n%s",
 			len(plan.DDL), strings.Join(plan.DDL, "\n"))
 	}
 	joined := strings.Join(plan.DDL, "\n")
 	for _, want := range []string{
-		"ALTER TABLE retcon.EscrowPolicies ADD COLUMN SinkType STRING(16)",
-		"ALTER TABLE retcon.EscrowPolicies ADD COLUMN SinkConfig JSON",
-		"ALTER TABLE retcon.EscrowPolicies ADD COLUMN CompensationSinkType STRING(16)",
-		"ALTER TABLE retcon.EscrowPolicies ADD COLUMN CompensationSinkConfig JSON",
-		"ALTER TABLE retcon.EscrowPolicies ADD COLUMN HoldRules JSON",
-		"ALTER TABLE retcon.Actions ADD COLUMN ApprovalStatus STRING(16)",
-		"ALTER TABLE retcon.Actions ADD COLUMN ApprovedBy STRING(128)",
-		"ALTER TABLE retcon.Actions ADD COLUMN ApprovedAt TIMESTAMP",
-		"ALTER TABLE retcon.Actions ADD COLUMN CompensationStatus STRING(16)",
-		"ALTER TABLE retcon.Actions ADD COLUMN CompensationSentAt TIMESTAMP",
-		"ALTER TABLE retcon.Actions ADD COLUMN CompensationSendingAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)",
 		"ALTER TABLE retcon.DriftEvents ADD COLUMN TransactionTag STRING(64)",
 		"CREATE TABLE retcon.TablePolicies",
 		"CREATE TABLE retcon.DriftRules",
@@ -512,38 +522,44 @@ func TestBuildUpgradePlan_M6ToM7AndIdempotent(t *testing.T) {
 		"CREATE TABLE retcon.NamedQueries",
 	} {
 		if !strings.Contains(joined, want) {
-			t.Errorf("M6->M7 upgrade plan missing %q\nfull DDL:\n%s", want, joined)
+			t.Errorf("M6 upgrade plan missing %q\nfull DDL:\n%s", want, joined)
 		}
 	}
+	for _, forbidden := range []string{"retcon.Actions", "retcon.EscrowPolicies", "DROP "} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("M6 upgrade plan unexpectedly contains %q\nfull DDL:\n%s", forbidden, joined)
+		}
+	}
+	hasLegacyWarn := false
+	for _, w := range plan.Warnings {
+		if w == legacyActionUpgradeWarning {
+			hasLegacyWarn = true
+			break
+		}
+	}
+	if !hasLegacyWarn {
+		t.Fatalf("expected legacy action warning in upgrade plan, got %v", plan.Warnings)
+	}
 
-	// BuildAttachPlan on the same M6 report should also emit the missing core ADD COLUMN statements.
-	attachPlan, err := BuildAttachPlan(m6Report, AttachOptions{
+	// BuildAttachPlan on the same M6 report must refuse while legacy action objects exist.
+	if _, err := BuildAttachPlan(m6Report, AttachOptions{
 		DatabaseID: "app-db",
 		Tables:     []string{"PrimaryItems"},
-	})
-	if err != nil {
-		t.Fatalf("BuildAttachPlan(M6 report): %v", err)
-	}
-	attachJoined := strings.Join(attachPlan.DDL, "\n")
-	for _, want := range []string{
-		"ALTER TABLE retcon.Actions ADD COLUMN ApprovalStatus STRING(16)",
-		"ALTER TABLE retcon.EscrowPolicies ADD COLUMN HoldRules JSON",
-		"ALTER TABLE retcon.DriftEvents ADD COLUMN TransactionTag STRING(64)",
-		"CREATE TABLE retcon.TablePolicies",
-	} {
-		if !strings.Contains(attachJoined, want) {
-			t.Errorf("BuildAttachPlan on M6 report missing %q\nfull DDL:\n%s", want, attachJoined)
-		}
+	}); err == nil || !strings.Contains(err.Error(), "database contains legacy external-action objects") {
+		t.Fatalf("expected BuildAttachPlan(M6 report) refusal for legacy action objects, got %v", err)
 	}
 
-	// Already at M7 -> upgrade plan is empty noop.
-	m7Report := reportFromCoreStatements(t, migrate.EmbeddedCoreStatements("app-db"))
-	noopPlan, err := BuildUpgradePlan(m7Report, UpgradeOptions{DatabaseID: "app-db"})
+	// Already at current schema -> upgrade plan is empty noop with no legacy warning.
+	curReport := reportFromCoreStatements(t, migrate.EmbeddedCoreStatements("app-db"))
+	noopPlan, err := BuildUpgradePlan(curReport, UpgradeOptions{DatabaseID: "app-db"})
 	if err != nil {
-		t.Fatalf("BuildUpgradePlan(M7->M7): %v", err)
+		t.Fatalf("BuildUpgradePlan(current->current): %v", err)
 	}
 	if !noopPlan.IsNoop() {
-		t.Fatalf("expected noop upgrade plan at M7, got %v", noopPlan.DDL)
+		t.Fatalf("expected noop upgrade plan at current schema, got %v", noopPlan.DDL)
+	}
+	if len(noopPlan.Warnings) != 0 {
+		t.Fatalf("expected zero warnings at current schema, got %v", noopPlan.Warnings)
 	}
 	if got := FormatUpgradePlan(noopPlan); !strings.Contains(got, "No DDL changes required") {
 		t.Fatalf("FormatUpgradePlan(noop) = %q", got)
@@ -564,9 +580,9 @@ func TestBuildUpgradePlan_RefusesNonAdditiveChanges(t *testing.T) {
 
 	// 2. Missing queue.
 	rNoQueue := baseM7()
-	rNoQueue.Retcon.ExistingQueues = []string{store.QueueHandoff}
-	if _, err := BuildUpgradePlan(rNoQueue, UpgradeOptions{DatabaseID: "app-db"}); err == nil || !strings.Contains(err.Error(), store.QueueAction) {
-		t.Fatalf("expected missing queue error naming %s, got %v", store.QueueAction, err)
+	rNoQueue.Retcon.ExistingQueues = nil
+	if _, err := BuildUpgradePlan(rNoQueue, UpgradeOptions{DatabaseID: "app-db"}); err == nil || !strings.Contains(err.Error(), store.QueueHandoff) {
+		t.Fatalf("expected missing queue error naming %s, got %v", store.QueueHandoff, err)
 	}
 
 	// 3. Missing property graph.

@@ -99,7 +99,7 @@ CREATE INDEX TicketsByRunTag ON Tickets(RunTag);
 ALTER CHANGE STREAM RetconChanges
   SET FOR Customers, CustomerLinks, Tickets, Orders, Refunds, AgentMemory,
           OrderItems, ShipmentEvents, CaseMessages, WorkReceipts,
-          retcon.Incidents, retcon.Actions, retcon.ReviewItems, retcon.QuarantinedRows;
+          retcon.Incidents, retcon.ReviewItems, retcon.QuarantinedRows;
 
 -- ---------------------------------------------------------------------------
 -- 5. Untracked operational schema `portal` (controller-owned state)

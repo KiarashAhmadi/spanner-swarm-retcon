@@ -142,8 +142,8 @@ func TestM6_4_AttachInspectDetachLifecycle(t *testing.T) {
 	if !ok || len(subRep.ForeignKeys) != 1 || subRep.ForeignKeys[0].ReferencedTable != "PrimaryItems" {
 		t.Fatalf("ext.SubItems FK inspection mismatch: ok=%v rep=%+v", ok, subRep)
 	}
-	if !reflect.DeepEqual(rep0.Retcon.IsolatedSameNameTables, []string{"Actions"}) {
-		t.Fatalf("IsolatedSameNameTables = %v, want [Actions]", rep0.Retcon.IsolatedSameNameTables)
+	if len(rep0.Retcon.IsolatedSameNameTables) != 0 {
+		t.Fatalf("IsolatedSameNameTables = %v, want empty", rep0.Retcon.IsolatedSameNameTables)
 	}
 
 	// 2. Plan & apply inline attach (HIDDEN) on PrimaryItems and ext.SubItems.
@@ -235,7 +235,7 @@ func TestM6_4_AttachInspectDetachLifecycle(t *testing.T) {
 	}
 	wantWatched := []string{
 		"PrimaryItems", "SidecarNote", "ext.SubItems",
-		store.TableActions, store.TableIncidents, store.TableQuarantinedRows, store.TableReviewItems,
+		store.TableIncidents, store.TableQuarantinedRows, store.TableReviewItems,
 	}
 	if !reflect.DeepEqual(rep2.Retcon.WatchedTables, wantWatched) {
 		t.Fatalf("WatchedTables = %v, want %v", rep2.Retcon.WatchedTables, wantWatched)
@@ -270,33 +270,33 @@ func TestM6_4_AttachInspectDetachLifecycle(t *testing.T) {
 		t.Fatalf("ext.SubItems data lost after detach: %v", err)
 	}
 
-	// 7. Enqueue a message in retcon_ActionQueue -> full detach without Force fails; ack -> full detach succeeds!
+	// 7. Enqueue a message in retcon_HandoffQueue -> full detach without Force fails; ack -> full detach succeeds!
 	msgID := uuid.NewString()
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.Send(store.QueueAction, spanner.Key{msgID}, spanner.NullJSON{Value: map[string]any{"k": "v"}, Valid: true}),
+		spanner.Send(store.QueueHandoff, spanner.Key{msgID}, spanner.NullJSON{Value: map[string]any{"to_agent": "agent-2"}, Valid: true}),
 	}); err != nil {
-		t.Fatalf("send to retcon_ActionQueue: %v", err)
+		t.Fatalf("send to retcon_HandoffQueue: %v", err)
 	}
 	rep3, err := attach.Inspect(ctx, project, instance, dbID)
 	if err != nil {
 		t.Fatalf("Inspect(before full detach): %v", err)
 	}
 	counts, err := attach.CountQueueMessages(ctx, client, rep3)
-	if err != nil || counts.ActionQueue != 1 {
-		t.Fatalf("CountQueueMessages = (%+v, %v), want ActionQueue=1", counts, err)
+	if err != nil || counts.HandoffQueue != 1 {
+		t.Fatalf("CountQueueMessages = (%+v, %v), want HandoffQueue=1", counts, err)
 	}
 	if _, err := attach.BuildDetachPlan(rep3, attach.DetachOptions{All: true, DropColumns: true}, counts); err == nil {
-		t.Fatal("expected full detach to fail while retcon_ActionQueue is non-empty")
+		t.Fatal("expected full detach to fail while retcon_HandoffQueue is non-empty")
 	}
 
 	// Ack queued message, then apply full detach with DropColumns=true.
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.Ack(store.QueueAction, spanner.Key{msgID}),
+		spanner.Ack(store.QueueHandoff, spanner.Key{msgID}),
 	}); err != nil {
-		t.Fatalf("ack retcon_ActionQueue: %v", err)
+		t.Fatalf("ack retcon_HandoffQueue: %v", err)
 	}
 	countsEmpty, err := attach.CountQueueMessages(ctx, client, rep3)
-	if err != nil || countsEmpty.ActionQueue != 0 || countsEmpty.HandoffQueue != 0 {
+	if err != nil || countsEmpty.HandoffQueue != 0 {
 		t.Fatalf("CountQueueMessages after ack = (%+v, %v), want zero", countsEmpty, err)
 	}
 	detAll, err := attach.BuildDetachPlan(rep3, attach.DetachOptions{All: true, DropColumns: true}, countsEmpty)

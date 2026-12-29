@@ -61,11 +61,15 @@ func TestLoadDefaultMigrations(t *testing.T) {
 		hasNamedQueries  bool
 		hasChangeStream  bool
 		hasHandoffQueue  bool
-		hasActionQueue   bool
 	)
 	for _, s := range stmts {
 		if strings.Contains(s, "${DATABASE}") {
 			t.Fatalf("statement still contains ${DATABASE}: %q", s)
+		}
+		for _, retired := range []string{"retcon_ActionQueue", "retcon.Actions", "retcon.EscrowPolicies"} {
+			if strings.Contains(s, retired) {
+				t.Fatalf("core schema/migrations must not reference retired %s: %q", retired, s)
+			}
 		}
 		if strings.Contains(s, "CREATE TABLE ") && !strings.Contains(s, "CREATE TABLE retcon.") {
 			t.Fatalf("core schema/migrations must not create tables outside retcon schema: %q", s)
@@ -108,18 +112,16 @@ func TestLoadDefaultMigrations(t *testing.T) {
 			hasChangeStream = true
 		case strings.Contains(s, "CREATE QUEUE retcon_HandoffQueue"):
 			hasHandoffQueue = true
-		case strings.Contains(s, "CREATE QUEUE retcon_ActionQueue"):
-			hasActionQueue = true
 		}
 	}
 
 	if !hasAlter || !hasSchema || !hasRetconGraph || !hasTracked || !hasRowHeads ||
 		!hasTablePolicies || !hasDriftRules || !hasAlerts || !hasGuardRules || !hasGuardTriggers ||
-		!hasPendingTurns || !hasNamedQueries || !hasChangeStream || !hasHandoffQueue || !hasActionQueue {
-		t.Fatalf("missing expected core DDL objects: alter=%v schema=%v retconGraph=%v tracked=%v rowHeads=%v policies=%v driftRules=%v alerts=%v guardRules=%v guardTriggers=%v pendingTurns=%v namedQueries=%v changeStream=%v handoffQ=%v actionQ=%v",
+		!hasPendingTurns || !hasNamedQueries || !hasChangeStream || !hasHandoffQueue {
+		t.Fatalf("missing expected core DDL objects: alter=%v schema=%v retconGraph=%v tracked=%v rowHeads=%v policies=%v driftRules=%v alerts=%v guardRules=%v guardTriggers=%v pendingTurns=%v namedQueries=%v changeStream=%v handoffQ=%v",
 			hasAlter, hasSchema, hasRetconGraph, hasTracked, hasRowHeads,
 			hasTablePolicies, hasDriftRules, hasAlerts, hasGuardRules, hasGuardTriggers,
-			hasPendingTurns, hasNamedQueries, hasChangeStream, hasHandoffQueue, hasActionQueue)
+			hasPendingTurns, hasNamedQueries, hasChangeStream, hasHandoffQueue)
 	}
 }
 

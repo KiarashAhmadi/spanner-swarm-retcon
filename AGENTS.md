@@ -17,7 +17,7 @@ Status: M0–M10 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.
 - `dashboard/` — Standalone operator dashboard: Go IAP-verifying reverse proxy (with multi-DB routing, server-side identity stamping, and 403 trigger restriction) and React/Vite/TypeScript SPA (`dashboard/web/`).
 - `sdk/` — Python agent SDK (`retcon-sdk`) for single-snapshot reads, lineage capture, read-only policy checks, and quarantine-gated commits.
 - `mcp/` — Python MCP server (`retcon-mcp`, D25) exposing Retcon-tracked Spanner tables over stdio and streamable HTTP (`/mcp` and `GET /health`).
-- `schema/` — Cloud Spanner DDL migrations (`0001_retcon_core.sql`) and shared golden vectors (`rowkey_vectors.json`, `hold_rule_vectors.json`); the sole contract shared between Go and Python.
+- `schema/` — Cloud Spanner DDL migrations (`0001_retcon_core.sql`) and shared golden vectors (`rowkey_vectors.json`); the sole contract shared between Go and Python.
 - `demo/` — E-commerce support swarm proof-of-concept workload.
 - `e2e/` — Cross-component integration, brownfield attach, MCP recovery, PoC demo, and deployed smoke tests.
 - `infra/` — Reusable Terraform modules (`infra/terraform/`), `retcon.example.yaml`, Spanner setup scripts, and Terraform deploy/teardown wrappers.

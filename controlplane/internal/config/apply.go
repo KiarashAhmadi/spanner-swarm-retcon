@@ -16,7 +16,6 @@ import (
 )
 
 var coreRecoveryTables = []string{
-	store.TableActions,
 	store.TableIncidents,
 	store.TableQuarantinedRows,
 	store.TableReviewItems,
@@ -62,6 +61,9 @@ func BuildApplyPlan(
 	}
 	if db == nil {
 		return nil, fmt.Errorf("config apply: database config is required")
+	}
+	if report.Retcon.HasLegacyActionObjects() {
+		return nil, attach.LegacyActionObjectsError(report.Retcon.LegacyActionObjects)
 	}
 	if snap == nil {
 		snap = &DatabaseSnapshot{

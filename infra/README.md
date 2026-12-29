@@ -29,7 +29,7 @@ export RETCON_DATABASE="<your-app-database>"   # required unless using retcon.ya
 
 Retcon requires a Cloud Spanner **Enterprise** edition instance (for Spanner Queues and Spanner Graph). Retcon's Terraform modules never create, drop, or alter Spanner instances or databases.
 
-> **Quota note:** At 200 processing units, Cloud Spanner permits up to 20 queues per instance (and 20 databases). Because each attached Retcon database creates 2 top-level queues (`retcon_HandoffQueue` and `retcon_ActionQueue`), at most 10 Retcon databases fit concurrently on a 200 PU instance.
+> **Quota note:** At 200 processing units, Cloud Spanner permits up to 20 queues per instance (and 20 databases). Because each attached Retcon database creates 1 top-level queue (`retcon_HandoffQueue`), up to 20 Retcon databases fit concurrently on a 200 PU instance.
 
 ```bash
 ./infra/spanner-create.sh     # creates a 200 PU Enterprise instance if absent

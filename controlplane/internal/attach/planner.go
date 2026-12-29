@@ -23,7 +23,6 @@ const (
 
 var (
 	coreRecoveryTables = []string{
-		store.TableActions,
 		store.TableIncidents,
 		store.TableQuarantinedRows,
 		store.TableReviewItems,
@@ -84,10 +83,9 @@ type DetachOptions struct {
 	StreamName  string // default "RetconChanges"
 }
 
-// QueueCounts holds current row counts in Retcon's two Spanner queues.
+// QueueCounts holds current row counts in Retcon's Spanner handoff queue.
 type QueueCounts struct {
 	HandoffQueue int64 `json:"handoff_queue"`
-	ActionQueue  int64 `json:"action_queue"`
 }
 
 // DetachPlan is the deterministic plan returned by BuildDetachPlan.
@@ -150,6 +148,9 @@ func ParseRetentionDuration(raw string) (time.Duration, error) {
 func BuildAttachPlan(report *InspectReport, opts AttachOptions) (*AttachPlan, error) {
 	if report == nil {
 		return nil, fmt.Errorf("attach: inspect report is required")
+	}
+	if report.Retcon.HasLegacyActionObjects() {
+		return nil, LegacyActionObjectsError(report.Retcon.LegacyActionObjects)
 	}
 	if strings.EqualFold(report.Dialect, DialectPostgreSQL) {
 		return nil, fmt.Errorf("attach: PostgreSQL-dialect Spanner database %q is not supported", report.Database)
@@ -414,6 +415,9 @@ func BuildDetachPlan(report *InspectReport, opts DetachOptions, queueCounts Queu
 	if report == nil {
 		return nil, fmt.Errorf("detach: inspect report is required")
 	}
+	if report.Retcon.HasLegacyActionObjects() {
+		return nil, LegacyActionObjectsError(report.Retcon.LegacyActionObjects)
+	}
 	if opts.All && len(opts.Tables) > 0 {
 		return nil, fmt.Errorf("detach: --all and --tables are mutually exclusive")
 	}
@@ -448,11 +452,10 @@ func BuildDetachPlan(report *InspectReport, opts DetachOptions, queueCounts Queu
 	}
 
 	if opts.All {
-		if !opts.Force && (queueCounts.HandoffQueue > 0 || queueCounts.ActionQueue > 0) {
+		if !opts.Force && queueCounts.HandoffQueue > 0 {
 			return nil, fmt.Errorf(
-				"detach: refusing full detach with pending queue messages (%s=%d, %s=%d); drain queues or pass --force",
+				"detach: refusing full detach with pending queue messages (%s=%d); drain queues or pass --force",
 				store.QueueHandoff, queueCounts.HandoffQueue,
-				store.QueueAction, queueCounts.ActionQueue,
 			)
 		}
 
@@ -620,6 +623,9 @@ func buildUpgradePlanFromStatements(report *InspectReport, stmts []string) (*Upg
 	plan := &UpgradePlan{
 		DDL:      []string{},
 		Warnings: append([]string(nil), report.Warnings...),
+	}
+	if report.Retcon.HasLegacyActionObjects() {
+		plan.Warnings = append(plan.Warnings, legacyActionUpgradeWarning)
 	}
 
 	for _, stmt := range stmts {

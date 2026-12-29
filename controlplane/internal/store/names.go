@@ -23,8 +23,6 @@ const (
 	TableStepInputs       = "retcon.StepInputs"
 	TableStepScopes       = "retcon.StepScopes"
 	TableHandoffs         = "retcon.Handoffs"
-	TableEscrowPolicies   = "retcon.EscrowPolicies"
-	TableActions          = "retcon.Actions"
 	TableIncidents        = "retcon.Incidents"
 	TableQuarantinedRows  = "retcon.QuarantinedRows"
 	TableReviewItems      = "retcon.ReviewItems"
@@ -49,17 +47,14 @@ const (
 	IndexHandoffsByStep            = "retcon.HandoffsByStep"
 	IndexHandoffsByConsumer        = "retcon.HandoffsByConsumer"
 	IndexHandoffsByReplayOf        = "retcon.HandoffsByReplayOf"
-	IndexActionsByStep             = "retcon.ActionsByStep"
-	IndexActionsByStatus           = "retcon.ActionsByStatus"
 	IndexIncidentsByStep           = "retcon.IncidentsByStep"
 	IndexQuarantinedRowsByIncident = "retcon.QuarantinedRowsByIncident"
 
 	// Core Retcon property graph.
 	GraphRetcon = "retcon.RetconGraph"
 
-	// Spanner queues (top-level non-interleaved fallback; Spanner rejects queues in named schemas).
+	// Spanner queue (top-level non-interleaved fallback; Spanner rejects queues in named schemas).
 	QueueHandoff = "retcon_HandoffQueue"
-	QueueAction  = "retcon_ActionQueue"
 
 	// Default Spanner change stream (top-level fallback; Spanner rejects change streams in named schemas).
 	DefaultChangeStream = "RetconChanges"
