@@ -412,8 +412,21 @@ func TestExampleManifestAndRegistryJSON(t *testing.T) {
 	if cfg.Databases[0].ID != "support-swarm" || cfg.Databases[1].ID != "brownfield-db" {
 		t.Fatalf("unexpected database IDs: %s, %s", cfg.Databases[0].ID, cfg.Databases[1].ID)
 	}
-	if len(cfg.Databases[0].Queries) != 1 || cfg.Databases[0].Queries[0].Name != "customer_links" {
-		t.Fatalf("expected customer_links query in support-swarm example, got %+v", cfg.Databases[0].Queries)
+	wantQueries := []string{"customer_links", "demo_customer_tier", "demo_support_links"}
+	gotQueries := make([]string, 0, len(cfg.Databases[0].Queries))
+	for _, q := range cfg.Databases[0].Queries {
+		gotQueries = append(gotQueries, q.Name)
+	}
+	if !reflect.DeepEqual(gotQueries, wantQueries) {
+		t.Fatalf("expected support-swarm queries %v, got %v (%+v)", wantQueries, gotQueries, cfg.Databases[0].Queries)
+	}
+	qTier := cfg.Databases[0].Queries[1]
+	if qTier.MaxRows == nil || *qTier.MaxRows != 1 || len(qTier.Sources) != 1 || len(qTier.Params) != 1 {
+		t.Fatalf("unexpected demo_customer_tier config: %+v", qTier)
+	}
+	qLinks := cfg.Databases[0].Queries[2]
+	if qLinks.MaxRows == nil || *qLinks.MaxRows != 200 || len(qLinks.Sources) != 3 || len(qLinks.Params) != 2 {
+		t.Fatalf("unexpected demo_support_links config: %+v", qLinks)
 	}
 
 	raw, err := FormatRegistryJSON(cfg)

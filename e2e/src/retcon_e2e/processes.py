@@ -1,4 +1,4 @@
-"""Subprocess manager for Go control plane binaries (coordinator)."""
+"""Subprocess managers for local E2E binaries (coordinator and ``retcon-mcp``)."""
 
 from __future__ import annotations
 
@@ -170,3 +170,155 @@ class ControlPlaneStack:
 
     def __exit__(self, *args: object) -> None:
         self.stop_all()
+
+
+_MCP_STRIP_ENV_KEYS = (
+    "RETCON_MCP_AUTH_MODE",
+    "RETCON_MCP_AGENT_BINDINGS",
+    "RETCON_MCP_TRANSPORT",
+    "RETCON_MCP_TURN_TTL_SECONDS",
+    "HOST",
+    "PORT",
+    "VIRTUAL_ENV",
+)
+
+
+class ManagedMCPServer:
+    """Manages a loopback ``retcon-mcp`` HTTP subprocess for temporary test databases.
+
+    Always binds to ``127.0.0.1`` with ``--transport http --auth-mode none``.
+    Temporary test databases only — seed any required ``retcon.NamedQueries``
+    rows before starting so the server registers them on startup.
+    """
+
+    HOST = "127.0.0.1"
+
+    def __init__(
+        self,
+        *,
+        project: str,
+        instance: str,
+        database: str,
+        mcp_dir: Path | None = None,
+        turn_ttl_seconds: int | None = None,
+        timeout: float = 30.0,
+    ) -> None:
+        self.project = project.strip()
+        self.instance = instance.strip()
+        self.database = database.strip()
+        if not (self.project and self.instance and self.database):
+            raise ValueError("project, instance, and database must be non-empty")
+        if turn_ttl_seconds is not None and (
+            isinstance(turn_ttl_seconds, bool) or turn_ttl_seconds <= 0
+        ):
+            raise ValueError(f"turn_ttl_seconds must be a positive int, got {turn_ttl_seconds!r}")
+        self.mcp_dir = mcp_dir or (_repo_root() / "mcp")
+        self.turn_ttl_seconds = turn_ttl_seconds
+        self.timeout = timeout
+        self.port: int = 0
+        self.base_url: str = ""
+        self.process: ManagedProcess | None = None
+
+    @property
+    def endpoint(self) -> str:
+        """Full Streamable HTTP ``/mcp`` endpoint URL, or empty string before start."""
+        return f"{self.base_url}/mcp" if self.base_url else ""
+
+    def build_env(self) -> dict[str, str]:
+        """Build subprocess environment pinned to the target database with auth env cleared."""
+        env = dict(os.environ)
+        for key in _MCP_STRIP_ENV_KEYS:
+            env.pop(key, None)
+        env["RETCON_SPANNER_PROJECT"] = self.project
+        env["RETCON_SPANNER_INSTANCE"] = self.instance
+        env["RETCON_DATABASE"] = self.database
+        return env
+
+    def build_command(self, port: int) -> list[str]:
+        """Build the ``retcon-mcp`` loopback HTTP CLI invocation."""
+        cmd = [
+            "uv",
+            "run",
+            "--project",
+            str(self.mcp_dir),
+            "retcon-mcp",
+            "--transport",
+            "http",
+            "--auth-mode",
+            "none",
+            "--host",
+            self.HOST,
+            "--port",
+            str(port),
+        ]
+        if self.turn_ttl_seconds is not None:
+            cmd.extend(["--turn-ttl-seconds", str(self.turn_ttl_seconds)])
+        return cmd
+
+    def start(self, timeout: float | None = None) -> str:
+        """Launch ``retcon-mcp``, wait for ``GET /health``, and return its base URL."""
+        if self.process is not None:
+            raise RuntimeError("retcon-mcp already started")
+
+        wait_timeout = self.timeout if timeout is None else timeout
+        port = _free_port()
+        proc = subprocess.Popen(
+            self.build_command(port),
+            cwd=self.mcp_dir,
+            env=self.build_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        managed = ManagedProcess(name="retcon-mcp", proc=proc)
+        managed.start_log_drain()
+        self.process = managed
+        self.port = port
+        self.base_url = f"http://{self.HOST}:{port}"
+
+        deadline = time.monotonic() + wait_timeout
+        last_err: Exception | None = None
+        try:
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    rc = proc.returncode
+                    self.stop()
+                    raise RuntimeError(f"retcon-mcp exited early (rc={rc}):\n{managed.logs()}")
+                try:
+                    resp = httpx.get(f"{self.base_url}/health", timeout=1.0)
+                    if resp.status_code == 200 and resp.json() == {"status": "ok"}:
+                        return self.base_url
+                except (httpx.HTTPError, ValueError) as exc:
+                    last_err = exc
+                time.sleep(0.15)
+        except BaseException:
+            self.stop()
+            raise
+
+        self.stop()
+        raise TimeoutError(
+            f"retcon-mcp did not become healthy within {wait_timeout}s ({last_err}):\n"
+            f"{managed.logs()}"
+        )
+
+    def logs(self, tail: int = 80) -> str:
+        if self.process is None:
+            return ""
+        return self.process.logs(tail=tail)
+
+    def dump_logs(self) -> str:
+        if self.process is None:
+            return ""
+        return f"=== {self.process.name} (rc={self.process.proc.poll()}) ===\n{self.process.logs()}"
+
+    def stop(self) -> None:
+        if self.process is not None:
+            self.process.stop()
+        self.process = None
+
+    def __enter__(self) -> Self:
+        self.start()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.stop()

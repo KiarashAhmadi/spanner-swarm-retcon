@@ -2,14 +2,32 @@
 
 Excluded from `make check`, `make check-integration`, and `make check-demo`.
 Run via `make smoke-deployed`. Starts NO local binaries and NEVER creates or
-drops a Spanner database.
+drops a Spanner database. All tracked reads, writes, and handoffs execute over
+`retcon-mcp` using the Spanner-less `smoke-demo` service account; direct
+Spanner access is limited to read-only inspection and the intentional untracked
+edits in Check 5.
+
+Environment variables:
+  - RETCON_COORDINATOR_URL       (required; deployed coordinator URL)
+  - RETCON_ID_TOKEN              (required; OIDC ID token for coordinator)
+  - RETCON_MCP_URL               (required; deployed retcon-mcp URL)
+  - RETCON_SPANNER_PROJECT       (required; GCP project ID)
+  - RETCON_SPANNER_INSTANCE      (required; Cloud Spanner instance ID)
+  - RETCON_DATABASE              (required; default Spanner database ID)
+  - RETCON_MCP_AUDIENCE          (optional; defaults to RETCON_MCP_URL base URL)
+  - RETCON_SMOKE_DEMO_EMAIL      (optional; default: retcon-smoke-demo@<project>.iam.gserviceaccount.com)
+  - RETCON_SMOKE_DEMO_ID_TOKEN   (optional; impersonated OIDC ID token override)
+  - RETCON_GEMINI_MODEL          (optional; defaults to DEFAULT_GEMINI_MODEL)
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
+import subprocess
 import time
+from contextlib import suppress
 from typing import Any
 
 import httpx
@@ -25,8 +43,15 @@ from retcon_demo import (
     run_poisoned_path,
     seed_scenario,
 )
+from retcon_demo.portal.mcp_client import (
+    AUTH_MODE_CLOUD_RUN,
+    SyncOIDCTokenProvider,
+    SyncStreamableHTTPMCPClient,
+)
 from retcon_demo.scenario import run_human_refund_note_edit
 from retcon_demo.seed import SEEDED_REFUND_AMOUNT_CENTS, SEEDED_REFUND_STATUS
+
+_LOG = logging.getLogger(__name__)
 
 PK_COLS: dict[str, tuple[str, ...]] = {
     "Customers": ("CustomerId",),
@@ -43,6 +68,79 @@ def _require_deployed_env(name: str) -> str:
     if not val:
         pytest.fail(f"Missing required environment variable {name} for deployed smoke test.")
     return val
+
+
+def _smoke_demo_email(project: str) -> str:
+    explicit = os.environ.get("RETCON_SMOKE_DEMO_EMAIL", "").strip()
+    return explicit or f"retcon-smoke-demo@{project}.iam.gserviceaccount.com"
+
+
+def _mint_impersonated_id_token(audience: str, target_sa: str) -> str:
+    explicit = os.environ.get("RETCON_SMOKE_DEMO_ID_TOKEN", "").strip()
+    if explicit:
+        return explicit
+
+    try:
+        import google.auth
+        from google.auth import impersonated_credentials
+        from google.auth.exceptions import GoogleAuthError
+        from google.auth.transport.requests import Request
+
+        source_creds, _ = google.auth.default(
+            scopes=["https://www.googleapis.com/auth/cloud-platform"]
+        )
+        target_creds = impersonated_credentials.Credentials(
+            source_credentials=source_creds,
+            target_principal=target_sa,
+            target_scopes=["https://www.googleapis.com/auth/cloud-platform"],
+            lifetime=300,
+        )
+        id_creds = impersonated_credentials.IDTokenCredentials(
+            target_creds,
+            target_audience=audience,
+            include_email=True,
+        )
+        id_creds.refresh(Request())
+        if id_creds.token:
+            return str(id_creds.token)
+    except (GoogleAuthError, OSError, ValueError) as exc:
+        _LOG.debug(
+            "impersonated IDTokenCredentials unavailable for %s (%s): %s",
+            target_sa,
+            audience,
+            type(exc).__name__,
+        )
+
+    try:
+        proc = subprocess.run(
+            [
+                "gcloud",
+                "auth",
+                "print-identity-token",
+                f"--impersonate-service-account={target_sa}",
+                f"--audiences={audience}",
+                "--include-email",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        tok = proc.stdout.strip()
+        if tok:
+            return tok
+    except (subprocess.SubprocessError, OSError) as exc:
+        _LOG.debug(
+            "gcloud impersonated print-identity-token failed for %s (%s): %s",
+            target_sa,
+            audience,
+            type(exc).__name__,
+        )
+
+    raise RuntimeError(
+        f"Unable to mint impersonated OIDC ID token for {target_sa!r} "
+        f"(audience {audience!r}; set RETCON_SMOKE_DEMO_ID_TOKEN)."
+    )
 
 
 def _encode_row_key(parts: tuple[str, ...]) -> str:
@@ -73,29 +171,49 @@ def _fetch_row_dict(
 
 @pytest.mark.deployed
 def test_deployed_cloud_run_spanner_smoke() -> None:
-    """Smoke test against deployed Cloud Run coordinator and Spanner (I2, I4, I5, I6, I7)."""
-    import retcon
+    """Smoke test against deployed Cloud Run coordinator, MCP, and Spanner (I1, I2, I4, I5, I6, I7)."""
     from google.cloud import spanner
 
     coordinator_url = _require_deployed_env("RETCON_COORDINATOR_URL").rstrip("/")
     id_token = _require_deployed_env("RETCON_ID_TOKEN")
+    mcp_url = _require_deployed_env("RETCON_MCP_URL").rstrip("/")
+    mcp_base = mcp_url.removesuffix("/mcp")
+    mcp_audience = os.environ.get("RETCON_MCP_AUDIENCE", "").strip() or None
     project = _require_deployed_env("RETCON_SPANNER_PROJECT")
     instance = _require_deployed_env("RETCON_SPANNER_INSTANCE")
     database_id = _require_deployed_env("RETCON_DATABASE")
+    smoke_demo_email = _smoke_demo_email(project)
 
     auth_headers = {"Authorization": f"Bearer {id_token}"}
 
-    # 1. Verify unauthenticated request to coordinator is refused (401/403), and auth succeeds.
+    # 1. Verify unauthenticated requests to coordinator and MCP are refused, and auth succeeds.
     unauth_resp = httpx.get(f"{coordinator_url}/health", timeout=20.0)
     assert unauth_resp.status_code in (401, 403), (
         f"Expected unauthenticated request to be refused (401/403), got {unauth_resp.status_code}"
+    )
+    unauth_mcp = httpx.get(f"{mcp_base}/health", timeout=20.0)
+    assert unauth_mcp.status_code in (401, 403), (
+        f"Expected unauthenticated MCP /health 401/403, got {unauth_mcp.status_code}"
     )
     auth_health = httpx.get(f"{coordinator_url}/health", headers=auth_headers, timeout=20.0)
     assert auth_health.status_code == 200, (
         f"Authenticated /health failed: {auth_health.status_code} {auth_health.text}"
     )
 
-    client = retcon.Client(project, instance, database_id)
+    token_provider = SyncOIDCTokenProvider(
+        auth_mode=AUTH_MODE_CLOUD_RUN,
+        token_fetcher=lambda aud: _mint_impersonated_id_token(aud, smoke_demo_email),
+    )
+
+    def _new_mcp_client() -> SyncStreamableHTTPMCPClient:
+        return SyncStreamableHTTPMCPClient(
+            mcp_base,
+            auth_mode=AUTH_MODE_CLOUD_RUN,
+            audience=mcp_audience,
+            token_provider=token_provider,
+            client_name="retcon-deployed-smoke",
+        )
+
     sp_client = spanner.Client(project=project)
     database = sp_client.instance(instance).database(database_id)
 
@@ -105,62 +223,65 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
 
     ids = ScenarioIds.unique("smoke")
 
-    # 2. Seed scenario with unique per-run prefix and run suffix.
-    seed = seed_scenario(client, llm, ids=ids, healthy_agents=10)
+    with _new_mcp_client() as client:
+        client.initialize()
 
-    healthy = HealthyTrafficRunner(
-        client,
-        seed.healthy_customer_ids,
-        seed.healthy_query_vector,
-        run_id=ids.healthy_run_id,
-        think_seconds=0.4,
-    )
-    healthy.start()
-    try:
-        # 3. Run real-Gemini poisoned path.
-        poison_res = run_poisoned_path(client, llm, seed)
-        assert poison_res.llm_mode == "gemini"
-        assert len(poison_res.downstream_step_ids) == DOWNSTREAM_AGENT_COUNT
-        assert len(poison_res.derived_written_rows) == EXPECTED_DERIVED_ROWS
-        assert poison_res.updated_refund_id == ids.row_id("ref-c42-1")
-        assert len(poison_res.created_refund_ids) == 2
+        # 2. Seed scenario with unique per-run prefix and run suffix.
+        seed = seed_scenario(client, llm, ids=ids, healthy_agents=10)
 
-        # 4. Apply clean blind HUMAN edits: overlapping on Customers[target_customer]
-        #    and disjoint ReviewNote on Refunds[ref-c42-1].
-        human_step_id, _, human_notes = run_human_overlapping_edit(client, ids)
-        human_note_step_id, _, expected_review_note = run_human_refund_note_edit(client, ids)
+        healthy = HealthyTrafficRunner(
+            client,
+            seed.healthy_customer_ids,
+            seed.healthy_query_vector,
+            run_id=ids.healthy_run_id,
+            think_seconds=0.4,
+        )
+        healthy.start()
+        try:
+            # 3. Run real-Gemini poisoned path.
+            poison_res = run_poisoned_path(client, llm, seed)
+            assert poison_res.llm_mode == "gemini"
+            assert len(poison_res.downstream_step_ids) == DOWNSTREAM_AGENT_COUNT
+            assert len(poison_res.derived_written_rows) == EXPECTED_DERIVED_ROWS
+            assert poison_res.updated_refund_id == ids.row_id("ref-c42-1")
+            assert len(poison_res.created_refund_ids) == 2
 
-        # Verify pending retcon_HandoffQueue row exists before flag.
-        with database.snapshot() as snap:
-            pre_hq = list(
-                snap.execute_sql(
-                    "SELECT HandoffId FROM retcon_HandoffQueue WHERE HandoffId = @hid",
-                    params={"hid": poison_res.pending_handoff_id},
-                    param_types={"hid": spanner.param_types.STRING},
+            # 4. Apply clean blind HUMAN edits: overlapping on Customers[target_customer]
+            #    and disjoint ReviewNote on Refunds[ref-c42-1].
+            human_step_id, _, human_notes = run_human_overlapping_edit(client, ids)
+            human_note_step_id, _, expected_review_note = run_human_refund_note_edit(client, ids)
+
+            # Verify pending retcon_HandoffQueue row exists before flag.
+            with database.snapshot() as snap:
+                pre_hq = list(
+                    snap.execute_sql(
+                        "SELECT HandoffId FROM retcon_HandoffQueue WHERE HandoffId = @hid",
+                        params={"hid": poison_res.pending_handoff_id},
+                        param_types={"hid": spanner.param_types.STRING},
+                    )
                 )
-            )
-        assert [r[0] for r in pre_hq] == [poison_res.pending_handoff_id]
+            assert [r[0] for r in pre_hq] == [poison_res.pending_handoff_id]
 
-        # 6. Flag Agent #7 via deployed Cloud Run coordinator.
-        flag_resp = httpx.post(
-            f"{coordinator_url}/v1/incidents",
-            headers=auth_headers,
-            json={
-                "step_id": poison_res.root_step_id,
-                "reason": f"Deployed smoke test ({ids.run_suffix})",
-                "flagged_by": "smoke-deployed",
-            },
-            timeout=30.0,
-        )
-        assert flag_resp.status_code == 200, (
-            f"Flag failed: {flag_resp.status_code} {flag_resp.text}"
-        )
-        inc_json = flag_resp.json()
-        incident_id = inc_json["incident_id"]
-        assert inc_json["phase"] == "CONTAINED"
-        time.sleep(2.0)
-    finally:
-        healthy.stop()
+            # 6. Flag Agent #7 via deployed Cloud Run coordinator.
+            flag_resp = httpx.post(
+                f"{coordinator_url}/v1/incidents",
+                headers=auth_headers,
+                json={
+                    "step_id": poison_res.root_step_id,
+                    "reason": f"Deployed smoke test ({ids.run_suffix})",
+                    "flagged_by": "smoke-deployed",
+                },
+                timeout=30.0,
+            )
+            assert flag_resp.status_code == 200, (
+                f"Flag failed: {flag_resp.status_code} {flag_resp.text}"
+            )
+            inc_json = flag_resp.json()
+            incident_id = inc_json["incident_id"]
+            assert inc_json["phase"] == "CONTAINED"
+            time.sleep(2.0)
+        finally:
+            healthy.stop()
 
     # 7. Verify containment < 1s, healthy isolation, and pending handoff cancellation.
     with database.snapshot(multi_use=True) as snap:
@@ -343,30 +464,51 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
     disjoint_rk = _encode_row_key((c_direct_disjoint,))
     overlap_rk = _encode_row_key((c_direct_overlap,))
 
-    t_c5_seed = client.agent(
-        "c5-importer", run_id=f"c5-seed-{ids.run_suffix}", kind=retcon.KIND_IMPORT
-    ).turn()
-    for cid in (c_direct_disjoint, c_direct_overlap):
-        t_c5_seed.insert(
-            "Customers",
-            {
-                "CustomerId": cid,
-                "Tier": "STANDARD",
-                "Email": "base@example.com",
-                "Notes": "base",
-            },
+    with _new_mcp_client() as client:
+        seed_turn_id = str(
+            client.begin_turn(
+                agent_id="c5-importer",
+                run_id=f"c5-seed-{ids.run_suffix}",
+                kind="IMPORT",
+            )["turn_id"]
         )
-    t_c5_seed.commit()
+        try:
+            for cid in (c_direct_disjoint, c_direct_overlap):
+                client.insert_row(
+                    seed_turn_id,
+                    "Customers",
+                    {
+                        "CustomerId": cid,
+                        "Tier": "STANDARD",
+                        "Email": "base@example.com",
+                        "Notes": "base",
+                    },
+                )
+        except BaseException:
+            with suppress(Exception):
+                client.abort_turn(seed_turn_id)
+            raise
+        client.commit_turn(seed_turn_id)
 
-    t_c5_poison = client.agent(
-        "c5-poison-agent", run_id=f"c5-poison-{ids.run_suffix}", kind=retcon.KIND_AGENT
-    ).turn()
-    for cid in (c_direct_disjoint, c_direct_overlap):
-        t_c5_poison.update(
-            "Customers",
-            {"CustomerId": cid, "Tier": "VIP", "Notes": "poison"},
+        poison_turn_id = str(
+            client.begin_turn(
+                agent_id="c5-poison-agent",
+                run_id=f"c5-poison-{ids.run_suffix}",
+                kind="AGENT",
+            )["turn_id"]
         )
-    c5_poison_step_id = t_c5_poison.commit().step_id
+        try:
+            for cid in (c_direct_disjoint, c_direct_overlap):
+                client.update_row(
+                    poison_turn_id,
+                    "Customers",
+                    {"CustomerId": cid, "Tier": "VIP", "Notes": "poison"},
+                )
+        except BaseException:
+            with suppress(Exception):
+                client.abort_turn(poison_turn_id)
+            raise
+        c5_poison_step_id = str(client.commit_turn(poison_turn_id)["step_id"])
 
     c5_inc_id: str | None = None
     c5_resolved = False

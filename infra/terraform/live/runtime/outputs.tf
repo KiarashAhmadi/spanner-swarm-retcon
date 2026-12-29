@@ -49,3 +49,7 @@ output "mcp_image" {
 output "smoke_agent_email" {
   value = var.smoke_fixtures ? google_service_account.smoke_agent[0].email : null
 }
+
+output "smoke_demo_email" {
+  value = var.smoke_fixtures ? google_service_account.smoke_demo[0].email : null
+}

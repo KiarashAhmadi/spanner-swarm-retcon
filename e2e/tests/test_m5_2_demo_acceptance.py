@@ -4,7 +4,7 @@ Verifies all five checks from docs/design.md §8:
   1. Containment finishes in < 1s (ContainedAt - CreatedAt from Spanner timestamps),
      healthy commits/s from flag to 2s after containment >= 80% of 10s baseline,
      and 0 healthy steps quarantined.
-  2. An agent paused mid-thought gets QuarantinedError on commit (I2).
+  2. An agent paused mid-thought gets MCPQuarantinedError on commit (I2).
   3. The two newly inserted contaminated Refunds rows are deleted and the seeded
      Refunds row is merged back to its pre-poison amount and status while an
      independent healthy human ReviewNote edit survives; the pending contaminated
@@ -12,7 +12,7 @@ Verifies all five checks from docs/design.md §8:
   4. Every poisoned cone row equals its exact pre-poison value after resolve, EXCEPT
      a human's overlapping edit on a poisoned row, which stays untouched with an OPEN
      ReviewItems entry (I6, I7).
-  5. Direct raw Spanner edits (bypassing the SDK) on quarantined rows are safely
+  5. Direct raw Spanner edits (bypassing MCP) on quarantined rows are safely
      reconciled without a drift detector: a disjoint column edit survives 3-way merge
      while poisoned fields revert, an overlapping column edit stays untouched with an
      OPEN OVERLAP ReviewItems entry, and no unexpected retcon.Alerts rows are emitted
@@ -25,6 +25,7 @@ import json
 import os
 import threading
 import time
+from contextlib import ExitStack
 from typing import Any
 
 import httpx
@@ -41,12 +42,14 @@ from retcon_demo import (
     run_poisoned_path,
     seed_scenario,
 )
+from retcon_demo.portal.mcp_client import MCPQuarantinedError, SyncStreamableHTTPMCPClient
 from retcon_demo.scenario import run_human_refund_note_edit
 from retcon_demo.seed import SEEDED_REFUND_AMOUNT_CENTS, SEEDED_REFUND_STATUS
 
 from retcon_e2e import (
     ControlPlaneStack,
     DemoAcceptanceMetrics,
+    ManagedMCPServer,
     format_metrics_report,
 )
 
@@ -90,12 +93,13 @@ PK_COLS: dict[str, tuple[str, ...]] = {
 @pytest.mark.demo
 def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
     spanner_env: SpannerEnv,
+    demo_mcp_server: ManagedMCPServer,
+    demo_mcp_client: SyncStreamableHTTPMCPClient,
 ) -> None:
     """M5.2: Automated verification of all five PoC acceptance checks (I2, I4, I5, I6, I7)."""
-    import retcon
     from google.cloud import spanner
 
-    client = retcon.Client(spanner_env.project, spanner_env.instance, spanner_env.database)
+    client = demo_mcp_client
     sp_client = spanner.Client(project=spanner_env.project)
     database = sp_client.instance(spanner_env.instance).database(spanner_env.database)
 
@@ -106,15 +110,20 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
 
     ids = ScenarioIds()
 
-    with ControlPlaneStack(
-        project=spanner_env.project,
-        instance=spanner_env.instance,
-        database=spanner_env.database,
-    ) as stack:
+    with (
+        ExitStack() as cleanup,
+        ControlPlaneStack(
+            project=spanner_env.project,
+            instance=spanner_env.instance,
+            database=spanner_env.database,
+        ) as stack,
+    ):
+        cleanup.callback(sp_client.close)
         coord_url = stack.start_coordinator()
 
         # 1. Seed initial customers, links, orders, tickets, refunds, and memories.
         seed = seed_scenario(client, llm, ids=ids)
+        assert seed.import_step_ids and seed.import_step_ids[-1] == seed.import_step_id
 
         # 2. Start 20 healthy background agents.
         healthy = HealthyTrafficRunner(
@@ -124,6 +133,15 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             run_id=ids.healthy_run_id,
             think_seconds=0.35,
         )
+        mid_release = threading.Event()
+        mid_thread: threading.Thread | None = None
+
+        def _cleanup_mid() -> None:
+            mid_release.set()
+            if mid_thread is not None and mid_thread.is_alive():
+                mid_thread.join(timeout=10.0)
+
+        cleanup.callback(_cleanup_mid)
         healthy.start()
 
         try:
@@ -149,23 +167,27 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
 
             # 7. Pause a mid-thought agent reading poisoned state (Check #2).
             mid_read_done = threading.Event()
-            mid_release = threading.Event()
             mid_outcome: dict[str, Any] = {}
 
             def _mid_thought() -> None:
                 try:
-                    ag = client.agent("agent-mid-thought", run_id=ids.mid_thought_run_id)
-                    turn = ag.turn()
-                    c_row = turn.get("Customers", [ids.target_customer])
-                    m_row = turn.get("AgentMemory", [ids.row_id("mem-c42-vip")])
+                    turn = client.begin_turn(
+                        agent_id="agent-mid-thought",
+                        run_id=ids.mid_thought_run_id,
+                        kind="AGENT",
+                    )
+                    tid = turn["turn_id"]
+                    c_row = client.get_row(tid, "Customers", {"CustomerId": ids.target_customer})
+                    m_row = client.get_row(
+                        tid, "AgentMemory", {"MemoryId": ids.row_id("mem-c42-vip")}
+                    )
                     assert c_row is not None and m_row is not None
 
-                    def _pause() -> None:
-                        mid_read_done.set()
-                        assert mid_release.wait(timeout=30.0)
+                    mid_read_done.set()
+                    assert mid_release.wait(timeout=30.0)
 
-                    turn.think(_pause)
-                    turn.insert(
+                    client.insert_row(
+                        tid,
                         "Tickets",
                         {
                             "TicketId": ids.row_id("t42-mid-thought"),
@@ -176,7 +198,7 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
                             "Resolution": "",
                         },
                     )
-                    mid_outcome["committed"] = turn.commit().step_id
+                    mid_outcome["committed"] = client.commit_turn(tid)["step_id"]
                 except Exception as exc:  # noqa: BLE001
                     mid_outcome["error"] = exc
 
@@ -208,7 +230,8 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
                 timeout=30.0,
             )
             assert flag_resp.status_code == 200, (
-                f"Flag incident failed: {flag_resp.text}\n{stack.dump_logs()}"
+                f"Flag incident failed: {flag_resp.text}\n"
+                f"{stack.dump_logs()}\n{demo_mcp_server.dump_logs()}"
             )
             inc_json = flag_resp.json()
             incident_id = inc_json["incident_id"]
@@ -295,15 +318,20 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
         }, f"Healthy human edit step was quarantined during containment: {human_contain_rows}"
 
         # ------------------------------------------------------------------
-        # CHECK 2: Mid-thought agent rejected with QuarantinedError (I2)
+        # CHECK 2: Mid-thought agent rejected with MCPQuarantinedError (I2)
         # ------------------------------------------------------------------
         mid_release.set()
+        assert mid_thread is not None
         mid_thread.join(timeout=20.0)
         assert not mid_thread.is_alive()
         assert "committed" not in mid_outcome
-        assert isinstance(mid_outcome.get("error"), retcon.QuarantinedError), (
-            f"Expected mid-thought agent to get QuarantinedError, got {mid_outcome!r}"
+        mid_err = mid_outcome.get("error")
+        assert isinstance(mid_err, MCPQuarantinedError), (
+            f"Expected mid-thought agent to get MCPQuarantinedError, got {mid_outcome!r}"
         )
+        assert mid_err.code == "QUARANTINED"
+        assert mid_err.retryable is False
+        assert mid_err.stop is True
 
         # Verify pending contaminated handoff was cancelled and deleted from retcon_HandoffQueue (I4).
         with database.snapshot(multi_use=True) as snap:
@@ -489,11 +517,14 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
         disjoint_rk = _encode_row_key((c_direct_disjoint,))
         overlap_rk = _encode_row_key((c_direct_overlap,))
 
-        t_c5_seed = client.agent(
-            "c5-importer", run_id=f"c5-seed-{ids.run_suffix}", kind=retcon.KIND_IMPORT
-        ).turn()
+        c5_seed_turn = client.begin_turn(
+            agent_id="c5-importer",
+            run_id=f"c5-seed-{ids.run_suffix}",
+            kind="IMPORT",
+        )
         for cid in (c_direct_disjoint, c_direct_overlap):
-            t_c5_seed.insert(
+            client.insert_row(
+                c5_seed_turn["turn_id"],
                 "Customers",
                 {
                     "CustomerId": cid,
@@ -502,17 +533,20 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
                     "Notes": "base",
                 },
             )
-        t_c5_seed.commit()
+        client.commit_turn(c5_seed_turn["turn_id"])
 
-        t_c5_poison = client.agent(
-            "c5-poison-agent", run_id=f"c5-poison-{ids.run_suffix}", kind=retcon.KIND_AGENT
-        ).turn()
+        c5_poison_turn = client.begin_turn(
+            agent_id="c5-poison-agent",
+            run_id=f"c5-poison-{ids.run_suffix}",
+            kind="AGENT",
+        )
         for cid in (c_direct_disjoint, c_direct_overlap):
-            t_c5_poison.update(
+            client.update_row(
+                c5_poison_turn["turn_id"],
                 "Customers",
                 {"CustomerId": cid, "Tier": "VIP", "Notes": "poison"},
             )
-        c5_poison_step_id = t_c5_poison.commit().step_id
+        c5_poison_step_id = client.commit_turn(c5_poison_turn["turn_id"])["step_id"]
 
         c5_flag_resp = httpx.post(
             f"{coord_url}/v1/incidents",

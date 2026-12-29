@@ -1,18 +1,26 @@
 """Healthy background load generator for the e-commerce support swarm.
 
-Runs 20 simulated agents concurrently against healthy customers (h01..h20),
-always filtering by CustomerId (including vector_search) so they never read
-c42's poisoned rows.
+Runs 20 simulated agents concurrently against healthy customers (h01..h20)
+through a shared thread-safe `SyncMCPClient`, always filtering by CustomerId
+(including vector_search) so they never read c42's poisoned rows.
 """
 
 from __future__ import annotations
 
+import contextlib
+import random
 import threading
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+
+from retcon_demo.portal.mcp_client import (
+    MCPClientError,
+    MCPQuarantinedError,
+    SyncMCPClient,
+    parse_rfc3339_utc,
+)
 
 
 @dataclass(frozen=True)
@@ -43,6 +51,25 @@ class ThroughputReport:
     other_errors: int
 
 
+_INITIAL_STAGGER_MULTIPLIER = 4.0
+_JITTER_LOW_FACTOR = 0.25
+_JITTER_HIGH_FACTOR = 1.75
+
+
+def _initial_stagger_seconds(idx: int, worker_count: int, think_seconds: float) -> float:
+    """Return deterministic initial startup stagger for 1-based worker ``idx``."""
+    if think_seconds <= 0.0:
+        return 0.0
+    return (idx - 1) * ((_INITIAL_STAGGER_MULTIPLIER * think_seconds) / max(worker_count, 1))
+
+
+def _sample_think_seconds(rng: random.Random, think_seconds: float) -> float:
+    """Return a mean-preserving jittered think duration in [0.25x, 1.75x]."""
+    if think_seconds <= 0.0:
+        return 0.0
+    return rng.uniform(_JITTER_LOW_FACTOR * think_seconds, _JITTER_HIGH_FACTOR * think_seconds)
+
+
 def _percentile(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
@@ -59,7 +86,7 @@ class HealthyTrafficRunner:
 
     def __init__(
         self,
-        client: Any,
+        client: SyncMCPClient,
         customer_ids: list[str],
         query_vector: list[float],
         *,
@@ -103,59 +130,79 @@ class HealthyTrafficRunner:
             return list(self.commits)
 
     def _is_quarantined_error(self, exc: Exception) -> bool:
-        return exc.__class__.__name__ == "QuarantinedError"
+        return isinstance(exc, MCPQuarantinedError) or (
+            isinstance(exc, MCPClientError) and exc.code == "QUARANTINED"
+        )
 
     def _worker(self, idx: int, customer_id: str) -> None:
         agent_id = f"healthy-{idx:02d}"
-        # Stagger start slightly so commits distribute evenly across time windows.
-        stagger = (idx - 1) * (self._think_seconds / max(len(self._customer_ids), 1))
-        if self._stop.wait(stagger):
+        # Spread startup across 4x mean think time and apply independent deterministic
+        # mean-preserving jitter so workers do not phase-lock into a convoy.
+        rng = random.Random(idx)
+        stagger = _initial_stagger_seconds(idx, len(self._customer_ids), self._think_seconds)
+        if stagger > 0.0 and self._stop.wait(stagger):
             return
 
-        agent = self._client.agent(agent_id, run_id=self._run_id)
         iteration = 0
         while not self._stop.is_set():
             iteration += 1
+            turn_id: str | None = None
+            committing = False
             try:
-                turn = agent.turn()
-                turn.get("Customers", [customer_id])
+                meta = self._client.begin_turn(agent_id=agent_id, run_id=self._run_id)
+                turn_id = str(meta["turn_id"])
+                self._client.get_row(turn_id, "Customers", {"CustomerId": customer_id})
                 if iteration % 2 == 0:
-                    turn.vector_search(
+                    self._client.vector_search(
+                        turn_id,
                         "AgentMemory",
-                        "Embedding",
-                        self._query_vector,
+                        column="Embedding",
+                        vector=self._query_vector,
                         k=2,
                         where={"CustomerId": customer_id},
                     )
                 else:
-                    turn.query("Orders", where={"CustomerId": customer_id}, limit=5)
+                    self._client.query_rows(
+                        turn_id,
+                        "Orders",
+                        where={"CustomerId": customer_id},
+                        limit=5,
+                    )
 
-                turn.think(self._sleep_interruptible, self._think_seconds)
+                self._sleep_interruptible(_sample_think_seconds(rng, self._think_seconds))
                 if self._stop.is_set():
+                    with contextlib.suppress(Exception):
+                        self._client.abort_turn(turn_id)
                     break
 
-                turn.update(
+                self._client.update_row(
+                    turn_id,
                     "Customers",
                     {
                         "CustomerId": customer_id,
                         "Notes": f"Healthy check-in #{iteration} by {agent_id}",
                     },
                 )
+                committing = True
                 t_commit_start = time.monotonic()
-                res = turn.commit()
+                res = self._client.commit_turn(turn_id)
                 commit_latency_ms = (time.monotonic() - t_commit_start) * 1000.0
+                commit_ts = parse_rfc3339_utc(str(res["commit_ts"]))
                 with self._lock:
                     self.commits.append(
                         HealthyCommit(
                             agent_id=agent_id,
                             customer_id=customer_id,
-                            step_id=res.step_id,
-                            commit_ts=res.commit_ts,
+                            step_id=str(res["step_id"]),
+                            commit_ts=commit_ts,
                             wall_time=time.monotonic(),
                             commit_latency_ms=commit_latency_ms,
                         )
                     )
             except Exception as exc:  # noqa: BLE001
+                if turn_id is not None and not committing and not self._is_quarantined_error(exc):
+                    with contextlib.suppress(Exception):
+                        self._client.abort_turn(turn_id)
                 with self._lock:
                     if self._is_quarantined_error(exc):
                         self.quarantined_errors.append((agent_id, exc))

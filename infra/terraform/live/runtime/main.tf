@@ -16,6 +16,32 @@ locals {
       agents = ["mcp-smoke-*"]
       kinds  = ["AGENT"]
     }
+    "serviceAccount:${local.smoke_demo_email}" = {
+      agents = [
+        "demo-importer",
+        "agent-07",
+        "agent-08",
+        "agent-09",
+        "agent-10",
+        "agent-11",
+        "agent-12",
+        "agent-13",
+        "agent-14",
+        "agent-15",
+        "agent-16",
+        "agent-17",
+        "agent-18",
+        "agent-19",
+        "agent-20",
+        "agent-21",
+        "healthy-??",
+        "human-ops-1",
+        "human-ops-2",
+        "c5-importer",
+        "c5-poison-agent",
+      ]
+      kinds = ["AGENT", "HUMAN", "IMPORT"]
+    }
   } : {}
   effective_mcp_agent_bindings = merge(local.smoke_agent_bindings, var.mcp_agent_bindings)
 }
@@ -44,5 +70,8 @@ module "retcon" {
   psc_google_apis       = var.psc_google_apis
   vpc_sc_perimeter_name = var.vpc_sc_perimeter_name
 
-  depends_on = [google_service_account.smoke_agent]
+  depends_on = [
+    google_service_account.smoke_agent,
+    google_service_account.smoke_demo,
+  ]
 }

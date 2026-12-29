@@ -25,6 +25,7 @@ retcon-portal-bootstrap = "retcon_demo.portal.bootstrap:main"
 dev = [
   "anyio>=4.0.0",
   "pytest",
+  "pyyaml>=6.0",
   "ruff",
 ]
 

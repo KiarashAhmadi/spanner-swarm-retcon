@@ -64,6 +64,35 @@ databases:
           - {table: CustomerLinks, key: [SrcCustomerId, DstCustomerId], step: LinkStepId}
           - {table: Customers, key: [DstCustomerId], step: DstStepId}
         max_rows: 200
+      - name: demo_customer_tier
+        description: Look up a single customer's tier for the M5 demo SQL propagation step.
+        sql: >-
+          SELECT CustomerId, Tier, RetconStepId
+          FROM Customers
+          WHERE CustomerId = @cid
+        params:
+          - {name: cid, type: STRING}
+        sources:
+          - {table: Customers, key: [CustomerId], step: RetconStepId}
+        max_rows: 1
+      - name: demo_support_links
+        description: Traverse SupportGraph links filtered by relation for the M5 demo graph propagation step.
+        sql: >-
+          GRAPH SupportGraph
+          MATCH (src:Customer {CustomerId: @cid})-[e:LinkedTo]->(dst:Customer)
+          WHERE e.Relation = @rel
+          RETURN src.CustomerId AS SrcCustomerId, src.Tier AS SrcTier,
+                 src.RetconStepId AS SrcStepId,
+                 dst.CustomerId AS DstCustomerId, dst.RetconStepId AS DstStepId,
+                 e.RetconStepId AS LinkStepId
+        params:
+          - {name: cid, type: STRING}
+          - {name: rel, type: STRING}
+        sources:
+          - {table: Customers, key: [SrcCustomerId], step: SrcStepId}
+          - {table: CustomerLinks, key: [SrcCustomerId, DstCustomerId], step: LinkStepId}
+          - {table: Customers, key: [DstCustomerId], step: DstStepId}
+        max_rows: 200
 
   - id: brownfield-db
     project: ${RETCON_SPANNER_PROJECT}

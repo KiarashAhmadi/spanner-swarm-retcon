@@ -193,7 +193,7 @@ variable "vpc_sc_perimeter_name" {
 
 # Smoke-test-only fixtures (disabled by default for customer deployments).
 variable "smoke_fixtures" {
-  description = "When true, creates the test-only Spanner-less retcon-smoke-agent service account."
+  description = "When true, creates the test-only Spanner-less smoke-agent and smoke-demo service accounts."
   type        = bool
   default     = false
 }
