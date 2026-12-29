@@ -11,7 +11,8 @@ Usage: ./infra/deploy.sh [OPTIONS]
 
 Options:
   --config <path>      Path to retcon.yaml (resolved relative to caller cwd; defaults to ./retcon.yaml if present).
-  --smoke-fixtures     Enable test-only smoke fixtures (Spanner-less retcon-smoke-agent SA).
+  --smoke-fixtures     Enable test-only smoke fixtures (Spanner-less smoke-agent, smoke-demo,
+                       and smoke-bf SAs plus secondary mcp-b endpoint; requires RETCON_MCP_DATABASE_ID_B).
   --skip-build         Skip building images (requires RETCON_CONTROLPLANE_IMAGE, RETCON_DASHBOARD_IMAGE, and RETCON_MCP_IMAGE).
   --incremental        Opt-in repeat image-only update against a verified baseline (conflicts with --skip-build, --allow-deletions, --plan-only).
   --plan-only          Read-only preview of live/runtime using real digests without provisioning, building, or applying.
@@ -24,7 +25,11 @@ Environment:
   RETCON_SPANNER_INSTANCE  Spanner instance ID (required unless using retcon.yaml with explicit instances)
   RETCON_DATABASE          Spanner database ID (required when no retcon.yaml is used)
   RETCON_REGION            GCP region (default: europe-west1)
+  RETCON_NAME_PREFIX       Terraform resource prefix, <=15 chars matching ^[a-z][a-z0-9-]{0,14}$ (default: retcon)
   RETCON_TFSTATE_BUCKET    GCS bucket for Terraform state (default: <project>-retcon-tfstate)
+  RETCON_TFSTATE_PREFIX    GCS backend prefix (default: retcon/runtime; non-default requires
+                           non-default RETCON_NAME_PREFIX, uses root-scoped TF_DATA_DIR, does not
+                           auto-load ./retcon.yaml, and leaves shared build/bucket/IAP untouched)
   RETCON_AR_REPO           Artifact Registry repo ID (default: retcon)
   RETCON_BUILD_BUCKET      Cloud Build source bucket (default: <project>-retcon-build-sources)
   RETCON_BUILD_CONCURRENCY Max parallel Cloud Build jobs (default: 2)
@@ -32,6 +37,8 @@ Environment:
   RETCON_INVOKER_EMAIL     Principal granted run.invoker on coordinator/guard/MCP (default: gcloud account)
   RETCON_DASHBOARD_USERS   Comma-separated IAP principals (default: RETCON_INVOKER_EMAIL)
   RETCON_MCP_DATABASE_ID   Logical database ID for retcon-mcp (default: first entry in registry)
+  RETCON_MCP_DATABASE_ID_B Distinct logical database ID for secondary smoke retcon-mcp-b
+                           (required with --smoke-fixtures; must be unset otherwise)
   RETCON_MCP_AGENT_BINDINGS Optional JSON object mapping serviceAccount:<email> or user:<email>
                            to {"agents":[...],"kinds":["AGENT"]} for retcon-mcp (default: {})
   RETCON_SMOKE_FIXTURES    Enable smoke fixtures (default: false)
@@ -91,9 +98,14 @@ fi
 
 PROJECT="${RETCON_SPANNER_PROJECT:?Set RETCON_SPANNER_PROJECT to your GCP project ID}"
 REGION="${RETCON_REGION:-europe-west1}"
+NAME_PREFIX="${RETCON_NAME_PREFIX:-retcon}"
 AR_REPO="${RETCON_AR_REPO:-retcon}"
 BUILD_BUCKET="${RETCON_BUILD_BUCKET:-${PROJECT}-retcon-build-sources}"
+BUILD_SA="${RETCON_BUILD_SA:-retcon-build@${PROJECT}.iam.gserviceaccount.com}"
 TFSTATE_BUCKET="${RETCON_TFSTATE_BUCKET:-${PROJECT}-retcon-tfstate}"
+DEFAULT_RUNTIME_PREFIX="retcon/runtime"
+RUNTIME_PREFIX="${RETCON_TFSTATE_PREFIX-${DEFAULT_RUNTIME_PREFIX}}"
+STATE_DIR="$(deploy_state_dir)"
 
 if [[ "${RETCON_ENABLE_MCP:-true}" != true ]]; then
   echo "Error: RETCON_ENABLE_MCP is no longer supported; retcon-mcp is always deployed. Unset it." >&2; exit 1
@@ -102,7 +114,36 @@ if [[ -n "${RETCON_WORKER_INSTANCES+x}" ]]; then
   echo "Error: RETCON_WORKER_INSTANCES is no longer supported; the drift detector worker pool was removed in M12 (D36). Unset it." >&2; exit 1
 fi
 
+if [[ ! "${NAME_PREFIX}" =~ ^[a-z][a-z0-9-]{0,14}$ ]]; then
+  echo "Error: RETCON_NAME_PREFIX must match ^[a-z][a-z0-9-]{0,14}$ (got '${NAME_PREFIX}')." >&2; exit 2
+fi
+deploy_validate_state_prefix "${RUNTIME_PREFIX}" "RETCON_TFSTATE_PREFIX" "retcon/support-portal"
+
+ISOLATED_STATE=false
+if [[ "${RUNTIME_PREFIX}" != "${DEFAULT_RUNTIME_PREFIX}" ]]; then
+  ISOLATED_STATE=true
+  if [[ "${NAME_PREFIX}" == "retcon" ]]; then
+    echo "Error: isolated RETCON_TFSTATE_PREFIX ('${RUNTIME_PREFIX}') requires an explicit non-default RETCON_NAME_PREFIX." >&2
+    exit 2
+  fi
+  RUNTIME_TF_DATA_DIR="$(deploy_tf_data_dir "${STATE_DIR}" "runtime" "${RUNTIME_PREFIX}" "${TFSTATE_BUCKET}")"
+  export TF_DATA_DIR="${RUNTIME_TF_DATA_DIR}"
+fi
+
+export CLOUDSDK_CORE_PROJECT="${PROJECT}"
+
 MCP_DATABASE_ID="${RETCON_MCP_DATABASE_ID:-}"
+MCP_DATABASE_ID_B="${RETCON_MCP_DATABASE_ID_B:-}"
+if [[ "${SMOKE_FIXTURES}" == true ]]; then
+  if [[ -z "${MCP_DATABASE_ID_B}" ]]; then
+    echo "Error: --smoke-fixtures requires RETCON_MCP_DATABASE_ID_B (distinct secondary database ID)." >&2; exit 2
+  fi
+  if [[ -n "${MCP_DATABASE_ID}" && "${MCP_DATABASE_ID_B}" == "${MCP_DATABASE_ID}" ]]; then
+    echo "Error: RETCON_MCP_DATABASE_ID_B ('${MCP_DATABASE_ID_B}') must differ from RETCON_MCP_DATABASE_ID." >&2; exit 2
+  fi
+elif [[ -n "${MCP_DATABASE_ID_B}" ]]; then
+  echo "Error: RETCON_MCP_DATABASE_ID_B may only be set when --smoke-fixtures is enabled." >&2; exit 2
+fi
 MCP_AGENT_BINDINGS="${RETCON_MCP_AGENT_BINDINGS:-}"
 [[ -n "${MCP_AGENT_BINDINGS//[[:space:]]/}" ]] || MCP_AGENT_BINDINGS="{}"
 MCP_AGENT_BINDINGS_CANON="$(python3 "${DEPLOY_PLAN_PY}" validate-json object RETCON_MCP_AGENT_BINDINGS "${MCP_AGENT_BINDINGS}")"
@@ -117,7 +158,7 @@ if [[ -n "${CONFIG_PATH}" ]]; then
   if [[ ! -f "${CONFIG_PATH}" ]]; then
     echo "Error: config file not found: ${CONFIG_PATH}" >&2; exit 1
   fi
-elif [[ -f "${REPO_ROOT}/retcon.yaml" ]]; then
+elif [[ "${ISOLATED_STATE}" != true && -f "${REPO_ROOT}/retcon.yaml" ]]; then
   CONFIG_PATH="${REPO_ROOT}/retcon.yaml"
 fi
 
@@ -143,8 +184,27 @@ if [[ -n "${CONFIG_PATH}" ]]; then
 else
   INSTANCE="${RETCON_SPANNER_INSTANCE:?Set RETCON_SPANNER_INSTANCE or provide --config retcon.yaml}"
   DATABASE="${RETCON_DATABASE:?Set RETCON_DATABASE or provide --config retcon.yaml}"
+  if [[ "${ISOLATED_STATE}" == true && "${DATABASE}" == "support-portal" ]]; then
+    echo "Error: isolated runtime deploy must not target default 'support-portal' database." >&2; exit 2
+  fi
   DATABASES_JSON="$(python3 -c 'import json,sys; print(json.dumps([{"id":sys.argv[3],"project":sys.argv[1],"instance":sys.argv[2],"database":sys.argv[3]}]))' "${PROJECT}" "${INSTANCE}" "${DATABASE}")"
   DATABASES_CANON="${DATABASES_JSON}"
+fi
+
+if [[ "${SMOKE_FIXTURES}" == true ]]; then
+  python3 - "${DATABASES_CANON}" "${MCP_DATABASE_ID}" "${MCP_DATABASE_ID_B}" <<'PY'
+import json, sys
+dbs = json.loads(sys.argv[1])
+ids = [d.get("id") for d in dbs]
+primary = sys.argv[2] or (ids[0] if ids else "")
+secondary = sys.argv[3]
+if secondary not in ids:
+    print(f"Error: RETCON_MCP_DATABASE_ID_B ({secondary!r}) is not in resolved registry IDs {ids!r}.", file=sys.stderr)
+    sys.exit(2)
+if secondary == primary:
+    print(f"Error: RETCON_MCP_DATABASE_ID_B ({secondary!r}) must differ from primary MCP database ({primary!r}).", file=sys.stderr)
+    sys.exit(2)
+PY
 fi
 
 if [[ "${PLAN_ONLY}" != true && "${SKIP_BUILD}" == true ]]; then
@@ -153,14 +213,13 @@ fi
 
 BUILD_DIR="${SCRIPT_DIR}/terraform/live/build"
 RUNTIME_DIR="${SCRIPT_DIR}/terraform/live/runtime"
-RUNTIME_PREFIX="retcon/runtime"
 SCOPE_ARGS=(
   --stack runtime
   --backend "gs://${TFSTATE_BUCKET}/${RUNTIME_PREFIX}"
   --project "${PROJECT}"
   --region "${REGION}"
   --repository "${AR_REPO}"
-  --state-dir "$(deploy_state_dir)"
+  --state-dir "${STATE_DIR}"
   --repo-root "${REPO_ROOT}"
 )
 CONFIG_EVAL_ARGS=()
@@ -169,20 +228,21 @@ CONFIG_EVAL_ARGS=()
 # Capture caller extra TF_VAR_* settings before exporting wrapper-managed TF_VAR_* vars.
 SETTINGS_FILE="$(mktemp "${DEPLOY_TMP_DIR}/settings.XXXXXX")"
 python3 "${DEPLOY_PLAN_PY}" write-settings --out "${SETTINGS_FILE}" \
-  --exclude-tf-var project_id --exclude-tf-var region --exclude-tf-var repository_id \
+  --exclude-tf-var project_id --exclude-tf-var region --exclude-tf-var name_prefix --exclude-tf-var repository_id \
   --exclude-tf-var source_bucket_name --exclude-tf-var controlplane_image --exclude-tf-var dashboard_image \
-  --exclude-tf-var mcp_image --exclude-tf-var mcp_database_id --exclude-tf-var mcp_agent_bindings \
+  --exclude-tf-var mcp_image --exclude-tf-var mcp_database_id --exclude-tf-var mcp_database_id_b --exclude-tf-var mcp_agent_bindings \
   --exclude-tf-var databases --exclude-tf-var coordinator_invokers --exclude-tf-var dashboard_iap_members \
   --exclude-tf-var schedules_paused --exclude-tf-var smoke_fixtures \
-  --kv "project=${PROJECT}" --kv "region=${REGION}" --kv "ar_repo=${AR_REPO}" --kv "build_bucket=${BUILD_BUCKET}" \
-  --kv "mcp_database_id=${MCP_DATABASE_ID}" --kv "mcp_agent_bindings=${MCP_AGENT_BINDINGS_CANON}" \
+  --kv "project=${PROJECT}" --kv "region=${REGION}" --kv "name_prefix=${NAME_PREFIX}" --kv "ar_repo=${AR_REPO}" --kv "build_bucket=${BUILD_BUCKET}" \
+  --kv "mcp_database_id=${MCP_DATABASE_ID}" --kv "mcp_database_id_b=${MCP_DATABASE_ID_B}" --kv "mcp_agent_bindings=${MCP_AGENT_BINDINGS_CANON}" \
   --kv "databases=${DATABASES_CANON}" --kv "coordinator_invokers=${COORDINATOR_INVOKERS_JSON}" \
   --kv "dashboard_iap_members=${DASHBOARD_MEMBERS_JSON}" --kv "smoke_fixtures=${SMOKE_FIXTURES}" \
   --kv "schedules_paused=${SCHEDULES_PAUSED}" \
   --kv "has_config=$([[ -n "${CONFIG_PATH}" ]] && echo true || echo false)"
 
-export TF_VAR_project_id="${PROJECT}" TF_VAR_region="${REGION}" \
-  TF_VAR_mcp_database_id="${MCP_DATABASE_ID}" TF_VAR_mcp_agent_bindings="${MCP_AGENT_BINDINGS}" \
+export TF_VAR_project_id="${PROJECT}" TF_VAR_region="${REGION}" TF_VAR_name_prefix="${NAME_PREFIX}" \
+  TF_VAR_mcp_database_id="${MCP_DATABASE_ID}" TF_VAR_mcp_database_id_b="${MCP_DATABASE_ID_B}" \
+  TF_VAR_mcp_agent_bindings="${MCP_AGENT_BINDINGS}" \
   TF_VAR_databases="${DATABASES_JSON}" TF_VAR_coordinator_invokers="${COORDINATOR_INVOKERS_JSON}" \
   TF_VAR_dashboard_iap_members="${DASHBOARD_MEMBERS_JSON}" TF_VAR_smoke_fixtures="${SMOKE_FIXTURES}" \
   TF_VAR_schedules_paused="${SCHEDULES_PAUSED}"
@@ -231,11 +291,18 @@ if [[ "${INCREMENTAL}" == true ]]; then
   exit 0
 fi
 
-echo "[1/4] Ensuring Terraform state bucket 'gs://${TFSTATE_BUCKET}' and IAP service identity..."
-deploy_ensure_state_bucket_and_iap "${PROJECT}" "${REGION}" "${TFSTATE_BUCKET}"
+if [[ "${ISOLATED_STATE}" == true ]]; then
+  echo "[1/4] Verifying existing Terraform state bucket 'gs://${TFSTATE_BUCKET}' and shared build infrastructure (isolated run)..."
+  deploy_check_state_bucket_exists "${PROJECT}" "${TFSTATE_BUCKET}" "./infra/deploy.sh"
+  deploy_check_shared_build_infra_exists "${PROJECT}" "${REGION}" "${AR_REPO}" "${BUILD_BUCKET}" "${BUILD_SA}"
+  echo "[2/4] Skipping shared Terraform build root (isolated run)."
+else
+  echo "[1/4] Ensuring Terraform state bucket 'gs://${TFSTATE_BUCKET}' and IAP service identity..."
+  deploy_ensure_state_bucket_and_iap "${PROJECT}" "${REGION}" "${TFSTATE_BUCKET}"
 
-echo "[2/4] Guard-applying Terraform build root (infra/terraform/live/build)..."
-deploy_apply_build_root "${BUILD_DIR}" "${PROJECT}" "${REGION}" "${AR_REPO}" "${BUILD_BUCKET}" "${TFSTATE_BUCKET}" "${ALLOW_DELETIONS}"
+  echo "[2/4] Guard-applying Terraform build root (infra/terraform/live/build)..."
+  deploy_apply_build_root "${BUILD_DIR}" "${PROJECT}" "${REGION}" "${AR_REPO}" "${BUILD_BUCKET}" "${TFSTATE_BUCKET}" "${ALLOW_DELETIONS}"
+fi
 
 echo "[3/4] Resolving container image digests..."
 DIGESTS_FILE="$(mktemp "${DEPLOY_TMP_DIR}/digests.XXXXXX")"

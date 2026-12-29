@@ -112,6 +112,16 @@ _RUNTIME_TARGETS: dict[str, tuple[str, str, str, str, str]] = {
         "mcp",
     ),
 }
+_RUNTIME_OPTIONAL_TARGETS: dict[str, tuple[str, str, str, str, str, int]] = {
+    "google_cloud_run_v2_service.mcp_b[0]": (
+        "mcp",
+        "service",
+        "",
+        "google_cloud_run_v2_service",
+        "mcp_b",
+        0,
+    ),
+}
 _STACK_TARGETS: dict[str, dict[str, tuple[str, str, str, str, str]]] = {
     "runtime": _RUNTIME_TARGETS,
     "support-portal": {
@@ -309,6 +319,20 @@ def _match_target(stack: str, rc: dict[str, Any]) -> tuple[str, str] | None:
         ):
             return img, kind
         return None
+    if stack == "runtime":
+        opt = _RUNTIME_OPTIONAL_TARGETS.get(addr)
+        if opt is not None:
+            img, kind, exp_mod, exp_type, exp_name, exp_idx = opt
+            idx = rc.get("index")
+            idx_ok = idx is None or (type(idx) is int and idx == exp_idx)
+            if (
+                rc.get("type") == exp_type
+                and rc.get("name") == exp_name
+                and idx_ok
+                and (exp_mod if mod is None else str(mod)) == exp_mod
+            ):
+                return img, kind
+            return None
     gm = _GUARD_ADDRESS_RE.fullmatch(addr)
     if gm and rc.get("type") == "google_cloud_run_v2_job" and rc.get("name") == "guard":
         if ("module.retcon" if mod is None else str(mod)) != "module.retcon":
@@ -497,6 +521,7 @@ def validate_incremental_plan(
     updated_resources: list[str] = []
     updated_by_image: dict[str, set[str]] = {k: set() for k in stack_imgs}
     present_guards: set[str] = set()
+    present_optional: dict[str, set[str]] = {k: set() for k in stack_imgs}
 
     for idx, rc in enumerate(rcs):
         if not isinstance(rc, dict) or not isinstance(rc.get("address"), str) or not rc["address"]:
@@ -532,6 +557,8 @@ def validate_incremental_plan(
         matched = _match_target(stack, rc)
         if matched and matched[1] == "job":
             present_guards.add(addr)
+        elif matched and stack == "runtime" and addr in _RUNTIME_OPTIONAL_TARGETS:
+            present_optional[matched[0]].add(addr)
         if actions == ["no-op"]:
             if matched and matched[0] in changed_images:
                 b_obj, a_obj = change.get("before"), change.get("after")
@@ -609,8 +636,10 @@ def validate_incremental_plan(
             reasons.append("plan reported changes but contains no allowed resource updates.")
         else:
             for img in sorted(changed_images):
-                req = set(_REQUIRED_TARGETS[stack][img]) | (
-                    present_guards if img == "controlplane" else set()
+                req = (
+                    set(_REQUIRED_TARGETS[stack][img])
+                    | (present_guards if img == "controlplane" else set())
+                    | present_optional[img]
                 )
                 if missing := sorted(req - updated_by_image[img]):
                     reasons.append(

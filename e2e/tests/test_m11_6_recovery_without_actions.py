@@ -1,30 +1,32 @@
 """M11.6 End-to-End recovery verification without external actions or the Dispatcher.
 
-Exercises the full post-M11 (D34/D35) recovery lifecycle against a fresh, self-contained
-temporary Cloud Spanner database running ONLY `coordinator` (no dispatcher, no detector,
-no payment server, no sink configuration):
+Exercises the full post-M11 (D34/D35) and post-M13 (D38) recovery lifecycle against a
+fresh, self-contained temporary Cloud Spanner database running `coordinator` and
+`retcon-mcp` (no dispatcher, no detector, no payment server, no sink configuration,
+no `retcon-sdk` imports):
 - Fresh `0001_retcon_core.sql` + `demo/schema/support_swarm.sql` schema with no legacy
   action tables/queue (`retcon.Actions`, `retcon.EscrowPolicies`, `retcon_ActionQueue`)
   while preserving `retcon.Handoffs` and `retcon_HandoffQueue`.
+- MCP tool-surface sanity confirming no external-action or escrow tools are exposed.
 - Atomic handoff and row lineage capture (I1).
 - Dry-run blast-radius preview with zero mutations and no action fields (I12).
 - Causal containment quarantining only the poisoned cone, cancelling pending internal
   handoffs and draining `retcon_HandoffQueue` while preserving healthy steps and queued
   healthy handoffs (I4, I5, I6).
-- Mid-thought commit-gate rejection of a paused turn via `QuarantinedError` (I2).
+- Mid-thought commit-gate rejection of a paused turn via `MCPQuarantinedError` (I2).
 - Removal of legacy `/v1/actions` HTTP routes (404).
 - Surgical MVCC resolution: deleting poisoned inserts, 3-way merging disjoint edits,
   opening an `OVERLAP` review item without overwriting concurrent human edits, and
   resolving the review with `keep_current` (I6, I7).
 - Idempotent healing replay re-queueing only eligible outside-originated handoffs
   consumed inside the cone (excluding the root and cone-internal handoffs).
-- SDK export sanity confirming no external-action APIs remain.
 
 Invariants covered: I1, I2, I4, I5, I6, I7, I12.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -35,8 +37,13 @@ from typing import Any
 
 import httpx
 import pytest
+from retcon_demo.portal.mcp_client import (
+    AUTH_MODE_NONE,
+    MCPQuarantinedError,
+    SyncStreamableHTTPMCPClient,
+)
 
-from retcon_e2e import ControlPlaneStack
+from retcon_e2e import ControlPlaneStack, ManagedMCPServer
 
 
 def _repo_root() -> Path:
@@ -48,6 +55,10 @@ def _require_env(name: str) -> str:
     if not val:
         pytest.fail(f"Missing required environment variable {name} for M11.6 E2E test.")
     return val
+
+
+def _encode_row_key(parts: list[str]) -> str:
+    return json.dumps(parts, separators=(",", ":"), ensure_ascii=False)
 
 
 def _run_cmd(
@@ -102,13 +113,8 @@ def _queued_handoff_ids(database: Any) -> set[str]:
 @pytest.mark.integration
 def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None:
     """M11.6: Full live recovery lifecycle without external actions (I1, I2, I4, I5, I6, I7, I12)."""
-    import retcon
     from google.cloud import spanner
     from google.cloud.spanner_v1 import param_types
-
-    # SDK export sanity (D34/D35).
-    assert not hasattr(retcon.Turn, "action")
-    assert not hasattr(retcon, "ACTION_PENDING")
 
     project = _require_env("RETCON_SPANNER_PROJECT")
     instance = _require_env("RETCON_SPANNER_INSTANCE")
@@ -172,7 +178,7 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
             assert schema_objects.get(("", "retcon_HandoffQueue")) == "QUEUE"
 
             # ------------------------------------------------------------------
-            # 2. Start ONLY the coordinator (no dispatcher, detector, or sinks)
+            # 2. Start coordinator and retcon-mcp (no dispatcher, detector, or sinks)
             # ------------------------------------------------------------------
             uid = uuid.uuid4().hex[:12]
             c1 = f"c1-{uid}"
@@ -189,30 +195,48 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                     instance=instance,
                     database=database_id,
                 ) as stack,
-                retcon.Client(
-                    project,
-                    instance,
-                    database_id,
-                    spanner_client=sp_client,
-                    spanner_database=database,
+                ManagedMCPServer(
+                    project=project,
+                    instance=instance,
+                    database=database_id,
+                ) as mcp_server,
+                SyncStreamableHTTPMCPClient(
+                    mcp_server.base_url,
+                    auth_mode=AUTH_MODE_NONE,
+                    timeout=60.0,
                 ) as client,
             ):
                 coord_url = stack.start_coordinator()
                 assert not (controlplane_dir / "cmd" / "detector").exists()
 
+                # External MCP tool-surface sanity (D34/D35): no action or escrow tools exposed.
+                tool_names = {str(t["name"]) for t in client.list_tools()}
+                assert "request_action" not in tool_names
+                assert not any("action" in n.lower() or "escrow" in n.lower() for n in tool_names)
+
                 # Seed via IMPORT turn.
-                t_seed = client.agent(
-                    f"importer-{uid}", run_id=f"run-seed-{uid}", kind=retcon.KIND_IMPORT
-                ).turn()
-                t_seed.insert("Customers", {"CustomerId": c1, "Tier": "STANDARD", "Notes": "base"})
-                t_seed.insert(
-                    "Customers", {"CustomerId": c_healthy, "Tier": "STANDARD", "Notes": "ok"}
+                t_seed = str(
+                    client.begin_turn(
+                        agent_id=f"importer-{uid}",
+                        run_id=f"run-seed-{uid}",
+                        kind="IMPORT",
+                    )["turn_id"]
                 )
-                t_seed.insert(
+                client.insert_row(
+                    t_seed, "Customers", {"CustomerId": c1, "Tier": "STANDARD", "Notes": "base"}
+                )
+                client.insert_row(
+                    t_seed,
+                    "Customers",
+                    {"CustomerId": c_healthy, "Tier": "STANDARD", "Notes": "ok"},
+                )
+                client.insert_row(
+                    t_seed,
                     "Orders",
                     {"OrderId": o1, "CustomerId": c1, "AmountCents": 10000, "Status": "PAID"},
                 )
-                t_seed.insert(
+                client.insert_row(
+                    t_seed,
                     "Refunds",
                     {
                         "RefundId": r1,
@@ -223,18 +247,28 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                         "ReviewNote": None,
                     },
                 )
-                s_seed = t_seed.commit().step_id
+                s_seed = str(client.commit_turn(t_seed)["step_id"])
 
                 # Clean outside step h_outside (HUMAN): sends ho_in_bad & ho_in_downstream
                 # atomically in the same turn (I1).
                 payload_in_bad = {"customer_id": c1, "task": "triage-bad"}
                 payload_in_downstream = {"customer_id": c1, "task": "triage-downstream"}
-                t_outside = client.agent(
-                    f"human-outside-{uid}", run_id=f"run-outside-{uid}", kind=retcon.KIND_HUMAN
-                ).turn()
-                ho_in_bad_id = t_outside.handoff("agent-bad", payload_in_bad)
-                ho_in_downstream_id = t_outside.handoff("agent-downstream", payload_in_downstream)
-                h_outside = t_outside.commit().step_id
+                t_outside = str(
+                    client.begin_turn(
+                        agent_id=f"human-outside-{uid}",
+                        run_id=f"run-outside-{uid}",
+                        kind="HUMAN",
+                    )["turn_id"]
+                )
+                ho_in_bad_res = client.send_handoff(
+                    t_outside, to_agent="agent-bad", payload=payload_in_bad
+                )
+                ho_in_down_res = client.send_handoff(
+                    t_outside, to_agent="agent-downstream", payload=payload_in_downstream
+                )
+                ho_in_bad_id = str(ho_in_bad_res["handoff_id"])
+                ho_in_downstream_id = str(ho_in_down_res["handoff_id"])
+                h_outside = str(client.commit_turn(t_outside)["step_id"])
 
                 assert {ho_in_bad_id, ho_in_downstream_id}.issubset(_queued_handoff_ids(database))
                 outside_handoffs = _query_all(
@@ -245,39 +279,44 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                     param_types={"ids": param_types.Array(param_types.STRING)},
                 )
                 assert {r[0]: (r[1], r[2]) for r in outside_handoffs} == {
-                    ho_in_bad_id: (h_outside, retcon.HANDOFF_QUEUED),
-                    ho_in_downstream_id: (h_outside, retcon.HANDOFF_QUEUED),
+                    ho_in_bad_id: (h_outside, "QUEUED"),
+                    ho_in_downstream_id: (h_outside, "QUEUED"),
                 }
 
                 # Bad root step s_bad (AGENT, consumes ho_in_bad).
-                ho_in_bad = retcon.Handoff(
-                    handoff_id=ho_in_bad_id,
-                    step_id=h_outside,
-                    to_agent="agent-bad",
-                    payload=payload_in_bad,
-                )
                 payload_mid = {"customer_id": c1, "refund_id": r1}
-                t_bad = client.agent(
-                    "agent-bad", run_id=f"run-bad-{uid}", kind=retcon.KIND_AGENT
-                ).turn(handoff=ho_in_bad)
-                t_bad.update("Customers", {"CustomerId": c1, "Tier": "VIP"})
-                ho_mid_id = t_bad.handoff("agent-mid", payload_mid)
-                s_bad = t_bad.commit().step_id
+                t_bad = str(
+                    client.begin_turn(
+                        agent_id="agent-bad",
+                        run_id=f"run-bad-{uid}",
+                        handoff_id=ho_in_bad_id,
+                        kind="AGENT",
+                    )["turn_id"]
+                )
+                client.update_row(t_bad, "Customers", {"CustomerId": c1, "Tier": "VIP"})
+                ho_mid_id = str(
+                    client.send_handoff(t_bad, to_agent="agent-mid", payload=payload_mid)[
+                        "handoff_id"
+                    ]
+                )
+                s_bad = str(client.commit_turn(t_bad)["step_id"])
 
                 # Dependent step s_mid (AGENT, consumes ho_mid).
-                ho_mid = retcon.Handoff(
-                    handoff_id=ho_mid_id,
-                    step_id=s_bad,
-                    to_agent="agent-mid",
-                    payload=payload_mid,
+                t_mid = str(
+                    client.begin_turn(
+                        agent_id="agent-mid",
+                        run_id=f"run-mid-{uid}",
+                        handoff_id=ho_mid_id,
+                        kind="AGENT",
+                    )["turn_id"]
                 )
-                t_mid = client.agent(
-                    "agent-mid", run_id=f"run-mid-{uid}", kind=retcon.KIND_AGENT
-                ).turn(handoff=ho_mid)
-                mid_cust = t_mid.get("Customers", c1)
+                mid_cust = client.get_row(t_mid, "Customers", {"CustomerId": c1})
                 assert mid_cust is not None and mid_cust["Tier"] == "VIP"
-                t_mid.update("Refunds", {"RefundId": r1, "AmountCents": 5000, "Status": "APPROVED"})
-                t_mid.insert(
+                client.update_row(
+                    t_mid, "Refunds", {"RefundId": r1, "AmountCents": 5000, "Status": "APPROVED"}
+                )
+                client.insert_row(
+                    t_mid,
                     "Refunds",
                     {
                         "RefundId": r2,
@@ -287,23 +326,27 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                         "Status": "APPROVED",
                     },
                 )
-                ho_pending_id = t_mid.handoff("agent-idle", {"refund_id": r2})
-                s_mid = t_mid.commit().step_id
+                ho_pending_id = str(
+                    client.send_handoff(t_mid, to_agent="agent-idle", payload={"refund_id": r2})[
+                        "handoff_id"
+                    ]
+                )
+                s_mid = str(client.commit_turn(t_mid)["step_id"])
 
                 # Dependent step s_downstream (AGENT, consumes ho_in_downstream from OUTSIDE
                 # the cone, contaminated via reading Customers[c1]).
-                ho_in_downstream = retcon.Handoff(
-                    handoff_id=ho_in_downstream_id,
-                    step_id=h_outside,
-                    to_agent="agent-downstream",
-                    payload=payload_in_downstream,
+                t_downstream = str(
+                    client.begin_turn(
+                        agent_id="agent-downstream",
+                        run_id=f"run-downstream-{uid}",
+                        handoff_id=ho_in_downstream_id,
+                        kind="AGENT",
+                    )["turn_id"]
                 )
-                t_downstream = client.agent(
-                    "agent-downstream", run_id=f"run-downstream-{uid}", kind=retcon.KIND_AGENT
-                ).turn(handoff=ho_in_downstream)
-                down_cust = t_downstream.get("Customers", c1)
+                down_cust = client.get_row(t_downstream, "Customers", {"CustomerId": c1})
                 assert down_cust is not None and down_cust["Tier"] == "VIP"
-                t_downstream.insert(
+                client.insert_row(
+                    t_downstream,
                     "Refunds",
                     {
                         "RefundId": r3,
@@ -313,35 +356,58 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                         "Status": "PENDING_REVIEW",
                     },
                 )
-                s_downstream = t_downstream.commit().step_id
+                s_downstream = str(client.commit_turn(t_downstream)["step_id"])
 
                 # Healthy independent step h_note (HUMAN, blind update on Refunds[r1]).
-                t_note = client.agent(
-                    "human-note", run_id=f"run-note-{uid}", kind=retcon.KIND_HUMAN
-                ).turn()
-                t_note.update("Refunds", {"RefundId": r1, "ReviewNote": "verified receipt"})
-                h_note = t_note.commit().step_id
+                t_note = str(
+                    client.begin_turn(
+                        agent_id="human-note",
+                        run_id=f"run-note-{uid}",
+                        kind="HUMAN",
+                    )["turn_id"]
+                )
+                client.update_row(
+                    t_note, "Refunds", {"RefundId": r1, "ReviewNote": "verified receipt"}
+                )
+                h_note = str(client.commit_turn(t_note)["step_id"])
 
                 # Healthy overlapping step h_overlap (HUMAN, blind update on Customers[c1]).
-                t_overlap = client.agent(
-                    "human-overlap", run_id=f"run-overlap-{uid}", kind=retcon.KIND_HUMAN
-                ).turn()
-                t_overlap.update("Customers", {"CustomerId": c1, "Tier": "GOLD"})
-                h_overlap = t_overlap.commit().step_id
+                t_overlap = str(
+                    client.begin_turn(
+                        agent_id="human-overlap",
+                        run_id=f"run-overlap-{uid}",
+                        kind="HUMAN",
+                    )["turn_id"]
+                )
+                client.update_row(t_overlap, "Customers", {"CustomerId": c1, "Tier": "GOLD"})
+                h_overlap = str(client.commit_turn(t_overlap)["step_id"])
 
                 # Healthy unrelated step h_healthy (AGENT).
-                t_healthy = client.agent(
-                    "agent-healthy", run_id=f"run-healthy-{uid}", kind=retcon.KIND_AGENT
-                ).turn()
-                t_healthy.update("Customers", {"CustomerId": c_healthy, "Notes": "healthy-edit"})
-                ho_healthy_id = t_healthy.handoff("agent-healthy-2", {"customer_id": c_healthy})
-                h_healthy = t_healthy.commit().step_id
+                t_healthy = str(
+                    client.begin_turn(
+                        agent_id="agent-healthy",
+                        run_id=f"run-healthy-{uid}",
+                        kind="AGENT",
+                    )["turn_id"]
+                )
+                client.update_row(
+                    t_healthy, "Customers", {"CustomerId": c_healthy, "Notes": "healthy-edit"}
+                )
+                ho_healthy_res = client.send_handoff(
+                    t_healthy, to_agent="agent-healthy-2", payload={"customer_id": c_healthy}
+                )
+                ho_healthy_id = str(ho_healthy_res["handoff_id"])
+                h_healthy = str(client.commit_turn(t_healthy)["step_id"])
 
                 # Paused mid-thought turn (I2): read Customers[c1] while still CLEAN; do NOT commit.
-                t_paused = client.agent(
-                    "agent-paused", run_id=f"run-paused-{uid}", kind=retcon.KIND_AGENT
-                ).turn()
-                paused_cust = t_paused.get("Customers", c1)
+                t_paused = str(
+                    client.begin_turn(
+                        agent_id="agent-paused",
+                        run_id=f"run-paused-{uid}",
+                        kind="AGENT",
+                    )["turn_id"]
+                )
+                paused_cust = client.get_row(t_paused, "Customers", {"CustomerId": c1})
                 assert paused_cust is not None and paused_cust["Tier"] == "GOLD"
 
                 # --------------------------------------------------------------
@@ -381,8 +447,8 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                     qrow_count = list(
                         snap.execute_sql("SELECT COUNT(*) FROM retcon.QuarantinedRows")
                     )
-                assert bad_status == [[retcon.STATUS_CLEAN]]
-                assert pending_status == [[retcon.HANDOFF_QUEUED]]
+                assert bad_status == [["CLEAN"]]
+                assert pending_status == [["QUEUED"]]
                 assert inc_count == [[0]]
                 assert qrow_count == [[0]]
                 assert ho_pending_id in _queued_handoff_ids(database)
@@ -426,14 +492,14 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                     )
                 }
                 assert step_statuses == {
-                    s_seed: retcon.STATUS_CLEAN,
-                    s_bad: retcon.STATUS_QUARANTINED,
-                    s_mid: retcon.STATUS_QUARANTINED,
-                    s_downstream: retcon.STATUS_QUARANTINED,
-                    h_outside: retcon.STATUS_CLEAN,
-                    h_note: retcon.STATUS_CLEAN,
-                    h_overlap: retcon.STATUS_CLEAN,
-                    h_healthy: retcon.STATUS_CLEAN,
+                    s_seed: "CLEAN",
+                    s_bad: "QUARANTINED",
+                    s_mid: "QUARANTINED",
+                    s_downstream: "QUARANTINED",
+                    h_outside: "CLEAN",
+                    h_note: "CLEAN",
+                    h_overlap: "CLEAN",
+                    h_healthy: "CLEAN",
                 }
 
                 handoff_statuses = {
@@ -447,8 +513,8 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                     )
                 }
                 assert handoff_statuses == {
-                    ho_pending_id: retcon.HANDOFF_CANCELLED,
-                    ho_healthy_id: retcon.HANDOFF_QUEUED,
+                    ho_pending_id: "CANCELLED",
+                    ho_healthy_id: "QUEUED",
                 }
                 queued_after_contain = _queued_handoff_ids(database)
                 assert ho_pending_id not in queued_after_contain
@@ -457,7 +523,8 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                 # --------------------------------------------------------------
                 # 5. Paused mid-thought turn rejected at commit gate (I2)
                 # --------------------------------------------------------------
-                t_paused.insert(
+                client.insert_row(
+                    t_paused,
                     "Refunds",
                     {
                         "RefundId": r_rejected,
@@ -467,8 +534,11 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                         "Status": "REJECTED",
                     },
                 )
-                with pytest.raises(retcon.QuarantinedError):
-                    t_paused.commit()
+                with pytest.raises(MCPQuarantinedError) as q_exc:
+                    client.commit_turn(t_paused)
+                assert q_exc.value.code == "QUARANTINED"
+                assert q_exc.value.retryable is False
+                assert q_exc.value.stop is True
 
                 assert (
                     _query_one(
@@ -560,7 +630,7 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                 assert len(reviews) == 1
                 review = reviews[0]
                 assert review["table"] == "Customers"
-                assert review["row_key"] == retcon.encode_row_key([c1])
+                assert review["row_key"] == _encode_row_key([c1])
                 assert review["reason"] == "OVERLAP"
                 assert review["status"] == "OPEN"
 
@@ -618,7 +688,7 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                     [
                         replay_handoff_id,
                         ho_in_downstream_id,
-                        retcon.HANDOFF_QUEUED,
+                        "QUEUED",
                         "agent-downstream",
                     ]
                 ]

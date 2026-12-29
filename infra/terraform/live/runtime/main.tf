@@ -1,5 +1,6 @@
 locals {
   default_database_id = var.default_database_id != "" ? var.default_database_id : var.databases[0].id
+  primary_mcp_db_id   = var.mcp_database_id != "" ? var.mcp_database_id : local.default_database_id
   databases_map = {
     for db in var.databases : db.id => {
       project            = db.project
@@ -42,6 +43,10 @@ locals {
       ]
       kinds = ["AGENT", "HUMAN", "IMPORT"]
     }
+    "serviceAccount:${local.smoke_bf_email}" = {
+      agents = ["smoke-multidb-a"]
+      kinds  = ["AGENT"]
+    }
   } : {}
   effective_mcp_agent_bindings = merge(local.smoke_agent_bindings, var.mcp_agent_bindings)
 }
@@ -73,5 +78,6 @@ module "retcon" {
   depends_on = [
     google_service_account.smoke_agent,
     google_service_account.smoke_demo,
+    google_service_account.smoke_bf,
   ]
 }

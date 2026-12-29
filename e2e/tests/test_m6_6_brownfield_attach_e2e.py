@@ -1,7 +1,7 @@
 """M6.6 Multi-domain proof: brownfield attach E2E verification.
 
 Proves Retcon attaches to and recovers a pure brownfield database from an unrelated domain
-(with zero changes to controlplane/, sdk/, or dashboard/ and zero retcon_demo
+(with zero changes to controlplane/ or dashboard/ and zero demo domain
 imports) covering all 7 Spanner PK types, named schema `ledger.*`, colliding
 default-schema `Actions`, non-opted-in `LegacyAudit`, `HIDDEN` inline tracking
 columns, zero-touch `SIDECAR` mode (`retcon.RowHeads`), interleaved `ON DELETE
@@ -22,14 +22,27 @@ import os
 import subprocess
 import threading
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 from google.api_core import datetime_helpers
+from retcon_demo.portal.mcp_client import (
+    AUTH_MODE_NONE,
+    MCPQuarantinedError,
+    SyncStreamableHTTPMCPClient,
+)
 
-from retcon_e2e import ControlPlaneStack
+from retcon_e2e import (
+    ControlPlaneStack,
+    ManagedMCPServer,
+    default_rowkey_vectors_path,
+    encode_row_key,
+    encode_row_key_typed,
+    format_timestamp_rfc3339_utc,
+)
 
 
 def _repo_root() -> Path:
@@ -83,14 +96,57 @@ def _query_all(
         return list(snap.execute_sql(sql, params=params, param_types=param_types))
 
 
+def test_m13_4_i1_rowkey_helper_matches_golden_vectors() -> None:
+    """I1: Local row-key and timestamp helpers match ``schema/rowkey_vectors.json`` (offline)."""
+    vectors = json.loads(default_rowkey_vectors_path().read_text(encoding="utf-8"))
+    assert len(vectors) >= 20
+    for vec in vectors:
+        if "types" in vec:
+            assert encode_row_key_typed(vec["parts"], vec["types"]) == vec["encoded"], vec["name"]
+        else:
+            assert encode_row_key(vec["parts"]) == vec["encoded"], vec["name"]
+
+    # Verify typed Python objects (UUID, DatetimeWithNanoseconds, non-UTC, DATE, base64 BYTES).
+    ts_zero = datetime_helpers.DatetimeWithNanoseconds(
+        2026, 12, 26, 12, 0, 0, nanosecond=0, tzinfo=datetime.UTC
+    )
+    assert format_timestamp_rfc3339_utc(ts_zero) == "2026-12-26T12:00:00Z"
+    ts_nano = datetime_helpers.DatetimeWithNanoseconds(
+        2026,
+        12,
+        26,
+        14,
+        0,
+        0,
+        nanosecond=123456780,
+        tzinfo=datetime.timezone(datetime.timedelta(hours=2)),
+    )
+    assert format_timestamp_rfc3339_utc(ts_nano) == "2026-12-26T12:00:00.12345678Z"
+
+    uid = uuid.UUID("550E8400-E29B-41D4-A716-446655440000")
+    assert encode_row_key_typed(
+        [uid, ts_nano, datetime.date(2026, 12, 26), b"3q2+7w==", True, -42, "ok"],
+        ["UUID", "TIMESTAMP", "DATE", "BYTES(16)", "BOOL", "INT64", "STRING(64)"],
+    ) == (
+        '["550e8400-e29b-41d4-a716-446655440000","2026-12-26T12:00:00.12345678Z",'
+        '"2026-12-26","3q2+7w==","true","-42","ok"]'
+    )
+
+    with pytest.raises(ValueError, match="Naive datetime"):
+        format_timestamp_rfc3339_utc(datetime.datetime(2026, 12, 26, 12, 0, 0))
+    with pytest.raises(ValueError, match="Expected 2"):
+        encode_row_key_typed(["only-one"], ["STRING", "INT64"])
+    with pytest.raises(ValueError, match="base64"):
+        encode_row_key_typed([b"\xff\xfe"], ["BYTES"])
+    with pytest.raises(TypeError, match="bool"):
+        encode_row_key_typed([True], ["INT64"])
+
+
 @pytest.mark.integration
 def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
     """M6.6: Brownfield attach + live causal recovery (I1, I2, I3, I4, I5, I6, I7, I10, I12)."""
-    import retcon
     from google.cloud import spanner
     from google.cloud.spanner_v1 import param_types
-    from retcon.rowkey import encode_row_key_typed
-    from retcon.types import format_timestamp_rfc3339_utc
 
     project = _require_env("RETCON_SPANNER_PROJECT")
     instance = _require_env("RETCON_SPANNER_INSTANCE")
@@ -401,13 +457,26 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                     instance=instance,
                     database=database_id,
                 ) as stack,
-                retcon.Client(project, instance, database_id) as client,
+                ManagedMCPServer(
+                    project=project,
+                    instance=instance,
+                    database=database_id,
+                ) as mcp_server,
+                SyncStreamableHTTPMCPClient(
+                    mcp_server.base_url,
+                    auth_mode=AUTH_MODE_NONE,
+                    timeout=60.0,
+                ) as client,
+                ExitStack() as cleanup,
             ):
                 coord_url = stack.start_coordinator()
 
                 # Independent healthy sidecar row (also used for Step 5 step_id= dashboard filter).
-                t_healthy_tag = client.agent("compliance-bot", run_id="run-healthy-tag").turn()
-                t_healthy_tag.insert(
+                t_healthy_tag = client.begin_turn(
+                    agent_id="compliance-bot", run_id="run-healthy-tag"
+                )
+                client.insert_row(
+                    t_healthy_tag["turn_id"],
                     "ledger.ComplianceTags",
                     {
                         "TagKey": tag_healthy_key,
@@ -416,17 +485,23 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                         "Label": "CLEAN_AUDIT_TAG",
                     },
                 )
-                tag_healthy_step_id = t_healthy_tag.commit().step_id
+                tag_healthy_step_id = client.commit_turn(t_healthy_tag["turn_id"])["step_id"]
 
                 # Root poisoned agent turn (I1, I10).
-                t_root = client.agent("risk-agent-07", run_id="run-poison").turn()
-                existing_row = t_root.get("Accounts", acct_existing)
+                t_root = client.begin_turn(agent_id="risk-agent-07", run_id="run-poison")
+                tid_root = t_root["turn_id"]
+                existing_row = client.get_row(tid_root, "Accounts", {"AccountId": acct_existing})
                 assert existing_row is not None and existing_row["Status"] == "ACTIVE"
 
-                t_root.update("Accounts", {"AccountId": acct_existing, "Status": "FROZEN_BAD"})
-                t_root.update("Accounts", {"AccountId": acct_overlap, "Status": "BAD_STATUS"})
+                client.update_row(
+                    tid_root, "Accounts", {"AccountId": acct_existing, "Status": "FROZEN_BAD"}
+                )
+                client.update_row(
+                    tid_root, "Accounts", {"AccountId": acct_overlap, "Status": "BAD_STATUS"}
+                )
 
-                t_root.insert(
+                client.insert_row(
+                    tid_root,
                     "Accounts",
                     {
                         "AccountId": acct_poison_clean,
@@ -436,7 +511,8 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                         "RiskNote": "Created by poisoned agent",
                     },
                 )
-                t_root.insert(
+                client.insert_row(
+                    tid_root,
                     "AccountHolds",
                     {
                         "AccountId": acct_poison_clean,
@@ -445,7 +521,8 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                         "Reason": "Poison hold",
                     },
                 )
-                t_root.insert(
+                client.insert_row(
+                    tid_root,
                     "Transfers",
                     {
                         "TransferId": xfer_poison,
@@ -455,7 +532,8 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                         "Status": "PENDING",
                     },
                 )
-                t_root.insert(
+                client.insert_row(
+                    tid_root,
                     "Accounts",
                     {
                         "AccountId": acct_poison_with_healthy_hold,
@@ -465,7 +543,8 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                         "RiskNote": "Poisoned parent",
                     },
                 )
-                t_root.insert(
+                client.insert_row(
+                    tid_root,
                     "ledger.LedgerEntries",
                     {
                         "AccountId": acct_poison_with_healthy_hold,
@@ -475,7 +554,8 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                         "Memo": "Poison credit",
                     },
                 )
-                t_root.insert(
+                client.insert_row(
+                    tid_root,
                     "ledger.ComplianceTags",
                     {
                         "TagKey": tag_poison_key,
@@ -484,27 +564,36 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                         "Label": "POISON_TAG",
                     },
                 )
-                handoff_id = t_root.handoff(
-                    "downstream-worker", {"account_id": str(acct_poison_clean)}
-                )
-                root_res = t_root.commit()
-                root_step_id = root_res.step_id
+                handoff_id = client.send_handoff(
+                    tid_root,
+                    to_agent="downstream-worker",
+                    payload={"account_id": str(acct_poison_clean)},
+                )["handoff_id"]
+                root_res = client.commit_turn(tid_root)
+                root_step_id = root_res["step_id"]
 
                 # Healthy independent blind writes (do NOT read poisoned state -> remain CLEAN).
-                t_kyc = client.agent("human-kyc", run_id="run-kyc", kind="HUMAN").turn()
-                t_kyc.update("Accounts", {"AccountId": acct_existing, "RiskNote": "Verified KYC"})
-                t_kyc.commit()
-
-                t_override = client.agent(
-                    "human-override", run_id="run-override", kind="HUMAN"
-                ).turn()
-                t_override.update(
-                    "Accounts", {"AccountId": acct_overlap, "Status": "HUMAN_OVERRIDE"}
+                t_kyc = client.begin_turn(agent_id="human-kyc", run_id="run-kyc", kind="HUMAN")
+                client.update_row(
+                    t_kyc["turn_id"],
+                    "Accounts",
+                    {"AccountId": acct_existing, "RiskNote": "Verified KYC"},
                 )
-                t_override.commit()
+                client.commit_turn(t_kyc["turn_id"])
 
-                t_hold = client.agent("human-hold", run_id="run-hold", kind="HUMAN").turn()
-                t_hold.insert(
+                t_override = client.begin_turn(
+                    agent_id="human-override", run_id="run-override", kind="HUMAN"
+                )
+                client.update_row(
+                    t_override["turn_id"],
+                    "Accounts",
+                    {"AccountId": acct_overlap, "Status": "HUMAN_OVERRIDE"},
+                )
+                client.commit_turn(t_override["turn_id"])
+
+                t_hold = client.begin_turn(agent_id="human-hold", run_id="run-hold", kind="HUMAN")
+                client.insert_row(
+                    t_hold["turn_id"],
                     "AccountHolds",
                     {
                         "AccountId": acct_poison_with_healthy_hold,
@@ -513,30 +602,40 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                         "Reason": "Valid regulatory hold",
                     },
                 )
-                t_hold.commit()
+                client.commit_turn(t_hold["turn_id"])
 
-                # Mid-thought agent reads poisoned acct_existing and pauses inside turn.think() (I3).
+                # Mid-thought agent reads poisoned acct_existing and pauses before commit_turn (I3).
                 mid_in_think = threading.Event()
                 mid_release = threading.Event()
                 mid_outcome: dict[str, Any] = {}
 
                 def _mid_worker() -> None:
                     try:
-                        turn = client.agent("mid-agent", run_id="run-mid").turn()
-                        row = turn.get("Accounts", acct_existing)
+                        turn = client.begin_turn(agent_id="mid-agent", run_id="run-mid")
+                        tid_mid = turn["turn_id"]
+                        row = client.get_row(tid_mid, "Accounts", {"AccountId": acct_existing})
                         assert row is not None and row["Status"] == "FROZEN_BAD"
 
-                        def _pause() -> None:
-                            mid_in_think.set()
-                            assert mid_release.wait(timeout=45.0)
+                        mid_in_think.set()
+                        assert mid_release.wait(timeout=45.0)
 
-                        turn.think(_pause)
-                        turn.update("Accounts", {"AccountId": acct_existing, "RiskNote": "Stale"})
-                        mid_outcome["committed"] = turn.commit().step_id
+                        client.update_row(
+                            tid_mid,
+                            "Accounts",
+                            {"AccountId": acct_existing, "RiskNote": "Stale"},
+                        )
+                        mid_outcome["committed"] = client.commit_turn(tid_mid)["step_id"]
                     except Exception as exc:  # noqa: BLE001
                         mid_outcome["error"] = exc
 
                 mid_thread = threading.Thread(target=_mid_worker, daemon=True)
+
+                def _stop_mid() -> None:
+                    mid_release.set()
+                    if mid_thread.is_alive():
+                        mid_thread.join(timeout=10.0)
+
+                cleanup.callback(_stop_mid)
                 mid_thread.start()
                 assert mid_in_think.wait(timeout=20.0)
 
@@ -567,20 +666,24 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                     timeout=30.0,
                 )
                 assert flag_resp.status_code == 200, (
-                    f"Flag failed: {flag_resp.text}\n{stack.dump_logs()}"
+                    f"Flag failed: {flag_resp.text}\n{stack.dump_logs()}\n{mcp_server.dump_logs()}"
                 )
                 inc = flag_resp.json()
                 incident_id = inc["incident_id"]
                 assert inc["phase"] == "CONTAINED"
 
-                # Release mid-thought agent -> MUST be rejected with QuarantinedError (I2).
+                # Release mid-thought agent -> MUST be rejected with MCPQuarantinedError (I2).
                 mid_release.set()
                 mid_thread.join(timeout=20.0)
                 assert not mid_thread.is_alive()
                 assert "committed" not in mid_outcome
-                assert isinstance(mid_outcome.get("error"), retcon.QuarantinedError), (
-                    f"Expected QuarantinedError for mid-thought agent, got {mid_outcome!r}"
+                mid_err = mid_outcome.get("error")
+                assert isinstance(mid_err, MCPQuarantinedError), (
+                    f"Expected MCPQuarantinedError for mid-thought agent, got {mid_outcome!r}"
                 )
+                assert mid_err.code == "QUARANTINED"
+                assert mid_err.retryable is False
+                assert mid_err.stop is True
 
                 # Verify handoff CANCELLED and handoff queue drained (I4).
                 with database.snapshot(multi_use=True) as snap:
@@ -840,7 +943,7 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                     f"{coord_url}/v1/tables/Accounts/diff",
                     params={
                         "row_key": acct_existing_rk,
-                        "commit_ts": format_timestamp_rfc3339_utc(root_res.commit_ts),
+                        "commit_ts": format_timestamp_rfc3339_utc(root_res["commit_ts"]),
                     },
                     timeout=20.0,
                 )

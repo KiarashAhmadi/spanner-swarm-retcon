@@ -12,18 +12,31 @@ Usage: ./infra/teardown.sh [OPTIONS]
 Options:
   --pause            Apply schedules_paused=true to live/runtime
                      (re-run deploy.sh to resume).
+  --runtime-only     Destroy only live/runtime, leaving shared live/build intact
+                     (required when RETCON_TFSTATE_PREFIX is non-default).
   --yes, -y          Skip interactive confirmation prompt for full teardown.
   --config <path>    Path to retcon.yaml (defaults to ./retcon.yaml if present).
   --delete-database  Also drop the Spanner database ($RETCON_DATABASE; requires
                      RETCON_SPANNER_INSTANCE and RETCON_DATABASE).
   -h, --help         Show this help message.
+
+Environment:
+  RETCON_SPANNER_PROJECT   GCP project ID (required)
+  RETCON_REGION            GCP region (default: europe-west1)
+  RETCON_NAME_PREFIX       Terraform resource prefix (default: retcon; non-default required for isolated state)
+  RETCON_TFSTATE_BUCKET    GCS bucket for Terraform state (default: <project>-retcon-tfstate)
+  RETCON_TFSTATE_PREFIX    GCS backend prefix (default: retcon/runtime; non-default uses root-scoped TF_DATA_DIR)
+  RETCON_DEPLOY_STATE_DIR  Override local deploy-state directory (default: <repo>/.retcon/deploy-state)
+  RETCON_MCP_DATABASE_ID_B Secondary smoke DB ID (used only with --pause on a smoke-fixture stack)
 EOF
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "${SCRIPT_DIR}/deploy-common.sh"
 
 PAUSE_ONLY=false
+RUNTIME_ONLY=false
 ASSUME_YES=false
 DELETE_DATABASE=false
 CONFIG_PATH="${RETCON_CONFIG:-}"
@@ -32,6 +45,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --pause)
       PAUSE_ONLY=true
+      shift
+      ;;
+    --runtime-only)
+      RUNTIME_ONLY=true
       shift
       ;;
     --yes|-y)
@@ -60,11 +77,37 @@ done
 
 PROJECT="${RETCON_SPANNER_PROJECT:?Set RETCON_SPANNER_PROJECT to your GCP project ID}"
 REGION="${RETCON_REGION:-europe-west1}"
+NAME_PREFIX="${RETCON_NAME_PREFIX:-retcon}"
 AR_REPO="${RETCON_AR_REPO:-retcon}"
 BUILD_BUCKET="${RETCON_BUILD_BUCKET:-${PROJECT}-retcon-build-sources}"
 TFSTATE_BUCKET="${RETCON_TFSTATE_BUCKET:-${PROJECT}-retcon-tfstate}"
+DEFAULT_RUNTIME_PREFIX="retcon/runtime"
+RUNTIME_PREFIX="${RETCON_TFSTATE_PREFIX-${DEFAULT_RUNTIME_PREFIX}}"
+MCP_DATABASE_ID_B="${RETCON_MCP_DATABASE_ID_B:-}"
 
-if [[ -z "${CONFIG_PATH}" && -f "${REPO_ROOT}/retcon.yaml" ]]; then
+if [[ ! "${NAME_PREFIX}" =~ ^[a-z][a-z0-9-]{0,14}$ ]]; then
+  echo "Error: RETCON_NAME_PREFIX must match ^[a-z][a-z0-9-]{0,14}$ (got '${NAME_PREFIX}')." >&2; exit 2
+fi
+deploy_validate_state_prefix "${RUNTIME_PREFIX}" "RETCON_TFSTATE_PREFIX" "retcon/support-portal"
+
+ISOLATED_STATE=false
+if [[ "${RUNTIME_PREFIX}" != "${DEFAULT_RUNTIME_PREFIX}" ]]; then
+  ISOLATED_STATE=true
+  if [[ "${NAME_PREFIX}" == "retcon" ]]; then
+    echo "Error: isolated RETCON_TFSTATE_PREFIX ('${RUNTIME_PREFIX}') requires an explicit non-default RETCON_NAME_PREFIX." >&2
+    exit 2
+  fi
+  if [[ "${PAUSE_ONLY}" != true && "${RUNTIME_ONLY}" != true ]]; then
+    echo "Error: isolated teardown requires --runtime-only so shared live/build is never destroyed." >&2
+    exit 2
+  fi
+  RUNTIME_TF_DATA_DIR="$(deploy_tf_data_dir "$(deploy_state_dir)" "runtime" "${RUNTIME_PREFIX}" "${TFSTATE_BUCKET}")"
+  export TF_DATA_DIR="${RUNTIME_TF_DATA_DIR}"
+fi
+
+export CLOUDSDK_CORE_PROJECT="${PROJECT}"
+
+if [[ -z "${CONFIG_PATH}" && "${ISOLATED_STATE}" != true && -f "${REPO_ROOT}/retcon.yaml" ]]; then
   CONFIG_PATH="${REPO_ROOT}/retcon.yaml"
 fi
 
@@ -110,9 +153,12 @@ PY
 }
 
 init_runtime() {
+  if [[ -n "${TF_DATA_DIR:-}" ]]; then
+    mkdir -p "${TF_DATA_DIR}"
+  fi
   terraform -chdir="${RUNTIME_DIR}" init -reconfigure -input=false \
     -backend-config="bucket=${TFSTATE_BUCKET}" \
-    -backend-config="prefix=retcon/runtime"
+    -backend-config="prefix=${RUNTIME_PREFIX}"
 }
 
 init_build() {
@@ -123,6 +169,7 @@ init_build() {
 
 export TF_VAR_project_id="${PROJECT}"
 export TF_VAR_region="${REGION}"
+export TF_VAR_name_prefix="${NAME_PREFIX}"
 export TF_VAR_repository_id="${AR_REPO}"
 export TF_VAR_source_bucket_name="${BUILD_BUCKET}"
 
@@ -149,6 +196,11 @@ PY
     exit 1
   fi
   export TF_VAR_smoke_fixtures="$( [[ -n "$(read_output smoke_agent_email)" ]] && echo true || echo false )"
+  if [[ "${TF_VAR_smoke_fixtures}" == true ]]; then
+    export TF_VAR_mcp_database_id_b="${MCP_DATABASE_ID_B}"
+  else
+    export TF_VAR_mcp_database_id_b=""
+  fi
   export TF_VAR_databases="$(resolve_databases_json)"
 
   INVOKER_EMAIL="${RETCON_INVOKER_EMAIL:-$(gcloud config get-value account 2>/dev/null || true)}"
@@ -166,12 +218,19 @@ PY
 fi
 
 echo "About to destroy Terraform-managed Retcon resources in project '${PROJECT}' (${REGION}):"
-echo "  - Runtime root: infra/terraform/live/runtime (services, jobs, schedules, IAM, smoke fixtures)"
-echo "  - Build root:   infra/terraform/live/build (Artifact Registry repo, build bucket, build SA)"
+echo "  - Runtime root: infra/terraform/live/runtime (prefix '${NAME_PREFIX}', state '${RUNTIME_PREFIX}')"
+if [[ "${RUNTIME_ONLY}" == true ]]; then
+  echo "  - Build root:   kept intact (--runtime-only)"
+else
+  echo "  - Build root:   infra/terraform/live/build (Artifact Registry repo, build bucket, build SA)"
+fi
 echo "  - State bucket: gs://${TFSTATE_BUCKET} (kept intact)"
 if [[ "${DELETE_DATABASE}" == true ]]; then
   INSTANCE="${RETCON_SPANNER_INSTANCE:?Set RETCON_SPANNER_INSTANCE when passing --delete-database}"
   DATABASE="${RETCON_DATABASE:?Set RETCON_DATABASE when passing --delete-database}"
+  if [[ "${ISOLATED_STATE}" == true && "${DATABASE}" == "support-portal" ]]; then
+    echo "Error: isolated teardown must not drop default 'support-portal' database." >&2; exit 2
+  fi
   echo "  - Spanner database: ${INSTANCE}/${DATABASE} (--delete-database)"
 fi
 echo "Note: Cloud Spanner instance will NOT be deleted (use ./infra/spanner-delete.sh explicitly)."
@@ -189,12 +248,21 @@ init_runtime
 export TF_VAR_controlplane_image="${RETCON_CONTROLPLANE_IMAGE:-placeholder}"
 export TF_VAR_dashboard_image="${RETCON_DASHBOARD_IMAGE:-placeholder}"
 export TF_VAR_mcp_image="${RETCON_MCP_IMAGE:-placeholder}"
+export TF_VAR_smoke_fixtures="false"
+export TF_VAR_mcp_database_id_b=""
 export TF_VAR_databases="$(resolve_databases_json)"
 terraform -chdir="${RUNTIME_DIR}" destroy -auto-approve -input=false
 
-echo "[2/3] Destroying Terraform build root (infra/terraform/live/build)..."
-init_build
-terraform -chdir="${BUILD_DIR}" destroy -auto-approve -input=false
+if [[ "${RUNTIME_ONLY}" == true ]]; then
+  echo "[2/3] Skipping Terraform build root (--runtime-only)."
+else
+  echo "[2/3] Destroying Terraform build root (infra/terraform/live/build)..."
+  (
+    unset TF_DATA_DIR
+    init_build
+    terraform -chdir="${BUILD_DIR}" destroy -auto-approve -input=false
+  )
+fi
 
 echo "[3/3] Processing optional Spanner database deletion..."
 if [[ "${DELETE_DATABASE}" == true ]]; then

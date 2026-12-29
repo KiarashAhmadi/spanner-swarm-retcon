@@ -1,26 +1,28 @@
 """M12.5 End-to-End recovery verification without the drift detector or a Change Stream.
 
 Exercises the full post-M12 (D36/D37) recovery lifecycle against a fresh, self-contained
-temporary Cloud Spanner database running ONLY `coordinator` (no drift detector, no
-Change Stream, no drift tables):
+temporary Cloud Spanner database running ONLY ``coordinator`` and a loopback
+``retcon-mcp`` gateway (no drift detector, no Change Stream, no drift tables; all
+tracked reads/writes/handoffs flow through ``retcon-mcp`` per D38):
 - Fresh `0001_retcon_core.sql` + `demo/schema/support_swarm.sql` + zero-touch
   `SidecarNotes` table attached via `retcon attach --mode=sidecar --apply`.
 - Schema & repository sanity: no `controlplane/cmd/detector`, empty
   `INFORMATION_SCHEMA.CHANGE_STREAMS`, no `retcon.DriftEvents` / `retcon.DriftRules` /
   `retcon.StreamPartitions`, preserved `retcon.Alerts`, `retcon_HandoffQueue`,
   `retcon.RetconGraph`, and `version_retention_period = '7d'`, zero tracking columns on
-  `SidecarNotes`, and retired constants absent from `retcon.types`.
+  `SidecarNotes`, and `retcon-mcp` exposing `SidecarNotes` with no drift tools
+  (private engine constant removals are asserted inside `mcp/tests/`).
 - Atomic handoff and row lineage capture across inline and sidecar tables (I1).
 - Dry-run blast-radius preview with zero mutations (I12).
 - Causal containment quarantining only the poisoned cone while concurrent healthy
-  traffic continues committing without `QuarantinedError`, cancelling pending internal
-  handoffs and draining `retcon_HandoffQueue` while preserving healthy steps and queued
-  healthy handoffs (I4, I5, I6).
-- Mid-thought commit-gate rejection of a paused turn via `QuarantinedError` (I2).
-- Direct raw Spanner (non-SDK) edits on quarantined rows under `MVCC_RESTORE` (leaving
-  `RetconStepId` and `retcon.RowWrites` untouched): disjoint column edit survives 3-way
-  merge; overlapping column edit remains untouched and opens an `OVERLAP` review item
-  (I7).
+  traffic continues committing without `MCPQuarantinedError`, cancelling pending
+  internal handoffs and draining `retcon_HandoffQueue` while preserving healthy steps
+  and queued healthy handoffs (I4, I5, I6).
+- Mid-thought commit-gate rejection of a paused turn via `MCPQuarantinedError` (I2).
+- Direct raw Spanner (untracked, non-MCP) edits on quarantined rows under
+  `MVCC_RESTORE` (leaving `RetconStepId` and `retcon.RowWrites` untouched): disjoint
+  column edit survives 3-way merge; overlapping column edit remains untouched and opens
+  an `OVERLAP` review item (I7).
 - Coordinator restart and automatic startup resume of an incomplete `FLAGGED` incident
   to `CONTAINED`, followed by clean resolution (I8).
 - Inline + sidecar resolution (including deleting poisoned `retcon.RowHeads` while
@@ -34,6 +36,7 @@ Invariants covered: I1, I2, I4, I5, I6, I7, I8, I12.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -46,8 +49,13 @@ from typing import Any
 
 import httpx
 import pytest
+from retcon_demo.portal.mcp_client import (
+    AUTH_MODE_NONE,
+    MCPQuarantinedError,
+    SyncStreamableHTTPMCPClient,
+)
 
-from retcon_e2e import ControlPlaneStack
+from retcon_e2e import ControlPlaneStack, ManagedMCPServer
 
 _SIDECAR_NOTES_DDL = """\
 CREATE TABLE SidecarNotes (
@@ -113,6 +121,11 @@ def _query_one(
     return rows[0] if rows else None
 
 
+def _row_key_str(part: str) -> str:
+    """Encode a single STRING primary key per ``docs/contracts.md`` §1."""
+    return json.dumps([part], separators=(",", ":"), ensure_ascii=False)
+
+
 def _queued_handoff_ids(database: Any) -> set[str]:
     rows = _query_all(database, "SELECT HandoffId FROM retcon_HandoffQueue")
     return {str(r[0]) for r in rows}
@@ -121,10 +134,8 @@ def _queued_handoff_ids(database: Any) -> set[str]:
 @pytest.mark.integration
 def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
     """M12.5: Full live recovery lifecycle without drift detector or Change Stream (I1, I2, I4, I5, I6, I7, I8, I12)."""
-    import retcon
     from google.cloud import spanner
     from google.cloud.spanner_v1 import param_types
-    from retcon import types as retcon_types
 
     project = _require_env("RETCON_SPANNER_PROJECT")
     instance = _require_env("RETCON_SPANNER_INSTANCE")
@@ -188,18 +199,9 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
             database = sp_client.instance(instance).database(database_id)
 
             # ------------------------------------------------------------------
-            # 2. Schema, repo, and SDK export sanity (D36/D37)
+            # 2. Schema and repository sanity (D36/D37)
             # ------------------------------------------------------------------
             assert not (controlplane_dir / "cmd" / "detector").exists()
-            for removed_const in (
-                "TABLE_DRIFT_EVENTS",
-                "TABLE_DRIFT_RULES",
-                "TABLE_STREAM_PARTITIONS",
-                "DEFAULT_CHANGE_STREAM",
-            ):
-                assert not hasattr(retcon_types, removed_const), (
-                    f"Retired constant retcon.types.{removed_const} still exists"
-                )
 
             with database.snapshot(multi_use=True) as snap:
                 change_streams = list(
@@ -254,7 +256,7 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
             )
 
             # ------------------------------------------------------------------
-            # 3. Start ONLY coordinator (no detector, no Change Stream)
+            # 3. Start coordinator + loopback retcon-mcp (no detector/stream)
             # ------------------------------------------------------------------
             uid = uuid.uuid4().hex[:12]
             c_disjoint = f"c-disjoint-{uid}"
@@ -269,9 +271,9 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
             sn_healthy = f"sn-healthy-{uid}"
             sn_poison = f"sn-poison-{uid}"
 
-            c_overlap_rk = retcon.encode_row_key([c_overlap])
-            sn_healthy_rk = retcon.encode_row_key([sn_healthy])
-            sn_poison_rk = retcon.encode_row_key([sn_poison])
+            c_overlap_rk = _row_key_str(c_overlap)
+            sn_healthy_rk = _row_key_str(sn_healthy)
+            sn_poison_rk = _row_key_str(sn_poison)
 
             with (
                 ControlPlaneStack(
@@ -279,24 +281,32 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                     instance=instance,
                     database=database_id,
                 ) as stack,
-                retcon.Client(
-                    project,
-                    instance,
-                    database_id,
-                    spanner_client=sp_client,
-                    spanner_database=database,
-                ) as client,
+                ManagedMCPServer(
+                    project=project,
+                    instance=instance,
+                    database=database_id,
+                ) as mcp_server,
+                SyncStreamableHTTPMCPClient(
+                    mcp_server.base_url,
+                    auth_mode=AUTH_MODE_NONE,
+                    timeout=60.0,
+                ) as mcp,
             ):
+                tool_names = {str(t.get("name") or "") for t in mcp.list_tools()}
+                assert "insert_SidecarNotes" in tool_names, tool_names
+                assert not any("drift" in name.lower() for name in tool_names), tool_names
+
                 coord_url = stack.start_coordinator()
 
                 # --------------------------------------------------------------
                 # 4. Seed & workload (I1, I6)
                 # --------------------------------------------------------------
-                t_seed = client.agent(
-                    f"importer-{uid}", run_id=f"run-seed-{uid}", kind=retcon.KIND_IMPORT
-                ).turn()
+                t_seed = mcp.begin_turn(
+                    agent_id=f"importer-{uid}", run_id=f"run-seed-{uid}", kind="IMPORT"
+                )["turn_id"]
                 for cid in (c_disjoint, c_overlap, c_healthy, c_restart):
-                    t_seed.insert(
+                    mcp.insert_row(
+                        t_seed,
                         "Customers",
                         {
                             "CustomerId": cid,
@@ -305,7 +315,8 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                             "Notes": "base",
                         },
                     )
-                t_seed.insert(
+                mcp.insert_row(
+                    t_seed,
                     "Orders",
                     {
                         "OrderId": o1,
@@ -314,64 +325,69 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                         "Status": "PAID",
                     },
                 )
-                t_seed.insert(
+                mcp.insert_row(
+                    t_seed,
                     "SidecarNotes",
                     {"NoteId": sn_healthy, "Body": "healthy note", "Tag": "ok"},
                 )
-                s_seed = t_seed.commit().step_id
+                s_seed = mcp.commit_turn(t_seed)["step_id"]
 
                 # Clean outside step h_outside (HUMAN): sends ho_in_bad & ho_in_downstream
                 # atomically in one turn (I1).
                 payload_in_bad = {"customer_id": c_disjoint, "task": "triage-bad"}
                 payload_in_downstream = {"customer_id": c_disjoint, "task": "triage-downstream"}
-                t_outside = client.agent(
-                    f"human-outside-{uid}", run_id=f"run-outside-{uid}", kind=retcon.KIND_HUMAN
-                ).turn()
-                ho_in_bad_id = t_outside.handoff("agent-bad", payload_in_bad)
-                ho_in_downstream_id = t_outside.handoff("agent-downstream", payload_in_downstream)
-                h_outside = t_outside.commit().step_id
+                t_outside = mcp.begin_turn(
+                    agent_id=f"human-outside-{uid}", run_id=f"run-outside-{uid}", kind="HUMAN"
+                )["turn_id"]
+                ho_in_bad_id = mcp.send_handoff(
+                    t_outside, to_agent="agent-bad", payload=payload_in_bad
+                )["handoff_id"]
+                ho_in_downstream_id = mcp.send_handoff(
+                    t_outside, to_agent="agent-downstream", payload=payload_in_downstream
+                )["handoff_id"]
+                h_outside = mcp.commit_turn(t_outside)["step_id"]
 
                 assert {ho_in_bad_id, ho_in_downstream_id}.issubset(_queued_handoff_ids(database))
 
                 # Bad root step s_bad (AGENT, consumes ho_in_bad).
-                ho_in_bad = retcon.Handoff(
-                    handoff_id=ho_in_bad_id,
-                    step_id=h_outside,
-                    to_agent="agent-bad",
-                    payload=payload_in_bad,
-                )
                 payload_mid = {"customer_id": c_disjoint, "task": "issue-refund"}
-                t_bad = client.agent(
-                    "agent-bad", run_id=f"run-bad-{uid}", kind=retcon.KIND_AGENT
-                ).turn(handoff=ho_in_bad)
-                t_bad.update(
+                t_bad = mcp.begin_turn(
+                    agent_id="agent-bad",
+                    run_id=f"run-bad-{uid}",
+                    handoff_id=ho_in_bad_id,
+                    kind="AGENT",
+                )["turn_id"]
+                mcp.update_row(
+                    t_bad,
                     "Customers",
                     {"CustomerId": c_disjoint, "Tier": "VIP", "Notes": "poison"},
                 )
-                t_bad.update(
+                mcp.update_row(
+                    t_bad,
                     "Customers",
                     {"CustomerId": c_overlap, "Tier": "VIP", "Notes": "poison"},
                 )
-                t_bad.insert(
+                mcp.insert_row(
+                    t_bad,
                     "SidecarNotes",
                     {"NoteId": sn_poison, "Body": "bad note", "Tag": "poison"},
                 )
-                ho_mid_id = t_bad.handoff("agent-mid", payload_mid)
-                s_bad = t_bad.commit().step_id
+                ho_mid_id = mcp.send_handoff(t_bad, to_agent="agent-mid", payload=payload_mid)[
+                    "handoff_id"
+                ]
+                s_bad = mcp.commit_turn(t_bad)["step_id"]
 
                 # Downstream s_mid (AGENT, consumes ho_mid).
-                ho_mid = retcon.Handoff(
+                t_mid = mcp.begin_turn(
+                    agent_id="agent-mid",
+                    run_id=f"run-mid-{uid}",
                     handoff_id=ho_mid_id,
-                    step_id=s_bad,
-                    to_agent="agent-mid",
-                    payload=payload_mid,
-                )
-                t_mid = client.agent(
-                    "agent-mid", run_id=f"run-mid-{uid}", kind=retcon.KIND_AGENT
-                ).turn(handoff=ho_mid)
-                mid_cust = t_mid.get("Customers", c_disjoint)
+                    kind="AGENT",
+                )["turn_id"]
+                mid_cust = mcp.get_row(t_mid, "Customers", {"CustomerId": c_disjoint})
                 assert mid_cust is not None and mid_cust["Tier"] == "VIP"
-                t_mid.insert(
+                mcp.insert_row(
+                    t_mid,
                     "Refunds",
                     {
                         "RefundId": r_mid,
@@ -381,23 +397,23 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                         "Status": "APPROVED",
                     },
                 )
-                ho_pending_id = t_mid.handoff("agent-idle", {"refund_id": r_mid})
-                s_mid = t_mid.commit().step_id
+                ho_pending_id = mcp.send_handoff(
+                    t_mid, to_agent="agent-idle", payload={"refund_id": r_mid}
+                )["handoff_id"]
+                s_mid = mcp.commit_turn(t_mid)["step_id"]
 
                 # Downstream s_downstream (AGENT, consumes ho_in_downstream from outside
                 # the cone, contaminated via reading Customers[c_disjoint]).
-                ho_in_downstream = retcon.Handoff(
+                t_downstream = mcp.begin_turn(
+                    agent_id="agent-downstream",
+                    run_id=f"run-downstream-{uid}",
                     handoff_id=ho_in_downstream_id,
-                    step_id=h_outside,
-                    to_agent="agent-downstream",
-                    payload=payload_in_downstream,
-                )
-                t_downstream = client.agent(
-                    "agent-downstream", run_id=f"run-downstream-{uid}", kind=retcon.KIND_AGENT
-                ).turn(handoff=ho_in_downstream)
-                down_cust = t_downstream.get("Customers", c_disjoint)
+                    kind="AGENT",
+                )["turn_id"]
+                down_cust = mcp.get_row(t_downstream, "Customers", {"CustomerId": c_disjoint})
                 assert down_cust is not None and down_cust["Tier"] == "VIP"
-                t_downstream.insert(
+                mcp.insert_row(
+                    t_downstream,
                     "Refunds",
                     {
                         "RefundId": r_down,
@@ -407,21 +423,22 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                         "Status": "PENDING_REVIEW",
                     },
                 )
-                s_downstream = t_downstream.commit().step_id
+                s_downstream = mcp.commit_turn(t_downstream)["step_id"]
 
                 # Second independent poisoned chain for the I8 coordinator restart test.
-                t_restart_bad = client.agent(
-                    "agent-restart-bad", run_id=f"run-rbad-{uid}", kind=retcon.KIND_AGENT
-                ).turn()
-                t_restart_bad.update("Customers", {"CustomerId": c_restart, "Tier": "VIP"})
-                s_restart_bad = t_restart_bad.commit().step_id
+                t_restart_bad = mcp.begin_turn(
+                    agent_id="agent-restart-bad", run_id=f"run-rbad-{uid}", kind="AGENT"
+                )["turn_id"]
+                mcp.update_row(t_restart_bad, "Customers", {"CustomerId": c_restart, "Tier": "VIP"})
+                s_restart_bad = mcp.commit_turn(t_restart_bad)["step_id"]
 
-                t_restart_child = client.agent(
-                    "agent-restart-child", run_id=f"run-rchild-{uid}", kind=retcon.KIND_AGENT
-                ).turn()
-                restart_cust = t_restart_child.get("Customers", c_restart)
+                t_restart_child = mcp.begin_turn(
+                    agent_id="agent-restart-child", run_id=f"run-rchild-{uid}", kind="AGENT"
+                )["turn_id"]
+                restart_cust = mcp.get_row(t_restart_child, "Customers", {"CustomerId": c_restart})
                 assert restart_cust is not None and restart_cust["Tier"] == "VIP"
-                t_restart_child.insert(
+                mcp.insert_row(
+                    t_restart_child,
                     "Refunds",
                     {
                         "RefundId": r_restart,
@@ -431,14 +448,16 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                         "Status": "PENDING_REVIEW",
                     },
                 )
-                s_restart_child = t_restart_child.commit().step_id
+                s_restart_child = mcp.commit_turn(t_restart_child)["step_id"]
 
                 # One healthy step enqueueing an unrelated handoff ho_healthy.
-                t_healthy_ho = client.agent(
-                    "agent-healthy-ho", run_id=f"run-hho-{uid}", kind=retcon.KIND_AGENT
-                ).turn()
-                ho_healthy_id = t_healthy_ho.handoff("agent-healthy-2", {"customer_id": c_healthy})
-                h_healthy_ho = t_healthy_ho.commit().step_id
+                t_healthy_ho = mcp.begin_turn(
+                    agent_id="agent-healthy-ho", run_id=f"run-hho-{uid}", kind="AGENT"
+                )["turn_id"]
+                ho_healthy_id = mcp.send_handoff(
+                    t_healthy_ho, to_agent="agent-healthy-2", payload={"customer_id": c_healthy}
+                )["handoff_id"]
+                h_healthy_ho = mcp.commit_turn(t_healthy_ho)["step_id"]
 
                 # Verify both SidecarNotes rows exist in SidecarNotes AND retcon.RowHeads.
                 with database.snapshot(multi_use=True) as snap:
@@ -463,10 +482,10 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 assert rh_rows == {sn_healthy_rk, sn_poison_rk}
 
                 # Pause a mid-thought turn after reading c_disjoint (do not commit yet; I2).
-                t_paused = client.agent(
-                    "agent-paused", run_id=f"run-paused-{uid}", kind=retcon.KIND_AGENT
-                ).turn()
-                paused_cust = t_paused.get("Customers", c_disjoint)
+                t_paused = mcp.begin_turn(
+                    agent_id="agent-paused", run_id=f"run-paused-{uid}", kind="AGENT"
+                )["turn_id"]
+                paused_cust = mcp.get_row(t_paused, "Customers", {"CustomerId": c_disjoint})
                 assert paused_cust is not None and paused_cust["Tier"] == "VIP"
 
                 # Start a background healthy worker thread committing unrelated updates
@@ -479,21 +498,24 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 healthy_other: list[Exception] = []
 
                 def _healthy_worker() -> None:
-                    healthy_agent = client.agent(
-                        "agent-healthy", run_id=f"run-healthy-{uid}", kind=retcon.KIND_AGENT
-                    )
                     seq = 0
                     while not healthy_stop.is_set():
                         seq += 1
                         note = f"healthy-{uid}-{seq}"
                         try:
-                            turn = healthy_agent.turn()
-                            turn.update("Customers", {"CustomerId": c_healthy, "Notes": note})
-                            res = turn.commit()
+                            turn_id = mcp.begin_turn(
+                                agent_id="agent-healthy",
+                                run_id=f"run-healthy-{uid}",
+                                kind="AGENT",
+                            )["turn_id"]
+                            mcp.update_row(
+                                turn_id, "Customers", {"CustomerId": c_healthy, "Notes": note}
+                            )
+                            res = mcp.commit_turn(turn_id)
                             with healthy_lock:
-                                healthy_commits.append((res.step_id, note))
+                                healthy_commits.append((res["step_id"], note))
                             healthy_first_commit.set()
-                        except retcon.QuarantinedError as exc:
+                        except MCPQuarantinedError as exc:
                             with healthy_lock:
                                 healthy_quarantined.append(exc)
                         except Exception as exc:  # noqa: BLE001
@@ -545,8 +567,8 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                         )
                     assert inc_count == [[0]]
                     assert qrow_count == [[0]]
-                    assert bad_status == [[retcon.STATUS_CLEAN]]
-                    assert pending_status == [[retcon.HANDOFF_QUEUED]]
+                    assert bad_status == [["CLEAN"]]
+                    assert pending_status == [["QUEUED"]]
                     assert ho_pending_id in _queued_handoff_ids(database)
 
                     # ----------------------------------------------------------
@@ -588,9 +610,11 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                     f"Expected >= 2 healthy commits, got {len(healthy_commits)}"
                 )
                 assert healthy_quarantined == [], (
-                    f"Healthy worker got QuarantinedError: {healthy_quarantined}"
+                    f"Healthy worker got MCPQuarantinedError: {healthy_quarantined}"
                 )
-                assert healthy_other == [], f"Healthy worker errors: {healthy_other}"
+                assert healthy_other == [], (
+                    f"Healthy worker errors: {healthy_other}\n{mcp_server.dump_logs()}"
+                )
                 healthy_step_ids = [sid for sid, _note in healthy_commits]
                 last_healthy_note = healthy_commits[-1][1]
 
@@ -615,15 +639,15 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                     )
                 }
                 expected_statuses = {
-                    s_seed: retcon.STATUS_CLEAN,
-                    h_outside: retcon.STATUS_CLEAN,
-                    s_bad: retcon.STATUS_QUARANTINED,
-                    s_mid: retcon.STATUS_QUARANTINED,
-                    s_downstream: retcon.STATUS_QUARANTINED,
-                    s_restart_bad: retcon.STATUS_CLEAN,
-                    s_restart_child: retcon.STATUS_CLEAN,
-                    h_healthy_ho: retcon.STATUS_CLEAN,
-                    **{sid: retcon.STATUS_CLEAN for sid in healthy_step_ids},
+                    s_seed: "CLEAN",
+                    h_outside: "CLEAN",
+                    s_bad: "QUARANTINED",
+                    s_mid: "QUARANTINED",
+                    s_downstream: "QUARANTINED",
+                    s_restart_bad: "CLEAN",
+                    s_restart_child: "CLEAN",
+                    h_healthy_ho: "CLEAN",
+                    **{sid: "CLEAN" for sid in healthy_step_ids},
                 }
                 assert step_statuses == expected_statuses
 
@@ -638,8 +662,8 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                     )
                 }
                 assert handoff_statuses == {
-                    ho_pending_id: retcon.HANDOFF_CANCELLED,
-                    ho_healthy_id: retcon.HANDOFF_QUEUED,
+                    ho_pending_id: "CANCELLED",
+                    ho_healthy_id: "QUEUED",
                 }
                 queued_after_contain = _queued_handoff_ids(database)
                 assert ho_pending_id not in queued_after_contain
@@ -648,7 +672,8 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 # --------------------------------------------------------------
                 # 7. Mid-thought commit gate (I2)
                 # --------------------------------------------------------------
-                t_paused.insert(
+                mcp.insert_row(
+                    t_paused,
                     "Refunds",
                     {
                         "RefundId": r_rejected,
@@ -658,8 +683,8 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                         "Status": "REJECTED",
                     },
                 )
-                with pytest.raises(retcon.QuarantinedError):
-                    t_paused.commit()
+                with pytest.raises(MCPQuarantinedError):
+                    mcp.commit_turn(t_paused)
 
                 assert (
                     _query_one(
@@ -672,8 +697,8 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 )
 
                 # --------------------------------------------------------------
-                # 8. Direct raw Spanner (non-SDK) human corrections during
-                #    quarantine under MVCC_RESTORE (I7)
+                # 8. Direct raw Spanner (untracked, non-MCP) human corrections
+                #    during quarantine under MVCC_RESTORE (I7)
                 # --------------------------------------------------------------
                 def _direct_edits(txn: Any) -> None:
                     txn.update(
@@ -753,8 +778,8 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                     )
                 }
                 assert restart_statuses == {
-                    s_restart_bad: retcon.STATUS_QUARANTINED,
-                    s_restart_child: retcon.STATUS_QUARANTINED,
+                    s_restart_bad: "QUARANTINED",
+                    s_restart_child: "QUARANTINED",
                 }
 
                 resolve_restart_resp = httpx.post(
@@ -914,7 +939,7 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                     [
                         replay_handoff_id,
                         ho_in_downstream_id,
-                        retcon.HANDOFF_QUEUED,
+                        "QUEUED",
                         "agent-downstream",
                     ]
                 ]

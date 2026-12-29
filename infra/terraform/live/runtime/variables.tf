@@ -13,6 +13,11 @@ variable "name_prefix" {
   description = "Resource name prefix for Retcon runtime resources."
   type        = string
   default     = "retcon"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{0,14}$", var.name_prefix))
+    error_message = "name_prefix must start with a lowercase letter, use only [a-z0-9-], and be at most 15 characters."
+  }
 }
 
 variable "controlplane_image" {
@@ -34,6 +39,17 @@ variable "mcp_database_id" {
   description = "Logical database ID served by retcon-mcp (defaults to the first entry of var.databases)."
   type        = string
   default     = ""
+}
+
+variable "mcp_database_id_b" {
+  description = "Logical database ID (from var.databases, distinct from primary mcp_database_id) for the smoke-fixture secondary retcon-mcp service. Required when smoke_fixtures = true; must be empty otherwise."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.smoke_fixtures || trimspace(var.mcp_database_id_b) == ""
+    error_message = "mcp_database_id_b may only be set when smoke_fixtures = true."
+  }
 }
 
 variable "mcp_invokers" {
@@ -193,7 +209,7 @@ variable "vpc_sc_perimeter_name" {
 
 # Smoke-test-only fixtures (disabled by default for customer deployments).
 variable "smoke_fixtures" {
-  description = "When true, creates the test-only Spanner-less smoke-agent and smoke-demo service accounts."
+  description = "When true, creates the test-only Spanner-less smoke-agent, smoke-demo, and smoke-bf service accounts plus the secondary mcp-b service pinned to mcp_database_id_b."
   type        = bool
   default     = false
 }

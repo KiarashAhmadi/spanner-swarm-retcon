@@ -59,6 +59,19 @@ def mcp_server(spanner_env: SpannerEnv) -> Iterator[ManagedMCPServer]:
 
 
 @pytest.fixture
+def mcp_client(mcp_server: ManagedMCPServer) -> Iterator[Any]:
+    """Provide a thread-safe sync MCP client connected to ``mcp_server``."""
+    from retcon_demo.portal.mcp_client import AUTH_MODE_NONE, SyncStreamableHTTPMCPClient
+
+    with SyncStreamableHTTPMCPClient(
+        mcp_server.base_url,
+        auth_mode=AUTH_MODE_NONE,
+        timeout=60.0,
+    ) as client:
+        yield client
+
+
+@pytest.fixture
 def demo_mcp_server(spanner_env: SpannerEnv) -> Iterator[ManagedMCPServer]:
     """Seed demo named queries from ``infra/retcon.example.yaml``, then start ``retcon-mcp``."""
     from google.cloud import spanner

@@ -14,6 +14,7 @@ from typing import Any, TypeVar
 import anyio
 import httpx
 import pytest
+import retcon
 from google.api_core import datetime_helpers
 from google.api_core.exceptions import (
     Aborted,
@@ -28,6 +29,7 @@ from google.cloud import spanner
 from google.cloud.spanner_v1.data_types import JsonObject
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
+from retcon import types as retcon_types
 from retcon.catalog import Catalog
 from retcon.client import Client, Turn
 from retcon.errors import (
@@ -1516,3 +1518,42 @@ def test_m13_3_i8_transient_spanner_errors_are_retryable() -> None:
         assert res.structured_content["error"] == "INTERNAL_ERROR"
         assert res.structured_content["retryable"] is False
         assert res.structured_content["stop"] is False
+
+
+def test_m13_4_i1_i4_removed_action_and_drift_symbols_absent() -> None:
+    """I1, I4, D34-D37: Retired external-action and drift-detector engine symbols remain absent."""
+    assert not hasattr(Turn, "action")
+    for removed_action in (
+        "ACTION_PENDING",
+        "ACTION_SENDING",
+        "ACTION_SENT",
+        "TABLE_ACTIONS",
+        "TABLE_ESCROW_POLICIES",
+        "QUEUE_ACTION",
+        "TVF_RECEIVE_ACTION_QUEUE",
+        "PendingAction",
+    ):
+        assert not hasattr(retcon, removed_action), removed_action
+        assert not hasattr(retcon_types, removed_action), removed_action
+
+    for removed_drift in (
+        "TABLE_DRIFT_EVENTS",
+        "TABLE_DRIFT_RULES",
+        "TABLE_STREAM_PARTITIONS",
+        "DEFAULT_CHANGE_STREAM",
+    ):
+        assert not hasattr(retcon, removed_drift), removed_drift
+        assert not hasattr(retcon_types, removed_drift), removed_drift
+
+    catalog = _sample_catalog()
+    fake_client: Any = _FakeClient(catalog)
+    reg = ToolRegistry(
+        client=fake_client,
+        turns=_InMemoryTurnStore(fake_client),
+        catalog=catalog,
+        table_policies={},
+        named_queries=(),
+    )
+    tool_names = {t.name for t in reg.list_tools()}
+    assert "request_action" not in tool_names
+    assert not any("action" in name.lower() or "drift" in name.lower() for name in tool_names)

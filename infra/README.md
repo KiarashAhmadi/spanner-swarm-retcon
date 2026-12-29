@@ -106,7 +106,7 @@ Because Cloud Run services require pushed images before `live/runtime` can apply
 ```bash
 ./infra/deploy.sh                        # full deployment (reads ./retcon.yaml if present)
 ./infra/deploy.sh --config path/to.yaml  # explicit manifest (resolved relative to caller cwd)
-./infra/deploy.sh --smoke-fixtures       # also deploys the Spanner-less retcon-smoke-agent SA
+./infra/deploy.sh --smoke-fixtures       # also deploys smoke SAs (agent/demo/bf) + secondary mcp-b endpoint (requires RETCON_MCP_DATABASE_ID_B)
 ./infra/deploy.sh --plan-only            # read-only preview (no bucket/IAP changes, builds, or apply)
 ./infra/deploy.sh --incremental          # opt-in repeat image-only update against a verified baseline
 ./infra/deploy.sh --concurrency 1        # limit parallel Cloud Build jobs (default: 2)
@@ -151,6 +151,7 @@ Destroys `live/runtime` and `live/build` via Terraform. Prompts unless `--yes` i
 ```bash
 ./infra/teardown.sh
 ./infra/teardown.sh --yes
+./infra/teardown.sh --yes --runtime-only  # destroys live/runtime only, keeping shared live/build intact
 ./infra/teardown.sh --yes --delete-database
 ```
 
@@ -429,6 +430,9 @@ Every IAM binding in `modules/retcon` and `modules/retcon-build` is non-authorit
 | `retcon-mcp` | `roles/spanner.databaseUser` on its single configured target database only. |
 | Agent service accounts (`mcp_agent_bindings`) | Zero Spanner IAM; `roles/run.invoker` on `retcon-mcp` only, scoped to the bound agent ID patterns and step kinds (D29, D30). |
 | `retcon-smoke-agent` (`smoke_fixtures = true`) | Zero Spanner IAM; `roles/run.invoker` on `retcon-mcp` bound to `mcp-smoke-*` (`AGENT` only). `coordinator_invokers` receive `roles/iam.serviceAccountTokenCreator` on this SA for deployed smoke tests. |
+| `retcon-smoke-demo` (`smoke_fixtures = true`) | Zero Spanner IAM; `roles/run.invoker` on `retcon-mcp` bound to the 21 M5 demo smoke patterns (`AGENT`/`HUMAN`/`IMPORT`). `coordinator_invokers` receive `roles/iam.serviceAccountTokenCreator`. |
+| `retcon-smoke-bf` (`smoke_fixtures = true`) | Zero Spanner IAM; `roles/run.invoker` on `retcon-mcp` (`smoke-multidb-a`, `AGENT`) and `retcon-mcp-b` (brownfield/multi-DB patterns, `AGENT`/`HUMAN`/`IMPORT`). `coordinator_invokers` receive `roles/iam.serviceAccountTokenCreator`. |
+| `retcon-mcp-b` (`smoke_fixtures = true`) | `roles/spanner.databaseUser` on the configured secondary smoke database (`mcp_database_id_b`) only. |
 | `retcon-build` | `roles/artifactregistry.writer` on the Retcon AR repo; `roles/storage.objectViewer` on the build source bucket; `roles/logging.logWriter`. |
 
 ## Expected Running Cost

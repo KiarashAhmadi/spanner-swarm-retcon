@@ -13,12 +13,19 @@ Agreed environment variables (with Terraform live/runtime outputs):
   - RETCON_REGION
   - RETCON_DATABASE                         (default DB, e.g. support-swarm)
   - RETCON_DATABASE_B                       (secondary DB, e.g. brownfield-db)
-  - RETCON_MCP_URL                          (Cloud Run retcon-mcp service URL)
+  - RETCON_MCP_URL                          (primary Cloud Run retcon-mcp URL for DB A)
+  - RETCON_MCP_URL_B                        (secondary Cloud Run retcon-mcp URL for DB B)
+  - RETCON_MCP_AUDIENCE                     (optional; defaults to RETCON_MCP_URL base URL)
+  - RETCON_MCP_AUDIENCE_B                   (optional; defaults to RETCON_MCP_URL_B base URL)
   - RETCON_GUARD_JOB                        (default: retcon-guard-brownfield-db)
   - RETCON_MCP_ID_TOKEN                     (optional override for test_deployed_m8_1 MCP token)
   - RETCON_SMOKE_AGENT_EMAIL                (optional; default: retcon-smoke-agent@<project>.iam.gserviceaccount.com)
   - RETCON_SMOKE_AGENT_ID_TOKEN             (optional; impersonated ID token override for RETCON_SMOKE_AGENT_EMAIL)
+  - RETCON_SMOKE_BF_EMAIL                   (optional; default: retcon-smoke-bf@<project>.iam.gserviceaccount.com)
+  - RETCON_SMOKE_BF_ID_TOKEN                (optional; impersonated ID token override for smoke-bf on RETCON_MCP_URL)
+  - RETCON_SMOKE_BF_ID_TOKEN_B              (optional; impersonated ID token override for smoke-bf on RETCON_MCP_URL_B)
   - RETCON_OPERATOR_MCP_ID_TOKEN            (optional; unbound operator ID token for RETCON_MCP_URL; falls back to RETCON_ID_TOKEN)
+  - RETCON_OPERATOR_MCP_ID_TOKEN_B          (optional; unbound operator ID token for RETCON_MCP_URL_B; falls back to RETCON_ID_TOKEN)
 """
 
 from __future__ import annotations
@@ -30,6 +37,8 @@ import os
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -37,6 +46,14 @@ from urllib.parse import quote
 
 import httpx
 import pytest
+from retcon_demo.portal.mcp_client import (
+    AUTH_MODE_CLOUD_RUN,
+    MCPAuthError,
+    MCPClientError,
+    MCPQuarantinedError,
+    SyncOIDCTokenProvider,
+    SyncStreamableHTTPMCPClient,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -76,7 +93,7 @@ def _mint_id_token(audience: str, env_var: str | None = None) -> str:
         if tok:
             return str(tok)
     except (GoogleAuthError, OSError, ValueError) as exc:
-        _LOG.debug("google.oauth2.id_token unavailable for %s: %s", audience, exc)
+        _LOG.debug("google.oauth2.id_token unavailable for %s: %s", audience, type(exc).__name__)
 
     try:
         proc = subprocess.run(
@@ -90,7 +107,7 @@ def _mint_id_token(audience: str, env_var: str | None = None) -> str:
         if tok:
             return tok
     except (subprocess.SubprocessError, OSError) as exc:
-        _LOG.debug("gcloud print-identity-token failed for %s: %s", audience, exc)
+        _LOG.debug("gcloud print-identity-token failed for %s: %s", audience, type(exc).__name__)
 
     fallback = os.environ.get("RETCON_ID_TOKEN", "").strip()
     if fallback:
@@ -103,6 +120,30 @@ def _smoke_agent_email(project: str) -> str:
         "RETCON_SMOKE_AGENT_EMAIL",
         f"retcon-smoke-agent@{project}.iam.gserviceaccount.com",
     )
+
+
+def _smoke_bf_email(project: str) -> str:
+    return _env_or_default(
+        "RETCON_SMOKE_BF_EMAIL",
+        f"retcon-smoke-bf@{project}.iam.gserviceaccount.com",
+    )
+
+
+def _mcp_base_url(env_var: str) -> str:
+    return _require_env(env_var).rstrip("/").removesuffix("/mcp")
+
+
+def _mcp_audience(env_var: str) -> str | None:
+    return os.environ.get(env_var, "").strip() or None
+
+
+def _require_distinct_mcp_urls() -> tuple[str, str]:
+    mcp_a = _mcp_base_url("RETCON_MCP_URL")
+    mcp_b = _mcp_base_url("RETCON_MCP_URL_B")
+    assert mcp_a != mcp_b, (
+        f"RETCON_MCP_URL ({mcp_a!r}) and RETCON_MCP_URL_B ({mcp_b!r}) must be distinct services."
+    )
+    return mcp_a, mcp_b
 
 
 def _impersonated_access_credentials(target_sa: str) -> Any:
@@ -146,7 +187,7 @@ def _mint_impersonated_id_token(audience: str, target_sa: str, env_var: str | No
             "impersonated IDTokenCredentials unavailable for %s (%s): %s",
             target_sa,
             audience,
-            exc,
+            type(exc).__name__,
         )
 
     try:
@@ -172,7 +213,7 @@ def _mint_impersonated_id_token(audience: str, target_sa: str, env_var: str | No
             "gcloud impersonated print-identity-token failed for %s (%s): %s",
             target_sa,
             audience,
-            exc,
+            type(exc).__name__,
         )
 
     pytest.fail(
@@ -241,114 +282,81 @@ def _execute_cloud_run_job(
     raise TimeoutError(f"Cloud Run job {job_path} operation {op_name} did not finish in {timeout}s")
 
 
-class _McpStreamableHttpClient:
-    """Minimal MCP Streamable HTTP JSON-RPC 2.0 client using httpx."""
-
-    def __init__(
-        self,
-        base_url: str,
-        id_token: str,
-        *,
-        auth_header: str = "Authorization",
-        extra_headers: dict[str, str] | None = None,
-    ) -> None:
-        self._endpoint = f"{base_url.rstrip('/')}/mcp"
-        self._id_token = id_token
-        self._auth_header = auth_header
-        self._extra_headers = dict(extra_headers) if extra_headers else {}
-        self._session_id: str | None = None
-        self._req_id = 0
-
-    def _headers(self) -> dict[str, str]:
-        hdrs = {
-            self._auth_header: f"Bearer {self._id_token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
-        hdrs.update(self._extra_headers)
-        if self._session_id:
-            hdrs["Mcp-Session-Id"] = self._session_id
-        return hdrs
-
-    def _rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        self._req_id += 1
-        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": self._req_id, "method": method}
-        if params is not None:
-            payload["params"] = params
-        resp = httpx.post(self._endpoint, headers=self._headers(), json=payload, timeout=30.0)
-        assert resp.status_code == 200, (
-            f"MCP {method} failed with HTTP {resp.status_code}: {resp.text}"
+def _make_mcp_client(
+    base_url: str,
+    *,
+    audience: str | None = None,
+    target_sa: str | None = None,
+    token_env_var: str | None = None,
+    static_token: str | None = None,
+    auth_header: str = "Authorization",
+    extra_headers: dict[str, str] | None = None,
+) -> SyncStreamableHTTPMCPClient:
+    if static_token is not None:
+        tok = static_token
+        provider = SyncOIDCTokenProvider(
+            auth_mode=AUTH_MODE_CLOUD_RUN,
+            token_fetcher=lambda _aud: tok,
         )
-        sid = resp.headers.get("mcp-session-id")
-        if sid:
-            self._session_id = sid
-
-        ctype = resp.headers.get("content-type", "")
-        if "text/event-stream" in ctype:
-            parsed: dict[str, Any] | None = None
-            for line in resp.text.splitlines():
-                if line.startswith("data:"):
-                    chunk = line[len("data:") :].strip()
-                    if not chunk:
-                        continue
-                    obj = json.loads(chunk)
-                    if obj.get("id") == self._req_id or "result" in obj or "error" in obj:
-                        parsed = obj
-            assert parsed is not None, f"No JSON-RPC payload in SSE stream: {resp.text}"
-            return parsed
-        return dict(resp.json())
-
-    def initialize(self) -> dict[str, Any]:
-        res = self._rpc(
-            "initialize",
-            {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {"name": "retcon-deployed-smoke", "version": "1.0"},
-            },
+    elif target_sa is not None:
+        sa = target_sa
+        env_var = token_env_var
+        provider = SyncOIDCTokenProvider(
+            auth_mode=AUTH_MODE_CLOUD_RUN,
+            token_fetcher=lambda aud: _mint_impersonated_id_token(aud, sa, env_var),
         )
-        # Send notifications/initialized (202/200 accepted).
-        httpx.post(
-            self._endpoint,
-            headers=self._headers(),
-            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
-            timeout=15.0,
-        )
-        return res
+    else:
+        raise ValueError("Provide either static_token or target_sa for _make_mcp_client")
+    return SyncStreamableHTTPMCPClient(
+        base_url,
+        auth_mode=AUTH_MODE_CLOUD_RUN,
+        audience=audience,
+        auth_header=auth_header,
+        extra_headers=extra_headers,
+        token_provider=provider,
+        client_name="retcon-deployed-smoke",
+    )
 
-    def list_tools(self) -> list[str]:
-        res = self._rpc("tools/list", {})
-        tools = (res.get("result") or {}).get("tools") or []
-        return [str(t["name"]) for t in tools]
 
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-        res = self._rpc("tools/call", {"name": name, "arguments": arguments})
-        assert "error" not in res, f"MCP protocol error calling {name}: {res['error']}"
-        result = res.get("result") or {}
-        is_error = bool(result.get("isError", False))
-        content = result.get("content") or []
-        text = ""
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "text":
-                text = str(item.get("text", ""))
-                break
-        parsed = json.loads(text) if text else {}
-        return is_error, parsed
+def _run_mcp_turn(
+    mcp: SyncStreamableHTTPMCPClient,
+    *,
+    agent_id: str,
+    run_id: str,
+    kind: str = "AGENT",
+    body: Callable[[str], None],
+) -> dict[str, Any]:
+    """Execute one MCP turn, aborting only on failures strictly prior to commit_turn."""
+    turn_id = mcp.begin_turn(agent_id=agent_id, run_id=run_id, kind=kind)["turn_id"]
+    try:
+        body(turn_id)
+    except BaseException:
+        with suppress(MCPClientError):
+            mcp.abort_turn(turn_id)
+        raise
+    return mcp.commit_turn(turn_id)
 
 
 @pytest.mark.deployed
 def test_deployed_m8_3_i6_i12_multi_database_isolation() -> None:
-    """I6, I12: Incidents on support-swarm are invisible through every brownfield-db endpoint and vice versa."""
-    import retcon
-
+    """I6, I12: Incidents on DB A are invisible through every DB B endpoint and vice versa."""
     coord_url = _require_env("RETCON_COORDINATOR_URL").rstrip("/")
     id_token = _require_env("RETCON_ID_TOKEN")
     project = _require_env("RETCON_SPANNER_PROJECT")
-    instance = _require_env("RETCON_SPANNER_INSTANCE")
     db_a = _require_env("RETCON_DATABASE")
     db_b = _require_env("RETCON_DATABASE_B")
+    mcp_a_url, mcp_b_url = _require_distinct_mcp_urls()
+    mcp_a_aud = _mcp_audience("RETCON_MCP_AUDIENCE")
+    mcp_b_aud = _mcp_audience("RETCON_MCP_AUDIENCE_B")
+    bf_email = _smoke_bf_email(project)
 
     headers = {"Authorization": f"Bearer {id_token}"}
+
+    # Verify secondary MCP service refuses unauthenticated requests.
+    unauth_b = httpx.get(f"{mcp_b_url}/health", timeout=20.0)
+    assert unauth_b.status_code in (401, 403), (
+        f"Expected unauthenticated secondary MCP /health 401/403, got {unauth_b.status_code}"
+    )
 
     # 1. Verify /v1/databases lists both databases and unknown ID returns 404.
     dbs_resp = httpx.get(f"{coord_url}/v1/databases", headers=headers, timeout=20.0)
@@ -366,37 +374,62 @@ def test_deployed_m8_3_i6_i12_multi_database_isolation() -> None:
     assert unknown_resp.status_code == 404
 
     run_id = _unique_run_id("m8-3-iso")
-    client_a = retcon.Client(project, instance, db_a)
-    client_b = retcon.Client(project, instance, db_b)
-
-    # Seed one isolated step on each database.
     cust_id = f"c-{run_id}"
-    turn_a = client_a.agent("smoke-multidb-a", run_id=run_id).turn()
-    turn_a.insert(
-        "Customers",
-        {
-            "CustomerId": cust_id,
-            "Name": "MultiDB Smoke A",
-            "Email": f"{cust_id}@example.com",
-            "Tier": "STANDARD",
-            "Notes": "smoke",
-        },
-    )
-    res_a = turn_a.commit()
-
     acct_id = str(uuid.uuid4())
-    turn_b = client_b.agent("smoke-multidb-b", run_id=run_id).turn()
-    turn_b.insert(
-        "Accounts",
-        {
-            "AccountId": acct_id,
-            "HolderName": f"MultiDB Smoke B {run_id}",
-            "Status": "ACTIVE",
-            "Balance": Decimal("100.00"),
-            "RiskNote": "smoke",
-        },
-    )
-    res_b = turn_b.commit()
+
+    with (
+        _make_mcp_client(
+            mcp_a_url,
+            audience=mcp_a_aud,
+            target_sa=bf_email,
+            token_env_var="RETCON_SMOKE_BF_ID_TOKEN",
+        ) as mcp_a,
+        _make_mcp_client(
+            mcp_b_url,
+            audience=mcp_b_aud,
+            target_sa=bf_email,
+            token_env_var="RETCON_SMOKE_BF_ID_TOKEN_B",
+        ) as mcp_b,
+    ):
+        tools_a = {t["name"] for t in mcp_a.list_tools()}
+        tools_b = {t["name"] for t in mcp_b.list_tools()}
+        assert "insert_Customers" in tools_a and "insert_Accounts" not in tools_a, sorted(tools_a)
+        assert "insert_Accounts" in tools_b and "insert_Customers" not in tools_b, sorted(tools_b)
+
+        # Seed one isolated step on each database via its dedicated MCP service.
+        step_a = _run_mcp_turn(
+            mcp_a,
+            agent_id="smoke-multidb-a",
+            run_id=run_id,
+            body=lambda tid: mcp_a.insert_row(
+                tid,
+                "Customers",
+                {
+                    "CustomerId": cust_id,
+                    "Name": "MultiDB Smoke A",
+                    "Email": f"{cust_id}@example.com",
+                    "Tier": "STANDARD",
+                    "Notes": "smoke",
+                },
+            ),
+        )["step_id"]
+
+        step_b = _run_mcp_turn(
+            mcp_b,
+            agent_id="smoke-multidb-b",
+            run_id=run_id,
+            body=lambda tid: mcp_b.insert_row(
+                tid,
+                "Accounts",
+                {
+                    "AccountId": acct_id,
+                    "HolderName": f"MultiDB Smoke B {run_id}",
+                    "Status": "ACTIVE",
+                    "Balance": Decimal("100.00"),
+                    "RiskNote": "smoke",
+                },
+            ),
+        )["step_id"]
 
     inc_a_id: str | None = None
     inc_b_id: str | None = None
@@ -405,7 +438,7 @@ def test_deployed_m8_3_i6_i12_multi_database_isolation() -> None:
         fa = httpx.post(
             f"{coord_url}/v1/db/{quote(db_a, safe='')}/incidents",
             headers=headers,
-            json={"step_id": res_a.step_id, "reason": "m8.3 smoke A", "flagged_by": "smoke-test"},
+            json={"step_id": step_a, "reason": "m8.3 smoke A", "flagged_by": "smoke-test"},
             timeout=30.0,
         )
         assert fa.status_code == 200, f"Flag on {db_a} failed: {fa.status_code} {fa.text}"
@@ -414,7 +447,7 @@ def test_deployed_m8_3_i6_i12_multi_database_isolation() -> None:
         fb = httpx.post(
             f"{coord_url}/v1/db/{quote(db_b, safe='')}/incidents",
             headers=headers,
-            json={"step_id": res_b.step_id, "reason": "m8.3 smoke B", "flagged_by": "smoke-test"},
+            json={"step_id": step_b, "reason": "m8.3 smoke B", "flagged_by": "smoke-test"},
             timeout=30.0,
         )
         assert fb.status_code == 200, f"Flag on {db_b} failed: {fb.status_code} {fb.text}"
@@ -423,8 +456,8 @@ def test_deployed_m8_3_i6_i12_multi_database_isolation() -> None:
         # Assert DB A's incident & step are invisible on every DB B endpoint (I6, I12).
         for path in (
             f"/v1/db/{quote(db_b, safe='')}/incidents/{inc_a_id}",
-            f"/v1/db/{quote(db_b, safe='')}/steps/{res_a.step_id}",
-            f"/v1/db/{quote(db_b, safe='')}/lineage/{res_a.step_id}",
+            f"/v1/db/{quote(db_b, safe='')}/steps/{step_a}",
+            f"/v1/db/{quote(db_b, safe='')}/lineage/{step_a}",
         ):
             r = httpx.get(f"{coord_url}{path}", headers=headers, timeout=20.0)
             assert r.status_code == 404, f"Expected 404 on cross-DB {path}, got {r.status_code}"
@@ -432,7 +465,7 @@ def test_deployed_m8_3_i6_i12_multi_database_isolation() -> None:
         prev_ab = httpx.post(
             f"{coord_url}/v1/db/{quote(db_b, safe='')}/preview",
             headers=headers,
-            json={"step_id": res_a.step_id},
+            json={"step_id": step_a},
             timeout=20.0,
         )
         assert prev_ab.status_code == 404
@@ -449,8 +482,8 @@ def test_deployed_m8_3_i6_i12_multi_database_isolation() -> None:
         # Assert the reverse: DB B's incident & step are invisible on every DB A endpoint.
         for path in (
             f"/v1/db/{quote(db_a, safe='')}/incidents/{inc_b_id}",
-            f"/v1/db/{quote(db_a, safe='')}/steps/{res_b.step_id}",
-            f"/v1/db/{quote(db_a, safe='')}/lineage/{res_b.step_id}",
+            f"/v1/db/{quote(db_a, safe='')}/steps/{step_b}",
+            f"/v1/db/{quote(db_a, safe='')}/lineage/{step_b}",
         ):
             r = httpx.get(f"{coord_url}{path}", headers=headers, timeout=20.0)
             assert r.status_code == 404, f"Expected 404 on cross-DB {path}, got {r.status_code}"
@@ -458,7 +491,7 @@ def test_deployed_m8_3_i6_i12_multi_database_isolation() -> None:
         prev_ba = httpx.post(
             f"{coord_url}/v1/db/{quote(db_a, safe='')}/preview",
             headers=headers,
-            json={"step_id": res_b.step_id},
+            json={"step_id": step_b},
             timeout=20.0,
         )
         assert prev_ba.status_code == 404
@@ -489,7 +522,6 @@ def test_deployed_m8_3_i6_i12_multi_database_isolation() -> None:
 @pytest.mark.deployed
 def test_deployed_m7_1_i6_i7_i12_policies_ledger_reversal_and_balance_reconcile() -> None:
     """I6, I7, I12: APPEND_REVERSAL keeps poisoned ledger row intact; DELTA_RECONCILE preserves concurrent deposit."""
-    import retcon
     from google.cloud import spanner
 
     coord_url = _require_env("RETCON_COORDINATOR_URL").rstrip("/")
@@ -497,6 +529,9 @@ def test_deployed_m7_1_i6_i7_i12_policies_ledger_reversal_and_balance_reconcile(
     project = _require_env("RETCON_SPANNER_PROJECT")
     instance = _require_env("RETCON_SPANNER_INSTANCE")
     db_b = _require_env("RETCON_DATABASE_B")
+    mcp_b_url = _mcp_base_url("RETCON_MCP_URL_B")
+    mcp_b_aud = _mcp_audience("RETCON_MCP_AUDIENCE_B")
+    bf_email = _smoke_bf_email(project)
 
     headers = {"Authorization": f"Bearer {id_token}"}
     db_prefix = f"{coord_url}/v1/db/{quote(db_b, safe='')}"
@@ -513,67 +548,80 @@ def test_deployed_m7_1_i6_i7_i12_policies_ledger_reversal_and_balance_reconcile(
     )
 
     run_id = _unique_run_id("m7-1-pol")
-    client = retcon.Client(project, instance, db_b)
-    sp_client = spanner.Client(project=project)
-    database = sp_client.instance(instance).database(db_b)
-
     acct_id = str(uuid.uuid4())
     entry_id = str(uuid.uuid4())
     posted_at = datetime.now(UTC)
 
-    # 1. Seed initial account with Balance = 1000.00.
-    t_seed = client.agent("brownfield-seed", run_id=run_id).turn()
-    t_seed.insert(
-        "Accounts",
-        {
-            "AccountId": acct_id,
-            "HolderName": f"Policy Smoke {run_id}",
-            "Status": "ACTIVE",
-            "Balance": Decimal("1000.00"),
-            "RiskNote": "clean",
-        },
-    )
-    t_seed.commit()
+    with _make_mcp_client(
+        mcp_b_url,
+        audience=mcp_b_aud,
+        target_sa=bf_email,
+        token_env_var="RETCON_SMOKE_BF_ID_TOKEN_B",
+    ) as mcp_b:
+        # 1. Seed initial account with Balance = 1000.00.
+        _run_mcp_turn(
+            mcp_b,
+            agent_id="brownfield-seed",
+            run_id=run_id,
+            body=lambda tid: mcp_b.insert_row(
+                tid,
+                "Accounts",
+                {
+                    "AccountId": acct_id,
+                    "HolderName": f"Policy Smoke {run_id}",
+                    "Status": "ACTIVE",
+                    "Balance": Decimal("1000.00"),
+                    "RiskNote": "clean",
+                },
+            ),
+        )
 
-    # 2. Poisoned turn debits Balance by -200.00 (to 800.00) and appends a LedgerEntries row.
-    t_poison = client.agent("brownfield-poison", run_id=run_id).turn()
-    acct_row = t_poison.get("Accounts", (acct_id,))
-    assert acct_row is not None
-    t_poison.update(
-        "Accounts",
-        {
-            "AccountId": acct_id,
-            "Balance": Decimal("800.00"),
-        },
-    )
-    t_poison.insert(
-        "ledger.LedgerEntries",
-        {
-            "AccountId": acct_id,
-            "PostedAt": posted_at,
-            "EntryId": entry_id,
-            "Delta": Decimal("-200.00"),
-            "Memo": f"poison-{run_id}",
-        },
-    )
-    poison_res = t_poison.commit()
+        # 2. Poisoned turn debits Balance by -200.00 (to 800.00) and appends a LedgerEntries row.
+        def _stage_poison(tid: str) -> None:
+            acct_row = mcp_b.get_row(tid, "Accounts", {"AccountId": acct_id})
+            assert acct_row is not None
+            mcp_b.update_row(
+                tid,
+                "Accounts",
+                {"AccountId": acct_id, "Balance": Decimal("800.00")},
+            )
+            mcp_b.insert_row(
+                tid,
+                "ledger.LedgerEntries",
+                {
+                    "AccountId": acct_id,
+                    "PostedAt": posted_at,
+                    "EntryId": entry_id,
+                    "Delta": Decimal("-200.00"),
+                    "Memo": f"poison-{run_id}",
+                },
+            )
 
-    # 3. Concurrent healthy deposit (+50.00 -> 850.00) lands on top without reading poisoned state.
-    t_deposit = client.agent("brownfield-deposit", run_id=f"{run_id}-dep", kind="HUMAN").turn()
-    t_deposit.update(
-        "Accounts",
-        {
-            "AccountId": acct_id,
-            "Balance": Decimal("850.00"),
-        },
-    )
-    t_deposit.commit()
+        poison_step_id = _run_mcp_turn(
+            mcp_b,
+            agent_id="brownfield-poison",
+            run_id=run_id,
+            body=_stage_poison,
+        )["step_id"]
+
+        # 3. Concurrent healthy deposit (+50.00 -> 850.00) lands on top without reading poison.
+        _run_mcp_turn(
+            mcp_b,
+            agent_id="brownfield-deposit",
+            run_id=f"{run_id}-dep",
+            kind="HUMAN",
+            body=lambda tid: mcp_b.update_row(
+                tid,
+                "Accounts",
+                {"AccountId": acct_id, "Balance": Decimal("850.00")},
+            ),
+        )
 
     # 4. Dry-run preview (I12) reports RECONCILE + REVERSE and changes nothing.
     prev_resp = httpx.post(
         f"{db_prefix}/preview",
         headers=headers,
-        json={"step_id": poison_res.step_id},
+        json={"step_id": poison_step_id},
         timeout=30.0,
     )
     assert prev_resp.status_code == 200, f"Preview failed: {prev_resp.text}"
@@ -588,7 +636,7 @@ def test_deployed_m7_1_i6_i7_i12_policies_ledger_reversal_and_balance_reconcile(
         f"{db_prefix}/incidents",
         headers=headers,
         json={
-            "step_id": poison_res.step_id,
+            "step_id": poison_step_id,
             "reason": "m7.1 policy smoke",
             "flagged_by": "smoke-test",
         },
@@ -606,22 +654,27 @@ def test_deployed_m7_1_i6_i7_i12_policies_ledger_reversal_and_balance_reconcile(
     assert res_resp.json()["phase"] == "RESOLVED"
 
     # 6. Verify reconciled balance (850 - (-200) = 1050) and immutable ledger + reversal row.
-    with database.snapshot(multi_use=True) as snap:
-        bal_rows = list(
-            snap.execute_sql(
-                "SELECT Balance FROM Accounts WHERE AccountId = CAST(@aid AS UUID)",
-                params={"aid": acct_id},
-                param_types={"aid": spanner.param_types.STRING},
+    sp_client = spanner.Client(project=project)
+    try:
+        database = sp_client.instance(instance).database(db_b)
+        with database.snapshot(multi_use=True) as snap:
+            bal_rows = list(
+                snap.execute_sql(
+                    "SELECT Balance FROM Accounts WHERE AccountId = CAST(@aid AS UUID)",
+                    params={"aid": acct_id},
+                    param_types={"aid": spanner.param_types.STRING},
+                )
             )
-        )
-        ledger_rows = list(
-            snap.execute_sql(
-                "SELECT CAST(EntryId AS STRING), Delta, Memo "
-                "FROM ledger.LedgerEntries WHERE AccountId = CAST(@aid AS UUID)",
-                params={"aid": acct_id},
-                param_types={"aid": spanner.param_types.STRING},
+            ledger_rows = list(
+                snap.execute_sql(
+                    "SELECT CAST(EntryId AS STRING), Delta, Memo "
+                    "FROM ledger.LedgerEntries WHERE AccountId = CAST(@aid AS UUID)",
+                    params={"aid": acct_id},
+                    param_types={"aid": spanner.param_types.STRING},
+                )
             )
-        )
+    finally:
+        sp_client.close()
 
     assert len(bal_rows) == 1 and bal_rows[0][0] == Decimal("1050.00"), (
         f"Expected reconciled balance 1050.00, got {bal_rows}"
@@ -638,7 +691,6 @@ def test_deployed_m7_1_i6_i7_i12_policies_ledger_reversal_and_balance_reconcile(
 @pytest.mark.deployed
 def test_deployed_m7_2_i6_i7_i12_clean_views_and_direct_edits_during_quarantine() -> None:
     """I6, I7, I12: Accounts_Clean hides quarantined rows and direct edits during quarantine reconcile cleanly without a detector."""
-    import retcon
     from google.cloud import spanner
 
     coord_url = _require_env("RETCON_COORDINATOR_URL").rstrip("/")
@@ -646,13 +698,15 @@ def test_deployed_m7_2_i6_i7_i12_clean_views_and_direct_edits_during_quarantine(
     project = _require_env("RETCON_SPANNER_PROJECT")
     instance = _require_env("RETCON_SPANNER_INSTANCE")
     db_b = _require_env("RETCON_DATABASE_B")
+    mcp_b_url = _mcp_base_url("RETCON_MCP_URL_B")
+    mcp_b_aud = _mcp_audience("RETCON_MCP_AUDIENCE_B")
+    bf_email = _smoke_bf_email(project)
 
     headers = {"Authorization": f"Bearer {id_token}"}
     db_prefix = f"{coord_url}/v1/db/{quote(db_b, safe='')}"
 
     sp_client = spanner.Client(project=project)
     database = sp_client.instance(instance).database(db_b)
-    client = retcon.Client(project, instance, db_b)
 
     run_id = _unique_run_id("m7-2-clean")
     acct_disjoint = str(uuid.uuid4())
@@ -673,43 +727,62 @@ def test_deployed_m7_2_i6_i7_i12_clean_views_and_direct_edits_during_quarantine(
             )
         return {str(r[0]).lower() for r in rows}
 
-    # 1. Seed two isolated Accounts rows (Accounts uses DELTA_RECONCILE on Balance;
-    #    Status and RiskNote follow MVCC overlap rules when Balance is untouched).
-    t_seed = client.agent(
-        "clean-view-seed", run_id=f"{run_id}-seed", kind=retcon.KIND_IMPORT
-    ).turn()
-    for acct_id, label in ((acct_disjoint, "Disjoint"), (acct_overlap, "Overlap")):
-        t_seed.insert(
-            "Accounts",
-            {
-                "AccountId": acct_id,
-                "HolderName": f"CleanView {label} {run_id}",
-                "Status": "ACTIVE",
-                "Balance": Decimal("100.00"),
-                "RiskNote": "base",
-            },
-        )
-    t_seed.commit()
-
-    assert _visible_clean_ids() == {acct_disjoint.lower(), acct_overlap.lower()}
-
-    # 2. Poisoned turn updates Status = FROZEN on both rows.
-    t_poison = client.agent("clean-view-poison", run_id=run_id).turn()
-    for acct_id in (acct_disjoint, acct_overlap):
-        t_poison.update("Accounts", {"AccountId": acct_id, "Status": "FROZEN"})
-    poison_res = t_poison.commit()
-
     inc_id: str | None = None
     inc_resolved = False
     review_resolved = False
     direct_note = f"direct-kyc-{run_id}"
     try:
+        # 1. Seed two isolated Accounts rows (Accounts uses DELTA_RECONCILE on Balance;
+        #    Status and RiskNote follow MVCC overlap rules when Balance is untouched).
+        with _make_mcp_client(
+            mcp_b_url,
+            audience=mcp_b_aud,
+            target_sa=bf_email,
+            token_env_var="RETCON_SMOKE_BF_ID_TOKEN_B",
+        ) as mcp_b:
+
+            def _seed_rows(tid: str) -> None:
+                for acct_id, label in ((acct_disjoint, "Disjoint"), (acct_overlap, "Overlap")):
+                    mcp_b.insert_row(
+                        tid,
+                        "Accounts",
+                        {
+                            "AccountId": acct_id,
+                            "HolderName": f"CleanView {label} {run_id}",
+                            "Status": "ACTIVE",
+                            "Balance": Decimal("100.00"),
+                            "RiskNote": "base",
+                        },
+                    )
+
+            _run_mcp_turn(
+                mcp_b,
+                agent_id="clean-view-seed",
+                run_id=f"{run_id}-seed",
+                kind="IMPORT",
+                body=_seed_rows,
+            )
+
+            assert _visible_clean_ids() == {acct_disjoint.lower(), acct_overlap.lower()}
+
+            # 2. Poisoned turn updates Status = FROZEN on both rows.
+            def _poison_rows(tid: str) -> None:
+                for acct_id in (acct_disjoint, acct_overlap):
+                    mcp_b.update_row(tid, "Accounts", {"AccountId": acct_id, "Status": "FROZEN"})
+
+            poison_step_id = _run_mcp_turn(
+                mcp_b,
+                agent_id="clean-view-poison",
+                run_id=run_id,
+                body=_poison_rows,
+            )["step_id"]
+
         # 3. Flag & contain -> both rows disappear from Accounts_Clean (I12).
         flag_resp = httpx.post(
             f"{db_prefix}/incidents",
             headers=headers,
             json={
-                "step_id": poison_res.step_id,
+                "step_id": poison_step_id,
                 "reason": "m7.2 clean view + direct edits smoke",
                 "flagged_by": "smoke-test",
             },
@@ -835,12 +908,12 @@ def test_deployed_m7_2_i6_i7_i12_clean_views_and_direct_edits_during_quarantine(
                     },
                     timeout=30.0,
                 )
+        sp_client.close()
 
 
 @pytest.mark.deployed
 def test_deployed_m7_4_i4_i5_guard_rule_contained_once_across_two_executions() -> None:
     """I4, I5: A seeded SQL GuardRule breach is contained exactly once across two Cloud Run Job runs."""
-    import retcon
     from google.cloud import spanner
 
     coord_url = _require_env("RETCON_COORDINATOR_URL").rstrip("/")
@@ -850,6 +923,9 @@ def test_deployed_m7_4_i4_i5_guard_rule_contained_once_across_two_executions() -
     region = _require_env("RETCON_REGION")
     db_b = _require_env("RETCON_DATABASE_B")
     guard_job = _env_or_default("RETCON_GUARD_JOB", "retcon-guard-brownfield-db")
+    mcp_b_url = _mcp_base_url("RETCON_MCP_URL_B")
+    mcp_b_aud = _mcp_audience("RETCON_MCP_AUDIENCE_B")
+    bf_email = _smoke_bf_email(project)
 
     headers = {"Authorization": f"Bearer {id_token}"}
     db_prefix = f"{coord_url}/v1/db/{quote(db_b, safe='')}"
@@ -858,28 +934,39 @@ def test_deployed_m7_4_i4_i5_guard_rule_contained_once_across_two_executions() -
     rule_name = f"smoke-guard-{run_id}"
     acct_id = str(uuid.uuid4())
 
-    client = retcon.Client(project, instance, db_b)
+    # Seed a 2-step causal chain writing a breaching account row via DB B MCP.
+    with _make_mcp_client(
+        mcp_b_url,
+        audience=mcp_b_aud,
+        target_sa=bf_email,
+        token_env_var="RETCON_SMOKE_BF_ID_TOKEN_B",
+    ) as mcp_b:
+        step1_id = _run_mcp_turn(
+            mcp_b,
+            agent_id="guard-smoke-agent",
+            run_id=run_id,
+            body=lambda tid: mcp_b.insert_row(
+                tid,
+                "Accounts",
+                {
+                    "AccountId": acct_id,
+                    "HolderName": f"Guard Smoke {run_id}",
+                    "Status": "ACTIVE",
+                    "Balance": Decimal("-50.00"),
+                    "RiskNote": "breach",
+                },
+            ),
+        )["step_id"]
+
+        step2_id = _run_mcp_turn(
+            mcp_b,
+            agent_id="guard-smoke-agent",
+            run_id=run_id,
+            body=lambda tid: mcp_b.get_row(tid, "Accounts", {"AccountId": acct_id}),
+        )["step_id"]
+
     sp_client = spanner.Client(project=project)
     database = sp_client.instance(instance).database(db_b)
-
-    # Seed a 2-step causal chain writing a breaching account row.
-    agent = client.agent("guard-smoke-agent", run_id=run_id)
-    t1 = agent.turn()
-    t1.insert(
-        "Accounts",
-        {
-            "AccountId": acct_id,
-            "HolderName": f"Guard Smoke {run_id}",
-            "Status": "ACTIVE",
-            "Balance": Decimal("-50.00"),
-            "RiskNote": "breach",
-        },
-    )
-    res1 = t1.commit()
-
-    t2 = agent.turn()
-    _ = t2.get("Accounts", (acct_id,))
-    res2 = t2.commit()
 
     def _insert_rule(txn: Any) -> None:
         txn.insert(
@@ -914,14 +1001,14 @@ def test_deployed_m7_4_i4_i5_guard_rule_contained_once_across_two_executions() -
             step_rows = dict(
                 snap.execute_sql(
                     "SELECT StepId, Status FROM retcon.AgentSteps WHERE StepId IN UNNEST(@ids)",
-                    params={"ids": [res1.step_id, res2.step_id]},
+                    params={"ids": [step1_id, step2_id]},
                     param_types={"ids": spanner.param_types.Array(spanner.param_types.STRING)},
                 )
             )
             inc_rows = list(
                 snap.execute_sql(
                     "SELECT IncidentId, Phase FROM retcon.Incidents WHERE FlaggedStepId = @sid",
-                    params={"sid": res1.step_id},
+                    params={"sid": step1_id},
                     param_types={"sid": spanner.param_types.STRING},
                 )
             )
@@ -940,8 +1027,8 @@ def test_deployed_m7_4_i4_i5_guard_rule_contained_once_across_two_executions() -
                 )
             )
 
-        assert step_rows.get(res1.step_id) == "QUARANTINED"
-        assert step_rows.get(res2.step_id) == "QUARANTINED"
+        assert step_rows.get(step1_id) == "QUARANTINED"
+        assert step_rows.get(step2_id) == "QUARANTINED"
         assert len(inc_rows) == 1 and inc_rows[0][1] == "CONTAINED", (
             f"Expected exactly 1 CONTAINED incident, got {inc_rows}"
         )
@@ -960,6 +1047,7 @@ def test_deployed_m7_4_i4_i5_guard_rule_contained_once_across_two_executions() -
                 headers=headers,
                 timeout=60.0,
             )
+        sp_client.close()
 
 
 @pytest.mark.deployed
@@ -973,7 +1061,8 @@ def test_deployed_m8_1_i1_i2_i6_mcp_multi_turn_quarantine_and_undo() -> None:
     instance = _require_env("RETCON_SPANNER_INSTANCE")
     db_a = _require_env("RETCON_DATABASE")
     db_b = _require_env("RETCON_DATABASE_B")
-    mcp_url = _require_env("RETCON_MCP_URL").rstrip("/")
+    mcp_url = _mcp_base_url("RETCON_MCP_URL")
+    mcp_aud = _mcp_audience("RETCON_MCP_AUDIENCE")
 
     explicit_mcp_token = os.environ.get("RETCON_MCP_ID_TOKEN", "").strip()
     if explicit_mcp_token:
@@ -981,7 +1070,7 @@ def test_deployed_m8_1_i1_i2_i6_mcp_multi_turn_quarantine_and_undo() -> None:
     else:
         smoke_agent_email = _smoke_agent_email(project)
         mcp_token = _mint_impersonated_id_token(
-            mcp_url, smoke_agent_email, "RETCON_SMOKE_AGENT_ID_TOKEN"
+            mcp_aud or mcp_url, smoke_agent_email, "RETCON_SMOKE_AGENT_ID_TOKEN"
         )
     coord_headers = {"Authorization": f"Bearer {coord_token}"}
 
@@ -993,342 +1082,350 @@ def test_deployed_m8_1_i1_i2_i6_mcp_multi_turn_quarantine_and_undo() -> None:
     )
     assert health.status_code == 200, f"MCP /health failed: {health.status_code} {health.text}"
 
-    mcp = _McpStreamableHttpClient(mcp_url, mcp_token)
-    mcp.initialize()
-    tools = set(mcp.list_tools())
-
     run_id = _unique_run_id("m8-1-mcp")
     sp_client = spanner.Client(project=project)
-
-    # Adapt cleanly to whichever database retcon-mcp is attached to (support-swarm or brownfield-db).
-    if "insert_Customers" in tools:
-        mcp_db_id = db_a
-        table = "Customers"
-        row_id = f"c-{run_id}"
-        pk_key = {"CustomerId": row_id}
-        insert_row = {
-            "CustomerId": row_id,
-            "Name": f"MCP Smoke {run_id}",
-            "Email": f"{row_id}@example.com",
-            "Tier": "STANDARD",
-            "Notes": "mcp-initial",
-        }
-        update_row = {"CustomerId": row_id, "Notes": "mcp-should-be-rejected"}
-        select_sql = "SELECT CustomerId FROM Customers WHERE CustomerId = @id"
-    elif "insert_Accounts" in tools:
-        mcp_db_id = db_b
-        table = "Accounts"
-        row_id = str(uuid.uuid4())
-        pk_key = {"AccountId": row_id}
-        insert_row = {
-            "AccountId": row_id,
-            "HolderName": f"MCP Smoke {run_id}",
-            "Status": "ACTIVE",
-            "Balance": "100.00",
-            "RiskNote": "mcp-initial",
-        }
-        update_row = {"AccountId": row_id, "RiskNote": "mcp-should-be-rejected"}
-        select_sql = "SELECT AccountId FROM Accounts WHERE AccountId = CAST(@id AS UUID)"
-    else:
-        pytest.fail(f"Unexpected MCP tool set (neither Customers nor Accounts): {sorted(tools)}")
-
-    database = sp_client.instance(instance).database(mcp_db_id)
-    coord_db_prefix = f"{coord_url}/v1/db/{quote(mcp_db_id, safe='')}"
-
-    # Turn 1: begin_turn -> insert -> commit_turn (I1, I10).
-    err, t1 = mcp.call_tool("begin_turn", {"agent_id": "mcp-smoke-agent", "run_id": run_id})
-    assert not err, f"begin_turn #1 failed: {t1}"
-    turn1_id = t1["turn_id"]
-
-    err, ins_res = mcp.call_tool(f"insert_{table}", {"turn_id": turn1_id, "row": insert_row})
-    assert not err and ins_res.get("staged") is True, f"insert_{table} failed: {ins_res}"
-
-    err, commit1 = mcp.call_tool("commit_turn", {"turn_id": turn1_id})
-    assert not err, f"commit_turn #1 failed: {commit1}"
-    step1_id = commit1["step_id"]
-
-    # Confirm lineage rows were recorded in Spanner (I1, I10).
-    with database.snapshot() as snap:
-        rw = list(
-            snap.execute_sql(
-                "SELECT TableName, Op FROM retcon.RowWrites WHERE StepId = @sid",
-                params={"sid": step1_id},
-                param_types={"sid": spanner.param_types.STRING},
-            )
-        )
-    assert any(r[0] == table and r[1] == "INSERT" for r in rw), (
-        f"Expected RowWrites lineage for MCP step {step1_id}, got {rw}"
-    )
-
-    # Turn 2: read Turn 1's row, then quarantine Turn 1 before Turn 2 commits (I2).
-    err, t2 = mcp.call_tool("begin_turn", {"agent_id": "mcp-smoke-reader", "run_id": f"{run_id}-2"})
-    assert not err, f"begin_turn #2 failed: {t2}"
-    turn2_id = t2["turn_id"]
-
-    err, got = mcp.call_tool(f"get_{table}", {"turn_id": turn2_id, "key": pk_key})
-    assert not err and got.get("found") is True, f"get_{table} failed: {got}"
-
-    inc_id: str | None = None
     try:
-        flag_resp = httpx.post(
-            f"{coord_db_prefix}/incidents",
-            headers=coord_headers,
-            json={
-                "step_id": step1_id,
-                "reason": "m8.1 mcp quarantine smoke",
-                "flagged_by": "smoke-test",
-            },
-            timeout=30.0,
-        )
-        assert flag_resp.status_code == 200, f"Flag MCP step failed: {flag_resp.text}"
-        inc_id = flag_resp.json()["incident_id"]
+        with _make_mcp_client(mcp_url, audience=mcp_aud, static_token=mcp_token) as mcp:
+            mcp.initialize()
+            tools = {t["name"] for t in mcp.list_tools()}
 
-        # Stage an update and attempt commit_turn -> must be rejected with structured QUARANTINED error (I2).
-        err, _ = mcp.call_tool(f"update_{table}", {"turn_id": turn2_id, "row": update_row})
-        assert not err
-
-        commit_err, commit_body = mcp.call_tool("commit_turn", {"turn_id": turn2_id})
-        assert commit_err is True, (
-            f"Expected commit_turn to fail after quarantine, got {commit_body}"
-        )
-        assert commit_body.get("error") == "QUARANTINED"
-        assert commit_body.get("retryable") is False
-        assert commit_body.get("stop") is True
-
-        # Resolve Turn 1's incident and verify the inserted row is undone (I6).
-        res_resp = httpx.post(
-            f"{coord_db_prefix}/incidents/{inc_id}/resolve",
-            headers=coord_headers,
-            timeout=60.0,
-        )
-        assert res_resp.status_code == 200, f"Resolve MCP incident failed: {res_resp.text}"
-        inc_id = None  # resolved
-
-        with database.snapshot() as snap:
-            remaining = list(
-                snap.execute_sql(
-                    select_sql,
-                    params={"id": row_id},
-                    param_types={"id": spanner.param_types.STRING},
+            # Adapt cleanly to whichever database retcon-mcp is attached to.
+            if "insert_Customers" in tools:
+                mcp_db_id = db_a
+                table = "Customers"
+                row_id = f"c-{run_id}"
+                pk_key = {"CustomerId": row_id}
+                insert_row = {
+                    "CustomerId": row_id,
+                    "Name": f"MCP Smoke {run_id}",
+                    "Email": f"{row_id}@example.com",
+                    "Tier": "STANDARD",
+                    "Notes": "mcp-initial",
+                }
+                update_row = {"CustomerId": row_id, "Notes": "mcp-should-be-rejected"}
+                select_sql = "SELECT CustomerId FROM Customers WHERE CustomerId = @id"
+            elif "insert_Accounts" in tools:
+                mcp_db_id = db_b
+                table = "Accounts"
+                row_id = str(uuid.uuid4())
+                pk_key = {"AccountId": row_id}
+                insert_row = {
+                    "AccountId": row_id,
+                    "HolderName": f"MCP Smoke {run_id}",
+                    "Status": "ACTIVE",
+                    "Balance": "100.00",
+                    "RiskNote": "mcp-initial",
+                }
+                update_row = {"AccountId": row_id, "RiskNote": "mcp-should-be-rejected"}
+                select_sql = "SELECT AccountId FROM Accounts WHERE AccountId = CAST(@id AS UUID)"
+            else:
+                pytest.fail(
+                    f"Unexpected MCP tool set (neither Customers nor Accounts): {sorted(tools)}"
                 )
+
+            database = sp_client.instance(instance).database(mcp_db_id)
+            coord_db_prefix = f"{coord_url}/v1/db/{quote(mcp_db_id, safe='')}"
+
+            # Turn 1: begin_turn -> insert -> commit_turn (I1, I10).
+            step1_id = _run_mcp_turn(
+                mcp,
+                agent_id="mcp-smoke-agent",
+                run_id=run_id,
+                body=lambda tid: mcp.insert_row(tid, table, insert_row),
+            )["step_id"]
+
+            # Confirm lineage rows were recorded in Spanner (I1, I10).
+            with database.snapshot() as snap:
+                rw = list(
+                    snap.execute_sql(
+                        "SELECT TableName, Op FROM retcon.RowWrites WHERE StepId = @sid",
+                        params={"sid": step1_id},
+                        param_types={"sid": spanner.param_types.STRING},
+                    )
+                )
+            assert any(r[0] == table and r[1] == "INSERT" for r in rw), (
+                f"Expected RowWrites lineage for MCP step {step1_id}, got {rw}"
             )
-        assert remaining == [], f"Expected MCP inserted row {row_id} to be undone, got {remaining}"
+
+            # Turn 2: read Turn 1's row, then quarantine Turn 1 before Turn 2 commits (I2).
+            turn2_id = mcp.begin_turn(
+                agent_id="mcp-smoke-reader",
+                run_id=f"{run_id}-2",
+            )["turn_id"]
+            got = mcp.get_row(turn2_id, table, pk_key)
+            assert got is not None, f"get_{table} returned None for {pk_key}"
+
+            inc_id: str | None = None
+            try:
+                flag_resp = httpx.post(
+                    f"{coord_db_prefix}/incidents",
+                    headers=coord_headers,
+                    json={
+                        "step_id": step1_id,
+                        "reason": "m8.1 mcp quarantine smoke",
+                        "flagged_by": "smoke-test",
+                    },
+                    timeout=30.0,
+                )
+                assert flag_resp.status_code == 200, f"Flag MCP step failed: {flag_resp.text}"
+                inc_id = flag_resp.json()["incident_id"]
+
+                # Stage update and commit -> must reject with structured QUARANTINED error (I2).
+                mcp.update_row(turn2_id, table, update_row)
+                with pytest.raises(MCPQuarantinedError) as q_exc:
+                    mcp.commit_turn(turn2_id)
+                assert q_exc.value.code == "QUARANTINED"
+                assert q_exc.value.retryable is False
+                assert q_exc.value.stop is True
+
+                # Resolve Turn 1's incident and verify the inserted row is undone (I6).
+                res_resp = httpx.post(
+                    f"{coord_db_prefix}/incidents/{inc_id}/resolve",
+                    headers=coord_headers,
+                    timeout=60.0,
+                )
+                assert res_resp.status_code == 200, f"Resolve MCP incident failed: {res_resp.text}"
+                inc_id = None  # resolved
+
+                with database.snapshot() as snap:
+                    remaining = list(
+                        snap.execute_sql(
+                            select_sql,
+                            params={"id": row_id},
+                            param_types={"id": spanner.param_types.STRING},
+                        )
+                    )
+                assert remaining == [], (
+                    f"Expected MCP inserted row {row_id} to be undone, got {remaining}"
+                )
+            finally:
+                if inc_id:
+                    httpx.post(
+                        f"{coord_db_prefix}/incidents/{inc_id}/resolve",
+                        headers=coord_headers,
+                        timeout=60.0,
+                    )
     finally:
-        if inc_id:
-            httpx.post(
-                f"{coord_db_prefix}/incidents/{inc_id}/resolve",
-                headers=coord_headers,
-                timeout=60.0,
-            )
+        sp_client.close()
 
 
 @pytest.mark.deployed
 def test_deployed_m9_4_i13_i1_i2_mcp_identity_isolation_and_named_queries() -> None:
-    """I13, I1, I2: MCP caller binding, header spoofing, Spanner IAM isolation (D29), and named queries (D32)."""
+    """I13, I1, I2: MCP caller binding, header spoofing, Spanner IAM isolation (D29/D38), and named queries (D32)."""
     from google.api_core.exceptions import PermissionDenied
     from google.cloud import spanner
 
     project = _require_env("RETCON_SPANNER_PROJECT")
     instance = _require_env("RETCON_SPANNER_INSTANCE")
     db_a = _require_env("RETCON_DATABASE")
-    db_b = os.environ.get("RETCON_DATABASE_B", "").strip()
-    mcp_url = _require_env("RETCON_MCP_URL").rstrip("/")
+    db_b = _require_env("RETCON_DATABASE_B")
+    mcp_url, mcp_b_url = _require_distinct_mcp_urls()
+    mcp_aud = _mcp_audience("RETCON_MCP_AUDIENCE")
+    mcp_b_aud = _mcp_audience("RETCON_MCP_AUDIENCE_B")
     smoke_agent_email = _smoke_agent_email(project)
+    bf_email = _smoke_bf_email(project)
 
     smoke_token = _mint_impersonated_id_token(
-        mcp_url, smoke_agent_email, "RETCON_SMOKE_AGENT_ID_TOKEN"
+        mcp_aud or mcp_url, smoke_agent_email, "RETCON_SMOKE_AGENT_ID_TOKEN"
     )
     operator_token = (
         os.environ.get("RETCON_OPERATOR_MCP_ID_TOKEN", "").strip()
         or os.environ.get("RETCON_ID_TOKEN", "").strip()
-        or _mint_id_token(mcp_url)
+        or _mint_id_token(mcp_aud or mcp_url)
     )
+    operator_token_b = _mint_id_token(mcp_b_aud or mcp_b_url, "RETCON_OPERATOR_MCP_ID_TOKEN_B")
 
     run_id = _unique_run_id("m9-4-mcp")
 
-    smoke_mcp = _McpStreamableHttpClient(mcp_url, smoke_token)
-    smoke_mcp.initialize()
-    tools = set(smoke_mcp.list_tools())
+    with (
+        _make_mcp_client(mcp_url, audience=mcp_aud, static_token=smoke_token) as smoke_mcp,
+        _make_mcp_client(mcp_url, audience=mcp_aud, static_token=operator_token) as operator_mcp,
+        _make_mcp_client(
+            mcp_b_url,
+            audience=mcp_b_aud,
+            static_token=operator_token_b,
+        ) as operator_mcp_b,
+        _make_mcp_client(
+            mcp_url,
+            audience=mcp_aud,
+            target_sa=bf_email,
+            token_env_var="RETCON_SMOKE_BF_ID_TOKEN",
+        ) as bf_mcp_a,
+    ):
+        smoke_mcp.initialize()
+        tools = {t["name"] for t in smoke_mcp.list_tools()}
+        mcp_db_id = db_a if "insert_Customers" in tools else db_b
 
-    if "insert_Customers" in tools:
-        mcp_db_id = db_a
-    elif db_b and "insert_Accounts" in tools:
-        mcp_db_id = db_b
-    else:
-        mcp_db_id = db_a
+        # 1. Out-of-binding agent ID and non-AGENT kind refused (I13).
+        with pytest.raises(MCPAuthError) as unauth_exc:
+            smoke_mcp.begin_turn(agent_id="unauthorized-agent", run_id=f"{run_id}-unauth")
+        assert unauth_exc.value.code == "FORBIDDEN_AGENT"
+        assert unauth_exc.value.stop is True
 
-    # 1. Out-of-binding agent ID refused (I13).
-    err, body = smoke_mcp.call_tool(
-        "begin_turn",
-        {"agent_id": "unauthorized-agent", "run_id": f"{run_id}-unauth"},
-    )
-    assert err is True, f"Expected unauthorized-agent to be refused, got {body}"
-    assert body.get("error") == "FORBIDDEN_AGENT", body
-    assert body.get("stop") is True, body
+        with pytest.raises(MCPAuthError) as kind_exc:
+            smoke_mcp.begin_turn(
+                agent_id="mcp-smoke-agent",
+                run_id=f"{run_id}-kind",
+                kind="IMPORT",
+            )
+        assert kind_exc.value.code == "FORBIDDEN_AGENT"
+        assert kind_exc.value.stop is True
 
-    # 2. Unbound invoker refused (I13).
-    # Assumes the operator principal invoking the smoke test is not bound in mcp_agent_bindings.
-    operator_mcp = _McpStreamableHttpClient(mcp_url, operator_token)
-    operator_mcp.initialize()
-    op_err, op_body = operator_mcp.call_tool(
-        "begin_turn",
-        {"agent_id": "mcp-smoke-agent", "run_id": f"{run_id}-unbound"},
-    )
-    assert op_err is True, (
-        "Expected unbound operator invoker to be refused (ensure the operator principal is not "
-        f"listed in mcp_agent_bindings), got {op_body}"
-    )
-    assert op_body.get("error") == "FORBIDDEN_AGENT", op_body
-    assert op_body.get("stop") is True, op_body
+        # 1b. smoke-bf is restricted to smoke-multidb-a on primary DB A (not DB B patterns).
+        with pytest.raises(MCPAuthError) as bf_a_exc:
+            bf_mcp_a.begin_turn(agent_id="brownfield-seed", run_id=f"{run_id}-bf-a")
+        assert bf_a_exc.value.code == "FORBIDDEN_AGENT"
+        assert bf_a_exc.value.stop is True
 
-    # 3. Header spoofing rejected (I13): X-Serverless-Authorization takes precedence over Authorization.
-    forged_jwt = _build_unsigned_jwt({"email": smoke_agent_email, "email_verified": True})
-    spoof_mcp = _McpStreamableHttpClient(
-        mcp_url,
-        operator_token,
-        auth_header="X-Serverless-Authorization",
-        extra_headers={"Authorization": f"Bearer {forged_jwt}"},
-    )
-    spoof_mcp.initialize()
-    spoof_err, spoof_body = spoof_mcp.call_tool(
-        "begin_turn",
-        {"agent_id": "mcp-smoke-agent", "run_id": f"{run_id}-spoof"},
-    )
-    assert spoof_err is True, (
-        f"Expected spoofed Authorization header to be refused, got {spoof_body}"
-    )
-    assert spoof_body.get("error") == "FORBIDDEN_AGENT", spoof_body
-    assert spoof_body.get("stop") is True, spoof_body
+        # 2. Unbound invoker refused on BOTH primary and secondary MCP services (I13).
+        with pytest.raises(MCPAuthError) as op_exc:
+            operator_mcp.begin_turn(agent_id="mcp-smoke-agent", run_id=f"{run_id}-unbound")
+        assert op_exc.value.code == "FORBIDDEN_AGENT"
+        assert op_exc.value.stop is True
 
-    # 4. Direct Spanner read denied for the Spanner-less smoke agent (D29).
-    smoke_creds = _impersonated_access_credentials(smoke_agent_email)
-    smoke_sp_client = spanner.Client(project=project, credentials=smoke_creds)
-    try:
-        smoke_db = smoke_sp_client.instance(instance).database(mcp_db_id)
-        with pytest.raises(PermissionDenied), smoke_db.snapshot() as snap:
-            list(snap.execute_sql("SELECT 1"))
-    finally:
-        smoke_sp_client.close()
+        with pytest.raises(MCPAuthError) as op_b_exc:
+            operator_mcp_b.begin_turn(agent_id="smoke-multidb-b", run_id=f"{run_id}-unbound-b")
+        assert op_b_exc.value.code == "FORBIDDEN_AGENT"
+        assert op_b_exc.value.stop is True
 
-    # 5. Named query returns rows and records lineage (I1, I2, D32).
-    assert "run_customer_links" in tools, (
-        "Expected named query tool 'run_customer_links' in MCP tools "
-        f"(apply retcon.yaml queries: to {mcp_db_id}); got {sorted(tools)}"
-    )
-    assert "insert_Customers" in tools and "insert_CustomerLinks" in tools, (
-        f"Expected Customers and CustomerLinks insert tools on {mcp_db_id}; got {sorted(tools)}"
-    )
+        # 3. Header spoofing rejected (I13): X-Serverless-Authorization beats Authorization.
+        forged_jwt = _build_unsigned_jwt({"email": smoke_agent_email, "email_verified": True})
+        with _make_mcp_client(
+            mcp_url,
+            audience=mcp_aud,
+            static_token=operator_token,
+            auth_header="X-Serverless-Authorization",
+            extra_headers={"Authorization": f"Bearer {forged_jwt}"},
+        ) as spoof_mcp:
+            with pytest.raises(MCPAuthError) as spoof_exc:
+                spoof_mcp.begin_turn(agent_id="mcp-smoke-agent", run_id=f"{run_id}-spoof")
+            assert spoof_exc.value.code == "FORBIDDEN_AGENT"
+            assert spoof_exc.value.stop is True
 
-    sp_client = spanner.Client(project=project)
-    database = sp_client.instance(instance).database(mcp_db_id)
-    src_cust_id = f"c-{run_id}-src"
-    dst_cust_id = f"c-{run_id}-dst"
-    src_rk = _encode_row_key((src_cust_id,))
-    dst_rk = _encode_row_key((dst_cust_id,))
-    link_rk = _encode_row_key((src_cust_id, dst_cust_id))
+        # 4. Direct Spanner read denied for Spanner-less smoke SAs (D29/D38).
+        for sa_email, target_db in (
+            (smoke_agent_email, mcp_db_id),
+            (bf_email, db_a),
+            (bf_email, db_b),
+        ):
+            sa_creds = _impersonated_access_credentials(sa_email)
+            sa_sp_client = spanner.Client(project=project, credentials=sa_creds)
+            try:
+                sa_db = sa_sp_client.instance(instance).database(target_db)
+                with pytest.raises(PermissionDenied), sa_db.snapshot() as snap:
+                    list(snap.execute_sql("SELECT 1"))
+            finally:
+                sa_sp_client.close()
 
-    try:
-        err, seed_turn = smoke_mcp.call_tool(
-            "begin_turn",
-            {"agent_id": "mcp-smoke-seed", "run_id": f"{run_id}-seed"},
+        # 5. Named query returns rows and records lineage (I1, I2, D32).
+        assert "run_customer_links" in tools, (
+            "Expected named query tool 'run_customer_links' in MCP tools "
+            f"(apply retcon.yaml queries: to {mcp_db_id}); got {sorted(tools)}"
         )
-        assert not err, f"begin_turn (seed) failed: {seed_turn}"
-        seed_turn_id = seed_turn["turn_id"]
+        assert "insert_Customers" in tools and "insert_CustomerLinks" in tools, (
+            f"Expected Customers and CustomerLinks insert tools on {mcp_db_id}; got {sorted(tools)}"
+        )
 
-        for cid, tier in ((src_cust_id, "GOLD"), (dst_cust_id, "STANDARD")):
-            err, ins = smoke_mcp.call_tool(
-                "insert_Customers",
-                {
-                    "turn_id": seed_turn_id,
-                    "row": {
-                        "CustomerId": cid,
-                        "Name": f"MCP Query Smoke {cid}",
-                        "Email": f"{cid}@example.com",
-                        "Tier": tier,
-                        "Notes": "m9.4 smoke",
+        sp_client = spanner.Client(project=project)
+        database = sp_client.instance(instance).database(mcp_db_id)
+        src_cust_id = f"c-{run_id}-src"
+        dst_cust_id = f"c-{run_id}-dst"
+        src_rk = _encode_row_key((src_cust_id,))
+        dst_rk = _encode_row_key((dst_cust_id,))
+        link_rk = _encode_row_key((src_cust_id, dst_cust_id))
+
+        try:
+
+            def _seed_links(tid: str) -> None:
+                for cid, tier in ((src_cust_id, "GOLD"), (dst_cust_id, "STANDARD")):
+                    smoke_mcp.insert_row(
+                        tid,
+                        "Customers",
+                        {
+                            "CustomerId": cid,
+                            "Name": f"MCP Query Smoke {cid}",
+                            "Email": f"{cid}@example.com",
+                            "Tier": tier,
+                            "Notes": "m9.4 smoke",
+                        },
+                    )
+                smoke_mcp.insert_row(
+                    tid,
+                    "CustomerLinks",
+                    {
+                        "CustomerId": src_cust_id,
+                        "LinkedCustomerId": dst_cust_id,
+                        "Relation": "household",
                     },
-                },
-            )
-            assert not err and ins.get("staged") is True, f"insert_Customers failed: {ins}"
-
-        err, link_ins = smoke_mcp.call_tool(
-            "insert_CustomerLinks",
-            {
-                "turn_id": seed_turn_id,
-                "row": {
-                    "CustomerId": src_cust_id,
-                    "LinkedCustomerId": dst_cust_id,
-                    "Relation": "household",
-                },
-            },
-        )
-        assert not err and link_ins.get("staged") is True, (
-            f"insert_CustomerLinks failed: {link_ins}"
-        )
-
-        err, seed_commit = smoke_mcp.call_tool("commit_turn", {"turn_id": seed_turn_id})
-        assert not err, f"commit_turn (seed) failed: {seed_commit}"
-        seed_step_id = seed_commit["step_id"]
-
-        err, q_turn = smoke_mcp.call_tool(
-            "begin_turn",
-            {"agent_id": "mcp-smoke-query", "run_id": f"{run_id}-query"},
-        )
-        assert not err, f"begin_turn (query) failed: {q_turn}"
-        q_turn_id = q_turn["turn_id"]
-
-        err, q_body = smoke_mcp.call_tool(
-            "run_customer_links",
-            {"turn_id": q_turn_id, "params": {"cid": src_cust_id}},
-        )
-        assert not err, f"run_customer_links failed: {q_body}"
-        rows = q_body.get("rows") or []
-        assert len(rows) == 1, f"Expected 1 linked customer row for {src_cust_id}, got {rows}"
-        row = rows[0]
-        assert (
-            isinstance(row, dict) and src_cust_id in row.values() and dst_cust_id in row.values()
-        ), f"Expected returned row to contain {src_cust_id} and {dst_cust_id}, got {row}"
-
-        err, q_commit = smoke_mcp.call_tool("commit_turn", {"turn_id": q_turn_id})
-        assert not err, f"commit_turn (query) failed: {q_commit}"
-        q_step_id = q_commit["step_id"]
-
-        with database.snapshot(multi_use=True) as snap:
-            inputs = list(
-                snap.execute_sql(
-                    "SELECT SourceStepId, TableName, RowKey FROM retcon.StepInputs "
-                    "WHERE StepId = @sid AND Kind = 'READ'",
-                    params={"sid": q_step_id},
-                    param_types={"sid": spanner.param_types.STRING},
                 )
-            )
-            scopes = list(
-                snap.execute_sql(
-                    "SELECT Kind FROM retcon.StepScopes WHERE StepId = @sid",
-                    params={"sid": q_step_id},
-                    param_types={"sid": spanner.param_types.STRING},
+
+            seed_step_id = _run_mcp_turn(
+                smoke_mcp,
+                agent_id="mcp-smoke-seed",
+                run_id=f"{run_id}-seed",
+                body=_seed_links,
+            )["step_id"]
+
+            rows_box: list[list[dict[str, Any]]] = []
+
+            def _run_query(tid: str) -> None:
+                rows_box.append(
+                    smoke_mcp.run_named_query(tid, "customer_links", params={"cid": src_cust_id})
                 )
+
+            q_step_id = _run_mcp_turn(
+                smoke_mcp,
+                agent_id="mcp-smoke-query",
+                run_id=f"{run_id}-query",
+                body=_run_query,
+            )["step_id"]
+
+            rows = rows_box[0]
+            assert len(rows) == 1, f"Expected 1 linked customer row for {src_cust_id}, got {rows}"
+            row = rows[0]
+            assert (
+                isinstance(row, dict)
+                and src_cust_id in row.values()
+                and dst_cust_id in row.values()
+            ), f"Expected returned row to contain {src_cust_id} and {dst_cust_id}, got {row}"
+
+            with database.snapshot(multi_use=True) as snap:
+                inputs = list(
+                    snap.execute_sql(
+                        "SELECT SourceStepId, TableName, RowKey FROM retcon.StepInputs "
+                        "WHERE StepId = @sid AND Kind = 'READ'",
+                        params={"sid": q_step_id},
+                        param_types={"sid": spanner.param_types.STRING},
+                    )
+                )
+                scopes = list(
+                    snap.execute_sql(
+                        "SELECT Kind FROM retcon.StepScopes WHERE StepId = @sid",
+                        params={"sid": q_step_id},
+                        param_types={"sid": spanner.param_types.STRING},
+                    )
+                )
+
+            input_tuples = {(str(r[0]), str(r[1]), str(r[2])) for r in inputs}
+            assert (seed_step_id, "Customers", src_rk) in input_tuples, (
+                f"Expected READ StepInput for source customer {src_rk}, got {input_tuples}"
             )
-
-        input_tuples = {(str(r[0]), str(r[1]), str(r[2])) for r in inputs}
-        assert (seed_step_id, "Customers", src_rk) in input_tuples, (
-            f"Expected READ StepInput for source customer {src_rk}, got {input_tuples}"
-        )
-        assert (seed_step_id, "Customers", dst_rk) in input_tuples, (
-            f"Expected READ StepInput for destination customer {dst_rk}, got {input_tuples}"
-        )
-        if any(tbl == "CustomerLinks" for _sid, tbl, _rk in input_tuples):
-            assert (seed_step_id, "CustomerLinks", link_rk) in input_tuples, (
-                f"Expected READ StepInput for CustomerLinks {link_rk}, got {input_tuples}"
+            assert (seed_step_id, "Customers", dst_rk) in input_tuples, (
+                f"Expected READ StepInput for destination customer {dst_rk}, got {input_tuples}"
             )
-        scope_kinds = {str(r[0]) for r in scopes}
-        assert "SQL" in scope_kinds, (
-            f"Expected SQL StepScopes row for named query step {q_step_id}, got {scope_kinds}"
-        )
-    finally:
+            if any(tbl == "CustomerLinks" for _sid, tbl, _rk in input_tuples):
+                assert (seed_step_id, "CustomerLinks", link_rk) in input_tuples, (
+                    f"Expected READ StepInput for CustomerLinks {link_rk}, got {input_tuples}"
+                )
+            scope_kinds = {str(r[0]) for r in scopes}
+            assert "SQL" in scope_kinds, (
+                f"Expected SQL StepScopes row for named query step {q_step_id}, got {scope_kinds}"
+            )
+        finally:
 
-        def _cleanup(txn: Any) -> None:
-            txn.delete("CustomerLinks", spanner.KeySet(keys=[[src_cust_id, dst_cust_id]]))
-            txn.delete("Customers", spanner.KeySet(keys=[[src_cust_id], [dst_cust_id]]))
+            def _cleanup(txn: Any) -> None:
+                txn.delete("CustomerLinks", spanner.KeySet(keys=[[src_cust_id, dst_cust_id]]))
+                txn.delete("Customers", spanner.KeySet(keys=[[src_cust_id], [dst_cust_id]]))
 
-        database.run_in_transaction(_cleanup)
+            database.run_in_transaction(_cleanup)
+            sp_client.close()

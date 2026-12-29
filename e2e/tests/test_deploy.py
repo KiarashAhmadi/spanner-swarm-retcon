@@ -62,6 +62,7 @@ ALLOWLIST_COPY = (
     "infra/build-images.sh",
     "infra/deploy-common.sh",
     "infra/deploy.sh",
+    "infra/teardown.sh",
     "infra/deploy_inputs.py",
     "infra/deploy_plan.py",
     "infra/portal-deploy.sh",
@@ -231,6 +232,8 @@ _SHIM_BODY = textwrap.dedent(
                     rcs.append(rc_obj('module.retcon.google_cloud_run_v2_job.guard["support-swarm"]', "module.retcon", "google_cloud_run_v2_job", "guard", ov, nv, job=True, idx="support-swarm"))
                 elif img in ("dashboard", "mcp"):
                     rcs.append(rc_obj(f"module.retcon.google_cloud_run_v2_service.{img}", "module.retcon", "google_cloud_run_v2_service", img, ov, nv))
+                    if img == "mcp" and not portal and tfv.get("TF_VAR_smoke_fixtures") == "true":
+                        rcs.append(rc_obj("google_cloud_run_v2_service.mcp_b[0]", "", "google_cloud_run_v2_service", "mcp_b", ov, nv, idx=0))
                 elif img == "portal-backend":
                     rcs.append(rc_obj("google_cloud_run_v2_service.controller", "", "google_cloud_run_v2_service", "controller", ov, nv))
                     rcs.append(rc_obj("google_cloud_run_v2_service.worker", "", "google_cloud_run_v2_service", "worker", ov, nv))
@@ -381,6 +384,13 @@ _SHIM_BODY = textwrap.dedent(
                 else:
                     s["outputs"][root] = no
             tx(_a); return 0
+        if sub == "destroy":
+            def _d(s):
+                if root == "build":
+                    s["build_applied"] = False
+                else:
+                    s["outputs"][root] = {}
+            tx(_d); return 0
         print(f"unexpected terraform: {a}", file=sys.stderr); return 98
 
     def go_cmd(a):
@@ -2264,3 +2274,267 @@ def test_workflow_portal_isolated_state_and_seed_guards(
         with contextlib.redirect_stderr(err_buf):
             assert plan_mod.main(argv) != 0
         assert secret_tok not in err_buf.getvalue()
+
+
+def test_workflow_incremental_plan_secondary_mcp(plan_mod: Any) -> None:
+    """Workflow test: runtime incremental guard handles optional smoke mcp_b[0] fail-closed."""
+    cur_r = {i: _digest(i, "a") for i in RUNTIME_IMAGES}
+    exp_r = {**cur_r, "mcp": _digest("mcp", "b")}
+    out_mcp = {
+        "mcp_image": {
+            "actions": ["update"],
+            "before": cur_r["mcp"],
+            "after": exp_r["mcp"],
+            "after_unknown": False,
+        }
+    }
+    mcp_a = _rc(
+        "module.retcon.google_cloud_run_v2_service.mcp",
+        "module.retcon",
+        "google_cloud_run_v2_service",
+        "mcp",
+        cur_r["mcp"],
+        exp_r["mcp"],
+    )
+    mcp_b = _rc(
+        "google_cloud_run_v2_service.mcp_b[0]",
+        "",
+        "google_cloud_run_v2_service",
+        "mcp_b",
+        cur_r["mcp"],
+        exp_r["mcp"],
+        idx=0,
+    )
+
+    # Single-endpoint runtime plan (no mcp_b) remains valid.
+    ok, reasons, res, _ = plan_mod.validate_incremental_plan(
+        {"format_version": "1.2", "resource_changes": [mcp_a], "output_changes": out_mcp},
+        "runtime",
+        cur_r,
+        exp_r,
+        {"mcp"},
+    )
+    assert ok and res == ["module.retcon.google_cloud_run_v2_service.mcp"], reasons
+
+    # Dual-endpoint smoke runtime plan updating both mcp and mcp_b[0] is valid.
+    ok, reasons, res, _ = plan_mod.validate_incremental_plan(
+        {"format_version": "1.2", "resource_changes": [mcp_a, mcp_b], "output_changes": out_mcp},
+        "runtime",
+        cur_r,
+        exp_r,
+        {"mcp"},
+    )
+    assert ok and len(res) == 2, reasons
+
+    # Stale no-op mcp_b[0] when mcp digest changed fails closed.
+    stale_b = copy.deepcopy(mcp_b)
+    stale_b["change"]["actions"] = ["no-op"]
+    stale_b["change"]["after"] = copy.deepcopy(stale_b["change"]["before"])
+    ok, reasons, _, _ = plan_mod.validate_incremental_plan(
+        {"format_version": "1.2", "resource_changes": [mcp_a, stale_b], "output_changes": out_mcp},
+        "runtime",
+        cur_r,
+        exp_r,
+        {"mcp"},
+    )
+    assert not ok and any("mcp_b[0]" in r for r in reasons), reasons
+
+    # mcp_b[0] with boolean index False or wrong module address fails closed.
+    bad_idx = copy.deepcopy(mcp_b)
+    bad_idx["index"] = False
+    ok, _, _, _ = plan_mod.validate_incremental_plan(
+        {"format_version": "1.2", "resource_changes": [mcp_a, bad_idx], "output_changes": out_mcp},
+        "runtime",
+        cur_r,
+        exp_r,
+        {"mcp"},
+    )
+    assert not ok
+
+    # mcp_b[0] is disallowed on support-portal stack.
+    cur_p = {i: _digest(i, "a") for i in PORTAL_IMAGES}
+    exp_p = {**cur_p, "mcp": _digest("mcp", "b")}
+    ok, _, _, _ = plan_mod.validate_incremental_plan(
+        {"format_version": "1.2", "resource_changes": [mcp_a, mcp_b], "output_changes": out_mcp},
+        "support-portal",
+        cur_p,
+        exp_p,
+        {"mcp"},
+    )
+    assert not ok
+
+
+def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> None:
+    """Workflow test: isolated runtime state prefix, root-scoped TF_DATA_DIR, mcp-b, and teardown."""
+    iso_prefix = "retcon/runs/m13r-a1b2/runtime"
+    iso_env = _rt_env(
+        RETCON_TFSTATE_PREFIX=iso_prefix,
+        RETCON_NAME_PREFIX="m13r-a1b2",
+        RETCON_DATABASE="m13r-a1b2-a",
+    )
+
+    for bad_prefix in ("", "../x", "/abs", "a/", "a//b", "retcon/build", "retcon/support-portal"):
+        proc, cmds = harness.run(
+            "deploy.sh", "--plan-only", env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix}
+        )
+        assert proc.returncode == 2 and cmds == [], (bad_prefix, proc.stderr)
+        proc, cmds = harness.run(
+            "teardown.sh",
+            "--yes",
+            "--runtime-only",
+            env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix},
+        )
+        assert proc.returncode == 2 and cmds == [], (bad_prefix, proc.stderr)
+
+    # Isolated prefix requires non-default RETCON_NAME_PREFIX; teardown also requires --runtime-only.
+    proc, cmds = harness.run(
+        "deploy.sh", "--plan-only", env={**iso_env, "RETCON_NAME_PREFIX": "retcon"}
+    )
+    assert proc.returncode == 2 and cmds == []
+    proc, cmds = harness.run(
+        "teardown.sh", "--yes", "--runtime-only", env={**iso_env, "RETCON_NAME_PREFIX": "retcon"}
+    )
+    assert proc.returncode == 2 and cmds == []
+    proc, cmds = harness.run("teardown.sh", "--yes", env=iso_env)
+    assert proc.returncode == 2 and cmds == []
+
+    # --smoke-fixtures requires distinct RETCON_MCP_DATABASE_ID_B; rejected when smoke disabled.
+    proc, cmds = harness.run("deploy.sh", "--plan-only", "--smoke-fixtures", env=iso_env)
+    assert proc.returncode == 2 and cmds == []
+    proc, cmds = harness.run(
+        "deploy.sh",
+        "--plan-only",
+        "--smoke-fixtures",
+        env={**iso_env, "RETCON_MCP_DATABASE_ID": "db-a", "RETCON_MCP_DATABASE_ID_B": "db-a"},
+    )
+    assert proc.returncode == 2 and cmds == []
+    proc, cmds = harness.run(
+        "deploy.sh",
+        "--plan-only",
+        env={**iso_env, "RETCON_MCP_DATABASE_ID_B": "db-b"},
+    )
+    assert proc.returncode == 2 and cmds == []
+
+    # Unknown or duplicate secondary DB B against resolved registry fails before any cloud call.
+    cfg = harness.caller / "run.yaml"
+    cfg.write_text("apiVersion: retcon.dev/v1\ndatabases: []\n", encoding="utf-8")
+    reg_two = json.dumps(
+        [
+            {
+                "id": "m13r-a1b2-a",
+                "project": PROJECT,
+                "instance": INSTANCE,
+                "database": "m13r-a1b2-a",
+            },
+            {
+                "id": "m13r-a1b2-b",
+                "project": PROJECT,
+                "instance": INSTANCE,
+                "database": "m13r-a1b2-b",
+            },
+        ]
+    )
+    for bad_b in ("missing-db", "m13r-a1b2-a"):
+        harness.update(registry_queue=[{"exit_code": 0, "stdout": reg_two}])
+        proc, cmds = harness.run(
+            "deploy.sh",
+            "--plan-only",
+            "--smoke-fixtures",
+            "--config",
+            "run.yaml",
+            env={**iso_env, "RETCON_MCP_DATABASE_ID_B": bad_b},
+            cwd=harness.caller,
+        )
+        assert proc.returncode == 2 and len(cmds) == 1 and cmds[0]["tool"] == "go", bad_b
+
+    # Isolated runtime deploy does NOT auto-load repo-root retcon.yaml when --config is omitted.
+    (harness.repo / "retcon.yaml").write_text("invalid: true\n", encoding="utf-8")
+    harness.update(registry_queue=[{"exit_code": 1, "stderr": "should not run"}])
+    proc, cmds = harness.run("deploy.sh", "--plan-only", env=iso_env)
+    assert not any(c["tool"] == "go" for c in cmds)
+
+    # Missing shared build infra fails closed without mutations.
+    build_bucket = f"{PROJECT}-retcon-build-sources"
+    build_sa = f"retcon-build@{PROJECT}.iam.gserviceaccount.com"
+    sb_smoke = {
+        **iso_env,
+        **_img_env("runtime", "a"),
+        "RETCON_MCP_DATABASE_ID_B": "m13r-a1b2-b",
+        "RETCON_DEPLOY_STATE_DIR": "rel-rt",
+    }
+    harness.update(
+        buckets={BUCKET: True},
+        ar_repos={AR_REPO: True},
+        service_accounts={},
+        registry_queue=[{"exit_code": 0, "stdout": reg_two}],
+    )
+    proc, cmds = harness.run(
+        "deploy.sh",
+        "--skip-build",
+        "--smoke-fixtures",
+        "--config",
+        "run.yaml",
+        env=sb_smoke,
+        cwd=harness.caller,
+    )
+    assert proc.returncode != 0 and _tf(cmds, "apply") == []
+    _assert_no_mutations(cmds)
+
+    # Full isolated deploy with --smoke-fixtures & relative state dir skips live/build & shared writes.
+    harness.update(
+        buckets={BUCKET: True, build_bucket: True},
+        ar_repos={AR_REPO: True},
+        service_accounts={build_sa: True},
+        registry_queue=[{"exit_code": 0, "stdout": reg_two}],
+    )
+    proc, cmds = harness.run(
+        "deploy.sh",
+        "--skip-build",
+        "--smoke-fixtures",
+        "--config",
+        "run.yaml",
+        env=sb_smoke,
+        cwd=harness.caller,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert _tf(cmds, "init", "build") == [] and _tf(cmds, "apply", "build") == []
+    assert not any(
+        c["tool"] == "gcloud"
+        and (
+            c["args"][:3] in (["storage", "buckets", "create"], ["storage", "buckets", "update"])
+            or c["args"][:4] == ["beta", "services", "identity", "create"]
+        )
+        for c in cmds
+    )
+    rt_init = _tf(cmds, "init", "runtime")[0]
+    assert f"-backend-config=prefix={iso_prefix}" in rt_init["args"]
+    tf_data = rt_init["tf_data_dir"]
+    assert os.path.isabs(tf_data)
+    assert tf_data.startswith(str(harness.caller / "rel-rt" / "tfdata" / "runtime-"))
+    assert all(c["cloudsdk_project"] == PROJECT for c in cmds)
+    rt_apply = _tf(cmds, "apply", "runtime")[0]
+    assert rt_apply["tf_vars"]["TF_VAR_name_prefix"] == "m13r-a1b2"
+    assert rt_apply["tf_vars"]["TF_VAR_smoke_fixtures"] == "true"
+    assert rt_apply["tf_vars"]["TF_VAR_mcp_database_id_b"] == "m13r-a1b2-b"
+
+    # teardown.sh --yes --runtime-only destroys only runtime with matching prefix & TF_DATA_DIR.
+    td_env = {
+        **iso_env,
+        "RETCON_DEPLOY_STATE_DIR": "rel-rt",
+        "RETCON_MCP_DATABASE_ID_B": "m13r-a1b2-b",
+    }
+    proc, cmds = harness.run(
+        "teardown.sh",
+        "--yes",
+        "--runtime-only",
+        env=td_env,
+        cwd=harness.caller,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert _tf(cmds, "init", "build") == [] and _tf(cmds, "destroy", "build") == []
+    td_init = _tf(cmds, "init", "runtime")[0]
+    assert f"-backend-config=prefix={iso_prefix}" in td_init["args"]
+    assert td_init["tf_data_dir"] == tf_data
+    td_destroy = _tf(cmds, "destroy", "runtime")[0]
+    assert td_destroy["tf_vars"]["TF_VAR_smoke_fixtures"] == "false"
+    assert td_destroy["tf_vars"]["TF_VAR_mcp_database_id_b"] == ""
