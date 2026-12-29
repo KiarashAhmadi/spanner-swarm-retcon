@@ -71,6 +71,7 @@ ALLOWLIST_COPY = (
     "controlplane/cloudbuild.yaml",
     "dashboard/cloudbuild.yaml",
     "dashboard/cloudbuild.support.yaml",
+    "mcp/cloudbuild.yaml",
     "demo/cloudbuild.yaml",
 )
 
@@ -132,9 +133,8 @@ SYNTHETIC_FILES: dict[str, str] = {
     "mcp/pyproject.toml": '[project]\nname="retcon-mcp"\nversion="0.0.0"\n',
     "mcp/README.md": "# mcp\n",
     "mcp/src/retcon_mcp/__init__.py": "VERSION = '0'\n",
-    "sdk/pyproject.toml": '[project]\nname="retcon-sdk"\nversion="0.0.0"\n',
-    "sdk/README.md": "# sdk\n",
-    "sdk/src/retcon/__init__.py": "VERSION = '0'\n",
+    "mcp/src/retcon_mcp/_internal/__init__.py": "",
+    "mcp/src/retcon_mcp/_internal/client.py": "X = 1\n",
     "demo/Dockerfile": "FROM scratch\n",
     "demo/pyproject.toml": '[project]\nname="retcon-demo"\nversion="0.0.0"\n',
     "demo/README.md": "# demo\n",
@@ -1703,8 +1703,8 @@ def _flow_runtime_matrix(harness: DeployHarness) -> None:
     proc, cmds = harness.run("deploy.sh", "--incremental", env=_rt_env())
     assert proc.returncode == 0 and _builds(cmds) == [] and _tf(cmds, "apply") == []
 
-    # Dirty SDK -> mcp only (and .env never staged); dirty coordinator -> controlplane only (fan-out).
-    harness.edit("sdk/src/retcon/__init__.py", "X = 2\n")
+    # Dirty private engine -> mcp only (and .env never staged); dirty coordinator -> controlplane only.
+    harness.edit("mcp/src/retcon_mcp/_internal/client.py", "X = 2\n")
     proc, cmds = harness.run("deploy.sh", "--incremental", env=_rt_env())
     assert (
         proc.returncode == 0
@@ -1823,11 +1823,11 @@ def _flow_portal_full_matrix(harness: DeployHarness) -> None:
     assert proc.returncode == 0 and _builds(cmds) == [] and _tf(cmds, "apply") == []
     assert _tf(cmds, "plan", "support-portal")[0]["tf_vars"]["TF_VAR_work_queue_name"] == "custom-q"
 
-    # Image-selection matrix (UI-only, shared proxy, SDK fan-out, worker).
+    # Image-selection matrix (UI-only, shared proxy, private engine, worker).
     for rel, edit, exp_b in (
         ("dashboard/web/src/support/supportOnly.ts", "export const s2 = 2;\n", ["portal-web"]),
         ("dashboard/main.go", "// proxy\n", ["dashboard", "portal-web"]),
-        ("sdk/src/retcon/__init__.py", "V = 2\n", ["mcp", "portal-backend"]),
+        ("mcp/src/retcon_mcp/_internal/client.py", "V = 2\n", ["mcp"]),
         ("demo/src/retcon_demo/portal/worker.py", "W = 2\n", ["portal-backend"]),
     ):
         harness.edit(rel, edit)

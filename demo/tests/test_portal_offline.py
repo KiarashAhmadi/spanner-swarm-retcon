@@ -705,7 +705,13 @@ def _seed_store_case(
 
 def test_m10_i13_worker_has_zero_spanner_imports() -> None:
     """I13/D29: Worker runtime modules never import Spanner, retcon SDK, controller, or scripted LLM."""
-    forbidden_roots = {"google.cloud.spanner", "google.cloud.spanner_v1", "retcon", "retcon_sdk"}
+    forbidden_roots = {
+        "google.cloud.spanner",
+        "google.cloud.spanner_v1",
+        "retcon",
+        "retcon_sdk",
+        "retcon_mcp",
+    }
     forbidden_portal_mods = {
         "retcon_demo.portal.store",
         "retcon_demo.portal.pending_ops",
@@ -727,8 +733,8 @@ def test_m10_i13_worker_has_zero_spanner_imports() -> None:
                         f"{filename} imports controller-only module {name}"
                     )
                     assert "spanner" not in name.lower(), f"{filename} imports spanner: {name}"
-                    assert name != "retcon" and not name.startswith("retcon."), (
-                        f"{filename} imports retcon SDK: {name}"
+                    assert not name.startswith(("retcon.", "retcon_sdk.", "retcon_mcp.")), (
+                        f"{filename} imports forbidden internal/SDK module: {name}"
                     )
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
@@ -741,8 +747,9 @@ def test_m10_i13_worker_has_zero_spanner_imports() -> None:
                     f"{filename} imports from controller-only module {mod}"
                 )
                 assert "spanner" not in mod.lower(), f"{filename} imports from spanner: {mod}"
-                assert mod != "retcon" and not mod.startswith("retcon."), (
-                    f"{filename} imports from retcon SDK: {mod}"
+                assert mod not in forbidden_roots, f"{filename} imports forbidden {mod}"
+                assert not mod.startswith(("retcon.", "retcon_sdk.", "retcon_mcp.")), (
+                    f"{filename} imports from forbidden internal/SDK module: {mod}"
                 )
                 for alias in node.names:
                     assert alias.name != "*", f"{filename} must not use wildcard import from {mod}"
@@ -2702,8 +2709,10 @@ def test_m13_3_i1_i13_controller_seed_auth_idempotency_and_bootstrap_guard(
 
 
 def test_m13_3_i1_demo_has_zero_retcon_sdk_imports() -> None:
-    """I1/D38: Nothing under demo/ imports the standalone retcon or retcon_sdk packages."""
+    """I1/D38: Nothing under demo/ imports retcon, retcon_sdk, or retcon_mcp._internal."""
     demo_root = Path(__file__).resolve().parents[1]
+    forbidden_exact = {"retcon", "retcon_sdk", "retcon_mcp._internal"}
+    forbidden_prefixes = ("retcon.", "retcon_sdk.", "retcon_mcp._internal.")
     violations: list[str] = []
     for sub in ("src", "tests"):
         for path in sorted((demo_root / sub).rglob("*.py")):
@@ -2711,14 +2720,19 @@ def test_m13_3_i1_demo_has_zero_retcon_sdk_imports() -> None:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        if alias.name in {"retcon", "retcon_sdk"} or alias.name.startswith(
-                            ("retcon.", "retcon_sdk.")
+                        if alias.name in forbidden_exact or alias.name.startswith(
+                            forbidden_prefixes
                         ):
                             violations.append(f"{path}:{node.lineno}: import {alias.name}")
                 elif isinstance(node, ast.ImportFrom):
                     mod = node.module or ""
-                    if mod in {"retcon", "retcon_sdk"} or mod.startswith(
-                        ("retcon.", "retcon_sdk.")
-                    ):
+                    if mod in forbidden_exact or mod.startswith(forbidden_prefixes):
                         violations.append(f"{path}:{node.lineno}: from {mod} import ...")
-    assert not violations, "Standalone retcon imports remain under demo/:\n" + "\n".join(violations)
+                    elif mod == "retcon_mcp":
+                        for alias in node.names:
+                            if alias.name in {"_internal", "*"}:
+                                violations.append(
+                                    f"{path}:{node.lineno}: from retcon_mcp import {alias.name}"
+                                )
+    joined = "\n".join(violations)
+    assert not violations, f"Forbidden SDK/internal imports remain under demo/:\n{joined}"

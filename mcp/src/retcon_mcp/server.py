@@ -11,13 +11,13 @@ import anyio
 import mcp.types as mcp_types
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
-from retcon.catalog import Catalog
-from retcon.client import Client
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from retcon_mcp._internal.catalog import Catalog
+from retcon_mcp._internal.client import Client
 from retcon_mcp.auth import (
     AUTH_MODE_CLOUD_RUN,
     AUTH_MODE_NONE,

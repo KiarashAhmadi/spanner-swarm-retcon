@@ -13,12 +13,16 @@ from google.cloud import spanner
 from google.cloud.spanner_v1 import param_types
 from google.cloud.spanner_v1.data_types import JsonObject
 
-from retcon.catalog import Catalog, TableSchema
-from retcon.committer import TurnCommitter
-from retcon.errors import DuplicateWriteError, ReadOnlyTableError, TransactionStateError
-from retcon.reader import SnapshotReader
-from retcon.rowkey import extract_table_key
-from retcon.types import (
+from retcon_mcp._internal.catalog import Catalog, TableSchema
+from retcon_mcp._internal.committer import PendingTurnCompletion, TurnCommitter
+from retcon_mcp._internal.errors import (
+    DuplicateWriteError,
+    ReadOnlyTableError,
+    TransactionStateError,
+)
+from retcon_mcp._internal.reader import SnapshotReader
+from retcon_mcp._internal.rowkey import extract_table_key
+from retcon_mcp._internal.types import (
     HANDOFF_QUEUED,
     INDEX_AGENT_STEPS_BY_CONVERSATION,
     KIND_AGENT,
@@ -318,9 +322,13 @@ class Turn:
         self,
         *,
         step_id: str | None = None,
-        in_transaction: Callable[[Any], None] | None = None,
+        pending_turn: PendingTurnCompletion | None = None,
     ) -> CommitResult:
         self._ensure_open()
+        if pending_turn is not None and not isinstance(pending_turn, PendingTurnCompletion):
+            raise TypeError(
+                f"pending_turn must be a PendingTurnCompletion, got {type(pending_turn).__name__}"
+            )
         self._in_commit = True
         try:
             result = self._committer.commit(
@@ -337,7 +345,7 @@ class Turn:
                 pending_handoffs=self._pending_handoffs,
                 consumed_handoff=self._handoff,
                 step_id=step_id,
-                in_transaction=in_transaction,
+                pending_turn=pending_turn,
             )
         finally:
             self._in_commit = False

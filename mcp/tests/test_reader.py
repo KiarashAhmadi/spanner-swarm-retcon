@@ -11,11 +11,15 @@ from typing import Any, Self
 import pytest
 from google.api_core import datetime_helpers
 
-from retcon.catalog import Catalog
-from retcon.client import Client
-from retcon.errors import QuarantinedError, TransactionStateError, UnboundedQueryError
-from retcon.reader import SnapshotReader, _quote_table_name, check_sql_allowed
-from retcon.types import TRACKING_MODE_SIDECAR, RowSource, normalize_timestamp
+from retcon_mcp._internal.catalog import Catalog
+from retcon_mcp._internal.client import Client
+from retcon_mcp._internal.errors import (
+    QuarantinedError,
+    TransactionStateError,
+    UnboundedQueryError,
+)
+from retcon_mcp._internal.reader import SnapshotReader, _quote_table_name, check_sql_allowed
+from retcon_mcp._internal.types import TRACKING_MODE_SIDECAR, RowSource, normalize_timestamp
 
 
 @dataclass

@@ -14,7 +14,6 @@ from typing import Any
 import anyio
 import httpx
 import pytest
-import retcon
 import uvicorn
 from google.cloud import spanner
 from google.cloud.spanner_v1 import param_types
@@ -22,8 +21,9 @@ from google.cloud.spanner_v1.data_types import JsonObject
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.memory import create_client_server_memory_streams
-from retcon.types import format_timestamp_rfc3339_utc, normalize_timestamp
 
+from retcon_mcp._internal.client import Client
+from retcon_mcp._internal.types import format_timestamp_rfc3339_utc, normalize_timestamp
 from retcon_mcp.auth import AUTH_MODE_CLOUD_RUN, AgentBinding, AuthPolicy
 from retcon_mcp.server import RetconMCPServer
 from retcon_mcp.turns import DEFAULT_PRINCIPAL
@@ -78,7 +78,7 @@ def test_m8_1_i1_i3_i10_i11_mcp_multi_turn_reads_writes_and_lineage() -> None:
     sp_client = spanner.Client(project=project)
     database = sp_client.instance(instance).database(database_id)
 
-    with retcon.Client(project, instance, database_id) as client:
+    with Client(project, instance, database_id) as client:
         srv = RetconMCPServer(client)
 
         async def _drive_mcp() -> dict[str, Any]:
@@ -367,7 +367,7 @@ def test_m8_1_i6_read_only_tracked_omission_and_sdk_rejection() -> None:
     sp_client = spanner.Client(project=project)
     database = sp_client.instance(instance).database(database_id)
 
-    with retcon.Client(project, instance, database_id) as client:
+    with Client(project, instance, database_id) as client:
         # 1. Start server BEFORE policy is set (stale cache still exposes insert_BinaryKeys).
         srv = RetconMCPServer(client)
         initial_tools = {t.name for t in srv.registry.list_tools()}
@@ -433,7 +433,7 @@ def test_m8_1_streamable_http_transport_health_and_tool_roundtrip() -> None:
     eid = f"mcp-http-{uid}"
     port = _free_port()
 
-    with retcon.Client(project, instance, database_id) as client:
+    with Client(project, instance, database_id) as client:
         srv = RetconMCPServer(client)
         app = srv.streamable_http_app(host="127.0.0.1", streamable_http_path="/mcp")
         config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
@@ -510,9 +510,9 @@ def test_m9_1_i1_i3_i10_cross_instance_turn_lifecycle_and_snapshot() -> None:
     database.run_in_transaction(_seed)
 
     with (
-        retcon.Client(project, instance, database_id) as c1,
-        retcon.Client(project, instance, database_id) as c2,
-        retcon.Client(project, instance, database_id) as c3,
+        Client(project, instance, database_id) as c1,
+        Client(project, instance, database_id) as c2,
+        Client(project, instance, database_id) as c3,
     ):
         srv1 = RetconMCPServer(c1)
         srv2 = RetconMCPServer(c2)
@@ -680,8 +680,8 @@ def test_m9_1_i2_cross_instance_quarantine_rejects_commit_and_deletes_pending() 
     database.run_in_transaction(_seed)
 
     with (
-        retcon.Client(project, instance, database_id) as c1,
-        retcon.Client(project, instance, database_id) as c2,
+        Client(project, instance, database_id) as c1,
+        Client(project, instance, database_id) as c2,
     ):
         srv1 = RetconMCPServer(c1)
         srv2 = RetconMCPServer(c2)
@@ -751,8 +751,8 @@ def test_m9_1_i1_idempotent_and_concurrent_commit_turn() -> None:
     database = sp_client.instance(instance).database(database_id)
 
     with (
-        retcon.Client(project, instance, database_id) as c1,
-        retcon.Client(project, instance, database_id) as c2,
+        Client(project, instance, database_id) as c1,
+        Client(project, instance, database_id) as c2,
     ):
         srv1 = RetconMCPServer(c1)
         srv2 = RetconMCPServer(c2)
@@ -819,7 +819,7 @@ def test_m9_1_expired_and_wrong_principal_return_unknown_turn() -> None:
     sp_client = spanner.Client(project=project)
     database = sp_client.instance(instance).database(database_id)
 
-    with retcon.Client(project, instance, database_id) as client:
+    with Client(project, instance, database_id) as client:
         short_srv = RetconMCPServer(client, turn_ttl_seconds=1)
         beg_exp = short_srv.registry.call_tool(
             "begin_turn", {"agent_id": f"m91-exp-{uid}", "run_id": f"m91-exp-run-{uid}"}
@@ -893,7 +893,7 @@ def test_m9_2_i13_caller_isolation_and_bound_agent_lineage() -> None:
     sp_client = spanner.Client(project=project)
     database = sp_client.instance(instance).database(database_id)
 
-    with retcon.Client(project, instance, database_id) as client:
+    with Client(project, instance, database_id) as client:
         srv = RetconMCPServer(client, auth=auth)
 
         # Principal A cannot claim an unbound agent ID or disallowed kind.
@@ -1132,7 +1132,7 @@ def test_m9_3_i1_i2_i11_named_query_lineage_quarantine_and_bounds() -> None:
 
     database.run_in_transaction(_seed_queries)
     try:
-        with retcon.Client(project, instance, database_id) as client:
+        with Client(project, instance, database_id) as client:
             srv = RetconMCPServer(client)
             tool_names = {t.name for t in srv.registry.list_tools()}
             assert f"run_{q_join}" in tool_names
@@ -1369,7 +1369,7 @@ def test_m11_3_i1_legacy_action_turn_rejected_without_partial_writes() -> None:
 
     database.run_in_transaction(_seed_legacy_turn)
     try:
-        with retcon.Client(project, instance, database_id) as client:
+        with Client(project, instance, database_id) as client:
             srv = RetconMCPServer(client)
 
             for tool_name, args in (
@@ -1498,7 +1498,7 @@ def test_m13_3_i1_commit_timestamp_marker_real_spanner() -> None:
         assert opts_by_key.get(("RetconCommitTs", "allow_commit_timestamp")) == expected, opt_rows
         assert ("PlainTs", "allow_commit_timestamp") not in opts_by_key, opt_rows
 
-        with retcon.Client(project, instance, database_id) as client:
+        with Client(project, instance, database_id) as client:
             table_meta = client.catalog.get_table(tbl)
             assert table_meta.column_map["UpdatedAt"].allow_commit_timestamp is True
             assert table_meta.column_map["PlainTs"].allow_commit_timestamp is False

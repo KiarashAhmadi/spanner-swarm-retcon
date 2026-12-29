@@ -9,8 +9,8 @@ import sys
 
 import anyio
 import uvicorn
-from retcon.client import Client
 
+from retcon_mcp._internal.client import Client
 from retcon_mcp.auth import AUTH_MODE_CLOUD_RUN, AUTH_MODE_NONE, AuthPolicy
 from retcon_mcp.server import RetconMCPServer
 from retcon_mcp.turns import DEFAULT_TURN_TTL_SECONDS

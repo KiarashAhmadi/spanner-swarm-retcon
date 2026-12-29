@@ -10,11 +10,21 @@ from typing import Any, Self
 
 import pytest
 from google.api_core import datetime_helpers
+from google.cloud import spanner
 
-from retcon.catalog import Catalog
-from retcon.client import Client
-from retcon.errors import HandoffConsumedError, QuarantinedError, TransactionStateError
-from retcon.types import (
+from retcon_mcp._internal.catalog import Catalog
+from retcon_mcp._internal.client import Client
+from retcon_mcp._internal.committer import (
+    PendingTurnCompletion,
+    PendingTurnConflictError,
+    PendingTurnNotFoundError,
+)
+from retcon_mcp._internal.errors import (
+    HandoffConsumedError,
+    QuarantinedError,
+    TransactionStateError,
+)
+from retcon_mcp._internal.types import (
     HANDOFF_CONSUMED,
     HANDOFF_QUEUED,
     KIND_AGENT,
@@ -157,6 +167,9 @@ class _FakeDB:
         self.query_rows: list[list[Any]] = []
         self.quarantined_steps: set[str] = set()
         self.handoffs: dict[str, tuple[str, str]] = {}
+        self.pending_turns: dict[
+            str, tuple[str, str, int, datetime.datetime, datetime.datetime, str]
+        ] = {}
         self.committed_txns: list[_FakeTransaction] = []
         self.all_txns: list[_FakeTransaction] = []
 
@@ -165,6 +178,9 @@ class _FakeDB:
         return _FakeSnapshot(self, read_timestamp)
 
     def eval_sql(self, sql: str, params: dict[str, Any]) -> list[list[Any]]:
+        if "FROM retcon.PendingTurns WHERE TurnId = @turn_id" in sql:
+            row = self.pending_turns.get(params["turn_id"])
+            return [[*row, self.now_ts]] if row is not None else []
         if "CURRENT_TIMESTAMP()" in sql:
             return [[self.now_ts]]
         if "FROM retcon.TablePolicies " in sql:
@@ -440,64 +456,99 @@ def test_m9_1_i1_handoff_explicit_id() -> None:
     assert "ho-fixed-1" in handoff_inserts
 
 
-def test_m9_1_i1_i2_commit_step_id_and_in_transaction_hook_order() -> None:
-    """I1, I2: in_transaction runs before gate reads so idempotent short-circuit beats CONSUMED/QUARANTINED and gate failures abort buffered mutations."""
+def test_m9_1_i1_i2_commit_step_id_and_pending_turn_participant_order() -> None:
+    """I1, I2: PendingTurnCompletion runs before gate reads and aborts atomically on failure."""
     snap_ts = datetime.datetime(2026, 12, 28, 12, 0, 0, tzinfo=datetime.UTC)
     now_ts = datetime.datetime(2026, 12, 28, 12, 0, 1, tzinfo=datetime.UTC)
     commit_ts = datetime.datetime(2026, 12, 28, 12, 0, 2, tzinfo=datetime.UTC)
+    future_ts = now_ts + datetime.timedelta(minutes=30)
+    past_ts = now_ts - datetime.timedelta(seconds=1)
+    prior_ts = now_ts - datetime.timedelta(seconds=5)
     db = _FakeDB(snap_ts, now_ts, commit_ts)
     catalog = _all_pk_catalog()
     client = Client("p", "i", "d", spanner_database=db, catalog=catalog)
+    completion = PendingTurnCompletion(turn_id="t1", principal="local", expected_version=0)
 
-    class _ShortCircuit(Exception):
-        pass
+    # 0. Generic in_transaction callback is removed; invalid participant/fields raise TypeError/ValueError.
+    with pytest.raises(ValueError, match="turn_id"):
+        PendingTurnCompletion(turn_id="", principal="local", expected_version=0)
+    with pytest.raises(ValueError, match="principal"):
+        PendingTurnCompletion(turn_id="t1", principal="", expected_version=0)
+    with pytest.raises(TypeError, match="expected_version"):
+        PendingTurnCompletion(turn_id="t1", principal="local", expected_version=True)
+    with pytest.raises(ValueError, match="expected_version"):
+        PendingTurnCompletion(turn_id="t1", principal="local", expected_version=-1)
 
-    # 1. Even with a consumed handoff and quarantined prev_step_id, in_transaction fires first
-    #    (before any gate query) and can short-circuit cleanly without committing.
+    turn_bad = client.resume_turn(agent_id="a1", run_id="r0")
+    with pytest.raises(TypeError):
+        turn_bad.commit(in_transaction=lambda _txn: None)  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="PendingTurnCompletion"):
+        turn_bad.commit(pending_turn=lambda _txn: None)  # type: ignore[arg-type]
+
+    # 1. Even with a consumed handoff and quarantined prev_step_id, an already-COMMITTED row
+    #    short-circuits before any gate read and returns the prior CommitResult without committing.
     db.handoffs["ho-used"] = (HANDOFF_CONSUMED, "step-sender")
     db.quarantined_steps.add("step-prev-q")
+    db.pending_turns["t1"] = ("local", "COMMITTED", 1, past_ts, prior_ts, "step-prior-9")
     ho = Handoff(handoff_id="ho-used", step_id="step-sender", to_agent="a1", payload=None)
     turn_sc = client.resume_turn(
         agent_id="a1", run_id="r1", prev_step_id="step-prev-q", turn_seq=1, handoff=ho
     )
-    queries_at_hook: list[int] = []
-
-    def _hook_short_circuit(txn: Any) -> None:
-        queries_at_hook.append(len(txn.queries))
-        raise _ShortCircuit()
-
-    with pytest.raises(_ShortCircuit):
-        turn_sc.commit(step_id="step-fixed-1", in_transaction=_hook_short_circuit)
-
-    assert queries_at_hook == [0]
+    sc_res = turn_sc.commit(step_id="step-fixed-1", pending_turn=completion)
+    assert sc_res.step_id == "step-prior-9"
+    assert sc_res.commit_ts == prior_ts
     assert db.committed_txns == []
-    assert db.all_txns[-1].queries == []
-    assert turn_sc.committed is False
+    assert len(db.all_txns[-1].queries) == 1
+    assert "retcon.PendingTurns" in db.all_txns[-1].queries[0][0]
 
-    # 2. If in_transaction buffers a mutation and a subsequent gate read raises QuarantinedError,
-    #    the transaction is NOT committed.
-    def _hook_buffer(txn: Any) -> None:
-        assert len(txn.queries) == 0
-        txn.update(TABLE_PENDING_TURNS, ["TurnId", "Status"], [["t1", "COMMITTED"]])
+    # 2. Missing row, wrong principal, expired OPEN row, and invalid status raise NotFoundError;
+    #    version mismatch raises ConflictError (zero committed txns in all cases).
+    turn_gate = client.resume_turn(
+        agent_id="a1", run_id="r1", prev_step_id="step-prev-q", turn_seq=1, handoff=ho
+    )
+    for bad_row in (
+        None,
+        ("other-user", "OPEN", 0, future_ts, now_ts, "step-fixed-1"),
+        ("local", "OPEN", 0, past_ts, now_ts, "step-fixed-1"),
+        ("local", "OPEN", 0, now_ts, now_ts, "step-fixed-1"),
+        ("local", "ABORTED", 0, future_ts, now_ts, "step-fixed-1"),
+    ):
+        if bad_row is None:
+            db.pending_turns.pop("t1", None)
+        else:
+            db.pending_turns["t1"] = bad_row
+        with pytest.raises(PendingTurnNotFoundError):
+            turn_gate.commit(step_id="step-fixed-1", pending_turn=completion)
+        assert db.committed_txns == []
 
+    db.pending_turns["t1"] = ("local", "OPEN", 2, future_ts, now_ts, "step-fixed-1")
+    with pytest.raises(PendingTurnConflictError):
+        turn_gate.commit(step_id="step-fixed-1", pending_turn=completion)
+    assert db.committed_txns == []
+
+    # 3. Valid OPEN row buffers the PendingTurns update, and a subsequent gate failure
+    #    (QuarantinedError) aborts the transaction so no false completion is committed.
+    db.pending_turns["t1"] = ("local", "OPEN", 0, future_ts, now_ts, "step-fixed-1")
     with pytest.raises(QuarantinedError):
-        turn_sc.commit(step_id="step-fixed-1", in_transaction=_hook_buffer)
+        turn_gate.commit(step_id="step-fixed-1", pending_turn=completion)
     assert db.committed_txns == []
+    assert turn_gate.committed is False
 
-    # 3. Same for HandoffConsumedError when prev_step_id is clean.
+    # 4. Same for HandoffConsumedError when prev_step_id is clean.
     db.quarantined_steps.clear()
     with pytest.raises(HandoffConsumedError):
-        turn_sc.commit(step_id="step-fixed-1", in_transaction=_hook_buffer)
+        turn_gate.commit(step_id="step-fixed-1", pending_turn=completion)
     assert db.committed_txns == []
+    assert turn_gate.committed is False
 
-    # 4. Successful commit writes the explicit step_id across all lineage/write tables plus hook op.
+    # 5. Successful commit writes explicit step_id across lineage/write tables plus PendingTurns.
     db.read_rows[("Entities", ("e1",))] = [["e1", "ok", "step-clean-src", snap_ts]]
     turn_ok = client.resume_turn(agent_id="a1", run_id="r2")
     turn_ok.get("Entities", "e1")
     turn_ok.insert("Entities", {"EntityId": "e2", "Label": "new"})
     turn_ok.handoff("b1", {"m": 1}, handoff_id="ho-out")
 
-    res = turn_ok.commit(step_id="step-explicit-42", in_transaction=_hook_buffer)
+    res = turn_ok.commit(step_id="step-explicit-42", pending_turn=completion)
     assert res.step_id == "step-explicit-42"
     assert res.commit_ts == commit_ts
     assert len(db.committed_txns) == 1
@@ -505,8 +556,8 @@ def test_m9_1_i1_i2_commit_step_id_and_in_transaction_hook_order() -> None:
     assert txn.ops[0] == (
         "update",
         TABLE_PENDING_TURNS,
-        ["TurnId", "Status"],
-        [["t1", "COMMITTED"]],
+        ["TurnId", "Status", "State", "Version", "UpdatedAt"],
+        [["t1", "COMMITTED", "{}", 1, spanner.COMMIT_TIMESTAMP]],
     )
     assert any(
         op[0] == "insert" and op[1] == TABLE_AGENT_STEPS and op[3][0][0] == "step-explicit-42"

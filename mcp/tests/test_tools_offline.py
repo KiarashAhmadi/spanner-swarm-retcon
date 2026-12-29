@@ -14,7 +14,6 @@ from typing import Any, TypeVar
 import anyio
 import httpx
 import pytest
-import retcon
 from google.api_core import datetime_helpers
 from google.api_core.exceptions import (
     Aborted,
@@ -29,19 +28,21 @@ from google.cloud import spanner
 from google.cloud.spanner_v1.data_types import JsonObject
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
-from retcon import types as retcon_types
-from retcon.catalog import Catalog
-from retcon.client import Client, Turn
-from retcon.errors import (
+
+import retcon_mcp
+from retcon_mcp import LegacyActionTurnError
+from retcon_mcp._internal import types as retcon_types
+from retcon_mcp._internal.catalog import Catalog
+from retcon_mcp._internal.client import Client, Turn
+from retcon_mcp._internal.committer import PendingTurnCompletion
+from retcon_mcp._internal.errors import (
     DuplicateWriteError,
     HandoffConsumedError,
     QuarantinedError,
     ReadOnlyTableError,
     UnboundedQueryError,
 )
-from retcon.types import KIND_AGENT, CommitResult, Handoff, normalize_timestamp
-
-from retcon_mcp import LegacyActionTurnError
+from retcon_mcp._internal.types import KIND_AGENT, CommitResult, Handoff, normalize_timestamp
 from retcon_mcp.schema import (
     COMMIT_TIMESTAMP_MARKER,
     COMMIT_TIMESTAMP_SENTINEL,
@@ -203,7 +204,7 @@ class _FakeTurn:
         self,
         *,
         step_id: str | None = None,
-        in_transaction: Callable[[Any], None] | None = None,
+        pending_turn: PendingTurnCompletion | None = None,
     ) -> CommitResult:
         if self._quarantine_on_commit:
             raise QuarantinedError("Commit rejected: source step is quarantined")
@@ -1533,7 +1534,7 @@ def test_m13_4_i1_i4_removed_action_and_drift_symbols_absent() -> None:
         "TVF_RECEIVE_ACTION_QUEUE",
         "PendingAction",
     ):
-        assert not hasattr(retcon, removed_action), removed_action
+        assert not hasattr(retcon_mcp, removed_action), removed_action
         assert not hasattr(retcon_types, removed_action), removed_action
 
     for removed_drift in (
@@ -1542,7 +1543,7 @@ def test_m13_4_i1_i4_removed_action_and_drift_symbols_absent() -> None:
         "TABLE_STREAM_PARTITIONS",
         "DEFAULT_CHANGE_STREAM",
     ):
-        assert not hasattr(retcon, removed_drift), removed_drift
+        assert not hasattr(retcon_mcp, removed_drift), removed_drift
         assert not hasattr(retcon_types, removed_drift), removed_drift
 
     catalog = _sample_catalog()

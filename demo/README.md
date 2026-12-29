@@ -52,7 +52,7 @@ Four of these results need a word of explanation:
 - **The merged refund row (`ref-c42-1`).** `agent-08` modified `AmountCents` and `Status`, while a human rep independently wrote `ReviewNote` without reading poisoned state. Because those column sets are disjoint, resolve merges the row: restoring `AmountCents` (`0`) and `Status` (`PENDING_REVIEW`) while preserving `ReviewNote`.
 - **The rows repaired.** The 62 rows are the 60 written by the fourteen agents (including the merged `ref-c42-1` update and deleted `ref-c42-2`/`ref-c42-3` inserts) plus `agent-07`'s memory note and its ticket update. Rows the agents created are deleted, and rows they changed get their earlier values back.
 - **The row left for review.** The 63rd row is the `c42` customer record. A support rep edited `Notes` after `agent-07` did (same column). Retcon won't overwrite a person's overlapping change, so it leaves that row alone, still showing VIP, and opens a review item.
-- **Direct edits during quarantine.** With the drift detector removed in M12 (D36), the test applies two raw Spanner updates (bypassing the SDK) to quarantined customer rows under `MVCC_RESTORE`: an independent `Email` edit survives the 3-way merge, while an overlapping `Tier` edit stays untouched and routes to human review, with zero alerts emitted.
+- **Direct edits during quarantine.** With the drift detector removed in M12 (D36), the test applies two raw Spanner updates (bypassing `retcon-mcp`) to quarantined customer rows under `MVCC_RESTORE`: an independent `Email` edit survives the 3-way merge, while an overlapping `Tier` edit stays untouched and routes to human review, with zero alerts emitted.
 
 <details>
 <summary>Historical pre-M11 benchmark numbers (<code>make check-demo</code>, superseded by table above)</summary>
@@ -94,7 +94,7 @@ Containment took two search passes in every run. Retcon keeps searching for affe
 
 ## Run it
 
-You need Go, [uv](https://docs.astral.sh/uv/), a Cloud Spanner instance, and Google Cloud credentials that can use Spanner and Vertex AI in that project. (The M5 demo uses `retcon-sdk` as a trusted in-process harness per D29; production agents and the Cloud Support Portal workers below connect through `retcon-mcp` with no Spanner IAM.)
+You need Go, [uv](https://docs.astral.sh/uv/), a Cloud Spanner instance, and Google Cloud credentials that can use Spanner and Vertex AI in that project. (The M5 demo, production agents, and Cloud Support Portal workers/controller all connect through `retcon-mcp` per D29–D32 and D38.)
 
 ```bash
 export RETCON_SPANNER_PROJECT="<your-gcp-project>"
@@ -103,22 +103,28 @@ export RETCON_SPANNER_INSTANCE="<your-spanner-instance>"
 make check-demo
 ```
 
-This creates a temporary database, starts the Retcon control plane locally, plays the story, prints the measurements, and drops the database when it finishes, even if a check fails.
+This creates a temporary database, starts the Retcon control plane and a loopback `retcon-mcp` server locally, plays the story, prints the measurements, and drops the database when it finishes, even if a check fails.
 
 ### Run only the agents
 
 The command below seeds the data, runs the 15 affected agents, and runs the unrelated traffic. It stops there: it doesn't flag or undo anything, so you can explore the result yourself.
 
 ```bash
-export RETCON_DATABASE="<your-database>"
+export RETCON_MCP_URL="http://127.0.0.1:8081"   # or deployed retcon-mcp URL
+export RETCON_MCP_AUTH_MODE="none"              # omit (defaults to cloud-run) for Cloud Run
+export GOOGLE_CLOUD_PROJECT="<your-gcp-project>"
 
 cd demo && uv run python -m retcon_demo.cli
 ```
 
-The database must already have the core Retcon schema ([schema/migrations](../schema/migrations)) and the demo tables ([schema/support_swarm.sql](schema/support_swarm.sql)).
+The `retcon-mcp` server must point at a database that already has the core Retcon schema ([schema/migrations](../schema/migrations)), the demo tables ([schema/support_swarm.sql](schema/support_swarm.sql)), and the `demo_customer_tier` and `demo_support_links` named queries from [infra/retcon.example.yaml](../infra/retcon.example.yaml). For `cloud-run` auth, the CLI uses Google OIDC tokens (or an optional `RETCON_MCP_ID_TOKEN` environment variable).
 
 | Option | Default | What it does |
 | :--- | :--- | :--- |
+| `--mcp-url` | `RETCON_MCP_URL` | Base URL (or `/mcp` endpoint) of the `retcon-mcp` server (required). |
+| `--auth-mode` | `cloud-run` | `cloud-run` or `none` (also configurable via `RETCON_MCP_AUTH_MODE`). |
+| `--mcp-audience` | MCP origin | Optional OIDC token audience override (also `RETCON_MCP_AUDIENCE`). |
+| `--project` | `GOOGLE_CLOUD_PROJECT` | GCP project ID for Vertex AI Gemini (also `RETCON_SPANNER_PROJECT`). |
 | `--llm` | `gemini` | `gemini` calls the real models. `scripted` uses canned answers and needs no Vertex AI access. |
 | `--model` | `gemini-3.8-flash` | Gemini model to use. You can also set `RETCON_GEMINI_MODEL`. |
 | `--healthy-agents` | `20` | Number of unrelated agents running in the background. |
@@ -160,4 +166,4 @@ For how containment, undo, and review work, see the [design](../docs/design.md).
 
 ## Cloud Support Portal (M10)
 
-An interactive, all-Gemini cloud support portal builds on this schema without changing the M5 benchmark (D33). It layers `demo/schema/support_portal.sql` on top of `demo/schema/support_swarm.sql` in an isolated Spanner database, runs Spanner-less workers (`demo/src/retcon_demo/portal/`) through `retcon-mcp`, and deploys behind Cloud Run IAP via `infra/terraform/live/support-portal`. See the [deployment guide](../infra/README.md#cloud-support-portal-isolated-stack-m10) and [M10 backlog](../tasks/m10-cloud-support-portal.md).
+An interactive, all-Gemini cloud support portal builds on this schema without changing the M5 benchmark (D33). It layers `demo/schema/support_portal.sql` on top of `demo/schema/support_swarm.sql` in an isolated Spanner database, runs Spanner-less workers and tracked controller writes (`demo/src/retcon_demo/portal/`) through `retcon-mcp`, and deploys behind Cloud Run IAP via `infra/terraform/live/support-portal`. See the [deployment guide](../infra/README.md#cloud-support-portal-isolated-stack-m10) and [M10 backlog](../tasks/m10-cloud-support-portal.md).

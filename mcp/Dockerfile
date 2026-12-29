@@ -10,10 +10,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY sdk /app/sdk
-COPY mcp /app/mcp
+COPY pyproject.toml README.md /app/
+COPY src /app/src
 
-RUN pip install --no-cache-dir /app/sdk /app/mcp && \
+RUN pip install --no-cache-dir /app && \
     useradd --create-home --uid 10001 nonroot
 
 USER nonroot:nonroot

@@ -5,7 +5,7 @@ description = "Model Context Protocol (MCP) server exposing Retcon-tracked Cloud
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "retcon-sdk",
+  "google-cloud-spanner>=3.72.0",
   "mcp>=2.0.0",
   "starlette>=0.40.0",
   "uvicorn>=0.30.0",
@@ -21,9 +21,6 @@ dev = [
   "pytest",
   "ruff",
 ]
-
-[tool.uv.sources]
-retcon-sdk = { path = "../sdk", editable = true }
 
 [build-system]
 requires = ["hatchling"]

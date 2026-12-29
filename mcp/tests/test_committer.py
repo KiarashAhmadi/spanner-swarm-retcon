@@ -14,15 +14,15 @@ from google.api_core import datetime_helpers
 from google.api_core.exceptions import Aborted
 from google.cloud import spanner
 
-from retcon.catalog import Catalog
-from retcon.client import Client, format_receive_duration
-from retcon.errors import (
+from retcon_mcp._internal.catalog import Catalog
+from retcon_mcp._internal.client import Client, format_receive_duration
+from retcon_mcp._internal.errors import (
     DuplicateWriteError,
     HandoffConsumedError,
     QuarantinedError,
     ReadOnlyTableError,
 )
-from retcon.types import (
+from retcon_mcp._internal.types import (
     HANDOFF_CANCELLED,
     HANDOFF_CONSUMED,
     HANDOFF_QUEUED,

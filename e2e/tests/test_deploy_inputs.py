@@ -79,13 +79,13 @@ SYNTH_FILES: dict[str, str] = {
     "dashboard/web/src/support/Inbox.tsx": "import { Icon } from '../components/Icon';\nexport const I = Icon;\n",
     "dashboard/web/src/support/SupportApp.test.tsx": "export {};\n",
     "mcp/Dockerfile": "FROM scratch\n",
+    "mcp/cloudbuild.yaml": "steps: []\n",
     "mcp/pyproject.toml": "[project]\nname='mcp'\n",
     "mcp/README.md": "# mcp\n",
     "mcp/src/retcon_mcp/__init__.py": "",
+    "mcp/src/retcon_mcp/_internal/__init__.py": "",
+    "mcp/src/retcon_mcp/_internal/client.py": "X = 1\n",
     "mcp/tests/test_offline.py": "",
-    "sdk/pyproject.toml": "[project]\nname='sdk'\n",
-    "sdk/README.md": "# sdk\n",
-    "sdk/src/retcon/client.py": "X = 1\n",
     "demo/Dockerfile": "FROM scratch\n",
     "demo/cloudbuild.yaml": "steps: []\n",
     "demo/pyproject.toml": "[project]\nname='demo'\n",
@@ -201,6 +201,18 @@ def test_real_repo_partition_and_stage(tmp_path: Path) -> None:
     )
     m = json.loads(manifest_out.read_text(encoding="utf-8"))
     assert m["fingerprint"] == specs["mcp"]["fingerprint"]
+    assert m["context_root"] == "mcp"
+    assert all(f.startswith("mcp/") for f in specs["mcp"]["files"])
+    expected_mcp = {
+        "Dockerfile",
+        "pyproject.toml",
+        "README.md",
+        "src/retcon_mcp/_internal/client.py",
+    }
+    assert expected_mcp <= set(m["staged_files"])
+    assert not any(f.startswith(("sdk/", "demo/", "mcp/")) for f in m["staged_files"])
+    assert all(f.startswith(("demo/", "schema/")) for f in specs["portal-backend"]["files"])
+    assert not any(f.startswith("sdk/") for f in specs["portal-backend"]["files"])
     assert (
         sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
         == m["staged_files"]
@@ -213,12 +225,12 @@ def test_determinism_mode_add_delete_and_ignored(tmp_path: Path) -> None:
     assert _fps(repo)[0] == base
 
     # mtime ignored; mode, add, delete, and cloudbuild.yaml invalidate.
-    target = repo / "sdk/src/retcon/client.py"
+    target = repo / "mcp/src/retcon_mcp/_internal/client.py"
     st = target.stat()
     os.utime(target, (st.st_atime + 60, st.st_mtime + 60))
     assert _fps(repo)[0] == base
     os.chmod(target, 0o755)
-    assert {k for k in base if _fps(repo)[0][k] != base[k]} == {"mcp", "portal-backend"}
+    assert {k for k in base if _fps(repo)[0][k] != base[k]} == {"mcp"}
     os.chmod(target, stat.S_IMODE(st.st_mode))
     added = repo / "mcp/src/retcon_mcp/new.py"
     added.write_text("Z = 1\n", encoding="utf-8")
@@ -228,6 +240,10 @@ def test_determinism_mode_add_delete_and_ignored(tmp_path: Path) -> None:
     cb.write_text("steps: [] # edited\n", encoding="utf-8")
     assert {k for k in base if _fps(repo)[0][k] != base[k]} == {"controlplane"}
     cb.write_text("steps: []\n", encoding="utf-8")
+    mcp_cb = repo / "mcp/cloudbuild.yaml"
+    mcp_cb.write_text("steps: [] # edited\n", encoding="utf-8")
+    assert {k for k in base if _fps(repo)[0][k] != base[k]} == {"mcp"}
+    mcp_cb.write_text("steps: []\n", encoding="utf-8")
 
     # Hardcoded ignored files and symlinks inside pruned dirs are never hashed or staged.
     (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
@@ -235,8 +251,8 @@ def test_determinism_mode_add_delete_and_ignored(tmp_path: Path) -> None:
     (repo / "retcon.yaml").write_text("x: 1\n", encoding="utf-8")
     (repo / "infra/terraform/live/runtime/a.tfvars").write_text("x=1\n", encoding="utf-8")
     (repo / "infra/terraform/live/runtime/terraform.tfstate").write_text("{}\n", encoding="utf-8")
-    (repo / "sdk/.venv/bin").mkdir(parents=True)
-    os.symlink("/nonexistent", repo / "sdk/.venv/bin/python")
+    (repo / "mcp/.venv/bin").mkdir(parents=True)
+    os.symlink("/nonexistent", repo / "mcp/.venv/bin/python")
     (repo / "dashboard/web/node_modules").mkdir(parents=True)
     os.symlink("/nonexistent", repo / "dashboard/web/node_modules/x")
     (repo / "dashboard/web/dist").mkdir(parents=True)
@@ -248,10 +264,10 @@ def test_determinism_mode_add_delete_and_ignored(tmp_path: Path) -> None:
 
     # Custom .gitignore patterns (file, symlink, directory) require git repo.
     subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
-    (repo / "sdk/src/retcon/a.localscratch").write_text("ign\n", encoding="utf-8")
-    os.symlink("/nonexistent", repo / "sdk/src/retcon/l.localscratch")
-    (repo / "sdk/src/retcon/ignored_dir").mkdir()
-    os.symlink("/nonexistent", repo / "sdk/src/retcon/ignored_dir/bad")
+    (repo / "mcp/src/retcon_mcp/_internal/a.localscratch").write_text("ign\n", encoding="utf-8")
+    os.symlink("/nonexistent", repo / "mcp/src/retcon_mcp/_internal/l.localscratch")
+    (repo / "mcp/src/retcon_mcp/_internal/ignored_dir").mkdir()
+    os.symlink("/nonexistent", repo / "mcp/src/retcon_mcp/_internal/ignored_dir/bad")
     assert _fps(repo)[:2] == (base, base_ni)
 
 
@@ -270,11 +286,11 @@ def test_determinism_mode_add_delete_and_ignored(tmp_path: Path) -> None:
 def test_unsafe_and_unexpected_inputs_rejected(tmp_path: Path, case: str) -> None:
     repo = _make_repo(tmp_path / "repo")
     if case == "symlink":
-        os.symlink("/etc/hosts", repo / "sdk/src/retcon/evil.py")
+        os.symlink("/etc/hosts", repo / "mcp/src/retcon_mcp/_internal/evil.py")
     elif case == "fifo":
-        os.mkfifo(repo / "sdk/src/retcon/pipe.py")
+        os.mkfifo(repo / "mcp/src/retcon_mcp/_internal/pipe.py")
     elif case == "key":
-        (repo / "sdk/src/retcon/priv.pem").write_text("S", encoding="utf-8")
+        (repo / "mcp/src/retcon_mcp/_internal/priv.pem").write_text("S", encoding="utf-8")
     elif case == "unexpected_root":
         (repo / "mcp/mystery.txt").write_text("?", encoding="utf-8")
     elif case == "unexpected_web":
@@ -340,8 +356,8 @@ def test_invalidation_boundaries_and_web_fail_closed(tmp_path: Path) -> None:
             "support-portal",
         ),
         ("controlplane/go.mod", "module y\n", {"controlplane"}, {"retcon_cli"}, "support-portal"),
-        ("sdk/src/retcon/client.py", "X=2\n", {"mcp", "portal-backend"}, set(), "support-portal"),
-        ("sdk/src/retcon/client.py", "X=2\n", {"mcp"}, set(), "runtime"),
+        ("mcp/src/retcon_mcp/_internal/client.py", "X=2\n", {"mcp"}, set(), "support-portal"),
+        ("mcp/src/retcon_mcp/_internal/client.py", "X=2\n", {"mcp"}, set(), "runtime"),
         ("mcp/src/retcon_mcp/__init__.py", "X=1\n", {"mcp"}, set(), "support-portal"),
         ("mcp/README.md", "# x\n", {"mcp"}, set(), "support-portal"),
         ("mcp/tests/test_offline.py", "X=1\n", set(), set(), "support-portal"),
@@ -933,7 +949,7 @@ def test_build_images_end_to_end(tmp_path: Path) -> None:
     )
 
     # Concurrency=2 overlaps; concurrency=1 is serial.
-    pp, _, lp = _run_build(
+    pp, cp, lp = _run_build(
         repo, tmp_path, "par", ["--concurrency", "2", "--env"], {"FAKE_SLEEP": "0.2"}
     )
     assert (
@@ -941,6 +957,10 @@ def test_build_images_end_to_end(tmp_path: Path) -> None:
         and int((lp / "max").read_text()) == 2
         and len(pp.stdout.strip().splitlines()) == 3
     )
+    mcp_sub = next(c for c in cp if c["cmd"] == "submit" and c["image"] == "mcp")
+    assert "Dockerfile" in mcp_sub["staged"]
+    assert "src/retcon_mcp/_internal/client.py" in mcp_sub["staged"]
+    assert not any(f.startswith(("sdk/", "demo/", "mcp/")) for f in mcp_sub["staged"])
     ps, _, ls = _run_build(
         repo,
         tmp_path,
@@ -985,6 +1005,6 @@ def test_build_images_end_to_end(tmp_path: Path) -> None:
     ):
         pe, ce, _ = _run_build(repo, tmp_path, f"cli{i}", bad)
         assert pe.returncode == 2 and ce == [], (bad, pe.returncode, pe.stderr)
-    os.symlink("/etc/hosts", repo / "sdk/src/retcon/bad.py")
+    os.symlink("/etc/hosts", repo / "mcp/src/retcon_mcp/_internal/bad.py")
     pu, cu, _ = _run_build(repo, tmp_path, "uns", ["--images", "mcp", "--env"])
     assert pu.returncode == 1 and pu.stdout == "" and cu == []

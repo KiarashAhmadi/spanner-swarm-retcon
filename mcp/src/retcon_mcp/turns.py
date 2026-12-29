@@ -13,10 +13,16 @@ from typing import Any, Protocol, TypeVar
 from google.cloud import spanner
 from google.cloud.spanner_v1 import param_types
 from google.cloud.spanner_v1.data_types import JsonObject
-from retcon.catalog import Catalog
-from retcon.client import Client, Turn
-from retcon.errors import HandoffConsumedError, QuarantinedError
-from retcon.types import (
+
+from retcon_mcp._internal.catalog import Catalog
+from retcon_mcp._internal.client import Client, Turn
+from retcon_mcp._internal.committer import (
+    PendingTurnCompletion,
+    PendingTurnConflictError,
+    PendingTurnNotFoundError,
+)
+from retcon_mcp._internal.errors import HandoffConsumedError, QuarantinedError
+from retcon_mcp._internal.types import (
     KIND_AGENT,
     TABLE_HANDOFFS,
     TABLE_PENDING_TURNS,
@@ -24,7 +30,6 @@ from retcon.types import (
     Handoff,
     normalize_timestamp,
 )
-
 from retcon_mcp.schema import (
     coerce_key_for_table,
     coerce_row_for_table,
@@ -68,15 +73,6 @@ _LEGACY_ACTION_TURN_MESSAGE = (
 
 class _VersionConflictError(Exception):
     """Internal sentinel signalling an optimistic-concurrency version mismatch."""
-
-
-class _AlreadyCommittedError(Exception):
-    """Internal sentinel signalling that a pending turn was already committed."""
-
-    def __init__(self, step_id: str, commit_ts: datetime.datetime) -> None:
-        super().__init__(step_id)
-        self.step_id = step_id
-        self.commit_ts = commit_ts
 
 
 @dataclass(frozen=True)
@@ -647,51 +643,16 @@ class SpannerTurnStore:
                 self._delete_if_open(tid)
                 raise
 
-            loaded_version = loaded.version
-
-            def _mark_committed(txn: Any, _expected_version: int = loaded_version) -> None:
-                rows = list(
-                    txn.execute_sql(
-                        "SELECT Principal, Status, Version, ExpiresAt, UpdatedAt, StepId, "
-                        "CURRENT_TIMESTAMP() "
-                        f"FROM {TABLE_PENDING_TURNS} WHERE TurnId = @turn_id",
-                        params={"turn_id": tid},
-                        param_types={"turn_id": param_types.STRING},
-                    )
-                )
-                if not rows:
-                    raise UnknownTurnError(f"Unknown or closed turn_id: {tid!r}")
-                row_principal, status, version, expires_at, updated_at, step_id, now_ts = rows[0]
-                if row_principal != principal:
-                    raise UnknownTurnError(f"Unknown or closed turn_id: {tid!r}")
-                if status == TURN_STATUS_COMMITTED:
-                    raise _AlreadyCommittedError(
-                        str(step_id),
-                        normalize_timestamp(updated_at),
-                    )
-                if normalize_timestamp(expires_at) <= normalize_timestamp(now_ts):
-                    raise UnknownTurnError(f"Unknown or closed turn_id: {tid!r}")
-                if int(version) != _expected_version:
-                    raise _VersionConflictError()
-                txn.update(
-                    TABLE_PENDING_TURNS,
-                    columns=["TurnId", "Status", "State", "Version", "UpdatedAt"],
-                    values=[
-                        [
-                            tid,
-                            TURN_STATUS_COMMITTED,
-                            "{}",
-                            _expected_version + 1,
-                            spanner.COMMIT_TIMESTAMP,
-                        ]
-                    ],
-                )
-
+            completion = PendingTurnCompletion(
+                turn_id=tid,
+                principal=principal,
+                expected_version=loaded.version,
+            )
             try:
-                result = turn.commit(step_id=loaded.meta.step_id, in_transaction=_mark_committed)
-            except _AlreadyCommittedError as exc:
-                return loaded.meta, CommitResult(step_id=exc.step_id, commit_ts=exc.commit_ts)
-            except _VersionConflictError:
+                result = turn.commit(step_id=loaded.meta.step_id, pending_turn=completion)
+            except PendingTurnNotFoundError as exc:
+                raise UnknownTurnError(f"Unknown or closed turn_id: {tid!r}") from exc
+            except PendingTurnConflictError:
                 continue
             except (QuarantinedError, HandoffConsumedError):
                 self._delete_if_open(tid)

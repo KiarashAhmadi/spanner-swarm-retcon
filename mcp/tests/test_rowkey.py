@@ -11,8 +11,8 @@ from typing import Any
 import pytest
 from google.api_core import datetime_helpers
 
-from retcon.catalog import ColumnSchema, TableSchema
-from retcon.rowkey import (
+from retcon_mcp._internal.catalog import ColumnSchema, TableSchema
+from retcon_mcp._internal.rowkey import (
     SUPPORTED_PK_TYPES,
     encode_row_key,
     encode_row_key_typed,
@@ -22,7 +22,7 @@ from retcon.rowkey import (
     parse_row_key,
     parse_row_key_typed,
 )
-from retcon.types import (
+from retcon_mcp._internal.types import (
     format_timestamp_rfc3339_utc,
     normalize_timestamp,
     parse_timestamp_rfc3339,

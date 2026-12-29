@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from retcon.types import (
+from retcon_mcp._internal.types import (
     format_date_iso,
     format_timestamp_rfc3339_utc,
     normalize_timestamp,
@@ -29,7 +29,7 @@ from retcon.types import (
 )
 
 if TYPE_CHECKING:
-    from retcon.catalog import TableSchema
+    from retcon_mcp._internal.catalog import TableSchema
 
 SUPPORTED_PK_TYPES = frozenset({"STRING", "INT64", "BOOL", "UUID", "DATE", "TIMESTAMP", "BYTES"})
 

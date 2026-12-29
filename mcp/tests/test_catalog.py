@@ -7,7 +7,7 @@ from typing import Any, Self
 import pytest
 from google.cloud.spanner_v1 import param_types
 
-from retcon.catalog import (
+from retcon_mcp._internal.catalog import (
     _COLUMN_OPTIONS_SQL,
     _COLUMNS_SQL,
     _PK_SQL,
@@ -20,7 +20,7 @@ from retcon.catalog import (
     spanner_base_type,
     spanner_param_type,
 )
-from retcon.types import (
+from retcon_mcp._internal.types import (
     POLICY_APPEND_REVERSAL,
     POLICY_MVCC_RESTORE,
     POLICY_READ_ONLY_TRACKED,

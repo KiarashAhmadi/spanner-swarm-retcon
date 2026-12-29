@@ -43,27 +43,17 @@ IMAGE_OUTPUT_KEYS = {img: f"{img.replace('-', '_')}_image" for img in CANONICAL_
 IMAGE_CONTEXT_ROOTS = {
     "controlplane": "controlplane",
     "dashboard": "dashboard",
-    "mcp": "",
+    "mcp": "mcp",
     "portal-backend": "",
     "portal-web": "dashboard",
 }
-IMAGE_CLOUDBUILD_FILES: dict[str, str | None] = {
+IMAGE_CLOUDBUILD_FILES: dict[str, str] = {
     "controlplane": "controlplane/cloudbuild.yaml",
     "dashboard": "dashboard/cloudbuild.yaml",
-    "mcp": None,
+    "mcp": "mcp/cloudbuild.yaml",
     "portal-backend": "demo/cloudbuild.yaml",
     "portal-web": "dashboard/cloudbuild.support.yaml",
 }
-MCP_CLOUDBUILD_YAML = (
-    "steps:\n"
-    "  - name: 'gcr.io/cloud-builders/docker'\n"
-    "    args: ['build', '-f', 'mcp/Dockerfile', '-t', '${_IMAGE}', '-t', '${_IMAGE_LATEST}', '.']\n"
-    "images:\n"
-    "  - '${_IMAGE}'\n"
-    "  - '${_IMAGE_LATEST}'\n"
-    "options:\n"
-    "  logging: CLOUD_LOGGING_ONLY\n"
-)
 WRAPPER_FILES = (
     "infra/build-images.sh",
     "infra/deploy-common.sh",
@@ -659,8 +649,7 @@ def _collect_py_pkg(
 
 
 def _build_config_bytes(repo_root: Path, image: str) -> bytes:
-    cfg = IMAGE_CLOUDBUILD_FILES[image]
-    return MCP_CLOUDBUILD_YAML.encode() if cfg is None else _read_safe_file(repo_root, cfg)[1]
+    return _read_safe_file(repo_root, IMAGE_CLOUDBUILD_FILES[image])[1]
 
 
 def _hash_records(
@@ -702,22 +691,16 @@ def _select_image_files(
             files["dashboard"], warns["dashboard"] = d, list(w)
         if "portal-web" in want:
             files["portal-web"], warns["portal-web"] = s, list(w)
-    sdk = (
-        _collect_py_pkg(scanner, "sdk", dockerfile=False, cloudbuild=False, schema=False)
-        if want & {"mcp", "portal-backend"}
-        else []
-    )
     if "mcp" in want:
-        files["mcp"] = sorted(
-            set(_collect_py_pkg(scanner, "mcp", dockerfile=True, cloudbuild=False, schema=False))
-            | set(sdk)
+        files["mcp"] = _collect_py_pkg(
+            scanner, "mcp", dockerfile=True, cloudbuild=True, schema=False
         )
     if "portal-backend" in want:
         demo = _collect_py_pkg(scanner, "demo", dockerfile=True, cloudbuild=True, schema=True)
         schema = scanner.walk("schema")
         if not schema:
             raise InputError("required schema files missing under schema/")
-        files["portal-backend"] = sorted(set(demo) | set(sdk) | set(schema))
+        files["portal-backend"] = sorted(set(demo) | set(schema))
     return files, warns
 
 

@@ -12,9 +12,10 @@ from typing import Any
 
 from google.cloud import spanner
 from google.cloud.spanner_v1.data_types import JsonObject
-from retcon.catalog import ColumnSchema, TableSchema, spanner_base_type
-from retcon.rowkey import normalize_base64_bytes
-from retcon.types import (
+
+from retcon_mcp._internal.catalog import ColumnSchema, TableSchema, spanner_base_type
+from retcon_mcp._internal.rowkey import normalize_base64_bytes
+from retcon_mcp._internal.types import (
     TRACKING_COLUMNS,
     format_date_iso,
     format_timestamp_rfc3339_utc,

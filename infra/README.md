@@ -367,7 +367,7 @@ Execute this phase **only** after the rollout above is verified, after confirmin
 
 ## Folding the SDK into MCP (M13 cutover runbook)
 
-Milestone M13 makes `retcon-mcp` the sole tracked Cloud Spanner access gateway for all callers and folds `sdk/` into private `retcon_mcp._internal` internals ([D38](../docs/decisions.md); full contracts in [docs/contracts.md](../docs/contracts.md#16-m13-tracked-gateway-contracts-d38)). **No Cloud Spanner schema change or data migration is required.**
+Milestone M13 makes `retcon-mcp` the sole tracked Cloud Spanner access gateway for all callers and folds the former Python SDK into private `retcon_mcp._internal` internals ([D38](../docs/decisions.md); full contracts in [docs/contracts.md](../docs/contracts.md#16-m13-tracked-gateway-contracts-d38)). **No Cloud Spanner schema change or data migration is required.**
 
 > **No mixed portal writers:** Do not run pre-M13.3 (`in_transaction`-based) and M13.3+ (two-phase `portal.Meta`-based) `retcon-portal-controller` revisions concurrently against an unresolved operation.
 
@@ -400,7 +400,7 @@ Milestone M13 makes `retcon-mcp` the sole tracked Cloud Spanner access gateway f
 
 ### Isolated run-owned verification stacks (M13.2–M13.6)
 
-Live verification in the repository's own GCP project runs strictly against **isolated run-owned stacks**, leaving any existing live `portal-*` / `support-portal` stack and shared `retcon/build` infrastructure intact (wrapper support is added in M13.3/M13.4 via optional `RETCON_TFSTATE_PREFIX`, `RETCON_NAME_PREFIX` on `deploy.sh`, and `--runtime-only` on `teardown.sh`):
+Live verification in the repository's own GCP project runs strictly against **isolated run-owned stacks**, leaving any existing live `portal-*` / `support-portal` stack and shared `retcon/build` infrastructure intact (supported via optional `RETCON_TFSTATE_PREFIX`, `RETCON_NAME_PREFIX` on `deploy.sh`, and `--runtime-only` on `teardown.sh`):
 
 1. **Per-root `TF_DATA_DIR` & skip `live/build`:** Never share one `TF_DATA_DIR` across Terraform roots. Scope `TF_DATA_DIR` per `(root, state_prefix)` under `.retcon/deploy-state/tfdata/` (or `$RETCON_DEPLOY_STATE_DIR`) so workspace `.terraform/` pointers remain untouched. When `RETCON_TFSTATE_PREFIX` is non-default, skip applying `live/build` and fail closed if the shared Artifact Registry repo, build bucket, or `retcon-build` SA are absent.
 2. **State-prefix & name/DB validation:** Reject invalid prefixes (`..`, leading/trailing `/`, `//`), `retcon/build`, and cross-stack defaults (`retcon/support-portal` in `deploy.sh`, `retcon/runtime` in `portal-deploy.sh`). When `RETCON_TFSTATE_PREFIX` is non-default, fail closed unless `name_prefix` is explicitly non-default (`!= retcon` / `!= portal`, matching `^[a-z][a-z0-9-]{0,14}$`), and for `portal-deploy.sh` unless `RETCON_PORTAL_DATABASE != support-portal`. Never reuse a deleted run prefix (avoids Cloud Tasks' 7-day queue-name tombstone and service-account soft-delete quirks).

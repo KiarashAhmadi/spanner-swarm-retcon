@@ -1,6 +1,6 @@
 # Retcon Spanner MCP Server (`retcon-mcp`)
 
-Model Context Protocol (MCP) server exposing any Retcon-attached Cloud Spanner database to MCP-compatible agent frameworks (ADK, LangGraph, CrewAI, or non-Python agents) and — under [D38](../docs/decisions.md) (M13) — serving as the sole tracked-access gateway for all callers, including trusted `IMPORT` and `HUMAN` backends (D25, D31, D38). The underlying Python engine currently resides in `sdk/` and folds into a private `_internal` subpackage under `mcp/src/retcon_mcp/` in M13.5 (never re-exported). In-flight turn state is persisted in `retcon.PendingTurns` (no in-process turn state or handoff cache), and the streamable HTTP transport defaults to stateless (`stateless_http=True`) so successive calls for a turn can land on different instances.
+Model Context Protocol (MCP) server exposing any Retcon-attached Cloud Spanner database to MCP-compatible agent frameworks (ADK, LangGraph, CrewAI, or non-Python agents) and — under [D38](../docs/decisions.md) (M13) — serving as the sole tracked-access gateway for all callers, including trusted `IMPORT` and `HUMAN` backends (D25, D31, D38). The underlying Python engine lives privately under `mcp/src/retcon_mcp/_internal/` (never re-exported; the standalone `retcon-sdk` package was removed in M13.5 per D38). In-flight turn state is persisted in `retcon.PendingTurns` (no in-process turn state or handoff cache), and the streamable HTTP transport defaults to stateless (`stateless_http=True`) so successive calls for a turn can land on different instances.
 
 ## Tools
 
@@ -21,7 +21,7 @@ Tool failures return `CallToolResult(is_error=True)` with JSON payload `{"error"
 - `UNAUTHENTICATED` (`retryable: false`, `stop: true`) — returned in `cloud-run` auth mode when the Cloud Run ID token header is missing, malformed, unverified, or lacks an `email` claim (`I13`).
 - `FORBIDDEN_AGENT` (`retryable: false`, `stop: true`) — returned in `cloud-run` auth mode when the verified caller is unbound or not allowed to use the requested `agent_id`, step `kind`, consumed handoff `to_agent`, or explicit `receive_handoffs` `to_agent` (`I13`).
 - `QUARANTINED` (`retryable: false`, `stop: true`) — returned when an early read check or `commit_turn` hits a quarantined step, row, or cancelled handoff (`I2`); the active `OPEN` turn row is deleted so the agent stops rather than retries.
-- `READ_ONLY_TABLE` — returned if a stale tool cache attempts to write to a `READ_ONLY_TRACKED` table and is rejected by `retcon-sdk`'s `ReadOnlyTableError`.
+- `READ_ONLY_TABLE` — returned if a stale tool cache attempts to write to a `READ_ONLY_TRACKED` table and is rejected by the internal engine's `ReadOnlyTableError`.
 - `UNBOUNDED_QUERY` — returned when `aggregate_<table>` is invoked without a non-empty `where` filter or when `run_<name>` exceeds its configured `MaxRows` (`I11`).
 - `TURN_CONFLICT` (`retryable: true`, `stop: false`) — returned when concurrent updates to the same `turn_id` exhaust the 3 optimistic-concurrency retries.
 - `TURN_TOO_LARGE` (`retryable: false`, `stop: false`) — returned when serialized pending turn state would exceed the 4 MiB UTF-8 limit.
@@ -67,7 +67,7 @@ Per the standing cloud-only policy ([D38](../docs/decisions.md)), build and push
 ./infra/build-images.sh --images mcp
 ```
 
-During the M13.2–M13.4 transition, `infra/deploy_inputs.py` stages a narrow repo-root context containing `mcp/` and `sdk/` using `MCP_CLOUDBUILD_YAML`. Once `sdk/` folds into `mcp/` in M13.5, `mcp/Dockerfile` uses the self-contained `mcp/` context with a dedicated `cloudbuild.yaml` under `mcp/`.
+`infra/deploy_inputs.py` stages the self-contained `mcp/` context and invokes [cloudbuild.yaml](cloudbuild.yaml) with [Dockerfile](Dockerfile).
 
 ## Development & Tests
 

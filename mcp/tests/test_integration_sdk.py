@@ -20,23 +20,20 @@ from google.cloud import spanner
 from google.cloud.spanner_v1 import param_types
 from google.cloud.spanner_v1.types import ExecuteSqlRequest
 
-import retcon
-from retcon import (
-    POLICY_READ_ONLY_TRACKED,
-    Client,
+from retcon_mcp._internal.client import Client
+from retcon_mcp._internal.committer import QUARANTINED_ROWS_GATE_SQL
+from retcon_mcp._internal.errors import (
     HandoffConsumedError,
     QuarantinedError,
     ReadOnlyTableError,
-    RowSource,
     TransactionStateError,
     UnboundedQueryError,
-    encode_row_key,
 )
-from retcon.committer import QUARANTINED_ROWS_GATE_SQL
-from retcon.reader import EARLY_QUARANTINED_ROWS_BRANCH_SQL
-from retcon.rowkey import encode_row_key_typed
-from retcon.types import (
+from retcon_mcp._internal.reader import EARLY_QUARANTINED_ROWS_BRANCH_SQL
+from retcon_mcp._internal.rowkey import encode_row_key, encode_row_key_typed
+from retcon_mcp._internal.types import (
     GRAPH_RETCON,
+    POLICY_READ_ONLY_TRACKED,
     QUEUE_HANDOFF,
     TABLE_AGENT_STEPS,
     TABLE_HANDOFFS,
@@ -50,6 +47,8 @@ from retcon.types import (
     TABLE_TRACKED_TABLES,
     TRACKING_MODE_INLINE,
     TRACKING_MODE_SIDECAR,
+    Handoff,
+    RowSource,
 )
 
 
@@ -627,7 +626,7 @@ def test_I2_handoff_receive_and_exactly_once_consume(retcon_client: Client) -> N
     h2_id = sender.handoff(target_agent, {"task": "process-2"})
     sender_res = sender.commit()
 
-    received: dict[str, retcon.Handoff] = {}
+    received: dict[str, Handoff] = {}
     for h in retcon_client.receive_handoffs(max_duration="3s", to_agent=target_agent):
         received[h.handoff_id] = h
         if h1_id in received and h2_id in received:
@@ -637,7 +636,7 @@ def test_I2_handoff_receive_and_exactly_once_consume(retcon_client: Client) -> N
     assert received[h1_id].step_id == sender_res.step_id
     assert received[h1_id].payload == {"task": "process-1"}
 
-    # First consumer succeeds and acks retcon_HandoffQueue + marks retcon.Handoffs CONSUMED.
+    # First consumer succeeds and acks retcon_HandoffQueue + marks Handoffs CONSUMED.
     consumer1 = retcon_client.agent(target_agent).turn(handoff=received[h1_id])
     c1_res = consumer1.commit()
 
@@ -667,7 +666,7 @@ def test_I2_handoff_receive_and_exactly_once_consume(retcon_client: Client) -> N
         txn.ack(QUEUE_HANDOFF, key=[h2_id], ignore_not_found=True)
 
     retcon_client.database.run_in_transaction(_cancel)
-    h2 = received.get(h2_id) or retcon.Handoff(
+    h2 = received.get(h2_id) or Handoff(
         handoff_id=h2_id, step_id=sender_res.step_id, to_agent=target_agent, payload={}
     )
     consumer_cancelled = retcon_client.agent(target_agent).turn(handoff=h2)

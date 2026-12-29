@@ -9,11 +9,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY sdk /app/sdk
 COPY demo /app/demo
 COPY schema /app/schema
 
-RUN pip install --no-cache-dir /app/sdk /app/demo && \
+RUN pip install --no-cache-dir /app/demo && \
     useradd --create-home --uid 10001 nonroot
 
 USER nonroot:nonroot

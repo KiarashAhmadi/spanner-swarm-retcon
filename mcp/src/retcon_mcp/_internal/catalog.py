@@ -9,7 +9,7 @@ from typing import Any
 
 from google.cloud.spanner_v1 import param_types
 
-from retcon.types import (
+from retcon_mcp._internal.types import (
     POLICY_MVCC_RESTORE,
     RETCON_STEP_ID_COL,
     SCHEMA_RETCON,

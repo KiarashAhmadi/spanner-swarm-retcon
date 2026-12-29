@@ -5,17 +5,23 @@ from __future__ import annotations
 import datetime
 import decimal
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from google.cloud import spanner
 from google.cloud.spanner_v1 import param_types
 from google.cloud.spanner_v1.data_types import JsonObject
 
-from retcon.catalog import Catalog, ColumnSchema
-from retcon.errors import HandoffConsumedError, QuarantinedError, ReadOnlyTableError
-from retcon.rowkey import normalize_base64_bytes
-from retcon.types import (
+from retcon_mcp._internal.catalog import Catalog, ColumnSchema
+from retcon_mcp._internal.errors import (
+    HandoffConsumedError,
+    QuarantinedError,
+    ReadOnlyTableError,
+    RetconError,
+)
+from retcon_mcp._internal.rowkey import normalize_base64_bytes
+from retcon_mcp._internal.types import (
     HANDOFF_CANCELLED,
     HANDOFF_CONSUMED,
     HANDOFF_QUEUED,
@@ -33,6 +39,7 @@ from retcon.types import (
     STATUS_QUARANTINED,
     TABLE_AGENT_STEPS,
     TABLE_HANDOFFS,
+    TABLE_PENDING_TURNS,
     TABLE_QUARANTINED_ROWS,
     TABLE_ROW_HEADS,
     TABLE_ROW_WRITES,
@@ -129,6 +136,95 @@ def _encode_business_value(value: Any, col: ColumnSchema) -> Any:
     return value
 
 
+_PENDING_STATUS_OPEN = "OPEN"
+_PENDING_STATUS_COMMITTED = "COMMITTED"
+
+
+class PendingTurnNotFoundError(RetconError, KeyError):
+    """Raised when a pending turn row is missing, expired, closed, or unowned."""
+
+
+class PendingTurnConflictError(RetconError):
+    """Raised when a pending turn row's ``Version`` does not match ``expected_version``."""
+
+
+class _PendingTurnAlreadyCommitted(Exception):
+    """Internal control-flow signal when a pending turn is already ``COMMITTED``."""
+
+    def __init__(self, step_id: str, commit_ts: datetime.datetime) -> None:
+        super().__init__(step_id)
+        self.step_id = step_id
+        self.commit_ts = commit_ts
+
+
+@dataclass(frozen=True)
+class PendingTurnCompletion:
+    """Narrow, typed D31 participant marking one ``retcon.PendingTurns`` row committed.
+
+    Replaces the removed generic ``in_transaction`` callback (D38): verifies
+    ``Principal`` ownership, ``Status`` (``OPEN`` vs. ``COMMITTED``),
+    ``Version == expected_version``, and ``ExpiresAt > now_ts``, then updates
+    ``Status = 'COMMITTED'``, ``State = '{}'``, ``Version = expected_version + 1``,
+    and ``UpdatedAt = spanner.COMMIT_TIMESTAMP`` inside the same retried commit
+    transaction as the commit gate, lineage writes, handoffs, and business mutations.
+    """
+
+    turn_id: str
+    principal: str
+    expected_version: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.turn_id, str) or not self.turn_id:
+            raise ValueError("turn_id must be a non-empty string")
+        if not isinstance(self.principal, str) or not self.principal:
+            raise ValueError("principal must be a non-empty string")
+        if isinstance(self.expected_version, bool) or not isinstance(self.expected_version, int):
+            raise TypeError("expected_version must be an int")
+        if self.expected_version < 0:
+            raise ValueError("expected_version must be non-negative")
+
+
+def _complete_pending_turn(txn: Any, completion: PendingTurnCompletion) -> None:
+    rows = list(
+        txn.execute_sql(
+            "SELECT Principal, Status, Version, ExpiresAt, UpdatedAt, StepId, "
+            "CURRENT_TIMESTAMP() "
+            f"FROM {TABLE_PENDING_TURNS} WHERE TurnId = @turn_id",
+            params={"turn_id": completion.turn_id},
+            param_types={"turn_id": param_types.STRING},
+        )
+    )
+    if not rows:
+        raise PendingTurnNotFoundError(f"Unknown or closed turn_id: {completion.turn_id!r}")
+    row_principal, status, version, expires_at, updated_at, step_id, now_ts = rows[0]
+    if row_principal != completion.principal:
+        raise PendingTurnNotFoundError(f"Unknown or closed turn_id: {completion.turn_id!r}")
+    if status == _PENDING_STATUS_COMMITTED:
+        raise _PendingTurnAlreadyCommitted(str(step_id), normalize_timestamp(updated_at))
+    if status != _PENDING_STATUS_OPEN:
+        raise PendingTurnNotFoundError(f"Unknown or closed turn_id: {completion.turn_id!r}")
+    if normalize_timestamp(expires_at) <= normalize_timestamp(now_ts):
+        raise PendingTurnNotFoundError(f"Unknown or closed turn_id: {completion.turn_id!r}")
+    if int(version) != completion.expected_version:
+        raise PendingTurnConflictError(
+            f"Version mismatch for turn_id {completion.turn_id!r}: "
+            f"expected {completion.expected_version}, got {int(version)}"
+        )
+    txn.update(
+        TABLE_PENDING_TURNS,
+        columns=["TurnId", "Status", "State", "Version", "UpdatedAt"],
+        values=[
+            [
+                completion.turn_id,
+                _PENDING_STATUS_COMMITTED,
+                "{}",
+                completion.expected_version + 1,
+                spanner.COMMIT_TIMESTAMP,
+            ]
+        ],
+    )
+
+
 class TurnCommitter:
     """Executes the serializable quarantine gate and atomic mutations-only commit (I1, I2)."""
 
@@ -152,9 +248,13 @@ class TurnCommitter:
         pending_handoffs: Sequence[PendingHandoff],
         consumed_handoff: Handoff | None,
         step_id: str | None = None,
-        in_transaction: Callable[[Any], None] | None = None,
+        pending_turn: PendingTurnCompletion | None = None,
     ) -> CommitResult:
         """Run the commit gate and apply all mutations atomically in one Spanner transaction."""
+        if pending_turn is not None and not isinstance(pending_turn, PendingTurnCompletion):
+            raise TypeError(
+                f"pending_turn must be a PendingTurnCompletion, got {type(pending_turn).__name__}"
+            )
         resolved_step_id = step_id or str(uuid.uuid4())
         last_txn: list[Any] = [None]
 
@@ -163,11 +263,11 @@ class TurnCommitter:
             # txn.committed after run_in_transaction finishes committing.
             last_txn[0] = txn
 
-            # Run optional caller hook before gate reads so idempotent wrappers can
-            # short-circuit cleanly when already committed, while buffered mutations are
-            # still aborted if a subsequent gate read raises.
-            if in_transaction is not None:
-                in_transaction(txn)
+            # Run the typed D31 pending-turn participant before gate reads so idempotent
+            # already-committed turns short-circuit cleanly, while buffered updates are
+            # still aborted if any subsequent gate read raises.
+            if pending_turn is not None:
+                _complete_pending_turn(txn, pending_turn)
 
             # ------------------------------------------------------------------
             # 1. Commit gate reads (rerun on every Spanner abort retry; I2)
@@ -549,7 +649,10 @@ class TurnCommitter:
                     ignore_not_found=True,
                 )
 
-        self._database.run_in_transaction(_txn_body)
+        try:
+            self._database.run_in_transaction(_txn_body)
+        except _PendingTurnAlreadyCommitted as exc:
+            return CommitResult(step_id=exc.step_id, commit_ts=exc.commit_ts)
         committed_ts = getattr(last_txn[0], "committed", None)
         if committed_ts is None:
             raise RuntimeError("Spanner transaction committed without a commit timestamp")

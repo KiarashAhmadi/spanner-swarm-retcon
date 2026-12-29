@@ -24,14 +24,14 @@ help: ## Show available targets
 	@echo ""
 	@echo "Focused iteration targets (do not replace make check or make check-integration):"
 	@echo "  make check-go                  Run gofmt, go mod tidy -diff, go vet (incl. integration tag), go build, staticcheck, deadcode, and go test in controlplane/"
-	@echo "  make check-python              Run ruff check, ruff format --check, and offline pytest in sdk/, demo/, mcp/, and e2e/ (plus ruff on infra deploy helpers)"
+	@echo "  make check-python              Run ruff check, ruff format --check, and offline pytest in demo/, mcp/, and e2e/ (plus ruff on infra deploy helpers)"
 	@echo "  make check-dashboard           Run check-dashboard-go and check-web (offline)"
 	@echo "  make check-dashboard-go        Run gofmt/mod tidy/vet/build/staticcheck/deadcode/test in dashboard/"
 	@echo "  make check-web                 Run a single typecheck, build dist/ and dist-support/, and run Vitest in dashboard/web/"
 	@echo "  make check-portal              Run ruff and offline portal pytest (tests/test_portal_offline.py) in demo/"
 	@echo "  make check-shell               Syntax-check each infra/*.sh script separately with bash -n"
 	@echo "  make check-deploy              Run check-shell plus ruff on infra deploy helpers and offline e2e/tests/test_deploy*.py (excl. test_deployed*.py)"
-	@echo "  make check-integration-core    Phase 1: Go (-p 1), sdk/, mcp/, and core e2e/ on --secondary generic fixture"
+	@echo "  make check-integration-core    Phase 1: Go (-p 1), mcp/, and core e2e/ on --secondary generic fixture"
 	@echo "  make check-integration-demo    Phase 2: demo/ swarm integration and e2e/tests/test_multi_run_isolation.py"
 	@echo "  make check-integration-portal  Phase 3: demo/ portal_integration on layered portal fixture"
 	@echo ""
@@ -68,12 +68,7 @@ check-go: ## Verify Go formatting, module tidiness, vet, build, staticcheck, dea
 		fi && \
 		go test ./...
 
-check-python: ## Verify Python lint, formatting, and offline tests across sdk/, demo/, mcp/, and e2e/
-	@phase="check-python (sdk)"; $(PHASE_TRAP); \
-	cd sdk && \
-		uv run ruff check . && \
-		uv run ruff format --check . && \
-		uv run pytest -q -m "not integration"
+check-python: ## Verify Python lint, formatting, and offline tests across demo/, mcp/, and e2e/
 	@phase="check-python (demo)"; $(PHASE_TRAP); \
 	cd demo && \
 		uv run ruff check . && \
@@ -183,12 +178,11 @@ check-integration: ## Run Go, Python, demo, and e2e integration tests sequential
 	$(MAKE) --no-print-directory check-integration-demo && \
 	$(MAKE) --no-print-directory check-integration-portal
 
-check-integration-core: ## Phase 1: Go (-p 1), sdk/, mcp/, and core e2e/ integration tests on generic fixture
+check-integration-core: ## Phase 1: Go (-p 1), mcp/, and core e2e/ integration tests on generic fixture
 	@phase=check-integration-core; $(PHASE_TRAP); \
 	cd controlplane && \
 		go run ./internal/testdb/withdb --secondary --extra-ddl ../controlplane/internal/testdb/testdata/generic_fixture.sql -- bash -euo pipefail -c ' \
 			go test -v -p 1 -tags integration ./... && \
-			(cd ../sdk && uv run python -m pytest -q -m integration) && \
 			(cd ../mcp && uv run pytest -q -m integration) && \
 			(cd ../e2e && uv run pytest -q -m "integration and not demo and not deployed and not portal_deployed" --ignore=tests/test_multi_run_isolation.py)'
 

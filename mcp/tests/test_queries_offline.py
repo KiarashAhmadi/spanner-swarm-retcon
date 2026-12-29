@@ -12,10 +12,10 @@ from google.api_core import datetime_helpers
 from google.api_core import exceptions as google_exceptions
 from google.cloud.spanner_v1 import param_types
 from google.cloud.spanner_v1.data_types import JsonObject
-from retcon.catalog import Catalog
-from retcon.errors import UnboundedQueryError
-from retcon.types import TRACKING_MODE_SIDECAR, RowSource
 
+from retcon_mcp._internal.catalog import Catalog
+from retcon_mcp._internal.errors import UnboundedQueryError
+from retcon_mcp._internal.types import TRACKING_MODE_SIDECAR, RowSource
 from retcon_mcp.queries import (
     SCALAR_PARAM_TYPES,
     NamedQueryParam,

@@ -14,10 +14,18 @@ from google.cloud import spanner
 from google.cloud.spanner_v1 import param_types
 from google.cloud.spanner_v1.data_types import JsonObject
 
-from retcon.catalog import Catalog, TableSchema
-from retcon.errors import QuarantinedError, TransactionStateError, UnboundedQueryError
-from retcon.rowkey import encode_row_key_typed, extract_table_key, normalize_base64_bytes
-from retcon.types import (
+from retcon_mcp._internal.catalog import Catalog, TableSchema
+from retcon_mcp._internal.errors import (
+    QuarantinedError,
+    TransactionStateError,
+    UnboundedQueryError,
+)
+from retcon_mcp._internal.rowkey import (
+    encode_row_key_typed,
+    extract_table_key,
+    normalize_base64_bytes,
+)
+from retcon_mcp._internal.types import (
     AGGREGATE_ROW_LIMIT,
     HANDOFF_CANCELLED,
     RETCON_STEP_ID_COL,

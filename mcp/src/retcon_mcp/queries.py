@@ -12,17 +12,17 @@ from typing import Any
 
 from google.api_core import exceptions as google_exceptions
 from google.cloud.spanner_v1.data_types import JsonObject
-from retcon.catalog import Catalog, spanner_param_type
-from retcon.errors import UnboundedQueryError
-from retcon.reader import check_sql_allowed
-from retcon.rowkey import normalize_base64_bytes
-from retcon.types import (
+
+from retcon_mcp._internal.catalog import Catalog, spanner_param_type
+from retcon_mcp._internal.errors import UnboundedQueryError
+from retcon_mcp._internal.reader import check_sql_allowed
+from retcon_mcp._internal.rowkey import normalize_base64_bytes
+from retcon_mcp._internal.types import (
     TABLE_NAMED_QUERIES,
     TRACKING_MODE_INLINE,
     RowSource,
     normalize_timestamp,
 )
-
 from retcon_mcp.schema import coerce_typed_value, spanner_type_to_json_schema
 
 NAMED_QUERY_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,47}$")

@@ -73,7 +73,7 @@ go test ./...
 go run ./internal/testdb/withdb --secondary --extra-ddl ./internal/testdb/testdata/generic_fixture.sql -- go test -p 1 -tags integration ./...
 ```
 
-From the repository root, `make check` runs all offline checks and `make check-integration` runs Go, Python SDK, MCP, demo, and end-to-end integration tests together in temporary databases.
+From the repository root, `make check` runs all offline checks and `make check-integration` runs Go, MCP, demo, and end-to-end integration tests together in temporary databases.
 
 ## Container Build
 

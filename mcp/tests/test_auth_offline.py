@@ -13,10 +13,10 @@ from typing import Any
 import anyio
 import httpx
 import pytest
-from retcon.catalog import Catalog
-from retcon.types import CommitResult, Handoff
 
 from retcon_mcp.__main__ import build_parser, main, resolve_auth_mode
+from retcon_mcp._internal.catalog import Catalog
+from retcon_mcp._internal.types import CommitResult, Handoff
 from retcon_mcp.auth import (
     ALLOWED_BOUND_KINDS,
     AUTH_MODE_CLOUD_RUN,

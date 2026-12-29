@@ -1,6 +1,6 @@
 # Retcon Contracts
 
-Binding shared contract across the Go control plane (`controlplane/`), operator dashboard (`dashboard/`), Retcon Spanner MCP server (`mcp/`), Python agent SDK (`sdk/`, folding into private `retcon_mcp._internal` internals under M13 per [D38](decisions.md)), schema (`schema/`), demo (`demo/`), and end-to-end tests (`e2e/`). Do not deviate without agreement across all affected components.
+Binding shared contract across the Go control plane (`controlplane/`), operator dashboard (`dashboard/`), Retcon Spanner MCP server (`mcp/`, including its private Python engine under `mcp/src/retcon_mcp/_internal/` per [D38](decisions.md)), schema (`schema/`), demo (`demo/`), and end-to-end tests (`e2e/`). Do not deviate without agreement across all affected components.
 
 ## 1. Row Key Encoding
 
@@ -22,7 +22,7 @@ Binding shared contract across the Go control plane (`controlplane/`), operator 
 
 - **Go vs. Python `BYTES` convention (no double-encoding):**
   - **Go:** `[]byte` holds raw bytes (base64-encoded on `RowKey` encode, raw `[]byte` returned by `ParseRowKeyTyped`). When `RowKeyTyped` receives a `string` for `baseType == "BYTES"` (e.g. from `GenericColumnValue`), it validates standard padded base64 and emits it directly without double-encoding.
-  - **Python:** `google-cloud-spanner` accepts and returns **base64-encoded** `bytes` (e.g. `b"3q2+7w=="`, `b""`). The `retcon` Python SDK follows that exact convention: `BYTES` values are validated base64-encoded `bytes` (or ASCII `str`), validated with `base64.b64decode(v, validate=True)` and canonicalized to `base64.b64encode(raw).decode("ascii")` without double-encoding. `KeySet`, mutations, and query params pass canonical base64 `bytes`.
+  - **Python:** `google-cloud-spanner` accepts and returns **base64-encoded** `bytes` (e.g. `b"3q2+7w=="`, `b""`). The Python engine inside `retcon-mcp` follows that exact convention: `BYTES` values are validated base64-encoded `bytes` (or ASCII `str`), validated with `base64.b64decode(v, validate=True)` and canonicalized to `base64.b64encode(raw).decode("ascii")` without double-encoding. `KeySet`, mutations, and query params pass canonical base64 `bytes`.
 - Shared golden test vectors live in `schema/rowkey_vectors.json` (7 untyped legacy vectors without `"types"` plus typed vectors with `"types"` covering all 7 PK types, normalization edge cases, and a 7-column composite key) and are tested for both encoding and decoding by Go and Python.
 
 ## 2. Business Tables & Multi-Schema Discovery
@@ -277,7 +277,7 @@ CREATE PROPERTY GRAPH retcon.RetconGraph
 ### Demo & Test Fixture Schemas (Outside `schema/`)
 
 - **`demo/schema/support_swarm.sql`**: E-commerce demo business tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory` with `ARRAY<FLOAT32>(vector_length=>768)` exact KNN via `COSINE_DISTANCE`), `CustomerId` indexes, and `SupportGraph`.
-- **`controlplane/internal/testdb/testdata/generic_fixture.sql`**: Neutral domain-agnostic fixture used by non-demo Go, Python SDK, and core E2E integration tests (`Entities`, `EntityLinks`, `Records`, `Embeddings`, `EntityGraph`, customer named schema `app.Assets`, untracked default-schema `Actions`, and untracked `UntrackedNotes`).
+- **`controlplane/internal/testdb/testdata/generic_fixture.sql`**: Neutral domain-agnostic fixture used by non-demo Go, MCP, and core E2E integration tests (`Entities`, `EntityLinks`, `Records`, `Embeddings`, `EntityGraph`, customer named schema `app.Assets`, untracked default-schema `Actions`, and untracked `UntrackedNotes`).
 
 ## 4. Contamination Semantics
 
@@ -292,7 +292,7 @@ Known MVP limitation: readers of a scope from which poison *removed* a row are n
 
 Blast-radius traversal uses hop-by-hop BFS (not quantified path patterns, which enumerate walks) over `retcon.RetconGraph`.
 
-## 5. SDK Commit Gate
+## 5. Commit Gate
 
 Executed first inside the read-write transaction (and therefore re-executed on every Spanner retry), under default serializable isolation. Reject with `QuarantinedError` if any of the following holds:
 
@@ -326,7 +326,7 @@ For each `(TableName, RowKey)` written by contaminated steps with contaminated c
 
 - `base` = row version at $C_1 - 1\mu\text{s}$.
 - `poisonCols` = union of column diffs `(row@(Ci - 1µs) -> row@Ci)` across $i = 1..n$ (excluding tracking columns).
-- `healthyCols` = union of column diffs `(row@Ci -> row@(C(i+1) - 1µs))` for $i = 1..n-1$ and `(row@Cn -> current)` (excluding tracking columns). Diffing against `current` also detects rogue writes that bypassed the SDK.
+- `healthyCols` = union of column diffs `(row@Ci -> row@(C(i+1) - 1µs))` for $i = 1..n-1$ and `(row@Cn -> current)` (excluding tracking columns). Diffing against `current` also detects rogue writes that bypassed `retcon-mcp`.
 - `cleanWriteAfterPoison` = true when ``retcon.RowWrites@{FORCE_INDEX=`retcon.RowWritesByRow`}`` has any row for `(TableName, RowKey)` with `CommitTs > C1` authored by a `StepId` outside the contaminated cone (read in the same transaction as `current`).
 
 Decision rules (implemented as one pure planner function shared by dry-run preview and resolve):
@@ -382,7 +382,7 @@ Packages under `controlplane/`:
 - `internal/migrate` & `cmd/migrate`: embeds a byte-for-byte copy of `schema/migrations/0001_retcon_core.sql` (`core_schema.sql` / `CoreSchemaSQL`, verified by `TestEmbeddedCoreSchemaMatchesMigration`) so container builds (`controlplane/Dockerfile`, whose build context is `controlplane/`) stay self-contained; exports `EmbeddedCoreStatements`, `LoadDDLPaths`, `CreateDatabaseWithExtraDDL`, `CreateDatabaseRaw`, and `UpdateDatabaseDDL`.
 - `internal/attach` & `cmd/retcon`: onboarding, upgrade, clean-view, and declarative configuration CLI (`inspect [--json]`, `attach --tables=... | --all-tables [--mode=inline|sidecar] [--hidden-columns=auto|true|false] [--retention=7d] [--dry-run | --apply]`, `detach [--tables=... | --all] [--drop-columns] [--force] [--dry-run | --apply]`, `upgrade [--dry-run | --apply]`, `retire-actions [--ack-file=<path>] [--dry-run | --apply]`, `views --tables=... | --all-tracked [--dry-run | --apply]`, `apply -f <retcon.yaml> [--database=<id>] [--dry-run | --apply] [--prune]`, `registry -f <retcon.yaml>`). `attach`, `detach`, `upgrade`, `retire-actions`, `views`, and `apply` default to `--dry-run`; `--apply` executes DDL via `UpdateDatabaseDdl` and transactional metadata updates without recreating the database or touching customer rows. Passing `--stream` to `inspect`, `attach`, or `detach` is rejected with migration guidance pointing to the M12 cutover runbook. `upgrade` diffs the embedded declarative core schema against `INFORMATION_SCHEMA` and only emits additive `CREATE TABLE`, `CREATE INDEX`, and nullable `ALTER TABLE ... ADD COLUMN` statements (refusing any other schema difference, D20), leaving legacy drift tables and change streams untouched with an informational warning. `detach --all` refuses and reports every change stream watching any `retcon.*` table (and `--drop-columns` refuses when a stream explicitly tracks `RetconStepId` or `RetconCommitTs`) rather than silently dropping a stream (D37). Packaged at `/usr/local/bin/retcon` alongside `coordinator` and `guard`.
 - `internal/config`: strict declarative `retcon.yaml` (`apiVersion: retcon.dev/v1`) parser (env placeholder interpolation `${VAR}` / `${VAR:-default}` inside string scalar values, unknown-key and duplicate-key rejection, rejection of obsolete `databases[].drift` and `databases[].stream` with migration guidance pointing to the M12 cutover runbook, and full schema validation), `RETCON_REGISTRY` JSON exporter (`[{"id","project","instance","database","service_account"}]`), and idempotent planner/applier reconciling DDL (attach/upgrade + optional `<Table>_Clean` views) and metadata rows across the four tables `retcon.TrackedTables`, `retcon.TablePolicies`, `retcon.GuardRules`, and `retcon.NamedQueries` (leaving absent rows untouched unless `--prune`, preserving `GuardRules.LastRunAt`, and leaving any legacy `retcon.DriftRules` rows unread and unpruned). Example manifest: `infra/retcon.example.yaml`.
-- `internal/testdb`: `Client(t)`, `Commit(t, StepSpec)` fixture matching SDK writes, neutral fixture `testdata/generic_fixture.sql`, and `cmd` `internal/testdb/withdb` (supporting repeatable `--extra-ddl <path>`).
+- `internal/testdb`: `Client(t)`, `Commit(t, StepSpec)` fixture matching `retcon-mcp` writes, neutral fixture `testdata/generic_fixture.sql`, and `cmd` `internal/testdb/withdb` (supporting repeatable `--extra-ddl <path>`).
 - `internal/lineage`: `BlastRadius(ctx, txn *spanner.ReadOnlyTransaction, stepID, incidentID string) (*Cone, error)` returning `Cone` (`Steps`, `Rows` with contaminated commit times, `Handoffs`).
 - `internal/registry`: multi-database configuration loader (`RETCON_REGISTRY` inline JSON array `[{"id","project","instance","database","service_account"}]` or `RETCON_REGISTRY_FILE`, falling back to `RETCON_SPANNER_PROJECT` / `RETCON_SPANNER_INSTANCE` / `RETCON_DATABASE` with `id = RETCON_DATABASE`) and isolated per-database Spanner client opener with optional IAM service account impersonation (`spanner.Scope`).
 - `internal/contain`, `internal/api` + `cmd/coordinator` (`internal/api/resolve.go`, `internal/api/replay.go`, `internal/api/alerts.go`, `internal/api/triggers.go`, `internal/api/dashboard.go`, and `internal/api/multidb.go` wire resolve, replay, alerts, guard triggers, read-only dashboard, and multi-database routing).
@@ -431,38 +431,17 @@ Dashboard proxy contract (`dashboard/`, D14, D24; listens on `PORT`, default `80
 - Fails closed at startup unless `RETCON_IAP_AUDIENCE` is configured (`/projects/<PROJECT_NUMBER>/locations/<REGION>/services/retcon-dashboard`) or `RETCON_IAP_DISABLED=true` with an empty audience (local dev only). When IAP is enabled, every `/api/*` request must carry a valid `X-Goog-IAP-JWT-Assertion` header (ES256 JWK, `iss == "https://cloud.google.com/iap"`, matching `aud`).
 - Server-side identity stamping (D16): on both unprefixed (`/api/...`) and database-prefixed (`/api/db/{db}/...`) routes, overwrites `flagged_by` on `POST .../incidents` and `resolved_by` on `POST .../incidents/{id}/reviews` with the verified operator email before forwarding (removing case-folding duplicate keys; client-supplied values are never trusted).
 
-## 12. Python SDK (`retcon`)
+## 12. Standalone Python SDK (Removed in M13.5, D38)
 
-> **Transition notice ([D38](decisions.md), M13):** The standalone `retcon-sdk` distribution, public `retcon` Python import, and generic external `Turn.commit(in_transaction=...)` callback are superseded by D38. During M13.2–M13.4, `sdk/` remains in place while callers migrate onto `retcon-mcp`. In M13.5, the engine moves into private `retcon_mcp._internal` internals (no public import, no compatibility package), and `in_transaction` is replaced by a narrow, typed, server-private D31 pending-turn completion participant (see §14.2).
+The standalone `retcon-sdk` distribution, public `retcon` Python import, and generic external `Turn.commit(in_transaction=...)` callback were removed in M13.5 per [D38](decisions.md) (no compatibility package). The Python snapshot, lineage, row-key, read-only policy, and commit-gate engine now lives privately under `mcp/src/retcon_mcp/_internal/` (never re-exported from `retcon_mcp`), and `in_transaction` is replaced by a narrow, typed, server-private D31 pending-turn completion participant (see §14.2). All callers — agents and trusted `IMPORT`/`HUMAN` writers alike — access tracked tables strictly through `retcon-mcp` (§14).
 
-```python
-client = retcon.Client(project, instance, database)
-client.refresh_catalog()
-agent = client.agent(agent_id, run_id=None, kind="AGENT")  # resumes the conversation's last step
-turn = agent.turn(handoff=None)
-turn = client.resume_turn(agent_id=..., run_id=..., kind="AGENT", prev_step_id=None, turn_seq=0, handoff=None)  # reconstructs Turn without querying Spanner (D31)
-turn.export_read_state() -> dict[str, Any]  # JSON-safe snapshot_ts (nanosecond RFC3339), reads, checked_rows, scopes
-turn.restore_read_state(state) -> None      # restores exported state into a fresh open turn before any read
-turn.get(table, key) -> dict | None
-turn.query(table, where={...}, order_by=None, limit=50) -> list[dict]
-turn.aggregate(table, "COUNT"|"SUM"|"MIN"|"MAX"|"AVG", column=None, where={...})  # filter required; reads rows (cap 1000) and computes locally so every row is recorded
-turn.vector_search(table, column, vector, k=5, where=None) -> list[dict]
-turn.sql(statement, params, param_types, sources=[RowSource(table, key=[...], step="RetconStepId")], max_rows=None)  # SQL or GQL; aggregates/GROUP BY rejected; for INLINE sources, step is required in result fields; for SIDECAR sources, step may be None (or omitted "RetconStepId") and is resolved from retcon.RowHeads at snapshot_ts; when max_rows is set (positive int), streams at most max_rows + 1 rows and raises UnboundedQueryError before capturing snapshot_ts or recording lineage/scopes if exceeded (I11)
-turn.think(fn, *args)  # LLM call; raises if a commit is running
-turn.insert(table, row)
-turn.update(table, row)
-turn.delete(table, key)
-turn.handoff(to_agent, payload, *, handoff_id=None) -> str
-turn.commit(*, step_id=None, in_transaction=None) -> CommitResult(step_id, commit_ts)  # in_transaction(txn) runs before gate reads
-client.receive_handoffs(max_duration="5s", *, to_agent=None) -> Iterator[Handoff]
-# Errors: QuarantinedError, UnboundedQueryError, HandoffConsumedError, DuplicateWriteError, TransactionStateError, ReadOnlyTableError
-```
+Internal engine invariants preserved behind `retcon-mcp`:
 
-- All reads in a turn share one snapshot timestamp: the first read is a strong single-use read that captures the read timestamp; subsequent reads use single-use reads at that exact timestamp, so no transaction stays open during `think()` (I3).
-- Every read performs a strong quarantine check and raises `QuarantinedError` early (D8).
-- `commit()` uses mutations only (no DML) in order: gate reads, `CURRENT_TIMESTAMP`, then writes (`AgentSteps` / `Handoffs` parent mutations before interleaved child/queue `send` mutations).
-- `TableSchema` exposes `policy` loaded from `retcon.TablePolicies` (default `"MVCC_RESTORE"`). `turn.insert()`, `turn.update()`, and `turn.delete()` on a `READ_ONLY_TRACKED` table immediately raise `ReadOnlyTableError`, and `commit()` re-reads `retcon.TablePolicies` inside the commit transaction so stale catalogs cannot bypass the guard.
-- Writing the same `(table, key)` twice in one turn raises an error.
+- All reads in a turn share one snapshot timestamp: the first read is a strong single-use read that captures the read timestamp; subsequent reads use single-use reads at that exact timestamp, so no transaction stays open while the caller thinks between tool calls (I3).
+- Every read performs a strong quarantine check and raises `QuarantinedError` early (D8), mapped to a structured `QUARANTINED` MCP error.
+- `commit()` uses mutations only (no DML) in order: the server-private D31 `PendingTurnCompletion` check/update (short-circuiting on already-`COMMITTED` turns), gate reads, `CURRENT_TIMESTAMP`, then writes (`AgentSteps` / `Handoffs` parent mutations before interleaved child/queue `send` mutations).
+- `TableSchema` exposes `policy` loaded from `retcon.TablePolicies` (default `"MVCC_RESTORE"`). `insert()`, `update()`, and `delete()` on a `READ_ONLY_TRACKED` table immediately raise `ReadOnlyTableError`, and `commit()` re-reads `retcon.TablePolicies` inside the commit transaction so stale catalogs cannot bypass the guard.
+- Writing the same `(table, key)` twice in one turn raises `DuplicateWriteError`.
 
 ## 13. Testing Conventions
 
@@ -470,13 +449,13 @@ client.receive_handoffs(max_duration="5s", *, to_agent=None) -> Iterator[Handoff
 - `make check` runs all offline checks plus `go vet -tags integration ./...`, `go mod tidy -diff`, pinned `staticcheck` and `deadcode` in both Go modules (with `-tags integration` in `controlplane/`), the Markdown link and path checks in `e2e/tests/test_docs.py`, the single-typecheck dashboard frontend build and tests (`npm run build:all && npm test`), and individual `bash -n` syntax checks across `infra/*.sh`. Its independent offline groups have no shared writes, so `make -j2 check` is supported alongside serial `make check`.
 - Focused targets (`make check-web`, `make check-portal`, `make check-deploy`, `make check-integration-core`, `make check-integration-demo`, `make check-integration-portal`) reuse the same recipes and report elapsed time and outcome per phase. They are for fast iteration only and never replace `make check` before every commit or `make check-integration` for completion.
 - `go run ./internal/testdb/withdb [--secondary] [--extra-ddl <path>]... -- <cmd>` creates `rt_<random>` (max 30 chars) with core `schema/migrations/` plus any `--extra-ddl` workload/fixture files, sets `RETCON_TEST_DATABASE` (and, with `--secondary`, creates and always drops a second temporary database exported as `RETCON_TEST_DATABASE_B`), runs `<cmd>`, drops all temporary databases on success, failure, `SIGINT`, and `SIGTERM`, and waits/retries if the instance is at its database limit.
-- `make check-integration` runs three temporary-database passes strictly sequentially (even under parallel `make -j`), reporting elapsed time and outcome per phase: (1) `check-integration-core` — Go `controlplane/`, Python `sdk/`, Python `mcp/`, and core `e2e/` tests (excluding `e2e/tests/test_multi_run_isolation.py`) against two temporary databases (`withdb --secondary --extra-ddl ../controlplane/internal/testdb/testdata/generic_fixture.sql`); (2) `check-integration-demo` — `demo/` swarm integration tests (`-m "integration and not portal_integration"`) and `e2e/tests/test_multi_run_isolation.py` against `demo/schema/support_swarm.sql`; (3) `check-integration-portal` — `demo/` Cloud Support Portal integration tests (`-m portal_integration`) against the layered fixture (`--extra-ddl ../demo/schema/support_swarm.sql --extra-ddl ../demo/schema/support_portal.sql`). `make check-demo` uses `--extra-ddl ../demo/schema/support_swarm.sql`.
+- `make check-integration` runs three temporary-database passes strictly sequentially (even under parallel `make -j`), reporting elapsed time and outcome per phase: (1) `check-integration-core` — Go `controlplane/`, Python `mcp/`, and core `e2e/` tests (excluding `e2e/tests/test_multi_run_isolation.py`) against two temporary databases (`withdb --secondary --extra-ddl ../controlplane/internal/testdb/testdata/generic_fixture.sql`); (2) `check-integration-demo` — `demo/` swarm integration tests (`-m "integration and not portal_integration"`) and `e2e/tests/test_multi_run_isolation.py` against `demo/schema/support_swarm.sql`; (3) `check-integration-portal` — `demo/` Cloud Support Portal integration tests (`-m portal_integration`) against the layered fixture (`--extra-ddl ../demo/schema/support_swarm.sql --extra-ddl ../demo/schema/support_portal.sql`). `make check-demo` uses `--extra-ddl ../demo/schema/support_swarm.sql`.
 - Go integration tests run with `-p 1`. Because tests share one database within a phase, every test uses fresh UUIDs and asserts only on its own IDs.
 - Test names/docstrings explicitly name the invariant IDs they verify (e.g. `TestI4_...`).
 
 ## 14. Retcon Spanner MCP Server (`retcon-mcp`, D25, D29, D30, D31, D32, D38)
 
-Python MCP server package (`mcp/`, currently depending on `retcon-sdk` and folding the Python engine into private `retcon_mcp._internal` internals in M13.5 per D38) serving stdio (`--transport stdio`) and streamable HTTP (`--transport http`, mounted at `/mcp` with `stateless_http=True` by default, plus `GET /health` returning `200 {"status":"ok"}` on `0.0.0.0:${PORT:-8080}`). Under D38, `retcon-mcp` is the sole tracked Cloud Spanner access gateway for all callers (agents and trusted `IMPORT`/`HUMAN` backends alike) once M13.2–M13.4 complete. Requires `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE` explicitly; `--turn-ttl-seconds` / `RETCON_MCP_TURN_TTL_SECONDS` configures pending turn TTL (default `1800`).
+Python MCP server package (`mcp/`, embedding the private Python engine under `mcp/src/retcon_mcp/_internal/` per D38) serving stdio (`--transport stdio`) and streamable HTTP (`--transport http`, mounted at `/mcp` with `stateless_http=True` by default, plus `GET /health` returning `200 {"status":"ok"}` on `0.0.0.0:${PORT:-8080}`). Under D38, `retcon-mcp` is the sole tracked Cloud Spanner access gateway for all callers (agents and trusted `IMPORT`/`HUMAN` backends alike). Requires `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE` explicitly; `--turn-ttl-seconds` / `RETCON_MCP_TURN_TTL_SECONDS` configures pending turn TTL (default `1800`).
 
 - **Caller identity binding & authentication (D30, I13):**
   - `--auth-mode` / `RETCON_MCP_AUTH_MODE` selects `cloud-run` or `none`. When unset (or empty), `--transport http` (and `create_http_app`) defaults to `cloud-run` (fail closed), while `--transport stdio` (and direct in-process `RetconMCPServer(client)` construction) defaults to `none` (principal `'local'`).
@@ -487,15 +466,15 @@ Python MCP server package (`mcp/`, currently depending on `retcon-sdk` and foldi
 
 - **Turn lifecycle (durable state in `retcon.PendingTurns`, D31; no in-process turn state or handoff cache):**
   - `begin_turn({agent_id, run_id?, handoff_id?, kind?})` -> `{turn_id, agent_id, run_id, turn_seq, prev_step_id}` (inserts an `OPEN` row owned by the caller `Principal`, defaulting to `'local'`, with pre-allocated `StepId`, `Version = 0`, and `ExpiresAt = CURRENT_TIMESTAMP() + ttl_seconds`; persists only `{handoff_id, step_id, to_agent}` for consumed handoffs, never the payload).
-  - `commit_turn({turn_id})` -> `{turn_id, step_id, commit_ts, run_id, turn_seq}` (replays staged ops and marks the row `COMMITTED` with `State = '{}'` inside the SDK commit transaction; idempotent across duplicate/concurrent calls; `QuarantinedError` and `HandoffConsumedError` delete the `OPEN` row).
+  - `commit_turn({turn_id})` -> `{turn_id, step_id, commit_ts, run_id, turn_seq}` (replays staged ops and marks the row `COMMITTED` with `State = '{}'` inside the engine commit transaction; idempotent across duplicate/concurrent calls; `QuarantinedError` and `HandoffConsumedError` delete the `OPEN` row).
   - `abort_turn({turn_id})` -> `{turn_id, aborted: true}` (deletes the `OPEN`, non-expired row owned by the caller).
   - Reads and staged writes use optimistic concurrency on `Version` (up to 3 retries on conflict) and enforce a 4 MiB UTF-8 cap on `State`. Expired turns, wrong-principal requests, and unknown IDs return `UNKNOWN_TURN`.
 - **Per-table tools** generated dynamically from `INFORMATION_SCHEMA`, `retcon.TrackedTables`, and `retcon.TablePolicies` (named-schema tables map `.` to `__`, e.g. `app.Assets` -> `app__Assets`; no raw SQL tool is ever exposed):
   - `get_<S>({turn_id, key: {<pk>: ...}})` -> `{found, row}`
   - `query_<S>({turn_id, where?: {...}, order_by?, limit?})` -> `{rows, count}`
-  - `aggregate_<S>({turn_id, op, column?, where: {...}})` -> `{op, column, value}` (non-empty `where` required in JSON Schema with `minProperties: 1` and re-enforced by the SDK, I11)
+  - `aggregate_<S>({turn_id, op, column?, where: {...}})` -> `{op, column, value}` (non-empty `where` required in JSON Schema with `minProperties: 1` and re-enforced by the engine, I11)
   - `vector_search_<S>({turn_id, column?, vector, k?, where?})` -> `{rows, count}` (generated only for tables with `ARRAY<FLOAT32>` or `ARRAY<FLOAT64>` columns)
-  - `insert_<S>({turn_id, row})`, `update_<S>({turn_id, row})`, `delete_<S>({turn_id, key})` -> `{staged: true, op, table}` (omitted for `READ_ONLY_TRACKED` tables; SDK write rejection still enforces read-only tables on stale caches)
+  - `insert_<S>({turn_id, row})`, `update_<S>({turn_id, row})`, `delete_<S>({turn_id, key})` -> `{staged: true, op, table}` (omitted for `READ_ONLY_TRACKED` tables; engine write rejection still enforces read-only tables on stale caches)
 - **Named queries (`retcon.NamedQueries`, D32):**
   - Operators declare parameterized SQL or GQL queries under `queries:` per database in `retcon.yaml` (`name` matching `^[A-Za-z][A-Za-z0-9_]{0,47}$`, optional `description` up to 1024 chars, `sql`, optional scalar `params` from the 11 Spanner scalar types with `required` defaulting to `true`, non-empty `sources` referencing declared tracked tables with `step` required for `INLINE` and optional for `SIDECAR`, `max_rows` defaulting to `200` within `1..1000`, `enabled` defaulting to `true`), reconciled by `retcon apply` (dry-run, idempotent, and `--prune`).
   - At startup (and on `refresh()` unless explicit `named_queries` were injected), `retcon-mcp` loads enabled rows from `retcon.NamedQueries` (returning an empty list with a warning if the table does not exist yet on pre-M9.3 databases) and registers each valid query as `run_<name>({turn_id, params?})` -> `{rows, count}` (`params` is required in the JSON Schema only when at least one parameter has `required: true`). Malformed rows, invalid queries (aggregates/`GROUP BY`, unknown source table, wrong PK arity, missing `INLINE` `step`, invalid names/types, or out-of-range `MaxRows`), and tool-name collisions are logged as errors and skipped without crashing server startup.
@@ -516,7 +495,7 @@ To allow callers (such as the Cloud Support Portal writing `Tickets.UpdatedAt` a
 
 ### 14.2 Private Engine Boundary (D38 Contract 4, M13.5)
 
-- **Internal layout:** The engine modules (`catalog`, `client`, `committer`, `errors`, `reader`, `rowkey`, `types`, and `py.typed`) move from `sdk/src/retcon/` into a private `_internal` subpackage under `mcp/src/retcon_mcp/` (`retcon_mcp._internal.*`). `mcp/src/retcon_mcp/__init__.py` (`__all__`) never re-exports any `_internal` symbol.
+- **Internal layout:** The engine modules (`catalog`, `client`, `committer`, `errors`, `reader`, `rowkey`, `types`, and `py.typed`) live in the private `_internal` subpackage under `mcp/src/retcon_mcp/` (`retcon_mcp._internal.*`). `mcp/src/retcon_mcp/__init__.py` (`__all__`) never re-exports any `_internal` symbol.
 - **Breaking removal:** The standalone `retcon-sdk` distribution, public `retcon` Python import, and generic external `Turn.commit(in_transaction=...)` callback are removed with no compatibility package. D30–D32 and both public transports (stdio and streamable HTTP) remain supported.
 - **Server-private D31 participant:** `in_transaction` is replaced by a narrow, typed, server-only pending-turn completion participant that verifies `Principal` ownership, `Status` (`OPEN` vs. `COMMITTED`), `Version`, and `ExpiresAt > now_ts`, and updates `Status = 'COMMITTED'`, `State = '{}'`, `Version = version + 1`, and `UpdatedAt = spanner.COMMIT_TIMESTAMP` **in the same retried transaction** as the commit gate, lineage writes, handoff ack/send, and business mutations. Failed commits leave no false completion.
 - **Enforcement:** Automated AST import-boundary tests (covering `import`, `from ... import ...`, and aliases) and `__all__` export checks verify that no file outside `mcp/` imports `retcon`, `retcon_sdk`, or `retcon_mcp._internal`, alongside the existing worker guard in `demo/tests/test_portal_offline.py`.
@@ -527,7 +506,7 @@ The isolated Cloud Support Portal layers `demo/schema/support_portal.sql` strict
 
 - **Declarative Retcon manifest (`infra/support-portal.example.yaml`):** Tracks all 10 business tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory`, `OrderItems`, `ShipmentEvents`, `CaseMessages`, `WorkReceipts`) with `tracking: inline`, `policy: MVCC_RESTORE`, and `clean_view: true`; configures `refund-velocity` guard in `preview` mode; and registers named query `customer_links` (`max_rows: 200`, exposed by `retcon-mcp` as `run_customer_links`).
 - **Support proxy mode (`dashboard/support.go`, `RETCON_APP_MODE=support`):** Default `RETCON_APP_MODE=operator` is unchanged. In `support` mode, the proxy requires `RETCON_CONTROLLER_URL`, verifies IAP JWTs (unless `RETCON_IAP_DISABLED=true` in local dev), serves `GET /health` and `GET /api/me` (`{email, role, auth_mode, dashboard_url, database_id}`), resolves `role` (`supervisor` if in `RETCON_SUPERVISOR_USERS`, else `staff`), strips client-supplied `X-Retcon-Portal-*` headers, stamps `X-Retcon-Portal-User` and `X-Retcon-Portal-Role`, and forwards allowlisted `/api/desk/*` routes (plus `Idempotency-Key`) to the controller using an OIDC ID token.
-- **Backend services (`demo/src/retcon_demo/portal/`):** Three entrypoints packaged in `demo/Dockerfile` (built via `demo/cloudbuild.yaml`): `retcon-portal-controller` (desk API, worker lease/budget/lifecycle API, scheduler `/internal/reconcile`, Cloud Tasks outbox enqueueing), `retcon-portal-worker` (Cloud Tasks `POST /tasks/execute`; zero Spanner IAM and zero Spanner/SDK imports; accesses business data strictly via `retcon-mcp`), and `retcon-portal-bootstrap` (fail-closed fresh DB creation, ownership marker in `portal.Meta`, catalog seed, and intake enablement). Under D38 (M13.3), `retcon-portal-controller` also executes all tracked business writes and controller-owned seeding (`POST /internal/seed`) through `retcon-mcp` per §16.1.
+- **Backend services (`demo/src/retcon_demo/portal/`):** Three entrypoints packaged in `demo/Dockerfile` (built via `demo/cloudbuild.yaml`): `retcon-portal-controller` (desk API, worker lease/budget/lifecycle API, scheduler `/internal/reconcile`, Cloud Tasks outbox enqueueing), `retcon-portal-worker` (Cloud Tasks `POST /tasks/execute`; zero Spanner IAM and zero Spanner or private-engine imports; accesses business data strictly via `retcon-mcp`), and `retcon-portal-bootstrap` (fail-closed fresh DB creation, ownership marker in `portal.Meta`, and intake flag management; seeding is controller-owned via `POST /internal/seed`). Under D38 (M13.3), `retcon-portal-controller` also executes all tracked business writes and controller-owned seeding (`POST /internal/seed`) through `retcon-mcp` per §16.1.
 
 ## 16. M13 Tracked-Gateway Contracts (D38)
 
@@ -535,9 +514,9 @@ Approved under [D38](decisions.md) before moving any code. No Cloud Spanner sche
 
 ### 16.1 Contract 1 — Cloud Support Portal Two-Phase Write & Recovery Protocol (M13.3)
 
-**Write-path inventory (`demo/src/retcon_demo/portal/store.py`):** All **nine** `self.client.agent(...)` paths migrate onto `retcon-mcp` — **eight** `Turn.commit(in_transaction=...)` callback commits (**six** with explicit `step_id`, **two** without) plus **one** ordinary catalog commit:
+**Write-path inventory (`demo/src/retcon_demo/portal/store.py`):** All **nine** tracked write paths run over `retcon-mcp` via `demo/src/retcon_demo/portal/pending_ops.py` (replacing **eight** former `Turn.commit(in_transaction=...)` callback commits — **six** with explicit `step_id`, **two** without — plus **one** ordinary catalog commit):
 
-| # | Method | Write path | Agent ID pattern | Kind | Current `Turn.commit` shape |
+| # | Method | Write path | Agent ID pattern | Kind | Former `Turn.commit` shape |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 1 | `seed_base_store` | Base catalog | `portal-seed` | `IMPORT` | Ordinary commit (no callback, no `step_id`) |
 | 2 | `seed_base_store` | Sample tickets | `portal-seed` | `IMPORT` | `in_transaction` callback (no explicit `step_id`) |
@@ -610,7 +589,7 @@ Register two bounded named queries in `infra/retcon.example.yaml` (`retcon.Named
 
 ### 16.4 Contract 4 — Private Engine Boundary (M13.5)
 
-See §14.2 above: `sdk/src/retcon/` folds into private `retcon_mcp._internal` internals (never re-exported from `retcon_mcp.__init__`), the public `retcon` import and generic `Turn.commit(in_transaction=...)` callback are removed with no compatibility package, and D31 pending-turn completion runs through a narrow, typed, server-private participant inside the same retried transaction.
+See §14.2 above: the Python engine lives in private `retcon_mcp._internal` internals (never re-exported from `retcon_mcp.__init__`), the public `retcon` import and generic `Turn.commit(in_transaction=...)` callback are removed with no compatibility package, and D31 pending-turn completion runs through a narrow, typed, server-private participant inside the same retried transaction.
 
 ### 16.5 Staged Rollout, Isolated Verification & Rollback
 

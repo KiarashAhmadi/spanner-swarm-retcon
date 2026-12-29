@@ -9,9 +9,10 @@ from typing import Any
 
 import mcp.types as mcp_types
 from google.api_core.exceptions import Aborted, DeadlineExceeded, ServiceUnavailable
-from retcon.catalog import Catalog, TableSchema
-from retcon.client import Client, Turn
-from retcon.errors import (
+
+from retcon_mcp._internal.catalog import Catalog, TableSchema
+from retcon_mcp._internal.client import Client, Turn
+from retcon_mcp._internal.errors import (
     DuplicateWriteError,
     HandoffConsumedError,
     QuarantinedError,
@@ -19,14 +20,13 @@ from retcon.errors import (
     TransactionStateError,
     UnboundedQueryError,
 )
-from retcon.types import (
+from retcon_mcp._internal.types import (
     KIND_AGENT,
     POLICY_MVCC_RESTORE,
     POLICY_READ_ONLY_TRACKED,
     VALID_STEP_KINDS,
     format_timestamp_rfc3339_utc,
 )
-
 from retcon_mcp.auth import (
     AUTH_MODE_NONE,
     AuthPolicy,
