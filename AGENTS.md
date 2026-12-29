@@ -1,19 +1,19 @@
 # AGENTS.md
 
 Retcon implements live, zero-stop-the-world causal recovery for AI agent swarms on Cloud Spanner: every agent turn records lineage transactionally so a poisoned causal cone can be contained, undone, replayed, and audited without stopping healthy traffic.
-Status: M0–M10 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 withdrawn and M4.3 dropped by D28).
+Status: M0–M11 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 withdrawn and M4.3 dropped by D28; external actions and the dispatcher removed in M11 per D34/D35; M12 planned).
 
 ## Read First
 
 1. [docs/design.md](docs/design.md) — high-level design (source of truth).
-2. [docs/invariants.md](docs/invariants.md) — system invariants (I1–I13) that every change must preserve.
+2. [docs/invariants.md](docs/invariants.md) — system invariants (I1–I13; I9 retired in M11.4 without renumbering) that every change must preserve.
 3. [docs/contracts.md](docs/contracts.md) — binding schema, row-key, Go package, HTTP API, Python SDK, MCP server, and operational contracts.
 4. [tasks/README.md](tasks/README.md) and your assigned milestone file in `tasks/`.
 5. Before any Spanner schema, query, queue, or change-stream work: [docs/spanner-notes.md](docs/spanner-notes.md).
 
 ## Repository Layout
 
-- `controlplane/` — Go control plane: multi-database `coordinator`, coexistence-aware drift `detector`, SQL rule `guard`, onboarding/declarative `retcon` CLI (`inspect`, `attach`, `detach`, `upgrade`, `views`, `apply`, `registry`), `migrate` CLI, and internal packages.
+- `controlplane/` — Go control plane: multi-database `coordinator`, coexistence-aware drift `detector`, SQL rule `guard`, onboarding/declarative `retcon` CLI (`inspect`, `attach`, `detach`, `upgrade`, `retire-actions`, `views`, `apply`, `registry`), `migrate` CLI, and internal packages.
 - `dashboard/` — Standalone operator dashboard: Go IAP-verifying reverse proxy (with multi-DB routing, server-side identity stamping, and 403 trigger restriction) and React/Vite/TypeScript SPA (`dashboard/web/`).
 - `sdk/` — Python agent SDK (`retcon-sdk`) for single-snapshot reads, lineage capture, read-only policy checks, and quarantine-gated commits.
 - `mcp/` — Python MCP server (`retcon-mcp`, D25) exposing Retcon-tracked Spanner tables over stdio and streamable HTTP (`/mcp` and `GET /health`).
@@ -22,7 +22,7 @@ Status: M0–M10 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.
 - `e2e/` — Cross-component integration, brownfield attach, MCP recovery, PoC demo, and deployed smoke tests.
 - `infra/` — Reusable Terraform modules (`infra/terraform/`), `retcon.example.yaml`, Spanner setup scripts, and Terraform deploy/teardown wrappers.
 - `docs/` — High-level design, invariants, binding contracts, guardrails guide, Spanner notes, decisions, and open questions.
-- `tasks/` — Milestone task backlog (M0–M10 complete; deferred items noted per file) with dependencies, owned files, and done criteria.
+- `tasks/` — Milestone task backlog (M0–M11 complete; deferred items noted per file; M12 planned) with dependencies, owned files, and done criteria.
 
 ## Commands
 

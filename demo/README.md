@@ -77,16 +77,17 @@ Containment took two search passes in every run. Retcon keeps searching for affe
 </details>
 
 <details>
-<summary>Previous deployed-service numbers (to be refreshed after <code>make smoke-deployed</code>)</summary>
+<summary>Deployed-service numbers (<code>make smoke-deployed</code>, 2026-12-29)</summary>
 
 `make smoke-deployed` runs the same story against a deployed stack: the coordinator and detector on Cloud Run, an existing Spanner database, and `gemini-3.8-flash`.
 
-| Metric | Run 1 | Run 2 (verifier) |
-| :--- | :--- | :--- |
-| Time from flag to contained | 540.3 ms | 221.5 ms |
-| Unrelated commits blocked / failed / total | 0 / 0 / 1258 | 0 / 0 / 1285 |
-| Rows restored / left for review | 62 / 1 | 62 / 1 |
-| Direct writes flagged / false alarms | 1 / 0 | 1 / 0 |
+| Metric | Post-M11 (2026-12-29) | Pre-M11 Run 1 | Pre-M11 Run 2 |
+| :--- | :--- | :--- | :--- |
+| Time from flag to contained | 264.5 ms (2 sweeps) | 540.3 ms | 221.5 ms |
+| Unrelated commits blocked / failed / total | 0 / 0 / 1255 | 0 / 0 / 1258 | 0 / 0 / 1285 |
+| Tracked `Refunds` rows deleted / merged | 2 / 1 (`ReviewNote` preserved) | — | — |
+| Rows restored / left for review | 62 / 1 | 62 / 1 | 62 / 1 |
+| Direct writes flagged / false alarms | 1 / 0 | 1 / 0 | 1 / 0 |
 
 </details>
 

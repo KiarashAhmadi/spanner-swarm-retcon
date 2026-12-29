@@ -27,7 +27,11 @@ How to work this backlog:
 - [m9-mcp-enforced-path.md](m9-mcp-enforced-path.md) — Phase 4: MCP as the enforced agent path (Spanner-backed durable turns, caller identity binding, named queries, IAM rollout)
 - [m10-cloud-support-portal.md](m10-cloud-support-portal.md) — Phase 5: Cloud Support Portal (isolated database and Terraform root, all-Gemini MCP workers, Go IAP proxy, Google Liquid Glass UI)
 
+### Completed scope changes
+
+- [m11-remove-external-actions.md](m11-remove-external-actions.md) (complete — D34/D35) — Remove external actions, escrow, and the Dispatcher while preserving database recovery, internal handoffs, and healing replay.
+
 ### Planned scope changes
 
-- [m11-remove-external-actions.md](m11-remove-external-actions.md) — Remove external actions, escrow, and the Dispatcher while preserving database recovery, internal handoffs, and healing replay.
 - [m12-remove-drift-detector.md](m12-remove-drift-detector.md) — Remove the drift detector and its Change Stream dependency; verify graph-based containment, MVCC repair, and healing replay without them.
+- [m13-fold-sdk-into-mcp.md](m13-fold-sdk-into-mcp.md) — Fold `sdk/` into `mcp/` as private internals, migrate all remaining tracked callers onto `retcon-mcp`, and make `mcp/` a self-contained container build.
