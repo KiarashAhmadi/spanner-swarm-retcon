@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1140" viewBox="0 0 1400 1140" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="936" viewBox="0 0 1400 936" role="img" aria-labelledby="title desc">
   <title id="title">Retcon architecture</title>
-  <desc id="desc">Agents use the Retcon SDK and operators use the Coordinator. Both work against one Cloud Spanner database, which feeds the Drift Detector.</desc>
+  <desc id="desc">Agents use the Retcon SDK and operators or guardrails use the Coordinator. Both work against one Cloud Spanner database with no Change Stream or drift detector.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="15" markerHeight="15" markerUnits="userSpaceOnUse" orient="auto">
       <path d="M0 0 L10 5 L0 10 Z" fill="#3c4043"/>
@@ -19,7 +19,7 @@
       .a { stroke: #3c4043; stroke-width: 2.5; fill: none; marker-end: url(#arrow); }
     </style>
   </defs>
-  <rect width="1400" height="1140" fill="#ffffff"/>
+  <rect width="1400" height="936" fill="#ffffff"/>
 
   <!-- Who starts work -->
   <rect class="outside" x="60" y="40" width="580" height="104" rx="14"/>
@@ -80,35 +80,23 @@
   <rect class="part" x="919" y="530" width="397" height="140" rx="10"/>
   <text class="h2" x="939" y="571">Recovery state</text>
   <text class="p" x="939" y="609">Incidents, quarantined rows,</text>
-  <text class="p" x="939" y="640">human reviews, drift events</text>
+  <text class="p" x="939" y="640">human reviews, alerts</text>
 
-  <rect class="part" x="84" y="692" width="556" height="140" rx="10"/>
+  <rect class="part" x="84" y="692" width="606" height="140" rx="10"/>
   <text class="h2" x="104" y="733">Queue</text>
-  <text class="p" x="104" y="771">Handoffs between agents</text>
+  <text class="p" x="104" y="771">Internal handoffs between agents,</text>
+  <text class="p" x="104" y="802">cancelled atomically on quarantine</text>
 
-  <rect class="part" x="760" y="692" width="556" height="140" rx="10"/>
-  <text class="h2" x="780" y="733">Change stream</text>
-  <text class="p" x="780" y="771">Every change to business data</text>
-  <text class="p" x="780" y="802">and recovery records</text>
-
-  <path class="a" d="M810 832 V956"/>
-  <text class="l" x="828" y="912">Change records</text>
-  <path class="a" d="M1110 958 V858"/>
-  <text class="l" x="1128" y="898">Drift events for</text>
-  <text class="l" x="1128" y="926">untracked writes</text>
-
-  <!-- Retcon worker -->
-  <rect class="retcon" x="760" y="958" width="580" height="140" rx="14"/>
-  <text class="h" x="784" y="1002">Drift Detector</text>
-  <text class="tag" x="1316" y="1001" text-anchor="end">Go, Cloud Run worker pool</text>
-  <text class="p" x="784" y="1041">Finds writes that bypassed the SDK and</text>
-  <text class="p" x="784" y="1072">records drift events in Spanner</text>
+  <rect class="part" x="710" y="692" width="606" height="140" rx="10"/>
+  <text class="h2" x="730" y="733">Guardrails &amp; policies</text>
+  <text class="p" x="730" y="771">Per-table recovery policies,</text>
+  <text class="p" x="730" y="802">guard SQL rules, named queries</text>
 
   <!-- Key -->
-  <rect class="retcon" x="60" y="1080" width="22" height="18" rx="4"/>
-  <text class="l" x="92" y="1096">Retcon component</text>
-  <rect class="spanner" x="300" y="1080" width="22" height="18" rx="4"/>
-  <text class="l" x="332" y="1096">Cloud Spanner</text>
-  <rect class="outside" x="506" y="1080" width="22" height="18" rx="4"/>
-  <text class="l" x="538" y="1096">Outside Retcon</text>
+  <rect class="retcon" x="60" y="882" width="22" height="18" rx="4"/>
+  <text class="l" x="92" y="898">Retcon component</text>
+  <rect class="spanner" x="300" y="882" width="22" height="18" rx="4"/>
+  <text class="l" x="332" y="898">Cloud Spanner</text>
+  <rect class="outside" x="506" y="882" width="22" height="18" rx="4"/>
+  <text class="l" x="538" y="898">Outside Retcon</text>
 </svg>

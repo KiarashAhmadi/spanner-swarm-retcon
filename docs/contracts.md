@@ -2,8 +2,6 @@
 
 Binding shared contract across the Go control plane (`controlplane/`), operator dashboard (`dashboard/`), Python agent SDK (`sdk/`), schema (`schema/`), demo (`demo/`), and end-to-end tests (`e2e/`). Do not deviate without agreement across all affected components.
 
-> **Planned scope change (M12, [D36, D37](decisions.md)):** M12.2–M12.4 removed drift reporting on `GET /v1/overview`, dashboard drift/partition panels, `databases[].drift` and `databases[].stream` manifest settings, the CLI `--stream` flag, the `retcon-detector` worker (`cmd/detector`, `internal/drift`), detector webhooks, quarantine Pub/Sub notifications/resources, and the `RetconChanges` Change Stream and three drift tables from fresh installs. M12.5 remains (final end-to-end proof without the detector and documentation/diagram refresh). During transition, see [infra/README.md — Removing the drift detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook) for compatibility, subscriber checks, and rollback rules.
-
 ## 1. Row Key Encoding
 
 - `RowKey` is a compact JSON array of primary-key parts encoded as canonical strings, in primary-key ordinal order: e.g. `["c42"]`, `["42","a"]`.
@@ -372,10 +370,10 @@ For a `RESOLVED` incident:
 - The unique index on `ReplayOf` (`retcon.HandoffsByReplayOf`) makes replay idempotent.
 - Replay creates internal handoffs only and never sends or reverses external business requests; applications own deduplication, idempotency, and compensation for any external effects triggered when replayed work executes.
 
-## 10. Drift Detection & Legacy Coexistence (M4.1, M7.2)
+## 10. Clean Views & Direct Writes (M7.2, M12)
 
-- **Removed in M12.3 (D36):** `retcon-detector` (`cmd/detector`, `internal/drift`), external-write classification, `retcon.DriftEvents` writes, new `QUARANTINED_ROW_MUTATED_EXTERNALLY` alert generation, detector webhooks (`-alert-webhook`), and quarantine Pub/Sub notifications (`-notify-topic`) were removed. Direct writes outside Retcon are not monitored asynchronously; direct edits to quarantined rows remain protected during resolution by MVCC diffing (I7), and `retcon.Alerts` retains Guard (`GUARD_BREACH`) and historical pre-M12 `QUARANTINED_ROW_MUTATED_EXTERNALLY` alerts. `RetconChanges`, `retcon.DriftEvents`, `retcon.DriftRules`, and `retcon.StreamPartitions` were removed from fresh installs in M12.4 per D37; existing databases keep them untouched during additive `retcon upgrade` (see [infra/README.md — Removing the drift detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook)).
-- **Clean views (retained):** `retcon views --tables=... | --all-tracked [--dry-run | --apply]` generates `<Table>_Clean` (`CREATE OR REPLACE VIEW ... SQL SECURITY INVOKER`, explicit non-hidden business columns) filtering out rows with an open `retcon.QuarantinedRows` entry across all 7 supported PK types.
+- **Clean views:** `retcon views --tables=... | --all-tracked [--dry-run | --apply]` generates `<Table>_Clean` (`CREATE OR REPLACE VIEW ... SQL SECURITY INVOKER`, explicit non-hidden business columns) filtering out rows with an open `retcon.QuarantinedRows` entry across all 7 supported PK types.
+- **Direct writes & retired drift detector (M12, [D36, D37](decisions.md)):** The drift detector (`retcon-detector`, `cmd/detector`, `internal/drift`), external-write classification, drift reporting, new `QUARANTINED_ROW_MUTATED_EXTERNALLY` alert generation, detector webhooks, quarantine Pub/Sub notifications, and the `RetconChanges` Change Stream and drift tables (`retcon.DriftEvents`, `retcon.DriftRules`, `retcon.StreamPartitions`) on fresh installs were removed in M12. Direct writes outside Retcon are not monitored asynchronously; direct edits to quarantined rows remain protected during resolution by MVCC diffing (I7), and `retcon.Alerts` retains Guard (`GUARD_BREACH`) and historical pre-M12 `QUARANTINED_ROW_MUTATED_EXTERNALLY` alerts. Existing databases keep legacy drift tables and change streams untouched during additive `retcon upgrade` (see [infra/README.md — Removing the drift detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook)).
 
 ## 11. Go Packages & Coordinator HTTP API
 

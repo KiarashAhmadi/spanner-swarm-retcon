@@ -45,14 +45,14 @@ After `agent-08` commits, an independent human step blind-updates only `ReviewNo
 | An agent that read the bad data and is still thinking can't save its work | Rejected | Rejected |
 | Pending handoff is cancelled and tracked `Refunds` rows are repaired | 2 deleted, 1 merged (`ReviewNote` preserved) | Pending handoff cancelled; 2 inserted refund rows deleted; `ref-c42-1` restores `AmountCents` and `Status` while keeping `ReviewNote` |
 | Changes made because of the mistake are undone | 62 repaired/merged, 1 left for review | 62 rows repaired/merged, 1 left for a person to review |
-| A write that bypasses Retcon is noticed | 1 flagged, 0 false alarms | 1 flagged, 0 false alarms |
+| Direct Spanner edits during quarantine (no detector) | Pending refreshed M12 `make check-demo` run | Independent edit merges; overlapping edit routes to review; 0 alerts |
 
 Four of these results need a word of explanation:
 
 - **The merged refund row (`ref-c42-1`).** `agent-08` modified `AmountCents` and `Status`, while a human rep independently wrote `ReviewNote` without reading poisoned state. Because those column sets are disjoint, resolve merges the row: restoring `AmountCents` (`0`) and `Status` (`PENDING_REVIEW`) while preserving `ReviewNote`.
 - **The rows repaired.** The 62 rows are the 60 written by the fourteen agents (including the merged `ref-c42-1` update and deleted `ref-c42-2`/`ref-c42-3` inserts) plus `agent-07`'s memory note and its ticket update. Rows the agents created are deleted, and rows they changed get their earlier values back.
 - **The row left for review.** The 63rd row is the `c42` customer record. A support rep edited `Notes` after `agent-07` did (same column). Retcon won't overwrite a person's overlapping change, so it leaves that row alone, still showing VIP, and opens a review item.
-- **The write that bypasses Retcon.** The test writes a customer row straight to Spanner without the SDK. The drift detector reports that write and none of the tracked ones.
+- **Direct edits during quarantine.** With the drift detector removed in M12 (D36), the test applies two raw Spanner updates (bypassing the SDK) to quarantined customer rows under `MVCC_RESTORE`: an independent `Email` edit survives the 3-way merge, while an overlapping `Tier` edit stays untouched and routes to human review, with zero alerts emitted.
 
 <details>
 <summary>Previous benchmark numbers (to be refreshed after <code>make check-demo</code>)</summary>
@@ -79,7 +79,7 @@ Containment took two search passes in every run. Retcon keeps searching for affe
 <details>
 <summary>Deployed-service numbers (<code>make smoke-deployed</code>, 2026-12-29)</summary>
 
-`make smoke-deployed` runs the same story against a deployed stack: the coordinator and detector on Cloud Run, an existing Spanner database, and `gemini-3.8-flash`.
+`make smoke-deployed` runs the same story against a deployed stack: the coordinator on Cloud Run, an existing Spanner database, and `gemini-3.8-flash`.
 
 | Metric | Post-M11 (2026-12-29) | Pre-M11 Run 1 | Pre-M11 Run 2 |
 | :--- | :--- | :--- | :--- |

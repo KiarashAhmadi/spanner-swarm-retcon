@@ -23,7 +23,7 @@ export RETCON_DATABASE="<your-app-database>"   # e.g. support-swarm
 
 ## Internal Packages (`internal/`)
 
-- `store` — centralized `retcon.*` / top-level queue & stream names (`names.go`), status/policy constants, canonical `RowKey` codec (`schema/rowkey_vectors.json`, 7 PK types), dynamic multi-schema `INFORMATION_SCHEMA` catalog, policy & referential-topology discovery (`LoadCatalog`, `LoadCatalogWithTx`), and `Kind='RETCON'` step mutation builders (`D7`).
+- `store` — centralized `retcon.*` / top-level queue name (`names.go`), status/policy constants, canonical `RowKey` codec (`schema/rowkey_vectors.json`, 7 PK types), dynamic multi-schema `INFORMATION_SCHEMA` catalog, policy & referential-topology discovery (`LoadCatalog`, `LoadCatalogWithTx`), and `Kind='RETCON'` step mutation builders (`D7`).
 - `migrate` — SQL statement splitter (`${DATABASE}` substitution), embedded byte-for-byte copy of `schema/migrations/0001_retcon_core.sql` (`core_schema.sql`, `CoreSchemaSQL`, `EmbeddedCoreStatements`), and Spanner database create/drop/DDL-update helpers.
 - `attach` — read-only database inspection (`Inspect`), pure offline-testable `AttachPlan`/`DetachPlan`/`UpgradePlan`/`ViewsPlan` planners (`BuildAttachPlan`, `BuildDetachPlan`, `BuildUpgradePlan`, `BuildCleanViewsPlan`), and transactional `UpdateDatabaseDdl` application powering `cmd/retcon`.
 - `config` — strict `retcon.yaml` parser, environment interpolation, validation, metadata diffing (`TrackedTables`, `TablePolicies`, `GuardRules`, `NamedQueries`), and idempotent apply planning (`retcon apply`, `retcon registry`).

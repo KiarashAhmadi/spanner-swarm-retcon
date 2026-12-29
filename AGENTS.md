@@ -9,11 +9,11 @@ Status: M0–M11 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.
 2. [docs/invariants.md](docs/invariants.md) — system invariants (I1–I13; I9 retired in M11.4 without renumbering) that every change must preserve.
 3. [docs/contracts.md](docs/contracts.md) — binding schema, row-key, Go package, HTTP API, Python SDK, MCP server, and operational contracts.
 4. [tasks/README.md](tasks/README.md) and your assigned milestone file in `tasks/`.
-5. Before any Spanner schema, query, queue, or change-stream work: [docs/spanner-notes.md](docs/spanner-notes.md).
+5. Before any Spanner schema, query, or queue work: [docs/spanner-notes.md](docs/spanner-notes.md).
 
 ## Repository Layout
 
-- `controlplane/` — Go control plane: multi-database `coordinator`, coexistence-aware drift `detector`, SQL rule `guard`, onboarding/declarative `retcon` CLI (`inspect`, `attach`, `detach`, `upgrade`, `retire-actions`, `views`, `apply`, `registry`), `migrate` CLI, and internal packages.
+- `controlplane/` — Go control plane: multi-database `coordinator`, SQL rule `guard`, onboarding/declarative `retcon` CLI (`inspect`, `attach`, `detach`, `upgrade`, `retire-actions`, `views`, `apply`, `registry`), `migrate` CLI, and internal packages.
 - `dashboard/` — Standalone operator dashboard: Go IAP-verifying reverse proxy (with multi-DB routing, server-side identity stamping, and 403 trigger restriction) and React/Vite/TypeScript SPA (`dashboard/web/`).
 - `sdk/` — Python agent SDK (`retcon-sdk`) for single-snapshot reads, lineage capture, read-only policy checks, and quarantine-gated commits.
 - `mcp/` — Python MCP server (`retcon-mcp`, D25) exposing Retcon-tracked Spanner tables over stdio and streamable HTTP (`/mcp` and `GET /health`).
@@ -30,7 +30,7 @@ Status: M0–M11 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.
 - `make check-terraform` — run `terraform fmt -check -recursive infra/terraform`, `terraform init -backend=false`, and `terraform validate` across both modules, both examples, and both live roots (requires provider download access).
 - `make check-integration` — creates temporary Cloud Spanner databases via `controlplane/internal/testdb/withdb --secondary`, applies `schema/migrations/`, runs Go (`-p 1 -tags integration`), `sdk/`, `mcp/`, `demo/`, and `e2e/` integration tests against the real instance configured by `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE`, and drops all temporary databases on exit.
 - `make check-demo` — runs the M5.2 five PoC acceptance checks with real Vertex AI Gemini and real Cloud Spanner inside a temporary database via `withdb`.
-- `make smoke-deployed` — runs the deployed smoke tests (`test_deployed_smoke.py` and `test_deployed_m7_m8.py`) against live Cloud Run services, worker pools, guard job, MCP server, and Spanner databases without starting local binaries or creating/dropping databases.
+- `make smoke-deployed` — runs the deployed smoke tests (`test_deployed_smoke.py` and `test_deployed_m7_m8.py`) against live Cloud Run services, guard job, MCP server, and Spanner databases without starting local binaries or creating/dropping databases.
 
 ## Rules
 
