@@ -93,21 +93,44 @@ Runs `terraform fmt -check -recursive infra/terraform`, `terraform init -backend
 
 ## Step 4: Building Images & Deploying (`deploy.sh` / `teardown.sh`)
 
-Because Cloud Run services require pushed images before `live/runtime` can apply, deployment runs in two Terraform roots separated by `infra/build-images.sh`:
+Because Cloud Run services require pushed images before `live/runtime` can apply, full deployment runs in two Terraform roots separated by `infra/build-images.sh`:
 
-1. Ensure the versioned GCS Terraform state bucket (`<project>-retcon-tfstate`, passed via `-backend-config` so no bucket name is committed).
-2. Apply `infra/terraform/live/build` to provision Artifact Registry, the build staging bucket, and `retcon-build`.
-3. Build and push digest-pinned images (`controlplane`, `dashboard`, `mcp`) via `./infra/build-images.sh`.
-4. Apply `infra/terraform/live/runtime` with the image digests and database registry from `retcon registry -f retcon.yaml`.
+1. Validate configuration and resolve the database registry (`--config` / `RETCON_CONFIG` is resolved relative to the caller's working directory before changing directories, so invalid manifests fail before any paid work).
+2. Ensure the versioned GCS Terraform state bucket (`<project>-retcon-tfstate`, passed via `-backend-config` so no bucket name is committed) and the IAP service identity.
+3. Guard-apply `infra/terraform/live/build` to provision Artifact Registry, the build staging bucket, and `retcon-build`.
+4. Build and push digest-pinned images (`controlplane`, `dashboard`, `mcp`) via `./infra/build-images.sh` (bounded parallel submissions, default concurrency `2`, tunable via `--concurrency <n>` or `RETCON_BUILD_CONCURRENCY`).
+5. Guard-apply `infra/terraform/live/runtime` with the image digests and database registry from `retcon registry -f retcon.yaml`.
 
 ```bash
-./infra/deploy.sh                        # standard deployment (reads ./retcon.yaml if present)
+./infra/deploy.sh                        # full deployment (reads ./retcon.yaml if present)
+./infra/deploy.sh --config path/to.yaml  # explicit manifest (resolved relative to caller cwd)
 ./infra/deploy.sh --smoke-fixtures       # also deploys the Spanner-less retcon-smoke-agent SA
-./infra/deploy.sh --plan-only            # build images and run terraform plan on live/runtime
-./infra/deploy.sh --allow-deletions      # permit terraform apply when the plan deletes or replaces resources
+./infra/deploy.sh --plan-only            # read-only preview (no bucket/IAP changes, builds, or apply)
+./infra/deploy.sh --incremental          # opt-in repeat image-only update against a verified baseline
+./infra/deploy.sh --concurrency 1        # limit parallel Cloud Build jobs (default: 2)
+./infra/deploy.sh --allow-deletions      # permit terraform apply to destroy or replace resources
 ```
 
-Before applying `live/runtime`, `deploy.sh` inspects the saved Terraform plan and aborts without applying if any resource would be deleted or replaced unless `--allow-deletions` (or `RETCON_ALLOW_DELETIONS=true`) is set.
+Both `live/build` and `live/runtime` use `terraform plan -detailed-exitcode` so no-change plans skip `apply` and plan errors always fail. Before applying either root, `deploy.sh` inspects the saved Terraform plan JSON (`infra/deploy_plan.py`) and aborts without applying if any resource would be deleted or replaced unless `--allow-deletions` (or `RETCON_ALLOW_DELETIONS=true`) is set.
+
+### Preview, Incremental Updates, and Rollback
+
+Shared wrapper helpers live in `infra/deploy-common.sh` (validation, Terraform reads, guarded plan execution, cleanup), `infra/deploy_inputs.py` (deterministic input fingerprinting and atomic baseline records), and `infra/deploy_plan.py` (principal normalization, saved-plan structural validation, and portal catalog-refresh markers).
+
+- **Read-only preview (`--plan-only`):** runs before any bucket/IAP changes, build-root apply, Cloud Build submission, or bootstrap. It only initializes Terraform, reads existing state outputs, prints pending image builds, distinguishes current deployed digests from newly supplied `RETCON_*_IMAGE` (and `PORTAL_*_IMAGE`) overrides, and runs `terraform plan -detailed-exitcode`. Every image must be a real immutable digest (`@sha256:<64-hex>`) from either environment variables or live Terraform outputs — `placeholder` values and mutable tags are rejected. If you previously relied on `./infra/deploy.sh --plan-only` to build images, run `./infra/build-images.sh --env` explicitly first.
+- **Opt-in incremental update (`--incremental`):** for repeat code-only updates against an existing, verified deployment. Keep the default full command for first installs, dependency refreshes (input equality does not prove upstream base images or unpinned packages are unchanged), and configuration changes.
+  - Compares working-tree inputs, configuration hashes (raw values are never stored), and live Terraform image outputs against the git-ignored local baseline record under `.retcon/deploy-state/` (override with `RETCON_DEPLOY_STATE_DIR`).
+  - Rejects conflicting flags (`--skip-build`, `--allow-deletions`, `--plan-only`, plus `--skip-bootstrap` and `--enable-intake` on the portal) and stops with a reason whenever any non-image input changed (Terraform, schema/migrations, manifest, `retcon` CLI sources, wrapper scripts, IAM/MCP bindings, extra `TF_VAR_*` overrides, or portal bootstrap/seed code). It never silently escalates to a full rollout.
+  - Builds only changed images (zero submissions when unchanged), then validates the saved Terraform plan JSON structurally: only expected in-place container image updates (including `coordinator`/`guard[*]` and `controller`/`worker` fan-out), matching `*_image` outputs, and allowlisted read-only Cloud Run status fields marked `after_unknown` are permitted. Replacements, deletions, creations, IAM edits, moved resources, and unexpected or unknown attribute changes abort before applying. No `-target` flags or direct `gcloud run` updates are used.
+  - **Paused runtime stacks:** `live/runtime` does not expose a `schedules_paused` output, so pass `RETCON_SCHEDULES_PAUSED=true` when running `--incremental` against a runtime stack deployed paused (any mismatch fails closed before applying).
+- **Rollback & baseline hygiene:** keep the previous complete set of immutable `@sha256:...` digests and matching configuration. To roll back, run the full wrapper with `--skip-build` and the prior digests and review the plan:
+  ```bash
+  RETCON_CONTROLPLANE_IMAGE="<prev>" RETCON_DASHBOARD_IMAGE="<prev>" RETCON_MCP_IMAGE="<prev>" \
+    ./infra/deploy.sh --skip-build --plan-only
+  RETCON_CONTROLPLANE_IMAGE="<prev>" RETCON_DASHBOARD_IMAGE="<prev>" RETCON_MCP_IMAGE="<prev>" \
+    ./infra/deploy.sh --skip-build
+  ```
+  (On the support portal, also supply `PORTAL_BACKEND_IMAGE` and `PORTAL_WEB_IMAGE` and pass `--skip-bootstrap` if you only want to restore container images without re-seeding.) Full `--skip-build` runs never claim external digests came from local sources and automatically clear the local baseline record. Partial apply failures leave the baseline marked `pending` so `--incremental` stays blocked until a full rollout succeeds. After any manual out-of-band rollback or direct Terraform apply, discard the stale record under `.retcon/deploy-state/` (or run a full verified deploy to rebuild it).
 
 ### Pause
 
@@ -134,14 +157,20 @@ Destroys `live/runtime` and `live/build` via Terraform. Prompts unless `--yes` i
 The interactive all-Gemini Cloud Support Portal (D33) runs in its own Terraform root (`infra/terraform/live/support-portal`, GCS backend prefix `retcon/support-portal`) with `name_prefix = "portal"` and an isolated Spanner database (default `support-portal`). It never modifies `infra/terraform/live/runtime` or existing databases.
 
 - **Declarative manifest:** [support-portal.example.yaml](support-portal.example.yaml) declares all 10 tracked business tables (`clean_view: true`), `refund-velocity` preview guard, and the `customer_links` named query.
-- **Images:** `./infra/build-images.sh --with-portal` adds `portal-backend` (`demo/cloudbuild.yaml`) and `portal-web` (`dashboard/cloudbuild.support.yaml`); `--portal-only` builds only those two images. Default invocations without either flag are unchanged.
+- **Images:** `./infra/build-images.sh --with-portal` adds `portal-backend` (`demo/cloudbuild.yaml`) and `portal-web` (`dashboard/cloudbuild.support.yaml`); `--portal-only` builds only those two images; `--images <csv>` selects a subset; `--concurrency <n>` bounds parallel Cloud Build jobs (default `2`, option `1`). Default invocations without either flag are unchanged.
 - **Deploy / pause / teardown:**
   ```bash
-  ./infra/portal-deploy.sh                 # or: make portal-deploy (supports --skip-build, --skip-bootstrap, --plan-only, --allow-deletions, --enable-intake)
-  ./infra/portal-teardown.sh --pause       # or: make portal-pause (pauses schedules + queue, disables intake)
+  ./infra/portal-deploy.sh                 # full rollout (or: make portal-deploy)
+  ./infra/portal-deploy.sh --plan-only     # read-only preview (preserves custom queue, shows pending builds/refresh & staged intake transitions)
+  ./infra/portal-deploy.sh --incremental   # opt-in repeat image-only update (preserves live intake, schedule, catalog revision & custom queue)
+  ./infra/portal-deploy.sh --skip-build --skip-bootstrap --enable-intake  # explicit immutable digests (clears local baseline)
+  ./infra/portal-teardown.sh --pause       # or: make portal-pause (pauses schedules + queue, disables intake, retains mcp_catalog_revision)
   ./infra/portal-teardown.sh --destroy     # destroys live/support-portal only; pass --drop-database to also drop the owned DB
   ```
-  Like `deploy.sh`, `portal-deploy.sh` inspects each saved `live/support-portal` plan and aborts if any resource would be deleted or replaced unless `--allow-deletions` (or `RETCON_ALLOW_DELETIONS=true`) is set.
+  - Full portal flags: `--skip-build`, `--skip-bootstrap`, `--enable-intake`, `--allow-deletions`, `--concurrency <n>`. Both `live/build` (when initialized) and `live/support-portal` use `-detailed-exitcode` and abort on deletions or replacements unless `--allow-deletions` (or `RETCON_ALLOW_DELETIONS=true`) is set.
+  - **Terraform-managed MCP catalog refresh:** instead of an out-of-band timestamp update, `portal-deploy.sh` runs `retcon apply -f infra/support-portal.example.yaml --apply --json` and updates `mcp_catalog_revision` (`r<seq>-<digest16>`) only when DDL or MCP-relevant catalog metadata changes (excluding guard rules), applying it **after** metadata changes and strictly **before** seeding/enabling intake. An atomic local marker (`catalog-refresh-*.json` in `.retcon/deploy-state/`) guards interrupted refreshes so the next full rollout retries them (and `--incremental` blocks until cleared). On repeat no-op rollouts, `mcp_catalog_revision` stays stable and MCP is not restarted.
+  - **Queue resume safety:** after a full rollout with `PORTAL_SCHEDULES_PAUSED=false`, a `gcloud tasks queues resume` failure aborts the rollout unless `gcloud tasks queues describe` confirms the queue state is `RUNNING`.
+  - **Incremental prerequisites:** `portal-deploy.sh --incremental` requires a live stack exposing `mcp_catalog_revision` (non-empty), `intake_enabled`, `schedules_paused`, `queue_name`, and all 5 immutable `*_image` outputs, plus no pending catalog-refresh marker. Older stacks missing those outputs need one reviewed full rollout first. Running a full deploy with `--skip-bootstrap` keeps the baseline only when `bootstrap_seed` and `schema` inputs already match a verified baseline (otherwise it clears the baseline so unexecuted bootstrap/seed edits cannot later use `--incremental`). Omit `PORTAL_SCHEDULES_PAUSED` during `--incremental` to preserve paused or unpaused state; passing an override that differs from live outputs fails closed.
 - **Least-privilege portal service accounts** (all prefixed with `name_prefix`, default `portal`): `portal-web` (`roles/run.invoker` on `portal-controller` only; zero Spanner/coordinator IAM), `portal-controller` (`roles/spanner.databaseUser` on the portal DB only, `roles/cloudtasks.enqueuer` on the portal queue, `roles/iam.serviceAccountUser` on `portal-tasks`), `portal-worker` (zero Spanner IAM; `roles/run.invoker` on `portal-controller` and `portal-mcp` via `mcp_agent_bindings`, plus `roles/aiplatform.user`), `portal-tasks` (`roles/run.invoker` on `portal-worker` only), and `portal-sched` (`roles/run.invoker` on `portal-controller` only).
 
 ## Migrating from a Legacy Script-Deployed Stack

@@ -55,9 +55,9 @@ Four of these results need a word of explanation:
 - **Direct edits during quarantine.** With the drift detector removed in M12 (D36), the test applies two raw Spanner updates (bypassing the SDK) to quarantined customer rows under `MVCC_RESTORE`: an independent `Email` edit survives the 3-way merge, while an overlapping `Tier` edit stays untouched and routes to human review, with zero alerts emitted.
 
 <details>
-<summary>Previous benchmark numbers (to be refreshed after <code>make check-demo</code>)</summary>
+<summary>Historical pre-M11 benchmark numbers (<code>make check-demo</code>, superseded by table above)</summary>
 
-Runs 1 to 3 and the two verifier runs below are from `make check-demo` before external action removal; containment, throughput, and latency metrics will be refreshed on the next `make check-demo` run.
+Runs 1 to 3 and the two verifier runs below are historical `make check-demo` measurements recorded before M11 (external action removal) and M12 (drift detector removal). They are retained for reference only; see the post-M12 table above for the current results.
 
 | Metric | Run 1 | Run 2 | Run 3 | Verifier run 1 | Verifier run 2 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -94,7 +94,7 @@ Containment took two search passes in every run. Retcon keeps searching for affe
 
 ## Run it
 
-You need Go, [uv](https://docs.astral.sh/uv/), a Cloud Spanner instance, and Google Cloud credentials that can use Spanner and Vertex AI in that project.
+You need Go, [uv](https://docs.astral.sh/uv/), a Cloud Spanner instance, and Google Cloud credentials that can use Spanner and Vertex AI in that project. (The M5 demo uses `retcon-sdk` as a trusted in-process harness per D29; production agents and the Cloud Support Portal workers below connect through `retcon-mcp` with no Spanner IAM.)
 
 ```bash
 export RETCON_SPANNER_PROJECT="<your-gcp-project>"
@@ -144,7 +144,7 @@ The agents' decisions come from Gemini. The plot around them is fixed.
 - Whether a refund agent updates the pre-seeded `Refunds` row (`ref-c42-1`) or inserts a new one (`ref-c42-2`, `ref-c42-3`).
 - The starting data (including the pre-seeded `ref-c42-1` row) and the unrelated background traffic.
 
-If Gemini reports a tier other than VIP, or declines a refund, the run fails. The demo never overrides the model's answer. The `scripted` mode exists for fast offline tests and is never used for the results above.
+If Gemini reports a tier other than VIP, or declines a refund, the run fails. The demo never overrides the model's answer. The `scripted` mode exists for fast tests without Vertex AI and is never used for the results above.
 
 ## Files
 

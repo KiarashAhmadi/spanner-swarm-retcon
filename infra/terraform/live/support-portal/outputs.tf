@@ -97,3 +97,21 @@ output "spanner_database" {
   description = "Configured isolated Cloud Spanner database ID."
   value       = var.spanner_database
 }
+
+output "mcp_catalog_revision" {
+  description = "Configured Terraform-managed MCP catalog revision token (empty when unset)."
+  value       = var.mcp_catalog_revision
+  depends_on  = [module.retcon]
+}
+
+output "intake_enabled" {
+  description = "Whether the portal controller is configured to accept new cases and runs."
+  value       = var.intake_enabled
+  depends_on  = [google_cloud_run_v2_service.controller]
+}
+
+output "schedules_paused" {
+  description = "Whether Retcon resume/guard schedules and the portal reconciler schedule are paused."
+  value       = var.schedules_paused
+  depends_on  = [module.retcon, google_cloud_scheduler_job.reconcile]
+}

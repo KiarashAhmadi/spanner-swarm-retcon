@@ -110,15 +110,6 @@
   box-shadow: 0 2px 8px rgba(26, 115, 232, 0.35);
 }
 
-.top-row-center {
-  flex: 1 1 auto;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 16px;
-  min-width: 0;
-}
-
 .top-row-right {
   display: flex;
   align-items: center;
@@ -508,31 +499,12 @@
   margin-bottom: 24px;
 }
 
-.card-grid--2 {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-.card-grid--3 {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-@media (max-width: 960px) {
-  .card-grid--2,
-  .card-grid--3 {
-    grid-template-columns: 1fr;
-  }
-}
-
 .tonal-card {
   background: var(--md-surface-container-low);
   border: 1px solid var(--card-border);
   border-radius: var(--radius-lg-inc);
   padding: 20px;
   min-width: 0;
-}
-
-.tonal-card--elevated {
-  background: var(--md-surface-container);
 }
 
 .tonal-card-header {
@@ -575,7 +547,7 @@
   margin-top: 6px;
 }
 
-/* Buttons (pill, 32/40/48 heights, 5 emphasis levels + destructive + icon) */
+/* Buttons (pill, 32/40 heights, 5 emphasis levels + destructive + icon) */
 .btn {
   display: inline-flex;
   align-items: center;
@@ -615,12 +587,6 @@
   gap: 6px;
 }
 
-.btn--lg {
-  height: 48px;
-  padding: 0 22px;
-  font-size: 14.5px;
-}
-
 .btn--icon {
   width: 36px;
   height: 36px;
@@ -630,11 +596,6 @@
 .btn--icon.btn--sm {
   width: 32px;
   height: 32px;
-}
-
-.btn--icon.btn--lg {
-  width: 44px;
-  height: 44px;
 }
 
 .btn--filled {
@@ -966,7 +927,7 @@
   background: color-mix(in srgb, var(--md-on-surface) 10%, transparent);
 }
 
-/* Inline alert panels (expandable accordion on Overview) */
+/* Inline alert panels */
 .alert-panel {
   border-radius: 16px;
   border: 1px solid var(--card-border);
@@ -974,33 +935,9 @@
   margin-bottom: 12px;
 }
 
-.alert-panel--error {
-  background: color-mix(in srgb, var(--md-error-container) 32%, var(--md-surface-container-low));
-  border-color: color-mix(in srgb, var(--md-error) 35%, transparent);
-}
-
 .alert-panel--warning {
   background: color-mix(in srgb, var(--md-warning-container) 30%, var(--md-surface-container-low));
   border-color: color-mix(in srgb, var(--md-warning) 35%, transparent);
-}
-
-.alert-panel-trigger {
-  width: 100%;
-  min-height: 52px;
-  padding: 12px 18px;
-  border: none;
-  background: transparent;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  text-align: left;
-  font-weight: 500;
-}
-
-.alert-panel-body {
-  padding: 0 18px 16px;
-  border-top: 1px solid var(--divider);
 }
 
 /* Dialog (Overlay glass portal — centered over scrim, trailing-edge Cancel before explicit verb) */

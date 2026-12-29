@@ -3,27 +3,21 @@ set -euo pipefail
 
 # Idempotent deployment wrapper for the isolated Cloud Support Portal stack (M10, D33).
 # Never modifies infra/terraform/live/runtime or existing non-portal Spanner databases.
-#
-# Steps:
-#   1. Ensure versioned GCS Terraform state bucket, IAP service identity, and live/build root
-#   2. Build and push all 5 digest-pinned images (controlplane, dashboard, mcp, portal-backend, portal-web)
-#   3. Create/verify the isolated Spanner database via retcon-portal-bootstrap (fails closed on foreign DBs)
-#   4. Apply infra/terraform/live/support-portal (GCS backend prefix: retcon/support-portal)
-#   5. Apply infra/support-portal.example.yaml via `retcon apply --apply`
-#   6. Refresh portal-mcp (so new named queries load) and seed catalog data
-#   7. Enable intake (and resume Cloud Tasks queue) once seeding succeeds, then print URLs
+# Supports full (default), read-only --plan-only preview, and opt-in --incremental image-only updates.
 
 usage() {
   cat <<'EOF'
 Usage: ./infra/portal-deploy.sh [OPTIONS]
 
 Options:
-  --skip-build      Skip building container images (uses RETCON_*_IMAGE env vars, or existing TF outputs in --plan-only).
-  --skip-bootstrap  Skip DB creation/verification and seeding (steps 3 and 6 seed).
-  --plan-only        Run terraform plan on live/support-portal without applying or building images.
-  --allow-deletions  Allow terraform apply to destroy or replace existing resources.
-  --enable-intake    Ensure intake_enabled=true after apply (default: enabled after bootstrap/seed succeeds).
-  -h, --help        Show this help message.
+  --skip-build        Skip building container images (uses RETCON_*_IMAGE / PORTAL_*_IMAGE env vars, or existing TF outputs in --plan-only).
+  --skip-bootstrap    Skip DB creation/verification and seeding (steps 3 and 6 seed).
+  --incremental       Opt-in repeat image-only update against a verified baseline (conflicts with --skip-build, --skip-bootstrap, --enable-intake, --allow-deletions, --plan-only).
+  --plan-only         Read-only preview of live/support-portal using real digests without provisioning, building, bootstrapping, or applying.
+  --allow-deletions   Allow terraform apply to destroy or replace existing resources (applies to live/build and live/support-portal).
+  --enable-intake     Ensure intake_enabled=true after apply (default: enabled after bootstrap/seed succeeds).
+  --concurrency <n>   Max parallel Cloud Build submissions (default: RETCON_BUILD_CONCURRENCY or 2).
+  -h, --help          Show this help message.
 
 Environment:
   RETCON_SPANNER_PROJECT     GCP project ID (required)
@@ -34,12 +28,14 @@ Environment:
   RETCON_TFSTATE_BUCKET      GCS bucket for Terraform state (default: <project>-retcon-tfstate)
   RETCON_AR_REPO             Artifact Registry repo ID (default: retcon)
   RETCON_BUILD_BUCKET        Cloud Build source bucket (default: <project>-retcon-build-sources)
+  RETCON_BUILD_CONCURRENCY   Max parallel Cloud Build jobs (default: 2)
+  RETCON_DEPLOY_STATE_DIR    Override local deploy-state directory (default: <repo>/.retcon/deploy-state)
   RETCON_INVOKER_EMAIL       Default principal for IAP/coordinator/supervisor (default: active gcloud account)
   PORTAL_STAFF_USERS         Comma-separated IAP principals for portal-web (default: RETCON_INVOKER_EMAIL)
   PORTAL_SUPERVISOR_EMAILS   Comma-separated supervisor emails for portal-web (default: RETCON_INVOKER_EMAIL)
   PORTAL_OPERATOR_USERS      Comma-separated IAP principals for portal-dashboard (default: PORTAL_STAFF_USERS)
   PORTAL_ENABLE_IAP          Enable Cloud Run native IAP (default: true)
-  PORTAL_SCHEDULES_PAUSED    Pause Cloud Scheduler jobs (default: false)
+  PORTAL_SCHEDULES_PAUSED    Pause Cloud Scheduler jobs (default: false; omit in --incremental to preserve live state)
   RETCON_ALLOW_DELETIONS     Allow terraform apply to destroy or replace resources (default: false)
   RETCON_CONTROLPLANE_IMAGE  Required with --skip-build (unless --plan-only with existing state)
   RETCON_DASHBOARD_IMAGE     Required with --skip-build (unless --plan-only with existing state)
@@ -51,46 +47,56 @@ EOF
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "${SCRIPT_DIR}/deploy-common.sh"
 
 SKIP_BUILD=false
 SKIP_BOOTSTRAP=false
+INCREMENTAL=false
 PLAN_ONLY=false
 ALLOW_DELETIONS="${RETCON_ALLOW_DELETIONS:-false}"
 ENABLE_INTAKE_FLAG=false
+BUILD_CONCURRENCY="${RETCON_BUILD_CONCURRENCY:-2}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --skip-build)
-      SKIP_BUILD=true
-      shift
-      ;;
-    --skip-bootstrap)
-      SKIP_BOOTSTRAP=true
-      shift
-      ;;
-    --plan-only)
-      PLAN_ONLY=true
-      shift
-      ;;
-    --allow-deletions)
-      ALLOW_DELETIONS=true
-      shift
-      ;;
-    --enable-intake)
-      ENABLE_INTAKE_FLAG=true
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "Unknown option: $1" >&2
-      usage >&2
-      exit 2
-      ;;
+    --skip-build) SKIP_BUILD=true; shift ;;
+    --skip-bootstrap) SKIP_BOOTSTRAP=true; shift ;;
+    --incremental) INCREMENTAL=true; shift ;;
+    --plan-only) PLAN_ONLY=true; shift ;;
+    --allow-deletions) ALLOW_DELETIONS=true; shift ;;
+    --enable-intake) ENABLE_INTAKE_FLAG=true; shift ;;
+    --concurrency)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --concurrency requires a positive integer." >&2; exit 2
+      fi
+      BUILD_CONCURRENCY="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+deploy_validate_bool "${ALLOW_DELETIONS}" "RETCON_ALLOW_DELETIONS"
+deploy_validate_concurrency "${BUILD_CONCURRENCY}" "--concurrency / RETCON_BUILD_CONCURRENCY"
+
+if [[ "${INCREMENTAL}" == true ]]; then
+  for fc in "SKIP_BUILD:--skip-build" "SKIP_BOOTSTRAP:--skip-bootstrap" "ENABLE_INTAKE_FLAG:--enable-intake" "ALLOW_DELETIONS:--allow-deletions" "PLAN_ONLY:--plan-only"; do
+    var="${fc%%:*}"; label="${fc#*:}"
+    if [[ "${!var}" == true ]]; then
+      echo "Error: --incremental cannot be combined with ${label}." >&2; exit 2
+    fi
+  done
+fi
+
+# Capture caller-supplied operational overrides before exporting wrapper-managed TF_VAR_* vars.
+CALLER_SCHED_SET=$([[ -n "${PORTAL_SCHEDULES_PAUSED+x}" ]] && echo true || echo false)
+CALLER_TF_SCHED_SET=$([[ -n "${TF_VAR_schedules_paused+x}" ]] && echo true || echo false)
+CALLER_TF_SCHED="${TF_VAR_schedules_paused:-}"
+CALLER_TF_INTAKE_SET=$([[ -n "${TF_VAR_intake_enabled+x}" ]] && echo true || echo false)
+CALLER_TF_INTAKE="${TF_VAR_intake_enabled:-}"
+CALLER_TF_REV_SET=$([[ -n "${TF_VAR_mcp_catalog_revision+x}" ]] && echo true || echo false)
+CALLER_TF_REV="${TF_VAR_mcp_catalog_revision:-}"
+CALLER_TF_QUEUE_SET=$([[ -n "${TF_VAR_work_queue_name+x}" ]] && echo true || echo false)
+CALLER_TF_QUEUE="${TF_VAR_work_queue_name:-}"
 
 PROJECT="${RETCON_SPANNER_PROJECT:?Set RETCON_SPANNER_PROJECT to your GCP project ID}"
 INSTANCE="${RETCON_SPANNER_INSTANCE:?Set RETCON_SPANNER_INSTANCE to your Cloud Spanner instance ID}"
@@ -102,325 +108,375 @@ BUILD_BUCKET="${RETCON_BUILD_BUCKET:-${PROJECT}-retcon-build-sources}"
 TFSTATE_BUCKET="${RETCON_TFSTATE_BUCKET:-${PROJECT}-retcon-tfstate}"
 ENABLE_IAP="${PORTAL_ENABLE_IAP:-true}"
 if [[ -n "${PORTAL_WORKER_INSTANCES+x}" ]]; then
-  echo "Error: PORTAL_WORKER_INSTANCES is no longer supported; the drift detector worker pool was removed in M12 (D36). Unset it." >&2
-  exit 1
+  echo "Error: PORTAL_WORKER_INSTANCES is no longer supported; the drift detector worker pool was removed in M12 (D36). Unset it." >&2; exit 1
 fi
 SCHEDULES_PAUSED="${PORTAL_SCHEDULES_PAUSED:-false}"
+deploy_validate_bool "${ENABLE_IAP}" "PORTAL_ENABLE_IAP"
+deploy_validate_bool "${SCHEDULES_PAUSED}" "PORTAL_SCHEDULES_PAUSED"
 
-INVOKER_EMAIL="${RETCON_INVOKER_EMAIL:-$(gcloud config get-value account 2>/dev/null || true)}"
-if [[ -z "${INVOKER_EMAIL}" ]]; then
-  echo "Error: set RETCON_INVOKER_EMAIL or authenticate gcloud with an active account." >&2
-  exit 1
-fi
+deploy_init_tmp
+trap deploy_cleanup EXIT
 
+INVOKER_EMAIL="$(deploy_resolve_invoker_email)"
 STAFF_USERS="${PORTAL_STAFF_USERS:-${INVOKER_EMAIL}}"
-SUPERVISOR_EMAILS="${PORTAL_SUPERVISOR_EMAILS:-${INVOKER_EMAIL}}"
-OPERATOR_USERS="${PORTAL_OPERATOR_USERS:-${STAFF_USERS}}"
+STAFF_JSON="$(python3 "${DEPLOY_PLAN_PY}" principals-from-csv "${STAFF_USERS}")"
+OPERATOR_JSON="$(python3 "${DEPLOY_PLAN_PY}" principals-from-csv "${PORTAL_OPERATOR_USERS:-${STAFF_USERS}}")"
+SUPERVISOR_JSON="$(python3 "${DEPLOY_PLAN_PY}" emails-from-csv "${PORTAL_SUPERVISOR_EMAILS:-${INVOKER_EMAIL}}")"
+EXTRA_INVOKERS_JSON="$(python3 "${DEPLOY_PLAN_PY}" principals-from-csv "${INVOKER_EMAIL}")"
 
-json_principals_from_csv() {
-  python3 - "$1" <<'PY'
-import json, sys
-
-out = []
-for item in sys.argv[1].split(","):
-    s = item.strip()
-    if not s:
-        continue
-    if s.startswith(("user:", "group:", "serviceAccount:", "domain:")):
-        out.append(s)
-    elif s.endswith(".gserviceaccount.com"):
-        out.append(f"serviceAccount:{s}")
-    else:
-        out.append(f"user:{s}")
-print(json.dumps(out))
-PY
-}
-
-json_emails_from_csv() {
-  python3 - "$1" <<'PY'
-import json, sys
-
-out = []
-for item in sys.argv[1].split(","):
-    s = item.strip()
-    if not s:
-        continue
-    for prefix in ("user:", "serviceAccount:"):
-        if s.startswith(prefix):
-            s = s[len(prefix):]
-    out.append(s.lower())
-print(json.dumps(out))
-PY
-}
-
-STAFF_JSON="$(json_principals_from_csv "${STAFF_USERS}")"
-OPERATOR_JSON="$(json_principals_from_csv "${OPERATOR_USERS}")"
-SUPERVISOR_JSON="$(json_emails_from_csv "${SUPERVISOR_EMAILS}")"
-EXTRA_INVOKERS_JSON="$(json_principals_from_csv "${INVOKER_EMAIL}")"
+if [[ "${PLAN_ONLY}" != true && "${SKIP_BUILD}" == true ]]; then
+  deploy_load_py validate-images --stack support-portal
+fi
 
 BUILD_DIR="${SCRIPT_DIR}/terraform/live/build"
 PORTAL_DIR="${SCRIPT_DIR}/terraform/live/support-portal"
+PORTAL_PREFIX="retcon/support-portal"
+STATE_DIR="$(deploy_state_dir)"
+SCOPE_ARGS=(
+  --stack support-portal --backend "gs://${TFSTATE_BUCKET}/${PORTAL_PREFIX}"
+  --project "${PROJECT}" --region "${REGION}" --repository "${AR_REPO}"
+  --state-dir "${STATE_DIR}" --repo-root "${REPO_ROOT}"
+)
+MARKER_ARGS=(
+  --state-dir "${STATE_DIR}" --backend-bucket "${TFSTATE_BUCKET}" --backend-prefix "${PORTAL_PREFIX}"
+  --project "${PROJECT}" --region "${REGION}" --name-prefix "${NAME_PREFIX}"
+  --spanner-instance "${INSTANCE}" --spanner-database "${DATABASE}"
+)
 
-TMP_DIR="$(mktemp -d)"
-cleanup() {
-  rm -rf "${TMP_DIR}"
-}
-trap cleanup EXIT
+# Exclude operational vars so pause/resume and custom queue preservation are checked against live TF outputs.
+SETTINGS_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-settings.XXXXXX")"
+python3 "${DEPLOY_PLAN_PY}" write-settings --out "${SETTINGS_FILE}" \
+  --exclude-tf-var project_id --exclude-tf-var region --exclude-tf-var spanner_instance \
+  --exclude-tf-var spanner_database --exclude-tf-var name_prefix --exclude-tf-var enable_iap \
+  --exclude-tf-var staff_iap_members --exclude-tf-var supervisor_emails --exclude-tf-var operator_iap_members \
+  --exclude-tf-var extra_invokers --exclude-tf-var schedules_paused --exclude-tf-var intake_enabled \
+  --exclude-tf-var mcp_catalog_revision --exclude-tf-var work_queue_name --exclude-tf-var controlplane_image \
+  --exclude-tf-var dashboard_image --exclude-tf-var mcp_image --exclude-tf-var portal_backend_image \
+  --exclude-tf-var portal_web_image \
+  --kv "project=${PROJECT}" --kv "region=${REGION}" --kv "spanner_instance=${INSTANCE}" \
+  --kv "spanner_database=${DATABASE}" --kv "name_prefix=${NAME_PREFIX}" --kv "ar_repo=${AR_REPO}" \
+  --kv "build_bucket=${BUILD_BUCKET}" --kv "enable_iap=${ENABLE_IAP}" --kv "staff_iap_members=${STAFF_JSON}" \
+  --kv "operator_iap_members=${OPERATOR_JSON}" --kv "supervisor_emails=${SUPERVISOR_JSON}" \
+  --kv "extra_invokers=${EXTRA_INVOKERS_JSON}" --kv "portal_max_slots=${PORTAL_MAX_SLOTS:-}"
 
-init_portal() {
-  terraform -chdir="${PORTAL_DIR}" init -reconfigure -input=false \
-    -backend-config="bucket=${TFSTATE_BUCKET}" \
-    -backend-config="prefix=retcon/support-portal"
-}
+export TF_VAR_project_id="${PROJECT}" TF_VAR_region="${REGION}" \
+  TF_VAR_spanner_instance="${INSTANCE}" TF_VAR_spanner_database="${DATABASE}" \
+  TF_VAR_name_prefix="${NAME_PREFIX}" TF_VAR_enable_iap="${ENABLE_IAP}" \
+  TF_VAR_staff_iap_members="${STAFF_JSON}" TF_VAR_supervisor_emails="${SUPERVISOR_JSON}" \
+  TF_VAR_operator_iap_members="${OPERATOR_JSON}" TF_VAR_extra_invokers="${EXTRA_INVOKERS_JSON}"
 
-apply_portal() {
-  local plan_file plan_json deletions
-  plan_file="$(mktemp "${TMP_DIR}/portal.tfplan.XXXXXX")"
-  plan_json="$(mktemp "${TMP_DIR}/portal.tfplan.json.XXXXXX")"
-  terraform -chdir="${PORTAL_DIR}" plan -out="${plan_file}" -input=false
-  terraform -chdir="${PORTAL_DIR}" show -json "${plan_file}" > "${plan_json}"
-  deletions="$(python3 - "${plan_json}" <<'PY'
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as fh:
-    plan = json.load(fh)
-for rc in plan.get("resource_changes") or []:
-    actions = (rc.get("change") or {}).get("actions") or []
-    if "delete" in actions:
-        addr = rc.get("address") or ""
-        if addr:
-            print(addr)
-PY
-)"
-  rm -f "${plan_json}"
-  if [[ -n "${deletions}" && "${ALLOW_DELETIONS}" != true ]]; then
-    echo "Error: Terraform plan for infra/terraform/live/support-portal includes resource deletion(s):" >&2
-    while IFS= read -r addr; do
-      [[ -n "${addr}" ]] && echo "  - ${addr}" >&2
-    done <<< "${deletions}"
-    echo "Review the plan above and re-run with --allow-deletions (or RETCON_ALLOW_DELETIONS=true) to proceed." >&2
-    rm -f "${plan_file}"
-    exit 1
+init_portal() { deploy_tf_init "${PORTAL_DIR}" "${TFSTATE_BUCKET}" "${PORTAL_PREFIX}"; }
+preserve_queue() {
+  if [[ -z "${TF_VAR_work_queue_name:-}" && -n "${EXISTING_QUEUE}" && "${EXISTING_QUEUE}" != "${NAME_PREFIX}-work" ]]; then
+    export TF_VAR_work_queue_name="${EXISTING_QUEUE}"
   fi
-  terraform -chdir="${PORTAL_DIR}" apply -auto-approve -input=false "${plan_file}"
-  rm -f "${plan_file}"
 }
-
-export TF_VAR_project_id="${PROJECT}"
-export TF_VAR_region="${REGION}"
-export TF_VAR_spanner_instance="${INSTANCE}"
-export TF_VAR_spanner_database="${DATABASE}"
-export TF_VAR_name_prefix="${NAME_PREFIX}"
-export TF_VAR_enable_iap="${ENABLE_IAP}"
-export TF_VAR_staff_iap_members="${STAFF_JSON}"
-export TF_VAR_supervisor_emails="${SUPERVISOR_JSON}"
-export TF_VAR_operator_iap_members="${OPERATOR_JSON}"
-export TF_VAR_extra_invokers="${EXTRA_INVOKERS_JSON}"
-export TF_VAR_schedules_paused="${SCHEDULES_PAUSED}"
+run_evaluate() {
+  python3 "${DEPLOY_INPUTS_PY}" evaluate "${SCOPE_ARGS[@]}" \
+    --live-outputs-file "$1" --settings-file "${SETTINGS_FILE}" > "$2" || return $?
+  deploy_load_py inspect-eval "$2"
+}
+run_bootstrap() {
+  (
+    cd "${REPO_ROOT}/demo"
+    RETCON_SPANNER_PROJECT="${PROJECT}" RETCON_SPANNER_INSTANCE="${INSTANCE}" \
+      RETCON_DATABASE="${DATABASE}" PORTAL_MAX_SLOTS="${PORTAL_MAX_SLOTS:-${TF_VAR_max_concurrent_dispatches:-20}}" \
+      uv run retcon-portal-bootstrap "$@"
+  )
+}
 
 if [[ "${PLAN_ONLY}" == true ]]; then
-  echo "[plan-only] Running terraform plan for infra/terraform/live/support-portal (no build or apply)."
-  if [[ "${SKIP_BUILD}" != true ]]; then
-    echo "Warning: --plan-only skips image builds; pass --skip-build with explicit RETCON_*_IMAGE/PORTAL_*_IMAGE vars for an exact diff." >&2
-  fi
-  if ! gcloud storage buckets describe "gs://${TFSTATE_BUCKET}" --project="${PROJECT}" --quiet >/dev/null 2>&1; then
-    echo "Error: Terraform state bucket 'gs://${TFSTATE_BUCKET}' does not exist yet." >&2
-    exit 1
-  fi
+  echo "[plan-only] Read-only preview for infra/terraform/live/support-portal (no provisioning, build, bootstrap, or apply)."
+  deploy_check_state_bucket_exists "${PROJECT}" "${TFSTATE_BUCKET}" "./infra/portal-deploy.sh"
   init_portal
-  OUT_JSON="$(terraform -chdir="${PORTAL_DIR}" output -json 2>/dev/null || echo '{}')"
-  read_out() {
-    python3 - "${OUT_JSON}" "$1" <<'PY'
-import json, sys
-val = json.loads(sys.argv[1]).get(sys.argv[2], {}).get("value")
-print("" if val is None else val)
-PY
-  }
-  export TF_VAR_controlplane_image="${RETCON_CONTROLPLANE_IMAGE:-$(read_out controlplane_image)}"
-  export TF_VAR_dashboard_image="${RETCON_DASHBOARD_IMAGE:-$(read_out dashboard_image)}"
-  export TF_VAR_mcp_image="${RETCON_MCP_IMAGE:-$(read_out mcp_image)}"
-  export TF_VAR_portal_backend_image="${PORTAL_BACKEND_IMAGE:-$(read_out portal_backend_image)}"
-  export TF_VAR_portal_web_image="${PORTAL_WEB_IMAGE:-$(read_out portal_web_image)}"
-  export TF_VAR_controlplane_image="${TF_VAR_controlplane_image:-placeholder}"
-  export TF_VAR_dashboard_image="${TF_VAR_dashboard_image:-placeholder}"
-  export TF_VAR_mcp_image="${TF_VAR_mcp_image:-placeholder}"
-  export TF_VAR_portal_backend_image="${TF_VAR_portal_backend_image:-placeholder}"
-  export TF_VAR_portal_web_image="${TF_VAR_portal_web_image:-placeholder}"
-  export TF_VAR_intake_enabled="$( [[ "${ENABLE_INTAKE_FLAG}" == true ]] && echo true || echo false )"
-  terraform -chdir="${PORTAL_DIR}" plan -input=false
+  OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
+  deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
+  deploy_load_py resolve-preview --stack support-portal --outputs-file "${OUT_FILE}"
+  preserve_queue
+  deploy_print_preview_images
+
+  EVAL_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-eval.XXXXXX")"
+  run_evaluate "${OUT_FILE}" "${EVAL_FILE}"
+  deploy_print_eval_summary
+  if [[ -n "${LEGACY_MISSING_CSV}" ]]; then
+    echo "Note: stack is missing newer Terraform output(s): ${LEGACY_MISSING_CSV} (run a reviewed full deploy before using --incremental)."
+  fi
+
+  deploy_load_py catalog-marker read "${MARKER_ARGS[@]}"
+  PLANNED_REV="${CURRENT_REV}"
+  HAS_PENDING_REFRESH=$([[ -z "${CURRENT_REV}" ]] && echo true || echo false)
+  if [[ "${MARKER_EXISTS}" == true ]]; then
+    if [[ "${MARKER_CORRUPT}" == true ]]; then
+      echo "Catalog refresh: PENDING (corrupt/unreadable marker; full rollout will refresh portal-mcp; not modified in --plan-only)."
+      HAS_PENDING_REFRESH=true
+    elif [[ "${MARKER_STATUS}" == "pending" && -n "${MARKER_TARGET}" && "${MARKER_TARGET}" == "${CURRENT_REV}" ]]; then
+      echo "Catalog refresh: converged (stale pending marker already matches live revision '${CURRENT_REV}'; not modified in --plan-only)."
+    elif [[ "${MARKER_STATUS}" == "pending" ]]; then
+      echo "Catalog refresh: PENDING (status=pending, base='${MARKER_BASE}', target='${MARKER_TARGET}'; full rollout applies before enabling intake)."
+      HAS_PENDING_REFRESH=true
+      [[ -n "${MARKER_TARGET}" ]] && PLANNED_REV="${MARKER_TARGET}"
+    else
+      echo "Catalog refresh: PENDING (status=applying, base='${MARKER_BASE}'; interrupted retcon apply — full rollout will re-apply and compute next revision)."
+      HAS_PENDING_REFRESH=true
+    fi
+  fi
+  PLAN_INIT="false"
+  if [[ "${SKIP_BOOTSTRAP}" == true && "${ENABLE_INTAKE_FLAG}" == true && "${CURRENT_INTAKE}" == true && "${HAS_PENDING_REFRESH}" == false ]]; then
+    PLAN_INIT="true"
+  fi
+  PLAN_FINAL="true"
+  [[ "${SKIP_BOOTSTRAP}" == true && "${ENABLE_INTAKE_FLAG}" != true ]] && PLAN_FINAL="false"
+
+  echo "Effective work queue: ${TF_VAR_work_queue_name:-${NAME_PREFIX}-work}"
+  echo "Effective mcp_catalog_revision: ${PLANNED_REV:-<unset>}"
+  echo "Staged intake transition: current=${CURRENT_INTAKE} -> stage1=${PLAN_INIT} -> final=${PLAN_FINAL}"
+  [[ "${CURRENT_PAUSED}" != "${SCHEDULES_PAUSED}" ]] && echo "Schedule transition: current=${CURRENT_PAUSED} -> planned=${SCHEDULES_PAUSED}"
+
+  export TF_VAR_mcp_catalog_revision="${PLANNED_REV}" TF_VAR_intake_enabled="${PLAN_FINAL}" TF_VAR_schedules_paused="${SCHEDULES_PAUSED}"
+  deploy_tf_plan_preview "${PORTAL_DIR}" "infra/terraform/live/support-portal"
   exit 0
 fi
 
-echo "[1/7] Ensuring Terraform state bucket 'gs://${TFSTATE_BUCKET}', IAP identity, and build root..."
-if ! gcloud storage buckets describe "gs://${TFSTATE_BUCKET}" --project="${PROJECT}" --quiet >/dev/null 2>&1; then
-  gcloud storage buckets create "gs://${TFSTATE_BUCKET}" \
-    --location="${REGION}" \
-    --uniform-bucket-level-access \
-    --public-access-prevention \
-    --project="${PROJECT}" \
-    --quiet
-fi
-gcloud storage buckets update "gs://${TFSTATE_BUCKET}" \
-  --versioning \
-  --uniform-bucket-level-access \
-  --public-access-prevention \
-  --project="${PROJECT}" \
-  --quiet
-
-if ! IAP_ID_OUT="$(gcloud beta services identity create \
-  --service=iap.googleapis.com \
-  --project="${PROJECT}" \
-  --quiet 2>&1)"; then
-  if ! printf '%s\n' "${IAP_ID_OUT}" | grep -qiE 'ALREADY_EXISTS|already exists'; then
-    echo "${IAP_ID_OUT}" >&2
+if [[ "${INCREMENTAL}" == true ]]; then
+  echo "[incremental] Checking eligibility for infra/terraform/live/support-portal..."
+  deploy_load_py catalog-marker read "${MARKER_ARGS[@]}"
+  if [[ "${MARKER_EXISTS}" == true ]]; then
+    echo "Error: incremental rollout blocked — pending/interrupted MCP catalog refresh (status=${MARKER_STATUS:-corrupt}, target='${MARKER_TARGET}', marker=${MARKER_PATH})." >&2
+    echo "Run a full deployment to finish and clear the catalog refresh: ./infra/portal-deploy.sh" >&2
     exit 1
   fi
+
+  deploy_check_state_bucket_exists "${PROJECT}" "${TFSTATE_BUCKET}" "./infra/portal-deploy.sh"
+  init_portal
+  OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
+  deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
+  deploy_load_py inspect-live --stack support-portal --outputs-file "${OUT_FILE}" --require-all
+
+  if [[ -z "${CURRENT_REV}" ]]; then
+    echo "Error: incremental rollout blocked — Terraform output mcp_catalog_revision is empty. Run ./infra/portal-deploy.sh first." >&2; exit 1
+  fi
+  if [[ -n "${LIVE_INSTANCE}" && "${LIVE_INSTANCE}" != "${INSTANCE}" ]] || [[ -n "${LIVE_DATABASE}" && "${LIVE_DATABASE}" != "${DATABASE}" ]]; then
+    echo "Error: incremental rollout blocked — spanner_instance/spanner_database mismatch with live outputs. Run ./infra/portal-deploy.sh." >&2; exit 1
+  fi
+  if [[ "${CALLER_SCHED_SET}" == true && "${SCHEDULES_PAUSED}" != "${CURRENT_PAUSED}" ]] \
+    || [[ "${CALLER_TF_SCHED_SET}" == true && "${CALLER_TF_SCHED}" != "${CURRENT_PAUSED}" ]]; then
+    echo "Error: cannot change schedules_paused (${CURRENT_PAUSED} -> requested) in --incremental mode. Omit PORTAL_SCHEDULES_PAUSED to preserve live state." >&2; exit 1
+  fi
+  if [[ "${CALLER_TF_INTAKE_SET}" == true && "${CALLER_TF_INTAKE}" != "${CURRENT_INTAKE}" ]]; then
+    echo "Error: cannot change TF_VAR_intake_enabled in --incremental mode. Run ./infra/portal-deploy.sh." >&2; exit 1
+  fi
+  if [[ "${CALLER_TF_REV_SET}" == true && "${CALLER_TF_REV}" != "${CURRENT_REV}" ]]; then
+    echo "Error: cannot change TF_VAR_mcp_catalog_revision in --incremental mode. Run ./infra/portal-deploy.sh." >&2; exit 1
+  fi
+  if [[ "${CALLER_TF_QUEUE_SET}" == true && "${CALLER_TF_QUEUE:-${NAME_PREFIX}-work}" != "${EXISTING_QUEUE}" ]]; then
+    echo "Error: cannot change TF_VAR_work_queue_name in --incremental mode. Run ./infra/portal-deploy.sh." >&2; exit 1
+  fi
+
+  EVAL_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-eval.XXXXXX")"
+  run_evaluate "${OUT_FILE}" "${EVAL_FILE}"
+  if [[ "${EVAL_ELIGIBLE}" != true ]]; then
+    echo "Error: --incremental rollout is not eligible for infra/terraform/live/support-portal:" >&2
+    deploy_print_eval_summary >&2
+    echo "No builds or infrastructure changes were run. Run a full deployment instead: ./infra/portal-deploy.sh" >&2
+    exit 1
+  fi
+
+  preserve_queue
+  export TF_VAR_mcp_catalog_revision="${CURRENT_REV}" TF_VAR_intake_enabled="${CURRENT_INTAKE}" TF_VAR_schedules_paused="${CURRENT_PAUSED}"
+  deploy_execute_incremental "${PORTAL_DIR}" "infra/terraform/live/support-portal" "support-portal" \
+    "./infra/portal-deploy.sh" "${EVAL_FILE}" "${SETTINGS_FILE}" \
+    "; intake_enabled=${CURRENT_INTAKE}, schedules_paused=${CURRENT_PAUSED}, queue=${EXISTING_QUEUE}" \
+    "${SCOPE_ARGS[@]}"
+  exit 0
 fi
 
-if ! gcloud artifacts repositories describe "${AR_REPO}" \
-  --location="${REGION}" \
-  --project="${PROJECT}" \
-  --quiet >/dev/null 2>&1; then
-  echo "Artifact Registry repo '${AR_REPO}' not found; applying infra/terraform/live/build..."
-  (
-    export TF_VAR_repository_id="${AR_REPO}"
-    export TF_VAR_source_bucket_name="${BUILD_BUCKET}"
-    terraform -chdir="${BUILD_DIR}" init -reconfigure -input=false \
-      -backend-config="bucket=${TFSTATE_BUCKET}" \
-      -backend-config="prefix=retcon/build"
-    terraform -chdir="${BUILD_DIR}" apply -auto-approve -input=false
-  )
+# Full deployment
+export TF_VAR_schedules_paused="${SCHEDULES_PAUSED}"
+
+echo "[1/7] Ensuring Terraform state bucket 'gs://${TFSTATE_BUCKET}', IAP identity, and build root..."
+deploy_ensure_state_bucket_and_iap "${PROJECT}" "${REGION}" "${TFSTATE_BUCKET}"
+if ! gcloud artifacts repositories describe "${AR_REPO}" --location="${REGION}" --project="${PROJECT}" --quiet >/dev/null 2>&1; then
+  echo "Artifact Registry repo '${AR_REPO}' not found; guard-applying infra/terraform/live/build..."
+  deploy_apply_build_root "${BUILD_DIR}" "${PROJECT}" "${REGION}" "${AR_REPO}" "${BUILD_BUCKET}" "${TFSTATE_BUCKET}" "${ALLOW_DELETIONS}"
 fi
 
 echo "[2/7] Resolving container image digests..."
+DIGESTS_FILE="$(mktemp "${DEPLOY_TMP_DIR}/digests.XXXXXX")"
+FINGERPRINTS_FILE="$(mktemp "${DEPLOY_TMP_DIR}/fingerprints.XXXXXX")"
 if [[ "${SKIP_BUILD}" == true ]]; then
-  CONTROLPLANE_IMAGE="${RETCON_CONTROLPLANE_IMAGE:?Set RETCON_CONTROLPLANE_IMAGE when using --skip-build}"
-  DASHBOARD_IMAGE="${RETCON_DASHBOARD_IMAGE:?Set RETCON_DASHBOARD_IMAGE when using --skip-build}"
-  MCP_IMAGE="${RETCON_MCP_IMAGE:?Set RETCON_MCP_IMAGE when using --skip-build}"
-  PORTAL_BACKEND_IMG="${PORTAL_BACKEND_IMAGE:?Set PORTAL_BACKEND_IMAGE when using --skip-build}"
-  PORTAL_WEB_IMG="${PORTAL_WEB_IMAGE:?Set PORTAL_WEB_IMAGE when using --skip-build}"
+  echo "Using caller-supplied immutable image digests (--skip-build)."
 else
-  BUILD_ENV="$(
-    RETCON_SPANNER_PROJECT="${PROJECT}" \
-    RETCON_REGION="${REGION}" \
-    RETCON_AR_REPO="${AR_REPO}" \
-    RETCON_BUILD_BUCKET="${BUILD_BUCKET}" \
-      "${SCRIPT_DIR}/build-images.sh" --with-portal --env
-  )"
-  parse_env() {
-    printf '%s\n' "${BUILD_ENV}" | awk -F= -v k="$1" '$1==k{print substr($0, index($0,"=")+1)}'
-  }
-  CONTROLPLANE_IMAGE="$(parse_env CONTROLPLANE_IMAGE)"
-  DASHBOARD_IMAGE="$(parse_env DASHBOARD_IMAGE)"
-  MCP_IMAGE="$(parse_env MCP_IMAGE)"
-  PORTAL_BACKEND_IMG="$(parse_env PORTAL_BACKEND_IMAGE)"
-  PORTAL_WEB_IMG="$(parse_env PORTAL_WEB_IMAGE)"
+  deploy_run_build "${BUILD_CONCURRENCY}" "${DIGESTS_FILE}" "${FINGERPRINTS_FILE}" --with-portal
+  deploy_load_py extract-built --stack support-portal --digests-file "${DIGESTS_FILE}"
 fi
-
-export TF_VAR_controlplane_image="${CONTROLPLANE_IMAGE}"
-export TF_VAR_dashboard_image="${DASHBOARD_IMAGE}"
-export TF_VAR_mcp_image="${MCP_IMAGE}"
-export TF_VAR_portal_backend_image="${PORTAL_BACKEND_IMG}"
-export TF_VAR_portal_web_image="${PORTAL_WEB_IMG}"
 
 FIRST_BOOTSTRAP=false
 echo "[3/7] Checking/bootstrapping isolated Spanner database '${INSTANCE}/${DATABASE}'..."
 if [[ "${SKIP_BOOTSTRAP}" == true ]]; then
   echo "Skipping bootstrap (--skip-bootstrap)."
+elif gcloud spanner databases describe "${DATABASE}" --instance="${INSTANCE}" --project="${PROJECT}" --quiet >/dev/null 2>&1; then
+  echo "Database '${INSTANCE}/${DATABASE}' already exists; verifying ownership via retcon-portal-bootstrap --seed-only..."
+  run_bootstrap --seed-only
 else
-  if gcloud spanner databases describe "${DATABASE}" \
-    --instance="${INSTANCE}" \
-    --project="${PROJECT}" \
-    --quiet >/dev/null 2>&1; then
-    echo "Database '${INSTANCE}/${DATABASE}' already exists; verifying ownership via retcon-portal-bootstrap --seed-only..."
-    (
-      cd "${REPO_ROOT}/demo"
-      RETCON_SPANNER_PROJECT="${PROJECT}" \
-      RETCON_SPANNER_INSTANCE="${INSTANCE}" \
-      RETCON_DATABASE="${DATABASE}" \
-      PORTAL_MAX_SLOTS="${PORTAL_MAX_SLOTS:-${TF_VAR_max_concurrent_dispatches:-20}}" \
-        uv run retcon-portal-bootstrap --seed-only
-    )
-  else
-    FIRST_BOOTSTRAP=true
-    (
-      cd "${REPO_ROOT}/demo"
-      RETCON_SPANNER_PROJECT="${PROJECT}" \
-      RETCON_SPANNER_INSTANCE="${INSTANCE}" \
-      RETCON_DATABASE="${DATABASE}" \
-      PORTAL_MAX_SLOTS="${PORTAL_MAX_SLOTS:-${TF_VAR_max_concurrent_dispatches:-20}}" \
-        uv run retcon-portal-bootstrap
-    )
-  fi
+  FIRST_BOOTSTRAP=true
+  run_bootstrap
 fi
 
 echo "[4/7] Applying Terraform root (infra/terraform/live/support-portal)..."
-INITIAL_INTAKE="false"
-if [[ "${FIRST_BOOTSTRAP}" == false && "${ENABLE_INTAKE_FLAG}" == true && "${SKIP_BOOTSTRAP}" == true ]]; then
-  INITIAL_INTAKE="true"
-fi
-export TF_VAR_intake_enabled="${INITIAL_INTAKE}"
-
 init_portal
-if [[ -z "${TF_VAR_work_queue_name:-}" ]]; then
-  EXISTING_QUEUE="$(terraform -chdir="${PORTAL_DIR}" output -raw queue_name 2>/dev/null || true)"
-  if [[ -n "${EXISTING_QUEUE}" && "${EXISTING_QUEUE}" != "${NAME_PREFIX}-work" ]]; then
-    export TF_VAR_work_queue_name="${EXISTING_QUEUE}"
+OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
+deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
+deploy_load_py inspect-live --stack support-portal --outputs-file "${OUT_FILE}"
+preserve_queue
+
+EVAL_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-eval.XXXXXX")"
+CAN_WRITE_BASELINE=true
+if [[ "${SKIP_BUILD}" == true ]]; then
+  CAN_WRITE_BASELINE=false
+else
+  run_evaluate "${OUT_FILE}" "${EVAL_FILE}"
+  if [[ "${SKIP_BOOTSTRAP}" == true && "${EVAL_SKIP_BOOTSTRAP_OK}" != true ]]; then
+    CAN_WRITE_BASELINE=false
   fi
 fi
-apply_portal
 
-QUEUE_NAME="$(terraform -chdir="${PORTAL_DIR}" output -raw queue_name)"
+BASELINE_MUTATED=false
+begin_baseline_mutation() {
+  [[ "${BASELINE_MUTATED}" == true ]] && return 0
+  BASELINE_MUTATED=true
+  local sub=$([[ "${CAN_WRITE_BASELINE}" == true ]] && echo record-begin || echo record-clear)
+  python3 "${DEPLOY_INPUTS_PY}" "${sub}" "${SCOPE_ARGS[@]}" >/dev/null
+}
+apply_portal_guarded() {
+  deploy_tf_plan_guarded "${PORTAL_DIR}" "infra/terraform/live/support-portal" "${ALLOW_DELETIONS}"
+  if [[ "${DEPLOY_LAST_PLAN_HAS_CHANGES}" == true ]]; then
+    begin_baseline_mutation
+    deploy_tf_apply_saved "${PORTAL_DIR}" "${DEPLOY_LAST_PLAN_FILE}"
+  fi
+}
 
-echo "[5/7] Applying infra/support-portal.example.yaml via 'retcon apply --apply'..."
-(
+# Read any prior catalog-refresh marker; remove stale pending marker matching live revision.
+deploy_load_py catalog-marker read "${MARKER_ARGS[@]}"
+PRIOR_STATUS="" PRIOR_TARGET=""
+if [[ "${MARKER_EXISTS}" == true ]]; then
+  if [[ "${MARKER_CORRUPT}" == true ]]; then
+    PRIOR_STATUS="applying"
+  elif [[ "${MARKER_STATUS}" == "pending" && -n "${MARKER_TARGET}" && "${MARKER_TARGET}" == "${CURRENT_REV}" ]]; then
+    python3 "${DEPLOY_PLAN_PY}" catalog-marker clear "${MARKER_ARGS[@]}"
+  else
+    PRIOR_STATUS="${MARKER_STATUS}"
+    PRIOR_TARGET="${MARKER_TARGET}"
+  fi
+fi
+
+INITIAL_INTAKE="false"
+if [[ "${FIRST_BOOTSTRAP}" == false && "${SKIP_BOOTSTRAP}" == true && "${ENABLE_INTAKE_FLAG}" == true && "${CURRENT_INTAKE}" == true && -z "${PRIOR_STATUS}" && -n "${CURRENT_REV}" ]]; then
+  INITIAL_INTAKE="true"
+fi
+export TF_VAR_mcp_catalog_revision="${CURRENT_REV}" TF_VAR_intake_enabled="${INITIAL_INTAKE}"
+CURRENT_APPLIED_INTAKE="${INITIAL_INTAKE}"
+apply_portal_guarded
+
+LATEST_OUT="${OUT_FILE}"
+if [[ "${DEPLOY_LAST_APPLY_CHANGED}" == true ]]; then
+  LATEST_OUT="$(mktemp "${DEPLOY_TMP_DIR}/portal-post-init-out.XXXXXX")"
+  deploy_tf_read_outputs_file "${PORTAL_DIR}" "${LATEST_OUT}"
+fi
+deploy_load_py read-outputs "${LATEST_OUT}" "queue_name,mcp_catalog_revision"
+QUEUE_NAME="${OUT_QUEUE_NAME}"
+[[ -n "${QUEUE_NAME}" ]] || { echo "Error: Terraform output 'queue_name' is empty." >&2; exit 1; }
+CURRENT_REV="${OUT_MCP_CATALOG_REVISION}"
+
+echo "[5/7] Applying infra/support-portal.example.yaml via 'retcon apply --apply --json'..."
+begin_baseline_mutation
+python3 "${DEPLOY_PLAN_PY}" catalog-marker write "${MARKER_ARGS[@]}" --status applying --base-revision "${CURRENT_REV}" --target-revision ""
+
+APPLY_JSON="$(mktemp "${DEPLOY_TMP_DIR}/retcon-apply.XXXXXX")"
+if ! (
   cd "${REPO_ROOT}/controlplane"
-  RETCON_SPANNER_PROJECT="${PROJECT}" \
-  RETCON_SPANNER_INSTANCE="${INSTANCE}" \
-  RETCON_PORTAL_DATABASE="${DATABASE}" \
-    go run ./cmd/retcon apply -f "${SCRIPT_DIR}/support-portal.example.yaml" --apply
-)
+  RETCON_SPANNER_PROJECT="${PROJECT}" RETCON_SPANNER_INSTANCE="${INSTANCE}" RETCON_PORTAL_DATABASE="${DATABASE}" \
+    go run ./cmd/retcon apply -f "${SCRIPT_DIR}/support-portal.example.yaml" --apply --json > "${APPLY_JSON}"
+); then
+  echo "Error: 'retcon apply --apply --json' failed; leaving catalog-refresh marker intact." >&2; exit 1
+fi
+if ! deploy_load_py catalog-decide --apply-json-file "${APPLY_JSON}" --current-revision "${CURRENT_REV}" \
+  --prior-marker-status "${PRIOR_STATUS}" --prior-marker-target "${PRIOR_TARGET}"; then
+  echo "Error: failed to parse 'retcon apply --apply --json' output; leaving catalog-refresh marker intact." >&2; exit 1
+fi
 
-echo "[6/7] Refreshing '${NAME_PREFIX}-mcp' and seeding catalog data..."
-gcloud run services update "${NAME_PREFIX}-mcp" \
-  --region="${REGION}" \
-  --project="${PROJECT}" \
-  --update-env-vars="RETCON_MCP_REFRESHED_AT=$(date +%s)" \
-  --quiet >/dev/null
+if [[ "${REFRESH_NEEDED}" == false ]]; then
+  echo "MCP catalog unchanged; keeping mcp_catalog_revision='${CURRENT_REV}'."
+  python3 "${DEPLOY_PLAN_PY}" catalog-marker clear "${MARKER_ARGS[@]}"
+else
+  echo "MCP catalog refresh required: '${CURRENT_REV:-<unset>}' -> '${TARGET_REV}'."
+  python3 "${DEPLOY_PLAN_PY}" catalog-marker write "${MARKER_ARGS[@]}" --status pending --base-revision "${CURRENT_REV}" --target-revision "${TARGET_REV}"
+fi
+
+echo "[6/7] Applying MCP catalog refresh (if needed) and seeding catalog data..."
+if [[ "${TARGET_REV}" != "${CURRENT_REV}" ]]; then
+  export TF_VAR_mcp_catalog_revision="${TARGET_REV}" TF_VAR_intake_enabled="false"
+  CURRENT_APPLIED_INTAKE="false"
+  apply_portal_guarded
+  LATEST_OUT="$(mktemp "${DEPLOY_TMP_DIR}/portal-verify-out.XXXXXX")"
+  deploy_tf_read_outputs_file "${PORTAL_DIR}" "${LATEST_OUT}"
+  deploy_load_py read-outputs "${LATEST_OUT}" "mcp_catalog_revision"
+  if [[ "${OUT_MCP_CATALOG_REVISION}" != "${TARGET_REV}" ]]; then
+    echo "Error: Terraform output mcp_catalog_revision is '${OUT_MCP_CATALOG_REVISION:-<unset>}', expected '${TARGET_REV}'. Leaving marker intact." >&2; exit 1
+  fi
+  python3 "${DEPLOY_PLAN_PY}" catalog-marker clear "${MARKER_ARGS[@]}"
+  CURRENT_REV="${TARGET_REV}"
+elif [[ "${REFRESH_NEEDED}" == true ]]; then
+  python3 "${DEPLOY_PLAN_PY}" catalog-marker clear "${MARKER_ARGS[@]}"
+fi
 
 if [[ "${SKIP_BOOTSTRAP}" != true ]]; then
-  (
-    cd "${REPO_ROOT}/demo"
-    RETCON_SPANNER_PROJECT="${PROJECT}" \
-    RETCON_SPANNER_INSTANCE="${INSTANCE}" \
-    RETCON_DATABASE="${DATABASE}" \
-    PORTAL_MAX_SLOTS="${PORTAL_MAX_SLOTS:-${TF_VAR_max_concurrent_dispatches:-20}}" \
-      uv run retcon-portal-bootstrap --seed-only --seed --enable-intake
-  )
+  run_bootstrap --seed-only --seed --enable-intake
 fi
 
 echo "[7/7] Finalizing intake state and resuming Cloud Tasks queue..."
 FINAL_INTAKE="true"
-if [[ "${SKIP_BOOTSTRAP}" == true && "${ENABLE_INTAKE_FLAG}" != true ]]; then
-  FINAL_INTAKE="false"
-fi
-
-if [[ "${FINAL_INTAKE}" == true && "${INITIAL_INTAKE}" != true ]]; then
-  export TF_VAR_intake_enabled="true"
-  apply_portal
+[[ "${SKIP_BOOTSTRAP}" == true && "${ENABLE_INTAKE_FLAG}" != true ]] && FINAL_INTAKE="false"
+if [[ "${FINAL_INTAKE}" != "${CURRENT_APPLIED_INTAKE}" ]]; then
+  export TF_VAR_mcp_catalog_revision="${CURRENT_REV}" TF_VAR_intake_enabled="${FINAL_INTAKE}"
+  CURRENT_APPLIED_INTAKE="${FINAL_INTAKE}"
+  apply_portal_guarded
+  if [[ "${DEPLOY_LAST_APPLY_CHANGED}" == true ]]; then
+    LATEST_OUT="$(mktemp "${DEPLOY_TMP_DIR}/portal-final-out.XXXXXX")"
+    deploy_tf_read_outputs_file "${PORTAL_DIR}" "${LATEST_OUT}"
+  fi
 fi
 
 if [[ "${SCHEDULES_PAUSED}" != true ]]; then
-  gcloud tasks queues resume "${QUEUE_NAME}" \
-    --location="${REGION}" \
-    --project="${PROJECT}" \
-    --quiet >/dev/null 2>&1 || true
+  RESUME_OUT=""
+  if ! RESUME_OUT="$(gcloud tasks queues resume "${QUEUE_NAME}" --location="${REGION}" --project="${PROJECT}" --quiet 2>&1)"; then
+    QUEUE_STATE="$(gcloud tasks queues describe "${QUEUE_NAME}" --location="${REGION}" --project="${PROJECT}" --format='value(state)' 2>/dev/null || true)"
+    QUEUE_STATE="${QUEUE_STATE//$'\r'/}"
+    QUEUE_STATE="${QUEUE_STATE#"${QUEUE_STATE%%[![:space:]]*}"}"
+    QUEUE_STATE="${QUEUE_STATE%"${QUEUE_STATE##*[![:space:]]}"}"
+    if [[ "${QUEUE_STATE}" != "RUNNING" ]]; then
+      echo "Error: failed to resume Cloud Tasks queue '${QUEUE_NAME}' (state='${QUEUE_STATE:-unknown}'):" >&2
+      printf '%s\n' "${RESUME_OUT}" >&2
+      exit 1
+    fi
+    echo "Cloud Tasks queue '${QUEUE_NAME}' is already RUNNING."
+  fi
 fi
 
-PORTAL_WEB_URL="$(terraform -chdir="${PORTAL_DIR}" output -raw portal_web_url)"
-DASHBOARD_URL="$(terraform -chdir="${PORTAL_DIR}" output -raw dashboard_url)"
+if [[ "${CAN_WRITE_BASELINE}" == true ]]; then
+  deploy_record_write "${EVAL_FILE}" "${DIGESTS_FILE}" "${FINGERPRINTS_FILE}" "${SETTINGS_FILE}" "${SCOPE_ARGS[@]}"
+else
+  python3 "${DEPLOY_INPUTS_PY}" record-clear "${SCOPE_ARGS[@]}" >/dev/null
+  if [[ "${SKIP_BUILD}" == true ]]; then
+    echo "Note: cleared/skipped local incremental baseline because --skip-build used external image references."
+  else
+    echo "Note: cleared/skipped local incremental baseline because --skip-bootstrap ran without a matching verified bootstrap/schema baseline."
+  fi
+fi
 
+deploy_load_py read-outputs "${LATEST_OUT}" "portal_web_url,dashboard_url"
 echo ""
 echo "Cloud Support Portal deployment complete:"
-echo "  portal_web_url: ${PORTAL_WEB_URL}"
-echo "  dashboard_url:  ${DASHBOARD_URL}"
-echo "  intake_enabled: ${FINAL_INTAKE}"
+echo "  portal_web_url:       ${OUT_PORTAL_WEB_URL}"
+echo "  dashboard_url:        ${OUT_DASHBOARD_URL}"
+echo "  intake_enabled:       ${FINAL_INTAKE}"
+echo "  mcp_catalog_revision: ${CURRENT_REV}"

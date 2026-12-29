@@ -58,7 +58,6 @@ type Subscriber = (dtSec: number) => boolean; // returns true when settled
 const active = new Set<Subscriber>();
 let rafId: number | null = null;
 let lastTime = 0;
-let totalFrames = 0;
 
 function tick(now: number) {
   rafId = null;
@@ -66,7 +65,6 @@ function tick(now: number) {
     lastTime = 0;
     return;
   }
-  totalFrames++;
   const dtSec = lastTime > 0 ? (now - lastTime) / 1000 : 1 / 60;
   lastTime = now;
 
@@ -98,10 +96,6 @@ export function scheduleSpring(fn: Subscriber): () => void {
       lastTime = 0;
     }
   };
-}
-
-export function getSpringMetrics() {
-  return { activeCount: active.size, totalFrames, rafRunning: rafId !== null };
 }
 
 if (typeof document !== 'undefined') {

@@ -40,7 +40,7 @@ These screenshots use fictional sample data.
 
 - **Try the example:** [Run the support demo](demo/README.md#run-it) with Cloud Spanner and Gemini.
 - **Cloud Support Portal (M10):** Deploy the isolated, all-Gemini portal stack via the [portal deployment guide](infra/README.md#cloud-support-portal-isolated-stack-m10) ([backlog](tasks/m10-cloud-support-portal.md)).
-- **Connect your agents:** Use the [Python SDK](sdk/README.md) or the [Model Context Protocol (MCP) server](mcp/README.md).
+- **Connect your agents:** Connect agents through the [Model Context Protocol (MCP) server (`retcon-mcp`)](mcp/README.md) with no Spanner IAM (D29–D32). Use the [Python SDK (`retcon-sdk`)](sdk/README.md) inside `retcon-mcp` or in trusted in-process code such as the demo and test harnesses.
 - **Set up Retcon:** [Connect a database and deploy](infra/README.md), [configure guardrails](docs/guardrails.md), or [run the dashboard locally](dashboard/README.md#local-development).
 - **Explore the design:** Read [how recovery works and where its limits are](docs/design.md) or see the [safety guarantees and tests](docs/invariants.md).
 

@@ -196,6 +196,11 @@ if [[ "${ACTION}" == "pause" ]]; then
     export TF_VAR_enable_iap="${PORTAL_ENABLE_IAP}"
   fi
 
+  # Preserve the deployed Terraform-managed MCP catalog revision so pausing/resuming
+  # never resets RETCON_MCP_CATALOG_REVISION or triggers an unrelated MCP restart.
+  MCP_CATALOG_REVISION="$(read_output "${OUT_JSON}" mcp_catalog_revision)"
+  export TF_VAR_mcp_catalog_revision="${MCP_CATALOG_REVISION}"
+
   export TF_VAR_schedules_paused=true
   export TF_VAR_intake_enabled=false
 

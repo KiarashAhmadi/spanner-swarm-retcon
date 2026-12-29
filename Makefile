@@ -6,25 +6,48 @@ SHELL := /bin/bash
 STATICCHECK := go run honnef.co/go/tools/cmd/staticcheck@v0.8.2
 DEADCODE := go run golang.org/x/tools/cmd/deadcode@v0.54.0
 
-.PHONY: help check check-go check-python check-dashboard check-terraform check-integration check-demo smoke-deployed smoke-support-portal portal-deploy portal-pause
+# Explicit infra Python helpers checked with e2e/'s ruff config (invoked from e2e/).
+INFRA_DEPLOY_PY := ../infra/deploy_inputs.py ../infra/deploy_plan.py
+
+# Report phase start, outcome, and elapsed wall seconds without weakening -euo pipefail.
+PHASE_TRAP = start=$$SECONDS; trap 'rc=$$?; elapsed=$$((SECONDS - start)); if [ "$$rc" -eq 0 ]; then echo "==> $$phase: OK ($${elapsed}s)"; else echo "==> $$phase: FAILED (exit $$rc, $${elapsed}s)" >&2; fi' EXIT; echo "==> $$phase"
+
+.PHONY: help check check-go check-python check-dashboard check-dashboard-go check-web check-portal check-shell check-deploy check-terraform check-integration check-integration-core check-integration-demo check-integration-portal check-demo smoke-deployed smoke-support-portal portal-deploy portal-pause
 
 help: ## Show available targets
 	@echo "Retcon workflow targets:"
-	@echo "  make check                 Run Go, Python, and dashboard formatting, lint, build, and tests (offline)"
-	@echo "  make check-go              Run gofmt, go mod tidy -diff, go vet (incl. integration tag), go build, staticcheck, deadcode, and go test in controlplane/"
-	@echo "  make check-python          Run ruff check, ruff format --check, and offline pytest in sdk/, demo/, mcp/, and e2e/"
-	@echo "  make check-dashboard       Run gofmt/mod tidy/vet/build/staticcheck/deadcode/test in dashboard/ and typecheck/build/test in dashboard/web/"
-	@echo "  make check-terraform       Run terraform fmt -check, init -backend=false, and validate across infra/terraform/"
-	@echo "  make check-integration     Run Go, Python, demo, and e2e integration tests on a real Spanner instance"
-	@echo "  make check-demo            Run the M5.2 five PoC acceptance checks with real Gemini and real Spanner"
-	@echo "  make smoke-deployed        Run the deployed Cloud Run + Spanner smoke test"
-	@echo "  make smoke-support-portal  Run the deployed Cloud Support Portal smoke test"
-	@echo "  make portal-deploy         Deploy or update the isolated Cloud Support Portal stack"
-	@echo "  make portal-pause          Pause the Cloud Support Portal schedules, queue, and intake"
+	@echo ""
+	@echo "Mandatory full gates (run before commit / task completion):"
+	@echo "  make check                     Run all offline Go, Python, dashboard, and shell syntax checks (supports make -j2 check)"
+	@echo "  make check-integration         Run all three integration phases sequentially in temporary Spanner DBs (stays serial under -j)"
+	@echo "  make check-terraform           Run terraform fmt -check, init -backend=false, and validate across all 7 roots in infra/terraform/"
+	@echo ""
+	@echo "Focused iteration targets (do not replace make check or make check-integration):"
+	@echo "  make check-go                  Run gofmt, go mod tidy -diff, go vet (incl. integration tag), go build, staticcheck, deadcode, and go test in controlplane/"
+	@echo "  make check-python              Run ruff check, ruff format --check, and offline pytest in sdk/, demo/, mcp/, and e2e/ (plus ruff on infra deploy helpers)"
+	@echo "  make check-dashboard           Run check-dashboard-go and check-web (offline)"
+	@echo "  make check-dashboard-go        Run gofmt/mod tidy/vet/build/staticcheck/deadcode/test in dashboard/"
+	@echo "  make check-web                 Run a single typecheck, build dist/ and dist-support/, and run Vitest in dashboard/web/"
+	@echo "  make check-portal              Run ruff and offline portal pytest (tests/test_portal_offline.py) in demo/"
+	@echo "  make check-shell               Syntax-check each infra/*.sh script separately with bash -n"
+	@echo "  make check-deploy              Run check-shell plus ruff on infra deploy helpers and offline e2e/tests/test_deploy*.py (excl. test_deployed*.py)"
+	@echo "  make check-integration-core    Phase 1: Go (-p 1), sdk/, mcp/, and core e2e/ on --secondary generic fixture"
+	@echo "  make check-integration-demo    Phase 2: demo/ swarm integration and e2e/tests/test_multi_run_isolation.py"
+	@echo "  make check-integration-portal  Phase 3: demo/ portal_integration on layered portal fixture"
+	@echo ""
+	@echo "Explicit paid / deployed / rollout targets:"
+	@echo "  make check-demo                Run the M5.2 five PoC acceptance checks with real Gemini and real Spanner"
+	@echo "  make smoke-deployed            Run the deployed Cloud Run + Spanner smoke test"
+	@echo "  make smoke-support-portal      Run the deployed Cloud Support Portal smoke test"
+	@echo "  make portal-deploy             Deploy or update the isolated Cloud Support Portal stack"
+	@echo "  make portal-pause              Pause the Cloud Support Portal schedules, queue, and intake"
 
-check: check-go check-python check-dashboard ## Run all offline Go, Python, and dashboard checks
+# Independent offline groups with no shared writes (safe with `make -j2 check`).
+# Do not run overlapping focused targets (e.g. check-portal or check-deploy) alongside check-python under -j.
+check: check-go check-python check-dashboard check-shell ## Run all offline Go, Python, dashboard, and shell syntax checks
 
 check-go: ## Verify Go formatting, module tidiness, vet, build, staticcheck, dead code, and unit tests
+	@phase=check-go; $(PHASE_TRAP); \
 	cd controlplane && \
 		unformatted="$$(gofmt -l .)" && \
 		if [ -n "$$unformatted" ]; then \
@@ -46,26 +69,33 @@ check-go: ## Verify Go formatting, module tidiness, vet, build, staticcheck, dea
 		go test ./...
 
 check-python: ## Verify Python lint, formatting, and offline tests across sdk/, demo/, mcp/, and e2e/
+	@phase="check-python (sdk)"; $(PHASE_TRAP); \
 	cd sdk && \
 		uv run ruff check . && \
 		uv run ruff format --check . && \
 		uv run pytest -q -m "not integration"
+	@phase="check-python (demo)"; $(PHASE_TRAP); \
 	cd demo && \
 		uv run ruff check . && \
 		uv run ruff format --check . && \
 		uv run pytest -q -m "not integration and not portal_integration"
+	@phase="check-python (mcp)"; $(PHASE_TRAP); \
 	cd mcp && \
 		uv run ruff check . && \
 		uv run ruff format --check . && \
 		uv run pytest -q -m "not integration"
+	@phase="check-python (e2e)"; $(PHASE_TRAP); \
 	cd e2e && \
-		uv run ruff check . && \
-		uv run ruff format --check . && \
+		uv run ruff check . $(INFRA_DEPLOY_PY) && \
+		uv run ruff format --check . $(INFRA_DEPLOY_PY) && \
 		uv run pytest -q -m "not integration and not demo and not deployed and not portal_deployed"
 
-check-dashboard: ## Verify dashboard Go proxy and React frontend (offline; requires dashboard/web/node_modules)
+check-dashboard: check-dashboard-go check-web ## Verify dashboard Go proxy and React frontend (offline; requires dashboard/web/node_modules)
+
+check-dashboard-go: ## Verify dashboard Go proxy (offline)
+	@phase=check-dashboard-go; $(PHASE_TRAP); \
 	cd dashboard && \
-		unformatted="$$(find . -path './web/node_modules' -prune -o -path './web/dist' -prune -o -name '*.go' -exec gofmt -l {} +)" && \
+		unformatted="$$(find . -path './web/node_modules' -prune -o -path './web/dist' -prune -o -path './web/dist-support' -prune -o -name '*.go' -exec gofmt -l {} +)" && \
 		if [ -n "$$unformatted" ]; then \
 			echo "Unformatted Go files in dashboard/:"; \
 			echo "$$unformatted"; \
@@ -82,15 +112,54 @@ check-dashboard: ## Verify dashboard Go proxy and React frontend (offline; requi
 			exit 1; \
 		fi && \
 		go test ./...
+
+check-web: ## Verify dashboard frontend with a single typecheck, both Vite bundles, and Vitest (offline)
+	@phase=check-web; $(PHASE_TRAP); \
 	cd dashboard/web && \
 		if [ ! -d node_modules ]; then \
 			echo "dashboard/web/node_modules is missing; run 'cd dashboard/web && npm ci' first." >&2; \
 			exit 1; \
 		fi && \
-		npm run typecheck && \
-		npm run build && \
-		npm run build:support && \
+		npm run build:all && \
 		npm test
+
+check-portal: ## Verify Cloud Support Portal Python lint, formatting, and offline tests in demo/
+	@phase=check-portal; $(PHASE_TRAP); \
+	cd demo && \
+		uv run ruff check . && \
+		uv run ruff format --check . && \
+		uv run pytest -q -m "not integration and not portal_integration" tests/test_portal_offline.py
+
+check-shell: ## Syntax-check each infra/*.sh script separately with bash -n
+	@phase=check-shell; $(PHASE_TRAP); \
+	shopt -s nullglob && \
+	scripts=(infra/*.sh) && \
+	if [ $${#scripts[@]} -eq 0 ]; then \
+		echo "No shell scripts matched infra/*.sh." >&2; \
+		exit 1; \
+	fi && \
+	for script in "$${scripts[@]}"; do \
+		bash -n "$$script"; \
+	done
+
+check-deploy: check-shell ## Syntax-check infra/*.sh and run offline deploy-wrapper tests
+	@phase=check-deploy; $(PHASE_TRAP); \
+	cd e2e && \
+		shopt -s nullglob && \
+		files=() && \
+		for f in tests/test_deploy*.py; do \
+			case "$$f" in \
+				tests/test_deployed*) ;; \
+				*) files+=("$$f") ;; \
+			esac; \
+		done && \
+		if [ $${#files[@]} -eq 0 ]; then \
+			echo "No offline deploy tests matched e2e/tests/test_deploy*.py (excluding test_deployed*.py)." >&2; \
+			exit 1; \
+		fi && \
+		uv run ruff check "$${files[@]}" $(INFRA_DEPLOY_PY) && \
+		uv run ruff format --check "$${files[@]}" $(INFRA_DEPLOY_PY) && \
+		uv run pytest -q -m "not integration and not demo and not deployed and not portal_deployed" "$${files[@]}"
 
 check-terraform: ## Format-check and validate all Terraform modules, examples, and live roots (needs provider download access)
 	terraform fmt -check -recursive infra/terraform
@@ -107,16 +176,32 @@ check-terraform: ## Format-check and validate all Terraform modules, examples, a
 		terraform -chdir="$${dir}" validate -no-color; \
 	done
 
-check-integration: ## Run Go, Python, demo, and e2e integration tests in temporary Spanner DBs
+# Invoke the three integration phases inside one recipe so they stay sequential even under `make -j`.
+check-integration: ## Run Go, Python, demo, and e2e integration tests sequentially in temporary Spanner DBs
+	@phase=check-integration; $(PHASE_TRAP); \
+	$(MAKE) --no-print-directory check-integration-core && \
+	$(MAKE) --no-print-directory check-integration-demo && \
+	$(MAKE) --no-print-directory check-integration-portal
+
+check-integration-core: ## Phase 1: Go (-p 1), sdk/, mcp/, and core e2e/ integration tests on generic fixture
+	@phase=check-integration-core; $(PHASE_TRAP); \
 	cd controlplane && \
 		go run ./internal/testdb/withdb --secondary --extra-ddl ../controlplane/internal/testdb/testdata/generic_fixture.sql -- bash -euo pipefail -c ' \
 			go test -v -p 1 -tags integration ./... && \
 			(cd ../sdk && uv run python -m pytest -q -m integration) && \
 			(cd ../mcp && uv run pytest -q -m integration) && \
-			(cd ../e2e && uv run pytest -q -m "integration and not demo and not deployed and not portal_deployed" --ignore=tests/test_multi_run_isolation.py)' && \
+			(cd ../e2e && uv run pytest -q -m "integration and not demo and not deployed and not portal_deployed" --ignore=tests/test_multi_run_isolation.py)'
+
+check-integration-demo: ## Phase 2: demo/ swarm integration tests and multi-run isolation on support_swarm.sql
+	@phase=check-integration-demo; $(PHASE_TRAP); \
+	cd controlplane && \
 		go run ./internal/testdb/withdb --extra-ddl ../demo/schema/support_swarm.sql -- bash -euo pipefail -c ' \
 			(cd ../demo && uv run pytest -q -m "integration and not portal_integration") && \
-			(cd ../e2e && uv run pytest -q tests/test_multi_run_isolation.py)' && \
+			(cd ../e2e && uv run pytest -q tests/test_multi_run_isolation.py)'
+
+check-integration-portal: ## Phase 3: demo/ Cloud Support Portal integration tests on layered portal fixture
+	@phase=check-integration-portal; $(PHASE_TRAP); \
+	cd controlplane && \
 		go run ./internal/testdb/withdb --extra-ddl ../demo/schema/support_swarm.sql --extra-ddl ../demo/schema/support_portal.sql -- bash -euo pipefail -c ' \
 			(cd ../demo && uv run pytest -q -m portal_integration)'
 

@@ -52,6 +52,17 @@ variable "mcp_database_id" {
   default     = ""
 }
 
+variable "mcp_catalog_revision" {
+  description = "Optional opaque revision token injected into retcon-mcp as RETCON_MCP_CATALOG_REVISION to trigger a Cloud Run revision after metadata/catalog changes. Leave empty (default) to omit the environment variable."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.mcp_catalog_revision == "" || can(regex("^[A-Za-z0-9._:-]{1,128}$", var.mcp_catalog_revision))
+    error_message = "mcp_catalog_revision must be empty or 1-128 characters matching [A-Za-z0-9._:-] with no whitespace."
+  }
+}
+
 variable "mcp_invokers" {
   description = "IAM members (e.g. user:..., serviceAccount:...) granted roles/run.invoker on retcon-mcp."
   type        = list(string)

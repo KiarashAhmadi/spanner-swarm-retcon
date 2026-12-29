@@ -6,6 +6,8 @@ Cross-component verification tests exercising the Python `retcon` SDK, the `retc
 
 - `tests/test_offline.py` — Offline unit tests for M5.2 metrics reporting. Runs in `make check`.
 - `tests/test_docs.py` — Repository hygiene checks over every Markdown file in the working tree (git-ignored files excluded): relative links and heading anchors must resolve, and backticked repository paths must exist (`tasks/` and `docs/decisions.md` are exempt from the path check). Covers no invariant. Runs in `make check`.
+- `tests/test_deploy_inputs.py` — Offline unit tests for deterministic image input selection, invalidation boundaries, staged contexts, parallel build failures, unique digest resolution, and atomic baseline verification (no cloud calls). Runs in `make check` and `make check-deploy`.
+- `tests/test_deploy.py` — Offline command-recording wrapper tests exercising `infra/deploy.sh` and `infra/portal-deploy.sh` across preview, opt-in incremental, and full flows without cloud credentials (**I12**, **I13**, and workflow checks). Runs in `make check` and `make check-deploy`.
 - `tests/test_m2_2_commit_gate_race.py` (`@pytest.mark.integration`) — **M2.2** mid-thought commit-gate race tests covering **I2** (Ordering A: agent paused between read and commit gets `QuarantinedError` when quarantine lands first) and **I5** (Ordering B: staggered mid-thought agents committing just before quarantine reaches their source row are caught by containment's strong-read sweep before `CONTAINED`). Runs in `make check-integration`.
 - `tests/test_multi_run_isolation.py` (`@pytest.mark.integration`) — Runs the scripted scenario twice in the same database with Run 1's `agent-07` flagged/quarantined in between, verifying Run 2 starts fresh conversations and commits cleanly. Runs in `make check-integration`.
 - `tests/test_m5_2_demo_acceptance.py` (`@pytest.mark.demo`) — **M5.2** automated verification of all five PoC acceptance checks from [docs/design.md](../docs/design.md) §8 using real Vertex AI Gemini (`gemini-3.8-flash` + `gemini-embedding-001`) and real Cloud Spanner. Runs via `make check-demo`.
@@ -19,16 +21,38 @@ Cross-component verification tests exercising the Python `retcon` SDK, the `retc
 
 ## Running
 
+Full release gates (mandatory before commit / task completion):
+
 ```bash
-# Offline checks (Go + sdk + demo + mcp + e2e + dashboard)
+# Offline checks (Go + sdk + demo + mcp + e2e + dashboard + infra/*.sh syntax)
 make check
+# Or run independent offline groups concurrently (no shared writes):
+make -j2 check
 
-# Integration tests (Go, sdk, mcp, e2e, and demo in isolated temporary Spanner DBs)
+# All three integration phases sequentially in temporary Spanner DBs (stays serial under -j)
 make check-integration
+```
 
+Focused iteration targets (reuse the same recipes; never replace `make check` or `make check-integration`; avoid running overlapping targets such as `check-portal` or `check-deploy` concurrently with `check-python` under `-j`):
+
+```bash
+make check-web                 # Single typecheck, both Vite bundles (dist/ and dist-support/), Vitest
+make check-portal              # Portal Python ruff + offline tests in demo/
+make check-deploy              # Individual bash -n on infra/*.sh, ruff on infra/deploy_*.py, offline tests/test_deploy*.py (excl. test_deployed*.py)
+make check-integration-core    # Phase 1: Go (-p 1), sdk/, mcp/, core e2e/ on --secondary generic fixture
+make check-integration-demo    # Phase 2: demo/ swarm integration + tests/test_multi_run_isolation.py
+make check-integration-portal  # Phase 3: demo/ portal_integration on layered portal fixture
+```
+
+Explicit paid / deployed suites:
+
+```bash
 # M5.2 five PoC acceptance checks (real Gemini + real Spanner in a fresh temp DB)
 make check-demo
 
 # Deployed Cloud Run + Spanner smoke tests (MVP + M7/M8)
 make smoke-deployed
+
+# Deployed Cloud Support Portal smoke test (paid Gemini slice requires PORTAL_TEST_ALLOW_PAID=true)
+make smoke-support-portal
 ```

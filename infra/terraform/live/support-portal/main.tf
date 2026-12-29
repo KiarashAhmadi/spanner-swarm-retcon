@@ -88,14 +88,15 @@ resource "google_service_account" "portal_scheduler" {
 module "retcon" {
   source = "../../modules/retcon"
 
-  project_id         = var.project_id
-  region             = var.region
-  name_prefix        = var.name_prefix
-  controlplane_image = var.controlplane_image
-  dashboard_image    = var.dashboard_image
-  mcp_image          = var.mcp_image
-  mcp_database_id    = var.spanner_database
-  mcp_max_instances  = var.mcp_max_instances
+  project_id           = var.project_id
+  region               = var.region
+  name_prefix          = var.name_prefix
+  controlplane_image   = var.controlplane_image
+  dashboard_image      = var.dashboard_image
+  mcp_image            = var.mcp_image
+  mcp_database_id      = var.spanner_database
+  mcp_max_instances    = var.mcp_max_instances
+  mcp_catalog_revision = var.mcp_catalog_revision
   mcp_agent_bindings = {
     "serviceAccount:${local.worker_sa_email}" = {
       agents = [

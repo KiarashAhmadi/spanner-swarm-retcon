@@ -87,11 +87,6 @@ class BadRequestError(PortalError):
     code = "BAD_REQUEST"
 
 
-class ForbiddenError(PortalError):
-    status_code = 403
-    code = "FORBIDDEN"
-
-
 class NotFoundError(PortalError):
     status_code = 404
     code = "NOT_FOUND"

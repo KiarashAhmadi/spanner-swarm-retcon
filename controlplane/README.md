@@ -10,7 +10,7 @@ All persistent state lives in Cloud Spanner (`I8`), and the control plane shares
 | :--- | :--- | :--- |
 | `cmd/coordinator` | Stateless multi-database HTTP service executing live containment, dry-run preview, policy-driven surgical undo, human review resolution, healing replay, guardrail triggers (`/v1/triggers`), startup/periodic resume, and read-only governance/dashboard endpoints (`/v1/*`, `/v1/databases`, `/v1/db/{id}/*`). | `PORT` (default `8080`), `RETCON_REGISTRY` or `RETCON_REGISTRY_FILE` (optional JSON DB registry; defaults to single-DB env vars) |
 | `cmd/guard` | Per-database SQL invariant rule evaluator reading enabled `retcon.GuardRules` in read-only transactions and posting deduplicated `contain` or `preview` triggers to the coordinator (`/v1/triggers` or `/v1/db/{id}/triggers`) with OIDC auth and Slack/PagerDuty/webhook alerting. | `-once`, `RETCON_COORDINATOR_URL`, optional `RETCON_DATABASE_ID`, `RETCON_COORDINATOR_AUTH`, `RETCON_ALERT_CHANNEL_*` |
-| `cmd/retcon` | Self-contained CLI (embeds `0001_retcon_core.sql`) for brownfield onboarding (`inspect`, `attach`, `detach`), additive in-place schema upgrades (`upgrade`), explicit legacy action removal (`retire-actions`), quarantine-filtering `<Table>_Clean` views (`views`), and declarative `retcon.yaml` reconciliation (`apply`, `registry`). | `retcon <inspect\|attach\|detach\|upgrade\|retire-actions\|views\|apply\|registry> [--dry-run\|--apply]` |
+| `cmd/retcon` | Self-contained CLI (embeds `0001_retcon_core.sql`) for brownfield onboarding (`inspect`, `attach`, `detach`), additive in-place schema upgrades (`upgrade`), explicit legacy action removal (`retire-actions`), quarantine-filtering `<Table>_Clean` views (`views`), and declarative `retcon.yaml` reconciliation (`apply`, `registry`). | `retcon <inspect\|attach\|detach\|upgrade\|retire-actions\|views\|apply\|registry> [--dry-run\|--apply] [--json]` |
 | `cmd/migrate` | Creates or drops a Spanner database and applies `schema/migrations/*.sql` (or `--dir`) in lexical order. | `migrate <create\|drop> [--project=...] [--instance=...] [--database=...] [--dir=...]` |
 
 Single-database binaries (and `coordinator` when `RETCON_REGISTRY` / `RETCON_REGISTRY_FILE` are unset) require:
@@ -46,6 +46,7 @@ cd controlplane
 go run ./cmd/retcon inspect --database="$RETCON_DATABASE"
 go run ./cmd/retcon upgrade --database="$RETCON_DATABASE" --dry-run
 go run ./cmd/retcon apply -f ../retcon.yaml --dry-run
+go run ./cmd/retcon apply -f ../retcon.yaml --dry-run --json
 
 # Run the recovery coordinator (listens on :8080)
 go run ./cmd/coordinator
@@ -53,6 +54,8 @@ go run ./cmd/coordinator
 # Run the one-shot guard
 RETCON_COORDINATOR_URL=http://localhost:8080 go run ./cmd/guard -once
 ```
+
+Pass `--json` to `retcon apply` (with `--dry-run` or `--apply`) for a machine-readable JSON summary on stdout without altering default text output or exit codes (`0` on success including no-op, `1` on runtime error, `2` on usage or unknown `--database` error; nonzero exits emit errors to stderr and leave stdout empty). The JSON object contains `mode` (`dry-run` or `apply`), `changed`, `applied` (always `false` on `--dry-run`), `mcp_catalog_changed` (true for any DDL or `retcon.TrackedTables`, `retcon.TablePolicies`, or `retcon.NamedQueries` change; `retcon.GuardRules`-only edits stay `false`), `mcp_catalog_digest` (16-character lowercase hex SHA-256 prefix of the canonical post-plan MCP-visible catalog, excluding guard rules; non-PK columns are tracked by name only, so out-of-band type-only `ALTER COLUMN` changes do not alter it), `ddl_count`, `metadata_change_count`, and a `databases` array carrying the same per-database fields plus `id`, `database`, and `warnings`.
 
 ## Verification
 

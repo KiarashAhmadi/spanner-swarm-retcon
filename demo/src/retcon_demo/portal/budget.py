@@ -202,35 +202,6 @@ def reserve_attempt_in_txn(
     }
 
 
-def reserve_attempt(
-    database: Any,
-    *,
-    day_max: int,
-    ticket_id: str,
-    case_max: int,
-    run_id: str | None = None,
-    run_max: int | None = None,
-    now: datetime.datetime | None = None,
-) -> tuple[bool, dict[str, int | None]]:
-    """Standalone transactional wrapper around ``reserve_attempt_in_txn``."""
-    d_key = day_scope_key(now)
-    c_key = case_scope_key(ticket_id)
-    r_key = run_scope_key(run_id) if run_id else None
-
-    def _txn(txn: Any) -> tuple[bool, dict[str, int | None]]:
-        return reserve_attempt_in_txn(
-            txn,
-            day_key=d_key,
-            day_max=day_max,
-            case_key=c_key,
-            case_max=case_max,
-            run_key=r_key,
-            run_max=run_max,
-        )
-
-    return database.run_in_transaction(_txn)
-
-
 def record_usage_in_txn(
     txn: Any,
     *,

@@ -263,6 +263,14 @@ resource "google_cloud_run_v2_service" "mcp" {
         value = local.mcp_agent_bindings_json
       }
 
+      dynamic "env" {
+        for_each = var.mcp_catalog_revision != "" ? [var.mcp_catalog_revision] : []
+        content {
+          name  = "RETCON_MCP_CATALOG_REVISION"
+          value = env.value
+        }
+      }
+
       startup_probe {
         initial_delay_seconds = 2
         period_seconds        = 5

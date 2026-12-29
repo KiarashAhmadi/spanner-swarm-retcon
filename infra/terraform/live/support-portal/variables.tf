@@ -97,6 +97,17 @@ variable "mcp_max_instances" {
   default     = 5
 }
 
+variable "mcp_catalog_revision" {
+  description = "Optional opaque revision token passed to retcon-mcp as RETCON_MCP_CATALOG_REVISION to trigger a Cloud Run revision after metadata/catalog changes (empty omits the env var)."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.mcp_catalog_revision == "" || can(regex("^[A-Za-z0-9._:-]{1,128}$", var.mcp_catalog_revision))
+    error_message = "mcp_catalog_revision must be empty or 1-128 characters matching [A-Za-z0-9._:-] with no whitespace."
+  }
+}
+
 variable "worker_max_instances" {
   description = "Maximum instance count for the portal AI agent worker Cloud Run service."
   type        = number

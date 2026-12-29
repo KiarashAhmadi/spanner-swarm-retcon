@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -238,6 +239,28 @@ databases:
 	if repAfterDry1.Retcon.SchemaExists {
 		t.Fatal("I12 violation: --dry-run created retcon schema")
 	}
+	hex16 := regexp.MustCompile(`^[0-9a-f]{16}$`)
+	runApplyJSON := func(label string, extra ...string) applyJSONOutput {
+		t.Helper()
+		stdout.Reset()
+		stderr.Reset()
+		args := append([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--json"}, extra...)
+		if code := run(args, env, &stdout, &stderr); code != 0 {
+			t.Fatalf("%s exit=%d stderr=%q", label, code, stderr.String())
+		}
+		var out applyJSONOutput
+		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+			t.Fatalf("%s invalid JSON: %v (raw=%q)", label, err, stdout.String())
+		}
+		if !hex16.MatchString(out.MCPCatalogDigest) {
+			t.Fatalf("%s invalid mcp_catalog_digest %q", label, out.MCPCatalogDigest)
+		}
+		return out
+	}
+	dry1JSON := runApplyJSON("dry-run 1 --json", "--dry-run")
+	if dry1JSON.Mode != "dry-run" || !dry1JSON.Changed || dry1JSON.Applied || !dry1JSON.MCPCatalogChanged {
+		t.Fatalf("unexpected dry-run 1 --json: %+v", dry1JSON)
+	}
 
 	// 3. First --apply.
 	stdout.Reset()
@@ -291,6 +314,11 @@ databases:
 			t.Fatalf("second --dry-run must not contain %q, got:\n%s", forbidden, dry2)
 		}
 	}
+	dry2JSON := runApplyJSON("dry-run 2 --json", "--dry-run")
+	if dry2JSON.Mode != "dry-run" || dry2JSON.Changed || dry2JSON.Applied || dry2JSON.MCPCatalogChanged ||
+		dry2JSON.MCPCatalogDigest != dry1JSON.MCPCatalogDigest {
+		t.Fatalf("post-apply dry-run --json mismatch (want digest %s): %+v", dry1JSON.MCPCatalogDigest, dry2JSON)
+	}
 
 	// 5. Seed GuardRules.LastRunAt and an unmanaged NamedQueries row (I6),
 	// then update manifest to change guard interval and named query max_rows.
@@ -333,11 +361,11 @@ databases:
 		t.Errorf("expected NamedQueries account_entries update in dry-run v2:\n%s", dryV2)
 	}
 
-	// Apply v2: preserves LastRunAt and manual_query.
-	stdout.Reset()
-	stderr.Reset()
-	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--apply"}, env, &stdout, &stderr); code != 0 {
-		t.Fatalf("retcon apply v2 exit=%d stderr=%q", code, stderr.String())
+	// Apply v2 (--json): preserves LastRunAt and manual_query; digest must match repeat dry-run/apply.
+	applyV2JSON := runApplyJSON("apply v2 --json", "--apply")
+	if applyV2JSON.Mode != "apply" || !applyV2JSON.Changed || !applyV2JSON.Applied || !applyV2JSON.MCPCatalogChanged ||
+		applyV2JSON.MCPCatalogDigest == dry1JSON.MCPCatalogDigest {
+		t.Fatalf("unexpected apply v2 --json (v1 digest %s): %+v", dry1JSON.MCPCatalogDigest, applyV2JSON)
 	}
 
 	// Verify GuardRules.LastRunAt was preserved.
@@ -367,6 +395,16 @@ databases:
 	}
 	if !strings.Contains(stdout.String(), "no changes required") {
 		t.Fatalf("expected no changes after v2 apply, got:\n%s", stdout.String())
+	}
+	dryV2PostJSON := runApplyJSON("dry-run v2 post-apply --json", "--dry-run")
+	if dryV2PostJSON.Changed || dryV2PostJSON.Applied || dryV2PostJSON.MCPCatalogChanged ||
+		dryV2PostJSON.MCPCatalogDigest != applyV2JSON.MCPCatalogDigest {
+		t.Fatalf("post-v2 dry-run --json mismatch (want digest %s): %+v", applyV2JSON.MCPCatalogDigest, dryV2PostJSON)
+	}
+	applyV2RepeatJSON := runApplyJSON("apply v2 repeat --json", "--apply")
+	if applyV2RepeatJSON.Changed || applyV2RepeatJSON.Applied || applyV2RepeatJSON.MCPCatalogChanged ||
+		applyV2RepeatJSON.MCPCatalogDigest != applyV2JSON.MCPCatalogDigest {
+		t.Fatalf("post-v2 repeat apply --json mismatch (want digest %s): %+v", applyV2JSON.MCPCatalogDigest, applyV2RepeatJSON)
 	}
 
 	// 6. --prune removes unmanaged manual_query, and subsequent --dry-run --prune prints no changes.

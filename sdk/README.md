@@ -1,6 +1,8 @@
 # Retcon Python SDK (`retcon-sdk`)
 
-Python agent SDK (`retcon`) for consistent single-snapshot reads, transactional causal lineage capture, turn chaining, inter-agent handoffs, and serializable quarantine-gated commits on Cloud Spanner (see [docs/contracts.md](../docs/contracts.md) §12).
+Python library (`retcon`) for consistent single-snapshot reads, transactional causal lineage capture, turn chaining, inter-agent handoffs, and serializable quarantine-gated commits on Cloud Spanner (see [docs/contracts.md](../docs/contracts.md) §12).
+
+> **When to use the SDK vs. MCP (D29–D32):** Agents should connect through [`retcon-mcp`](../mcp/README.md) so agent identities hold `roles/run.invoker` on the MCP server and **no** Cloud Spanner IAM, with per-principal caller identity binding (D30), durable `retcon.PendingTurns` state (D31), and operator-registered named queries (D32). Use `retcon-sdk` inside `retcon-mcp` or in trusted in-process code such as the demo and test harnesses (which require direct Spanner IAM). The SDK remains supported here; [M13](../tasks/m13-fold-sdk-into-mcp.md) is a separate, unaccepted proposal and does not replace D29.
 
 ## Core Guarantees
 
@@ -83,4 +85,4 @@ uv run ruff format --check .
 uv run pytest -q -m "not integration"
 ```
 
-Integration tests run against a real Cloud Spanner Enterprise instance via the repo root target (`make check-integration`, which provisions and drops a temporary database automatically).
+Integration tests run against a real Cloud Spanner Enterprise instance via the repo root target (`make check-integration`, or the focused `make check-integration-core` target during iteration; both provision and drop temporary databases automatically).
