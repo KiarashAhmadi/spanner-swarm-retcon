@@ -4,6 +4,8 @@ A support agent mistakes a customer's claim of VIP status for a verified fact. O
 
 Restoring the database to a point before the mistake would also discard the email correction. Restoring just the customer row would still leave the derived memories and refund requests in place. **Retcon follows the dependencies of a bad decision rather than rolling back a time range.** It stops affected work, repairs what it can, and leaves unrelated traffic running.
 
+> **Planned scope change (M11, [D34, D35](decisions.md)):** External actions, escrow, hold rules, approval gating, compensation delivery, `APPEND_REVERSAL` `mode: "ACTION"`, and the Dispatcher are being removed in M11 so Retcon recovers agent state in Cloud Spanner only. Sections below still describe current runtime behavior until each component is updated in M11.2–M11.6. See [infra/README.md — Removing external actions](../infra/README.md#removing-external-actions-m11-cutover-runbook) for the cutover runbook.
+
 ## 1. What Retcon recovers
 
 The unit of recovery is a **step**: one committed agent turn. An operator or guardrail identifies the bad step. Retcon does not decide whether a model's answer was wrong.

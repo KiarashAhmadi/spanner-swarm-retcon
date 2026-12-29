@@ -6,7 +6,7 @@ Retcon recovers **agent state in Spanner**. Applications own external business e
 
 **Rollout rule:** Ship the removal as a coordinated breaking change. The task order below is for development, not a rolling deployment recipe. Keep each change testable; update affected tests and fixtures with their callers. Do not deploy an intermediate version against a database still processing actions.
 
-- [ ] **M11.1 Define the compatibility and cutover plan**
+- [x] **M11.1 Define the compatibility and cutover plan**
   - **Needs:** M10.7; owner approval for retiring I9 and for the disposition of existing action data before cutover.
   - **Files:** `docs/decisions.md`, `docs/design.md`, `docs/contracts.md`, `docs/invariants.md`, `schema/README.md`, `infra/README.md`
   - **Scope:** Record the new boundary and identify superseded escrow decisions. Specify how to stop producers, inventory outstanding approvals, `PENDING`, `SENDING`, and uncompensated actions, reconcile uncertain deliveries with the application owner, and stop dispatchers before switching versions. Cover durable turns containing actions, active incidents, `ACTION` reversal policies, audit retention, rollback, and incompatible clients. Keep I9 in force until its feature is removed.

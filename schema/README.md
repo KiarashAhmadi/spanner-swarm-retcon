@@ -7,6 +7,8 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
 - Shared golden test vectors live in [rowkey_vectors.json](rowkey_vectors.json) (7 PK types) and [hold_rule_vectors.json](hold_rule_vectors.json) (dynamic escrow `HoldRules` evaluation) and are verified by both Go and Python unit tests.
 - Any migration added or changed here must update this README and affected Go and Python code in the same commit.
 
+> **Planned scope change (M11.5, [D34, D35](../docs/decisions.md)):** `retcon.EscrowPolicies`, `retcon.Actions`, `retcon.ActionsByStep`, `retcon.ActionsByStatus`, `retcon_ActionQueue`, the `Action` node / `QueuedAction` edge in `retcon.RetconGraph`, the `retcon.Actions` change-stream entry, and `hold_rule_vectors.json` will be removed from fresh installs in M11.5 and dropped from existing databases only via the explicit `retcon retire-actions --apply` command (see [infra/README.md](../infra/README.md#removing-external-actions-m11-cutover-runbook)). `retcon upgrade` stays additive and never drops them.
+
 ## Row Key Encoding (`rowkey_vectors.json`)
 
 `RowKey` is a compact JSON array of primary-key parts encoded as canonical strings in primary-key ordinal order (e.g. `["c42"]`, `["42","a"]`), with no extra whitespace and no HTML escaping. All 7 Cloud Spanner scalar primary-key types are supported: `STRING`, `INT64`, `BOOL` (`"true"`/`"false"`), `UUID` (lowercase hyphenated RFC 4122), `DATE` (`YYYY-MM-DD`), `TIMESTAMP` (UTC RFC3339Nano `Z` with trailing fractional zeros and trailing `.` trimmed), and `BYTES` (standard padded RFC 4648 base64, `""` for empty).

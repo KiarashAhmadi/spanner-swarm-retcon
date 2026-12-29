@@ -2,6 +2,8 @@
 
 Binding shared contract across the Go control plane (`controlplane/`), operator dashboard (`dashboard/`), Python agent SDK (`sdk/`), schema (`schema/`), demo (`demo/`), and end-to-end tests (`e2e/`). Do not deviate without agreement across all affected components.
 
+> **Planned scope change (M11, [D34, D35](decisions.md)):** External actions, escrow, hold rules, action approvals, compensation delivery, `APPEND_REVERSAL` `mode: "ACTION"`, and the Dispatcher are being removed across M11.2–M11.6. Sections below remain binding for current code until their corresponding sub-task removes them. During transition, see [infra/README.md — Removing external actions](../infra/README.md#removing-external-actions-m11-cutover-runbook) for compatibility, stop/go checks, and rollback rules.
+
 ## 1. Row Key Encoding
 
 - `RowKey` is a compact JSON array of primary-key parts encoded as canonical strings, in primary-key ordinal order: e.g. `["c42"]`, `["42","a"]`.

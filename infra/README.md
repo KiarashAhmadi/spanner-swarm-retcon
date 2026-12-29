@@ -157,6 +157,70 @@ Stacks created by the pre-Terraform `gcloud` `deploy.sh` (which used single `ret
    ./infra/deploy.sh
    ```
 
+## Removing external actions (M11 cutover runbook)
+
+Milestone M11 retires external actions, escrow policies, dynamic hold rules, approval gating, compensation delivery, `APPEND_REVERSAL` `mode: "ACTION"`, and the Dispatcher ([D34, D35](../docs/decisions.md)). Retcon recovers agent state in Cloud Spanner only; applications own external business effects, delivery, deduplication, and compensation.
+
+> **Coordinated breaking change:** Do not perform a rolling deployment or run an intermediate M11 commit against a database that is still processing external actions. No step in this runbook authorizes an implicit send, retry, cancellation, or destruction of historical records.
+
+### Fresh installs vs. upgrades
+
+- **Fresh installs (M11.5+):** `0001_retcon_core.sql` contains no action tables, indexes, queue, graph labels, or change-stream entries for `retcon.Actions`. Skip the upgrade procedure below and follow Steps 1–4 directly.
+- **Demo/disposable stacks (this repository's own GCP project, D35):** Tear down the existing stacks and application databases (`./infra/portal-teardown.sh --destroy --drop-database`, `./infra/teardown.sh --yes --delete-database`, plus any remaining application databases listed in local `retcon.yaml`) using the pre-M11.4 scripts before removing the dispatcher/sink Terraform definitions, keeping the Cloud Spanner instance and Terraform state bucket, then deploy fresh from final M11 code.
+- **Existing production/upgraded databases:** Follow the full in-place cutover procedure below on each attached database **before** switching workloads to M11 images.
+
+### In-place cutover procedure
+
+1. **Freeze configuration and stop action producers.**
+   - Pause or drain every agent workload, `retcon-mcp` client, and trusted `retcon-sdk` caller that can call `request_action` or `turn.action()`.
+   - Prevent incompatible clients from creating new staged actions during cutover (do not deploy M11 and pre-M11 `retcon-mcp` replicas concurrently against the same database).
+   - Migrate any `APPEND_REVERSAL` table policy with `mode: "ACTION"` to `mode: "ROW"` or another recovery policy (`REVIEW_ALWAYS`, `MVCC_RESTORE`, etc.) via `retcon apply` (using the pre-M11 CLI) before switching versions.
+   - Wait for any active incidents in `FLAGGED`, `CONTAINING`, or `RESOLVING` to reach `CONTAINED`, `REVIEW`, or `RESOLVED` on the pre-M11 coordinator.
+2. **Inventory outstanding work (stop/go checks).**
+   - Run all seven read-only checks below against each target database (or run `retcon retire-actions` in default dry-run mode once M11.5 is built). Cutover is **BLOCKED** unless every check returns zero rows/count (or every unresolvable action is explicitly reconciled and acknowledged in Step 3).
+
+| # | Check | Verifiable Spanner SQL (must return `0` / empty) | How it clears |
+| :--- | :--- | :--- | :--- |
+| 1 | `PENDING` actions (including awaiting approval) | `SELECT COUNT(*) AS n, COUNTIF(ApprovalStatus = 'REQUIRED') AS awaiting_approval FROM retcon.Actions WHERE Status = 'PENDING'` | Dispatched, rejected, or cancelled on the pre-M11 version (or explicitly acknowledged in Step 3). |
+| 2 | `SENDING` actions (uncertain delivery) | `SELECT ActionId, ActionType, StepId, SendingAt FROM retcon.Actions WHERE Status = 'SENDING' ORDER BY SendingAt` | Old dispatcher confirms `SENT`, or reconcile delivery status with the application owner and acknowledge. |
+| 3 | Uncompensated `SENT` actions | `SELECT ActionId, ActionType, StepId, IncidentId, SentAt, CompensationStatus FROM retcon.Actions WHERE Status = 'COMPENSATION_REQUIRED' AND SentAt IS NOT NULL AND CompensationSentAt IS NULL ORDER BY SentAt` | Old dispatcher delivers compensation (`CompensationSentAt IS NOT NULL`), or reconcile with the application owner and acknowledge. |
+| 4 | Queued messages in `retcon_ActionQueue` | `SELECT COUNT(*) AS n FROM retcon_ActionQueue` | Empty, or every remaining message belongs to an action explicitly acknowledged in Step 3. |
+| 5 | Open, unexpired MCP turns containing staged actions | `SELECT TurnId, Principal, AgentId, RunId, ExpiresAt FROM retcon.PendingTurns WHERE Status = 'OPEN' AND ExpiresAt > CURRENT_TIMESTAMP() AND EXISTS (SELECT 1 FROM UNNEST(JSON_QUERY_ARRAY(PARSE_JSON(State), '$.staged_ops')) AS op WHERE JSON_VALUE(op, '$.op') = 'action')` | Commit or call `abort_turn` on the pre-M11 `retcon-mcp`, or wait until `ExpiresAt` passes. |
+| 6 | `APPEND_REVERSAL` policies using `mode: "ACTION"` | `SELECT TableName, Policy, ReversalConfig FROM retcon.TablePolicies WHERE Policy = 'APPEND_REVERSAL' AND UPPER(COALESCE(JSON_VALUE(ReversalConfig, '$.mode'), 'ROW')) = 'ACTION'` | Change the policy to `mode: "ROW"` or another supported policy on the pre-M11 version. |
+| 7 | Active in-flight incidents | `SELECT IncidentId, Phase, FlaggedStepId, CreatedAt FROM retcon.Incidents WHERE Phase IN ('FLAGGED', 'CONTAINING', 'RESOLVING')` | Wait/resume until `CONTAINED`, `REVIEW`, or `RESOLVED` on the pre-M11 coordinator. |
+
+   *(Note: also inspect `Status = 'COMPENSATION_REQUIRED' AND SentAt IS NULL` if any action was quarantined while `SENDING` and never confirmed sent: `SELECT ActionId, ActionType, SendingAt FROM retcon.Actions WHERE Status = 'COMPENSATION_REQUIRED' AND SentAt IS NULL`. Treat those as uncertain deliveries requiring application-owner reconciliation.)*
+
+3. **Reconcile uncertain deliveries (no implicit mutation).**
+   - For any action stuck in `SENDING`, `COMPENSATION_REQUIRED` without `CompensationSentAt`, or `PENDING` against a decommissioned sink, verify whether the downstream system received the request (using `ActionId` or `<ActionId>:compensation` as the idempotency key).
+   - Record an explicit per-action acknowledgment file listing the exact outstanding `ActionId`s, who reconciled them with the application owner, and a short reconciliation note. `retcon retire-actions` verifies the acknowledgment set matches the exact outstanding blocker set and prints it to the evidence report without modifying rows in `retcon.Actions`.
+4. **Stop dispatchers and re-verify.**
+   - Scale all `*-dispatcher-*` worker pools to `0` instances and wait until running instances terminate.
+   - Re-run all seven stop/go checks (and verify `SELECT COUNT(*) FROM retcon.Actions` has not increased since Step 1) to confirm no producer or dispatcher mutated action state while stopping.
+5. **Audit retention (export before drop, D35).**
+   - Because `retcon retire-actions --apply` permanently drops `retcon.Actions` and `retcon.EscrowPolicies` (and their rows), export both tables (for example via Cloud Spanner Export / Dataflow or Avro/CSV extract) and archive the acknowledgment evidence report from Step 3 if you must retain historical action audit data.
+6. **Rollback point.**
+   - **Before** running `retcon retire-actions --apply`, the legacy schema and tables remain intact. If deploying M11 fails or must be aborted, restore the pre-M11 container images (coordinator, MCP, dashboard, dispatcher), re-apply the pre-M11 Terraform configuration, and re-enable producers.
+   - **After** `retcon retire-actions --apply` runs, the drop is irreversible; rolling back requires restoring from the Step 5 export or a Spanner backup taken before Step 7.
+7. **Switch manifests, images, and infrastructure.**
+   - Remove `escrow:` blocks and any `reversal.mode: ACTION` / `reversal.action_type` fields from `retcon.yaml` (and `support-portal.example.yaml` derivatives). M11 rejects obsolete manifests with migration guidance in both `retcon apply` and `retcon registry`.
+   - Deploy the new M11 `controlplane`, `dashboard`, and `mcp` (plus `portal-backend`/`portal-web` if used) images, and review the `terraform plan` separately before applying the removal of dispatcher worker pools, `actions`/`compensations` Pub/Sub topics, publisher IAM grants, and sink/smoke-sink fixtures.
+8. **Run the explicit schema transition (M11.5+).**
+   - `retcon upgrade` stays strictly additive (D20) and never drops action objects; coordinator, SDK, and MCP startup ignore leftover action objects. `retcon attach`, `retcon apply`, and `retcon detach` refuse to modify a database containing legacy action objects until the transition completes.
+   - Preview and apply the transition explicitly:
+     ```bash
+     cd controlplane
+     go run ./cmd/retcon retire-actions --database="$RETCON_DATABASE"          # dry-run (default)
+     go run ./cmd/retcon retire-actions --database="$RETCON_DATABASE" --apply  # re-checks blockers, then drops action objects
+     ```
+   - On `--apply`, the command re-runs all stop/go checks, removes `retcon.Actions` from every change stream watching it, replaces `retcon.RetconGraph` without the `Action` node or `QueuedAction` edge, and drops `retcon_ActionQueue`, `retcon.ActionsByStep`, `retcon.ActionsByStatus`, `retcon.Actions`, and `retcon.EscrowPolicies`.
+9. **Incompatible clients and post-cutover verification.**
+   - **Old MCP turns:** If an `OPEN` `retcon.PendingTurns` row containing a staged `action` op survives past cutover (for example from a stale client or un-expired turn), M11 `retcon-mcp` rejects reads, staging, and commits on that turn with `LEGACY_ACTION_TURN` (`retryable: false`, `stop: true`) before opening any Spanner transaction, committing no partial writes and leaving the row `OPEN` until `abort_turn` or TTL expiry.
+   - **Old SDK/MCP callers:** Do not run pre-M11 SDK or MCP binaries against an M11 database; once `retcon_ActionQueue` and `retcon.Actions` are dropped, any write to them fails loudly in Spanner.
+   - **Removed HTTP routes:** `GET /v1/actions` and `POST /v1/actions/{id}/approval` (and `/v1/db/{id}/...`) return `404`.
+   - **Stored `ACTION` policies (safety net):** If an `APPEND_REVERSAL` `mode: "ACTION"` row ever remains in `retcon.TablePolicies`, the catalog loader does not fail the database; the planner routes affected rows to human review (preserving I12) and `apply_policy` returns `409` with migration guidance.
+   - **Post-checks:** Confirm `retcon inspect` reports no legacy action objects, verify `retcon.Handoffs` / `retcon_HandoffQueue` and historical lineage (`retcon.AgentSteps`, `retcon.RowWrites`, `retcon.StepInputs`, `retcon.Incidents`) remain intact, and run a recovery smoke check.
+
 ## Identity-Aware Proxy (IAP) & Local Dashboard Dev
 
 `modules/retcon` enables Cloud Run native IAP (`iap_enabled = true`), grants the project's IAP service agent (`service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com`) `roles/run.invoker` on `retcon-dashboard`, and grants each principal in `dashboard_iap_members` `roles/iap.httpsResourceAccessor`.
