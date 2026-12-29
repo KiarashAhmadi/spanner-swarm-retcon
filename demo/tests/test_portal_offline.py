@@ -704,8 +704,16 @@ def _seed_store_case(
 
 
 def test_m10_i13_worker_has_zero_spanner_imports() -> None:
-    """I13/D29: Worker runtime modules never import Spanner, retcon SDK, or scripted LLM."""
+    """I13/D29: Worker runtime modules never import Spanner, retcon SDK, controller, or scripted LLM."""
     forbidden_roots = {"google.cloud.spanner", "google.cloud.spanner_v1", "retcon", "retcon_sdk"}
+    forbidden_portal_mods = {
+        "retcon_demo.portal.store",
+        "retcon_demo.portal.pending_ops",
+        "retcon_demo.portal.controller",
+        "retcon_demo.portal.bootstrap",
+        "retcon_demo.portal.budget",
+    }
+    forbidden_portal_names = {"store", "pending_ops", "controller", "bootstrap", "budget"}
     for filename in WORKER_FILES:
         path = PORTAL_DIR / filename
         source = path.read_text(encoding="utf-8")
@@ -715,17 +723,35 @@ def test_m10_i13_worker_has_zero_spanner_imports() -> None:
                 for alias in node.names:
                     name = alias.name
                     assert name not in forbidden_roots, f"{filename} imports forbidden {name}"
+                    assert name not in forbidden_portal_mods, (
+                        f"{filename} imports controller-only module {name}"
+                    )
                     assert "spanner" not in name.lower(), f"{filename} imports spanner: {name}"
                     assert name != "retcon" and not name.startswith("retcon."), (
                         f"{filename} imports retcon SDK: {name}"
                     )
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
+                mod_parts = mod.split(".") if mod else []
+                if node.level > 0 and mod_parts:
+                    assert not (set(mod_parts) & forbidden_portal_names), (
+                        f"{filename} uses relative import from controller-only module: .{mod}"
+                    )
+                assert mod not in forbidden_portal_mods, (
+                    f"{filename} imports from controller-only module {mod}"
+                )
                 assert "spanner" not in mod.lower(), f"{filename} imports from spanner: {mod}"
                 assert mod != "retcon" and not mod.startswith("retcon."), (
                     f"{filename} imports from retcon SDK: {mod}"
                 )
                 for alias in node.names:
+                    assert alias.name != "*", f"{filename} must not use wildcard import from {mod}"
+                    if mod == "retcon_demo.portal" or (
+                        node.level > 0 and (not mod or mod_parts[-1] == "portal")
+                    ):
+                        assert alias.name not in forbidden_portal_names, (
+                            f"{filename} imports controller-only {alias.name}"
+                        )
                     assert alias.name != "ScriptedLLMClient", (
                         f"{filename} must never import ScriptedLLMClient"
                     )
@@ -2389,3 +2415,310 @@ def test_m13_2_i1_i11_async_mcp_client_new_helpers(monkeypatch: pytest.MonkeyPat
         assert await fake.receive_handoffs(to_agent="other") == []
 
     asyncio.run(_run())
+
+
+def test_m13_3_i1_i13_controller_seed_auth_idempotency_and_bootstrap_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """I1, I13: Controller config/seed auth fail closed, 4 routes forward Idempotency-Key, bootstrap rejects --seed."""
+    from retcon_demo.portal import bootstrap as bootstrap_mod
+    from retcon_demo.portal.config import ControllerConfig
+    from retcon_demo.portal.controller import NoopTaskEnqueuer, create_controller_app
+    from retcon_demo.portal.store import ConflictError
+
+    base_env = {
+        "RETCON_SPANNER_PROJECT": "demo-proj",
+        "RETCON_SPANNER_INSTANCE": "demo-inst",
+        "RETCON_DATABASE": "support-portal",
+    }
+    with pytest.raises(ValueError, match="PORTAL_MCP_URL"):
+        ControllerConfig.from_env(base_env)
+
+    cfg_default = ControllerConfig.from_env(
+        {**base_env, "PORTAL_MCP_URL": "https://mcp.example.test/"}
+    )
+    assert cfg_default.mcp_url == "https://mcp.example.test"
+    assert cfg_default.allowed_seed_callers == frozenset()
+
+    cfg = ControllerConfig.from_env(
+        {
+            **base_env,
+            "PORTAL_MCP_URL": "https://mcp.example.test/",
+            "PORTAL_AUTH_MODE": "cloud-run",
+            "PORTAL_INTAKE_ENABLED": "false",
+            "PORTAL_ALLOWED_WEB_SA": "web@example.test",
+            "PORTAL_ALLOWED_WORKER_SA": "worker@example.test",
+            "PORTAL_ALLOWED_SCHEDULER_SA": "sched@example.test",
+            "PORTAL_ALLOWED_SEED_CALLERS": " Deploy@Example.Test , deploy-sa@example.test ",
+        }
+    )
+    assert cfg.allowed_seed_callers == frozenset({"deploy@example.test", "deploy-sa@example.test"})
+    assert cfg.intake_enabled is False
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    fail_seed = False
+
+    class _FakeStore:
+        def seed_base_store(self, *, enable_intake: bool = False) -> dict[str, Any]:
+            calls.append(("seed", {"enable_intake": enable_intake}))
+            if fail_seed:
+                raise ConflictError("seed failed", code="SEED_FAILED")
+            return {
+                "seeded": True,
+                "already_seeded": False,
+                "seed_version": "1",
+                "slots_created": 20,
+                "intake_enabled": enable_intake,
+            }
+
+        def release_case(
+            self,
+            ticket_id: str,
+            *,
+            actor: str,
+            expected_version: int,
+            requeue: bool = False,
+            idempotency_key: str | None = None,
+        ) -> tuple[dict[str, Any], list[Any]]:
+            calls.append(
+                (
+                    "release",
+                    {
+                        "ticket_id": ticket_id,
+                        "actor": actor,
+                        "expected_version": expected_version,
+                        "requeue": requeue,
+                        "idempotency_key": idempotency_key,
+                    },
+                )
+            )
+            return {"ticket_id": ticket_id, "version": expected_version + 1}, []
+
+        def add_human_note(
+            self,
+            ticket_id: str,
+            *,
+            actor: str,
+            body: str,
+            expected_version: int,
+            visibility: str = "thread",
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            calls.append(
+                (
+                    "note",
+                    {
+                        "ticket_id": ticket_id,
+                        "body": body,
+                        "expected_version": expected_version,
+                        "visibility": visibility,
+                        "idempotency_key": idempotency_key,
+                    },
+                )
+            )
+            return {"message_id": "m-1", "version": expected_version + 1}
+
+        def resolve_case(
+            self,
+            ticket_id: str,
+            *,
+            actor: str,
+            resolution: str,
+            expected_version: int,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            calls.append(
+                (
+                    "resolve",
+                    {
+                        "ticket_id": ticket_id,
+                        "resolution": resolution,
+                        "expected_version": expected_version,
+                        "idempotency_key": idempotency_key,
+                    },
+                )
+            )
+            return {"ticket_id": ticket_id, "status": "RESOLVED"}
+
+        def trigger_human_overlap(
+            self,
+            run_id: str,
+            *,
+            actor: str = "supervisor",
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            calls.append(
+                (
+                    "overlap",
+                    {"run_id": run_id, "actor": actor, "idempotency_key": idempotency_key},
+                )
+            )
+            return {"run_id": run_id, "step_id": "st-1"}
+
+    app_closed = create_controller_app(cfg_default, store=_FakeStore(), enqueuer=NoopTaskEnqueuer())
+    app = create_controller_app(cfg, store=_FakeStore(), enqueuer=NoopTaskEnqueuer())
+
+    user_seed_tok = _make_jwt(
+        {"email": "deploy@example.test", "email_verified": True, "aud": "gcloud-client"}
+    )
+    sa_seed_tok = _make_jwt(
+        {
+            "email": "deploy-sa@example.test",
+            "email_verified": True,
+            "aud": "https://ctrl.example.test",
+        }
+    )
+    web_tok = _make_jwt({"email": "web@example.test", "email_verified": True})
+    worker_tok = _make_jwt({"email": "worker@example.test", "email_verified": True})
+    sched_tok = _make_jwt({"email": "sched@example.test", "email_verified": True})
+
+    async def _run() -> None:
+        nonlocal fail_seed
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_closed), base_url="http://ctrl.test"
+        ) as closed_hc:
+            assert (await closed_hc.post("/internal/seed")).status_code == 401
+            assert (
+                await closed_hc.post(
+                    "/internal/seed", headers={"Authorization": f"Bearer {user_seed_tok}"}
+                )
+            ).status_code == 403
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://ctrl.test"
+        ) as hc:
+            assert (await hc.post("/internal/seed")).status_code == 401
+            for tok in (web_tok, worker_tok, sched_tok):
+                assert (
+                    await hc.post("/internal/seed", headers={"Authorization": f"Bearer {tok}"})
+                ).status_code == 403
+            # Malformed X-Serverless-Authorization must not fall back to Authorization.
+            assert (
+                await hc.post(
+                    "/internal/seed",
+                    headers={
+                        "X-Serverless-Authorization": "Bearer bad",
+                        "Authorization": f"Bearer {user_seed_tok}",
+                    },
+                )
+            ).status_code == 401
+            # Non-boolean enable_intake rejected.
+            r_bad = await hc.post(
+                "/internal/seed",
+                headers={"Authorization": f"Bearer {user_seed_tok}"},
+                json={"enable_intake": "true"},
+            )
+            assert r_bad.status_code == 400
+            # User OIDC token with default enable_intake=False (while intake_enabled=False).
+            r_u = await hc.post(
+                "/internal/seed",
+                headers={"Authorization": f"Bearer {user_seed_tok}"},
+            )
+            assert r_u.status_code == 200
+            assert r_u.json()["seeded"] is True
+            assert r_u.json()["intake_enabled"] is False
+            # Impersonated SA token with enable_intake=True.
+            r_sa = await hc.post(
+                "/internal/seed",
+                headers={"Authorization": f"Bearer {sa_seed_tok}"},
+                json={"enable_intake": True},
+            )
+            assert r_sa.status_code == 200
+            assert r_sa.json()["intake_enabled"] is True
+            # PortalError propagates without returning 200.
+            fail_seed = True
+            r_err = await hc.post(
+                "/internal/seed",
+                headers={"Authorization": f"Bearer {sa_seed_tok}"},
+                json={"enable_intake": True},
+            )
+            assert r_err.status_code == 409
+            assert r_err.json()["code"] == "SEED_FAILED"
+            fail_seed = False
+
+            # Four newly wired Idempotency-Key desk routes.
+            staff_h = {
+                "Authorization": f"Bearer {web_tok}",
+                "X-Retcon-Portal-User": "sup@example.test",
+                "X-Retcon-Portal-Role": "supervisor",
+            }
+            assert (
+                await hc.post(
+                    "/api/desk/cases/t-1/release",
+                    headers={**staff_h, "Idempotency-Key": "k-rel"},
+                    json={"version": 1, "requeue": True},
+                )
+            ).status_code == 200
+            assert (
+                await hc.post(
+                    "/api/desk/cases/t-1/notes",
+                    headers={**staff_h, "Idempotency-Key": "k-note"},
+                    json={"version": 2, "body": "hi"},
+                )
+            ).status_code == 201
+            assert (
+                await hc.post(
+                    "/api/desk/cases/t-1/resolve",
+                    headers={**staff_h, "Idempotency-Key": "k-res"},
+                    json={"version": 3, "resolution": "done"},
+                )
+            ).status_code == 200
+            assert (
+                await hc.post(
+                    "/api/desk/runs/r-1/human-overlap",
+                    headers={**staff_h, "Idempotency-Key": "k-ov"},
+                )
+            ).status_code == 200
+            assert (
+                await hc.post("/api/desk/runs/r-1/human-overlap", headers=staff_h)
+            ).status_code == 200
+
+    asyncio.run(_run())
+    assert [c[1].get("idempotency_key") for c in calls if c[0] != "seed"] == [
+        "k-rel",
+        "k-note",
+        "k-res",
+        "k-ov",
+        None,
+    ]
+    assert [c[1] for c in calls if c[0] == "seed"] == [
+        {"enable_intake": False},
+        {"enable_intake": True},
+        {"enable_intake": True},
+    ]
+
+    # Bootstrap rejects --seed before opening a Spanner client.
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("spanner.Client must not be called when --seed is rejected")
+
+    monkeypatch.setattr(bootstrap_mod.spanner, "Client", _boom)
+    parser = bootstrap_mod._build_parser()
+    args = parser.parse_args(
+        ["--project", "p", "--instance", "i", "--database", "d", "--seed-only", "--seed"]
+    )
+    assert bootstrap_mod.run_bootstrap(args) == 2
+    assert "/internal/seed" in capsys.readouterr().err
+
+
+def test_m13_3_i1_demo_has_zero_retcon_sdk_imports() -> None:
+    """I1/D38: Nothing under demo/ imports the standalone retcon or retcon_sdk packages."""
+    demo_root = Path(__file__).resolve().parents[1]
+    violations: list[str] = []
+    for sub in ("src", "tests"):
+        for path in sorted((demo_root / sub).rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name in {"retcon", "retcon_sdk"} or alias.name.startswith(
+                            ("retcon.", "retcon_sdk.")
+                        ):
+                            violations.append(f"{path}:{node.lineno}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod in {"retcon", "retcon_sdk"} or mod.startswith(
+                        ("retcon.", "retcon_sdk.")
+                    ):
+                        violations.append(f"{path}:{node.lineno}: from {mod} import ...")
+    assert not violations, "Standalone retcon imports remain under demo/:\n" + "\n".join(violations)

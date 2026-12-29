@@ -25,7 +25,11 @@ from retcon.types import (
     normalize_timestamp,
 )
 
-from retcon_mcp.schema import coerce_key_for_table, coerce_row_for_table
+from retcon_mcp.schema import (
+    coerce_key_for_table,
+    coerce_row_for_table,
+    resolve_commit_timestamps,
+)
 
 DEFAULT_PRINCIPAL = "local"
 DEFAULT_TURN_TTL_SECONDS = 1800
@@ -170,16 +174,26 @@ def reject_legacy_actions(state: Mapping[str, Any]) -> None:
             raise LegacyActionTurnError(_LEGACY_ACTION_TURN_MESSAGE)
 
 
-def replay_staged_op(turn: Turn, catalog: Catalog, op: Mapping[str, Any]) -> None:
+def replay_staged_op(
+    turn: Turn,
+    catalog: Catalog,
+    op: Mapping[str, Any],
+    *,
+    decode_commit_timestamps: bool = False,
+) -> None:
     """Replay a single persisted staged operation onto a resumed SDK Turn."""
     kind = op.get("op")
     if kind == "insert":
         table_meta = catalog.get_table(str(op["table"]))
         row = coerce_row_for_table(table_meta, op["row"], require_all_non_nullable=True)
+        if decode_commit_timestamps:
+            row = resolve_commit_timestamps(row)
         turn.insert(table_meta.name, row)
     elif kind == "update":
         table_meta = catalog.get_table(str(op["table"]))
         row = coerce_row_for_table(table_meta, op["row"], require_all_non_nullable=False)
+        if decode_commit_timestamps:
+            row = resolve_commit_timestamps(row)
         turn.update(table_meta.name, row)
     elif kind == "delete":
         table_meta = catalog.get_table(str(op["table"]))
@@ -320,6 +334,7 @@ class SpannerTurnStore:
         state: Mapping[str, Any],
         *,
         replay_ops: bool,
+        decode_commit_timestamps: bool = False,
     ) -> Turn:
         raw_handoff = state.get("handoff")
         handoff: Handoff | None = None
@@ -342,7 +357,12 @@ class SpannerTurnStore:
         if replay_ops:
             catalog = self._client.catalog
             for op in state.get("staged_ops") or ():
-                replay_staged_op(turn, catalog, op)
+                replay_staged_op(
+                    turn,
+                    catalog,
+                    op,
+                    decode_commit_timestamps=decode_commit_timestamps,
+                )
         return turn
 
     def _delete_if_open(self, turn_id: str) -> None:
@@ -617,7 +637,12 @@ class SpannerTurnStore:
             state = loaded.parse_state()
             reject_legacy_actions(state)
             try:
-                turn = self._rebuild_turn(loaded.meta, state, replay_ops=True)
+                turn = self._rebuild_turn(
+                    loaded.meta,
+                    state,
+                    replay_ops=True,
+                    decode_commit_timestamps=True,
+                )
             except (QuarantinedError, HandoffConsumedError):
                 self._delete_if_open(tid)
                 raise

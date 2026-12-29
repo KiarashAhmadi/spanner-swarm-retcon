@@ -78,3 +78,51 @@ def demo_mcp_client(demo_mcp_server: Any) -> Iterator[Any]:
     ) as client:
         verify_mcp_named_query_tools(client.list_tools(), expected)
         yield client
+
+
+@pytest.fixture(scope="module")
+def portal_mcp_server() -> Iterator[Any]:
+    """Seed portal named queries from ``support-portal.example.yaml``, then start ``retcon-mcp``."""
+    _ensure_retcon_e2e()
+    from google.cloud import spanner
+    from retcon_e2e import ManagedMCPServer, seed_named_queries_from_manifest
+
+    project, instance, database_id = _require_spanner_env()
+    manifest_path = Path(__file__).resolve().parents[2] / "infra" / "support-portal.example.yaml"
+    sp_client = spanner.Client(project=project)
+    try:
+        database = sp_client.instance(instance).database(database_id)
+        seed_named_queries_from_manifest(
+            database,
+            query_names=("customer_links",),
+            database_id="support-portal",
+            manifest_path=manifest_path,
+        )
+    finally:
+        sp_client.close()
+
+    with ManagedMCPServer(project=project, instance=instance, database=database_id) as server:
+        yield server
+
+
+@pytest.fixture(scope="module")
+def portal_mcp_client(portal_mcp_server: Any) -> Iterator[Any]:
+    """Provide a thread-safe sync MCP client connected to ``portal_mcp_server``."""
+    _ensure_retcon_e2e()
+    from retcon_e2e import load_manifest_named_queries, verify_mcp_named_query_tools
+
+    from retcon_demo.portal.mcp_client import AUTH_MODE_NONE, SyncStreamableHTTPMCPClient
+
+    manifest_path = Path(__file__).resolve().parents[2] / "infra" / "support-portal.example.yaml"
+    expected = load_manifest_named_queries(
+        query_names=("customer_links",),
+        database_id="support-portal",
+        manifest_path=manifest_path,
+    )
+    with SyncStreamableHTTPMCPClient(
+        portal_mcp_server.base_url,
+        auth_mode=AUTH_MODE_NONE,
+        timeout=60.0,
+    ) as client:
+        verify_mcp_named_query_tools(client.list_tools(), expected)
+        yield client

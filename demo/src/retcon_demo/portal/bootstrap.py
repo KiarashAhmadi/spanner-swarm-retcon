@@ -3,9 +3,11 @@
 Creates a fresh Cloud Spanner database (failing closed if it already exists
 unless ``--seed-only`` is supplied), applies the layered DDL files
 (``0001_retcon_core.sql``, ``support_swarm.sql``, ``support_portal.sql``),
-writes ownership metadata to ``portal.Meta``, optionally seeds idempotent base
-fixtures (``--seed``), and flips ``portal.Meta.intake_enabled``
-(``--enable-intake`` / ``--disable-intake``).
+writes ownership metadata to ``portal.Meta``, and optionally flips
+``portal.Meta.intake_enabled`` (``--enable-intake`` / ``--disable-intake``).
+
+Under D38 (M13.3), catalog seeding is controller-owned via ``POST /internal/seed``
+over ``retcon-mcp``; ``--seed`` is rejected so bootstrap stays independent of MCP.
 """
 
 from __future__ import annotations
@@ -182,7 +184,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-slots",
         type=int,
         default=int(os.environ.get("PORTAL_MAX_SLOTS", "20")),
-        help="Number of worker slots to initialize during --seed (default: 20).",
+        help="Deprecated no-op (seeding moved to POST /internal/seed on retcon-portal-controller).",
     )
     parser.add_argument(
         "--repo-root",
@@ -198,7 +200,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--seed",
         action="store_true",
-        help="Run idempotent seed_base_store() to populate worker slots and sample catalog rows.",
+        help=(
+            "Removed in M13.3 (D38): seeding is rejected here and runs via "
+            "POST /internal/seed on retcon-portal-controller after MCP catalog refresh."
+        ),
     )
     intake_group = parser.add_mutually_exclusive_group()
     intake_group.add_argument(
@@ -215,6 +220,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def run_bootstrap(args: argparse.Namespace) -> int:
+    if getattr(args, "seed", False):
+        print(
+            "Error: --seed was removed in M13.3 (D38). Trigger controller-owned seeding "
+            "via authenticated POST /internal/seed on retcon-portal-controller after MCP "
+            "catalog refresh.",
+            file=sys.stderr,
+        )
+        return 2
+
     if not args.project or not args.instance or not args.database:
         print(
             "Error: --project, --instance, and --database (or RETCON_SPANNER_PROJECT, "
@@ -232,7 +246,8 @@ def run_bootstrap(args: argparse.Namespace) -> int:
             if database.exists():
                 print(
                     f"Error: database {args.database!r} already exists. "
-                    "Pass --seed-only to seed an existing portal-owned database.",
+                    "Pass --seed-only to verify ownership or update metadata on an existing "
+                    "portal-owned database.",
                     file=sys.stderr,
                 )
                 return 1
@@ -254,7 +269,8 @@ def run_bootstrap(args: argparse.Namespace) -> int:
             except gcp_exceptions.AlreadyExists:
                 print(
                     f"Error: database {args.database!r} already exists. "
-                    "Pass --seed-only to seed an existing portal-owned database.",
+                    "Pass --seed-only to verify ownership or update metadata on an existing "
+                    "portal-owned database.",
                     file=sys.stderr,
                 )
                 return 1
@@ -274,26 +290,6 @@ def run_bootstrap(args: argparse.Namespace) -> int:
                 print(f"Error: database {args.database!r} does not exist.", file=sys.stderr)
                 return 1
             _verify_owner(database)
-
-        if args.seed:
-            import retcon
-
-            from retcon_demo.portal.config import ControllerConfig
-            from retcon_demo.portal.store import PortalStore
-
-            cfg = ControllerConfig(
-                project=args.project,
-                instance=args.instance,
-                database=args.database,
-                auth_mode="none",
-                max_slots=max(1, int(args.max_slots)),
-            )
-            retcon_client = retcon.Client(
-                args.project, args.instance, args.database, spanner_database=database
-            )
-            store = PortalStore(cfg, retcon_client=retcon_client, database=database)
-            result = store.seed_base_store()
-            print(f"Seeded base store: {result}")
 
         if args.enable_intake:
             _set_meta(database, {"intake_enabled": "true"})

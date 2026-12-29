@@ -71,6 +71,46 @@ deploy_validate_concurrency() {
   fi
 }
 
+deploy_validate_state_prefix() {
+  local prefix="$1" label="$2" forbidden="${3:-}"
+  if [[ ! "${prefix}" =~ ^[A-Za-z0-9][A-Za-z0-9/_-]{0,254}$ ]] \
+    || [[ "${prefix}" == */ ]] \
+    || [[ "${prefix}" == *//* ]]; then
+    echo "Error: ${label} must match ^[A-Za-z0-9][A-Za-z0-9/_-]{0,254}$ with no leading/trailing slash, '//', or '..' (got '${prefix}')." >&2
+    return 2
+  fi
+  if [[ "${prefix}" == "retcon/build" ]]; then
+    echo "Error: ${label} must not target the shared 'retcon/build' state prefix." >&2
+    return 2
+  fi
+  if [[ -n "${forbidden}" && "${prefix}" == "${forbidden}" ]]; then
+    echo "Error: ${label} must not target cross-stack state prefix '${forbidden}'." >&2
+    return 2
+  fi
+}
+
+deploy_tf_data_dir() {
+  local state_dir="$1" root_name="$2" prefix="$3" bucket="${4:-}"
+  python3 -c 'import hashlib,os,sys; base=os.path.abspath(sys.argv[1]); d=hashlib.sha256(f"{sys.argv[4]}:{sys.argv[2]}:{sys.argv[3]}".encode()).hexdigest()[:12]; print(os.path.join(base, "tfdata", f"{sys.argv[2]}-{d}"))' \
+    "${state_dir}" "${root_name}" "${prefix}" "${bucket}"
+}
+
+deploy_check_shared_build_infra_exists() {
+  local project="$1" region="$2" ar_repo="$3" build_bucket="$4" build_sa="$5"
+  if ! gcloud artifacts repositories describe "${ar_repo}" --location="${region}" --project="${project}" --quiet >/dev/null 2>&1; then
+    echo "Error: isolated run requires existing Artifact Registry repo '${ar_repo}' in ${region} (shared 'retcon/build' is not modified on isolated runs)." >&2
+    return 1
+  fi
+  if ! gcloud storage buckets describe "gs://${build_bucket}" --project="${project}" --quiet >/dev/null 2>&1; then
+    echo "Error: isolated run requires existing build source bucket 'gs://${build_bucket}' (shared 'retcon/build' is not modified on isolated runs)." >&2
+    return 1
+  fi
+  if ! gcloud iam service-accounts describe "${build_sa}" --project="${project}" --quiet >/dev/null 2>&1; then
+    echo "Error: isolated run requires existing Cloud Build service account '${build_sa}' (shared 'retcon/build' is not modified on isolated runs)." >&2
+    return 1
+  fi
+}
+
 deploy_resolve_invoker_email() {
   local email="${RETCON_INVOKER_EMAIL:-}"
   if [[ -z "${email}" ]]; then
@@ -119,6 +159,9 @@ deploy_ensure_state_bucket_and_iap() {
 }
 
 deploy_tf_init() {
+  if [[ -n "${TF_DATA_DIR:-}" ]]; then
+    mkdir -p "${TF_DATA_DIR}"
+  fi
   terraform -chdir="$1" init -reconfigure -input=false \
     -backend-config="bucket=$2" \
     -backend-config="prefix=$3"
@@ -206,6 +249,7 @@ deploy_tf_apply_saved() {
 deploy_apply_build_root() {
   local build_dir="$1" project="$2" region="$3" ar_repo="$4" build_bucket="$5" tfstate_bucket="$6" allow_deletions="$7"
   (
+    unset TF_DATA_DIR
     export TF_VAR_project_id="${project}" TF_VAR_region="${region}" \
       TF_VAR_repository_id="${ar_repo}" TF_VAR_source_bucket_name="${build_bucket}"
     deploy_tf_init "${build_dir}" "${tfstate_bucket}" "retcon/build"

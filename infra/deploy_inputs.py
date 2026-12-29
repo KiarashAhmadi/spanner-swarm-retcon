@@ -81,6 +81,8 @@ PORTAL_BOOTSTRAP_SEED_FILES = (
     "demo/src/retcon_demo/portal/budget.py",
     "demo/src/retcon_demo/portal/catalog.py",
     "demo/src/retcon_demo/portal/config.py",
+    "demo/src/retcon_demo/portal/mcp_client.py",
+    "demo/src/retcon_demo/portal/pending_ops.py",
     "demo/src/retcon_demo/portal/store.py",
     "demo/src/retcon_demo/portal/vip_seed.py",
     "demo/src/retcon_demo/seed.py",

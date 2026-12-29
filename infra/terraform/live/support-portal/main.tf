@@ -24,8 +24,11 @@ locals {
     ] : [],
   ))
 
-  # Deterministic plan-time email so module.retcon's for_each on mcp_invokers is known during plan.
-  worker_sa_email = "${var.name_prefix}-worker@${var.project_id}.iam.gserviceaccount.com"
+  # Deterministic plan-time emails so module.retcon's for_each on mcp_invokers is known during plan.
+  controller_sa_email = "${var.name_prefix}-controller@${var.project_id}.iam.gserviceaccount.com"
+  worker_sa_email     = "${var.name_prefix}-worker@${var.project_id}.iam.gserviceaccount.com"
+  web_sa_email        = "${var.name_prefix}-web@${var.project_id}.iam.gserviceaccount.com"
+  seed_caller_emails  = sort(distinct([for m in var.seed_invokers : lower(replace(m, "/^(serviceAccount|user):/", ""))]))
 
   # Deterministic Cloud Run v2 URL breaks the controller <-> worker env dependency cycle.
   worker_service_name = "${var.name_prefix}-worker"
@@ -113,6 +116,16 @@ module "retcon" {
       ]
       kinds = ["AGENT"]
     }
+    "serviceAccount:${local.controller_sa_email}" = {
+      agents = [
+        "portal-seed",
+        "portal-intake",
+        "portal-rush-seed",
+        "portal-vip-seed",
+        "human-*",
+      ]
+      kinds = ["IMPORT", "HUMAN"]
+    }
   }
   databases = {
     (var.spanner_database) = {
@@ -130,7 +143,10 @@ module "retcon" {
   schedules_paused      = var.schedules_paused
   labels                = local.labels
 
-  depends_on = [google_service_account.portal_worker]
+  depends_on = [
+    google_service_account.portal_worker,
+    google_service_account.portal_controller,
+  ]
 }
 
 # Cloud Tasks queue for dispatching portal agent turns.
@@ -259,6 +275,16 @@ resource "google_cloud_run_v2_service" "controller" {
       }
 
       env {
+        name  = "PORTAL_ALLOWED_SEED_CALLERS"
+        value = join(",", local.seed_caller_emails)
+      }
+
+      env {
+        name  = "PORTAL_MCP_URL"
+        value = module.retcon.mcp_url
+      }
+
+      env {
         name  = "PORTAL_TASKS_QUEUE"
         value = local.queue_full_name
       }
@@ -346,6 +372,13 @@ resource "google_cloud_run_v2_service" "controller" {
     }
   }
 
+  lifecycle {
+    precondition {
+      condition     = !contains(local.seed_caller_emails, lower(local.worker_sa_email)) && !contains(local.seed_caller_emails, lower(local.web_sa_email))
+      error_message = "seed_invokers must not include the portal worker or web service account."
+    }
+  }
+
   depends_on = [
     module.retcon,
     google_spanner_database_iam_member.controller_db_user,
@@ -376,6 +409,24 @@ resource "google_cloud_run_v2_service_iam_member" "controller_scheduler_invoker"
   name     = google_cloud_run_v2_service.controller.name
   role     = "roles/run.invoker"
   member   = "serviceAccount:${google_service_account.portal_scheduler.email}"
+}
+
+resource "google_cloud_run_v2_service_iam_member" "controller_seed_invoker" {
+  for_each = toset(var.seed_invokers)
+
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.controller.name
+  role     = "roles/run.invoker"
+  member   = each.value
+}
+
+resource "google_service_account_iam_member" "web_token_creator" {
+  for_each = var.allow_web_impersonation ? toset(var.extra_invokers) : toset([])
+
+  service_account_id = google_service_account.portal_web.name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = each.value
 }
 
 resource "google_cloud_run_v2_service" "worker" {

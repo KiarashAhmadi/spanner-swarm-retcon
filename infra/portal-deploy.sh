@@ -25,13 +25,20 @@ Environment:
   RETCON_PORTAL_DATABASE     Isolated portal Spanner database ID (default: support-portal)
   RETCON_PORTAL_PREFIX       Terraform name_prefix (default: portal)
   RETCON_REGION              GCP region (default: europe-west1)
-  RETCON_TFSTATE_BUCKET      GCS bucket for Terraform state (default: <project>-retcon-tfstate)
-  RETCON_AR_REPO             Artifact Registry repo ID (default: retcon)
-  RETCON_BUILD_BUCKET        Cloud Build source bucket (default: <project>-retcon-build-sources)
-  RETCON_BUILD_CONCURRENCY   Max parallel Cloud Build jobs (default: 2)
-  RETCON_DEPLOY_STATE_DIR    Override local deploy-state directory (default: <repo>/.retcon/deploy-state)
-  RETCON_INVOKER_EMAIL       Default principal for IAP/coordinator/supervisor (default: active gcloud account)
-  PORTAL_STAFF_USERS         Comma-separated IAP principals for portal-web (default: RETCON_INVOKER_EMAIL)
+  RETCON_TFSTATE_BUCKET          GCS bucket for Terraform state (default: <project>-retcon-tfstate)
+  RETCON_TFSTATE_PREFIX          GCS backend prefix (default: retcon/support-portal; non-default requires
+                                 non-default RETCON_PORTAL_PREFIX and RETCON_PORTAL_DATABASE, uses a
+                                 root-scoped TF_DATA_DIR, and leaves shared build/bucket/IAP untouched)
+  RETCON_AR_REPO                 Artifact Registry repo ID (default: retcon)
+  RETCON_BUILD_BUCKET            Cloud Build source bucket (default: <project>-retcon-build-sources)
+  RETCON_BUILD_CONCURRENCY       Max parallel Cloud Build jobs (default: 2)
+  RETCON_DEPLOY_STATE_DIR        Override local deploy-state directory (default: <repo>/.retcon/deploy-state)
+  RETCON_INVOKER_EMAIL           Default principal for IAP/coordinator/supervisor (default: active gcloud account)
+  PORTAL_SEED_INVOKERS           Comma-separated user/SA principals allowed to invoke POST /internal/seed
+                                 (default: PORTAL_SEED_IMPERSONATE_SA or RETCON_INVOKER_EMAIL; empty fails closed)
+  PORTAL_SEED_IMPERSONATE_SA     Optional SA email to impersonate when calling POST /internal/seed
+  PORTAL_ALLOW_WEB_IMPERSONATION Grant extra_invokers TokenCreator on <prefix>-web SA for isolated smoke tests (default: false)
+  PORTAL_STAFF_USERS             Comma-separated IAP principals for portal-web (default: RETCON_INVOKER_EMAIL)
   PORTAL_SUPERVISOR_EMAILS   Comma-separated supervisor emails for portal-web (default: RETCON_INVOKER_EMAIL)
   PORTAL_OPERATOR_USERS      Comma-separated IAP principals for portal-dashboard (default: PORTAL_STAFF_USERS)
   PORTAL_ENABLE_IAP          Enable Cloud Run native IAP (default: true)
@@ -105,14 +112,38 @@ NAME_PREFIX="${RETCON_PORTAL_PREFIX:-portal}"
 REGION="${RETCON_REGION:-europe-west1}"
 AR_REPO="${RETCON_AR_REPO:-retcon}"
 BUILD_BUCKET="${RETCON_BUILD_BUCKET:-${PROJECT}-retcon-build-sources}"
+BUILD_SA="${RETCON_BUILD_SA:-retcon-build@${PROJECT}.iam.gserviceaccount.com}"
 TFSTATE_BUCKET="${RETCON_TFSTATE_BUCKET:-${PROJECT}-retcon-tfstate}"
+DEFAULT_PORTAL_PREFIX="retcon/support-portal"
+PORTAL_PREFIX="${RETCON_TFSTATE_PREFIX-${DEFAULT_PORTAL_PREFIX}}"
+STATE_DIR="$(deploy_state_dir)"
 ENABLE_IAP="${PORTAL_ENABLE_IAP:-true}"
+ALLOW_WEB_IMPERSONATION="${PORTAL_ALLOW_WEB_IMPERSONATION:-false}"
 if [[ -n "${PORTAL_WORKER_INSTANCES+x}" ]]; then
   echo "Error: PORTAL_WORKER_INSTANCES is no longer supported; the drift detector worker pool was removed in M12 (D36). Unset it." >&2; exit 1
 fi
 SCHEDULES_PAUSED="${PORTAL_SCHEDULES_PAUSED:-false}"
 deploy_validate_bool "${ENABLE_IAP}" "PORTAL_ENABLE_IAP"
+deploy_validate_bool "${ALLOW_WEB_IMPERSONATION}" "PORTAL_ALLOW_WEB_IMPERSONATION"
 deploy_validate_bool "${SCHEDULES_PAUSED}" "PORTAL_SCHEDULES_PAUSED"
+deploy_validate_state_prefix "${PORTAL_PREFIX}" "RETCON_TFSTATE_PREFIX" "retcon/runtime"
+
+ISOLATED_STATE=false
+if [[ "${PORTAL_PREFIX}" != "${DEFAULT_PORTAL_PREFIX}" ]]; then
+  ISOLATED_STATE=true
+  if [[ ! "${NAME_PREFIX}" =~ ^[a-z][a-z0-9-]{1,14}$ || "${NAME_PREFIX}" == "portal" ]]; then
+    echo "Error: isolated RETCON_TFSTATE_PREFIX ('${PORTAL_PREFIX}') requires an explicit non-default RETCON_PORTAL_PREFIX matching ^[a-z][a-z0-9-]{1,14}$ (got '${NAME_PREFIX}')." >&2
+    exit 2
+  fi
+  if [[ ! "${DATABASE}" =~ ^[a-z][a-z0-9-]{0,28}[a-z0-9]$ || "${DATABASE}" == "support-portal" ]]; then
+    echo "Error: isolated RETCON_TFSTATE_PREFIX ('${PORTAL_PREFIX}') requires an explicit non-default RETCON_PORTAL_DATABASE matching ^[a-z][a-z0-9-]{0,28}[a-z0-9]$ (got '${DATABASE}')." >&2
+    exit 2
+  fi
+  PORTAL_TF_DATA_DIR="$(deploy_tf_data_dir "${STATE_DIR}" "support-portal" "${PORTAL_PREFIX}" "${TFSTATE_BUCKET}")"
+  export TF_DATA_DIR="${PORTAL_TF_DATA_DIR}"
+fi
+
+export CLOUDSDK_CORE_PROJECT="${PROJECT}"
 
 deploy_init_tmp
 trap deploy_cleanup EXIT
@@ -123,6 +154,9 @@ STAFF_JSON="$(python3 "${DEPLOY_PLAN_PY}" principals-from-csv "${STAFF_USERS}")"
 OPERATOR_JSON="$(python3 "${DEPLOY_PLAN_PY}" principals-from-csv "${PORTAL_OPERATOR_USERS:-${STAFF_USERS}}")"
 SUPERVISOR_JSON="$(python3 "${DEPLOY_PLAN_PY}" emails-from-csv "${PORTAL_SUPERVISOR_EMAILS:-${INVOKER_EMAIL}}")"
 EXTRA_INVOKERS_JSON="$(python3 "${DEPLOY_PLAN_PY}" principals-from-csv "${INVOKER_EMAIL}")"
+SEED_IMPERSONATE_SA="${PORTAL_SEED_IMPERSONATE_SA:-}"
+SEED_INVOKERS_RAW="${PORTAL_SEED_INVOKERS-${SEED_IMPERSONATE_SA:-${INVOKER_EMAIL}}}"
+SEED_INVOKERS_JSON="$(python3 "${DEPLOY_PLAN_PY}" principals-from-csv "${SEED_INVOKERS_RAW}")"
 
 if [[ "${PLAN_ONLY}" != true && "${SKIP_BUILD}" == true ]]; then
   deploy_load_py validate-images --stack support-portal
@@ -130,8 +164,6 @@ fi
 
 BUILD_DIR="${SCRIPT_DIR}/terraform/live/build"
 PORTAL_DIR="${SCRIPT_DIR}/terraform/live/support-portal"
-PORTAL_PREFIX="retcon/support-portal"
-STATE_DIR="$(deploy_state_dir)"
 SCOPE_ARGS=(
   --stack support-portal --backend "gs://${TFSTATE_BUCKET}/${PORTAL_PREFIX}"
   --project "${PROJECT}" --region "${REGION}" --repository "${AR_REPO}"
@@ -149,7 +181,8 @@ python3 "${DEPLOY_PLAN_PY}" write-settings --out "${SETTINGS_FILE}" \
   --exclude-tf-var project_id --exclude-tf-var region --exclude-tf-var spanner_instance \
   --exclude-tf-var spanner_database --exclude-tf-var name_prefix --exclude-tf-var enable_iap \
   --exclude-tf-var staff_iap_members --exclude-tf-var supervisor_emails --exclude-tf-var operator_iap_members \
-  --exclude-tf-var extra_invokers --exclude-tf-var schedules_paused --exclude-tf-var intake_enabled \
+  --exclude-tf-var extra_invokers --exclude-tf-var seed_invokers --exclude-tf-var allow_web_impersonation \
+  --exclude-tf-var schedules_paused --exclude-tf-var intake_enabled \
   --exclude-tf-var mcp_catalog_revision --exclude-tf-var work_queue_name --exclude-tf-var controlplane_image \
   --exclude-tf-var dashboard_image --exclude-tf-var mcp_image --exclude-tf-var portal_backend_image \
   --exclude-tf-var portal_web_image \
@@ -157,13 +190,15 @@ python3 "${DEPLOY_PLAN_PY}" write-settings --out "${SETTINGS_FILE}" \
   --kv "spanner_database=${DATABASE}" --kv "name_prefix=${NAME_PREFIX}" --kv "ar_repo=${AR_REPO}" \
   --kv "build_bucket=${BUILD_BUCKET}" --kv "enable_iap=${ENABLE_IAP}" --kv "staff_iap_members=${STAFF_JSON}" \
   --kv "operator_iap_members=${OPERATOR_JSON}" --kv "supervisor_emails=${SUPERVISOR_JSON}" \
-  --kv "extra_invokers=${EXTRA_INVOKERS_JSON}" --kv "portal_max_slots=${PORTAL_MAX_SLOTS:-}"
+  --kv "extra_invokers=${EXTRA_INVOKERS_JSON}" --kv "seed_invokers=${SEED_INVOKERS_JSON}" \
+  --kv "allow_web_impersonation=${ALLOW_WEB_IMPERSONATION}" --kv "portal_max_slots=${PORTAL_MAX_SLOTS:-}"
 
 export TF_VAR_project_id="${PROJECT}" TF_VAR_region="${REGION}" \
   TF_VAR_spanner_instance="${INSTANCE}" TF_VAR_spanner_database="${DATABASE}" \
   TF_VAR_name_prefix="${NAME_PREFIX}" TF_VAR_enable_iap="${ENABLE_IAP}" \
   TF_VAR_staff_iap_members="${STAFF_JSON}" TF_VAR_supervisor_emails="${SUPERVISOR_JSON}" \
-  TF_VAR_operator_iap_members="${OPERATOR_JSON}" TF_VAR_extra_invokers="${EXTRA_INVOKERS_JSON}"
+  TF_VAR_operator_iap_members="${OPERATOR_JSON}" TF_VAR_extra_invokers="${EXTRA_INVOKERS_JSON}" \
+  TF_VAR_seed_invokers="${SEED_INVOKERS_JSON}" TF_VAR_allow_web_impersonation="${ALLOW_WEB_IMPERSONATION}"
 
 init_portal() { deploy_tf_init "${PORTAL_DIR}" "${TFSTATE_BUCKET}" "${PORTAL_PREFIX}"; }
 preserve_queue() {
@@ -183,6 +218,17 @@ run_bootstrap() {
       RETCON_DATABASE="${DATABASE}" PORTAL_MAX_SLOTS="${PORTAL_MAX_SLOTS:-${TF_VAR_max_concurrent_dispatches:-20}}" \
       uv run retcon-portal-bootstrap "$@"
   )
+}
+mint_seed_token() {
+  local audience="${1%/}"
+  if [[ -n "${SEED_IMPERSONATE_SA}" ]]; then
+    gcloud auth print-identity-token \
+      --impersonate-service-account="${SEED_IMPERSONATE_SA}" \
+      --audiences="${audience}" \
+      --include-email
+  else
+    gcloud auth print-identity-token
+  fi
 }
 
 if [[ "${PLAN_ONLY}" == true ]]; then
@@ -293,11 +339,17 @@ fi
 # Full deployment
 export TF_VAR_schedules_paused="${SCHEDULES_PAUSED}"
 
-echo "[1/7] Ensuring Terraform state bucket 'gs://${TFSTATE_BUCKET}', IAP identity, and build root..."
-deploy_ensure_state_bucket_and_iap "${PROJECT}" "${REGION}" "${TFSTATE_BUCKET}"
-if ! gcloud artifacts repositories describe "${AR_REPO}" --location="${REGION}" --project="${PROJECT}" --quiet >/dev/null 2>&1; then
-  echo "Artifact Registry repo '${AR_REPO}' not found; guard-applying infra/terraform/live/build..."
-  deploy_apply_build_root "${BUILD_DIR}" "${PROJECT}" "${REGION}" "${AR_REPO}" "${BUILD_BUCKET}" "${TFSTATE_BUCKET}" "${ALLOW_DELETIONS}"
+if [[ "${ISOLATED_STATE}" == true ]]; then
+  echo "[1/7] Verifying existing Terraform state bucket 'gs://${TFSTATE_BUCKET}' and shared build infrastructure (isolated run)..."
+  deploy_check_state_bucket_exists "${PROJECT}" "${TFSTATE_BUCKET}" "./infra/portal-deploy.sh"
+  deploy_check_shared_build_infra_exists "${PROJECT}" "${REGION}" "${AR_REPO}" "${BUILD_BUCKET}" "${BUILD_SA}"
+else
+  echo "[1/7] Ensuring Terraform state bucket 'gs://${TFSTATE_BUCKET}', IAP identity, and build root..."
+  deploy_ensure_state_bucket_and_iap "${PROJECT}" "${REGION}" "${TFSTATE_BUCKET}"
+  if ! gcloud artifacts repositories describe "${AR_REPO}" --location="${REGION}" --project="${PROJECT}" --quiet >/dev/null 2>&1; then
+    echo "Artifact Registry repo '${AR_REPO}' not found; guard-applying infra/terraform/live/build..."
+    deploy_apply_build_root "${BUILD_DIR}" "${PROJECT}" "${REGION}" "${AR_REPO}" "${BUILD_BUCKET}" "${TFSTATE_BUCKET}" "${ALLOW_DELETIONS}"
+  fi
 fi
 
 echo "[2/7] Resolving container image digests..."
@@ -430,7 +482,18 @@ elif [[ "${REFRESH_NEEDED}" == true ]]; then
 fi
 
 if [[ "${SKIP_BOOTSTRAP}" != true ]]; then
-  run_bootstrap --seed-only --seed --enable-intake
+  deploy_load_py read-outputs "${LATEST_OUT}" "controller_url"
+  CONTROLLER_URL="${OUT_CONTROLLER_URL}"
+  if [[ -z "${CONTROLLER_URL}" ]]; then
+    echo "Error: Terraform output 'controller_url' is empty; refusing to enable intake." >&2
+    exit 1
+  fi
+  echo "Seeding catalog data via controller POST /internal/seed..."
+  SEED_TOKEN="$(mint_seed_token "${CONTROLLER_URL}")"
+  printf '%s' "${SEED_TOKEN}" | python3 "${DEPLOY_PLAN_PY}" invoke-seed \
+    --url "${CONTROLLER_URL%/}/internal/seed" \
+    --token-stdin \
+    --enable-intake
 fi
 
 echo "[7/7] Finalizing intake state and resuming Cloud Tasks queue..."

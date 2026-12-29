@@ -27,11 +27,16 @@ Environment:
   RETCON_PORTAL_PREFIX     Terraform name_prefix (default: portal)
   RETCON_REGION            GCP region (default: europe-west1)
   RETCON_TFSTATE_BUCKET    GCS bucket for Terraform state (default: <project>-retcon-tfstate)
+  RETCON_TFSTATE_PREFIX    GCS backend prefix (default: retcon/support-portal; non-default requires
+                           non-default RETCON_PORTAL_PREFIX and RETCON_PORTAL_DATABASE and uses
+                           a root-scoped TF_DATA_DIR)
+  RETCON_DEPLOY_STATE_DIR  Override local deploy-state directory (default: <repo>/.retcon/deploy-state)
 EOF
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "${SCRIPT_DIR}/deploy-common.sh"
 
 ACTION=""
 DROP_DATABASE=false
@@ -90,12 +95,35 @@ PROJECT="${RETCON_SPANNER_PROJECT:?Set RETCON_SPANNER_PROJECT to your GCP projec
 REGION="${RETCON_REGION:-europe-west1}"
 NAME_PREFIX="${RETCON_PORTAL_PREFIX:-portal}"
 TFSTATE_BUCKET="${RETCON_TFSTATE_BUCKET:-${PROJECT}-retcon-tfstate}"
+DEFAULT_PORTAL_PREFIX="retcon/support-portal"
+PORTAL_PREFIX="${RETCON_TFSTATE_PREFIX-${DEFAULT_PORTAL_PREFIX}}"
 PORTAL_DIR="${SCRIPT_DIR}/terraform/live/support-portal"
 
+deploy_validate_state_prefix "${PORTAL_PREFIX}" "RETCON_TFSTATE_PREFIX" "retcon/runtime"
+ISOLATED_STATE=false
+if [[ "${PORTAL_PREFIX}" != "${DEFAULT_PORTAL_PREFIX}" ]]; then
+  ISOLATED_STATE=true
+  if [[ ! "${NAME_PREFIX}" =~ ^[a-z][a-z0-9-]{1,14}$ || "${NAME_PREFIX}" == "portal" ]]; then
+    echo "Error: isolated RETCON_TFSTATE_PREFIX ('${PORTAL_PREFIX}') requires an explicit non-default RETCON_PORTAL_PREFIX matching ^[a-z][a-z0-9-]{1,14}$ (got '${NAME_PREFIX}')." >&2
+    exit 2
+  fi
+  if [[ -n "${RETCON_PORTAL_DATABASE:-}" && "${RETCON_PORTAL_DATABASE}" == "support-portal" ]]; then
+    echo "Error: isolated RETCON_TFSTATE_PREFIX ('${PORTAL_PREFIX}') must not target default database 'support-portal'." >&2
+    exit 2
+  fi
+  PORTAL_TF_DATA_DIR="$(deploy_tf_data_dir "$(deploy_state_dir)" "support-portal" "${PORTAL_PREFIX}" "${TFSTATE_BUCKET}")"
+  export TF_DATA_DIR="${PORTAL_TF_DATA_DIR}"
+fi
+
+export CLOUDSDK_CORE_PROJECT="${PROJECT}"
+
 init_portal() {
+  if [[ -n "${TF_DATA_DIR:-}" ]]; then
+    mkdir -p "${TF_DATA_DIR}"
+  fi
   terraform -chdir="${PORTAL_DIR}" init -reconfigure -input=false \
     -backend-config="bucket=${TFSTATE_BUCKET}" \
-    -backend-config="prefix=retcon/support-portal"
+    -backend-config="prefix=${PORTAL_PREFIX}"
 }
 
 read_output() {
@@ -150,6 +178,10 @@ OUT_JSON="$(terraform -chdir="${PORTAL_DIR}" output -json 2>/dev/null || echo '{
 INSTANCE="${RETCON_SPANNER_INSTANCE:-$(read_output "${OUT_JSON}" spanner_instance)}"
 DATABASE="${RETCON_PORTAL_DATABASE:-$(read_output "${OUT_JSON}" spanner_database)}"
 DATABASE="${DATABASE:-support-portal}"
+if [[ "${ISOLATED_STATE}" == true && "${DATABASE}" == "support-portal" ]]; then
+  echo "Error: isolated RETCON_TFSTATE_PREFIX ('${PORTAL_PREFIX}') resolved to default database 'support-portal'; set RETCON_PORTAL_DATABASE explicitly." >&2
+  exit 2
+fi
 QUEUE_NAME="$(read_output "${OUT_JSON}" queue_name)"
 QUEUE_NAME="${QUEUE_NAME:-${NAME_PREFIX}-work}"
 
@@ -194,6 +226,13 @@ if [[ "${ACTION}" == "pause" ]]; then
   fi
   if [[ -n "${PORTAL_ENABLE_IAP:-}" ]]; then
     export TF_VAR_enable_iap="${PORTAL_ENABLE_IAP}"
+  fi
+  if [[ -n "${PORTAL_SEED_INVOKERS+x}" ]]; then
+    export TF_VAR_seed_invokers="$(json_principals_from_csv "${PORTAL_SEED_INVOKERS}")"
+  fi
+  if [[ -n "${PORTAL_ALLOW_WEB_IMPERSONATION:-}" ]]; then
+    deploy_validate_bool "${PORTAL_ALLOW_WEB_IMPERSONATION}" "PORTAL_ALLOW_WEB_IMPERSONATION"
+    export TF_VAR_allow_web_impersonation="${PORTAL_ALLOW_WEB_IMPERSONATION}"
   fi
 
   # Preserve the deployed Terraform-managed MCP catalog revision so pausing/resuming

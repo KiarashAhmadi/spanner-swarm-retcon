@@ -6,6 +6,8 @@ Exposes:
   require ``X-Retcon-Portal-Role: supervisor``)
 - ``/internal/work/{work_id}/*`` (authenticated via worker OIDC SA)
 - ``POST /internal/reconcile`` (authenticated via scheduler OIDC SA)
+- ``POST /internal/seed`` (authenticated via deployment-restricted seed caller
+  allowlist; permitted while ``intake_enabled=false``; never exposed via desk proxy)
 
 Dispatches newly created ``portal.TaskOutbox`` entries to Cloud Tasks (or a
 no-op enqueuer when ``PORTAL_TASKS_QUEUE`` is unset) immediately after commit.
@@ -349,12 +351,14 @@ def create_controller_app(
             body = await _read_json_body(request, required=True)
             version = _extract_version(body)
             requeue = bool(body.get("requeue", False))
+            idem = request.headers.get("Idempotency-Key")
             data, outbox = await _run_sync(
                 portal_store.release_case,
                 case_id,
                 actor=user,
                 expected_version=version,
                 requeue=requeue,
+                idempotency_key=idem,
             )
             await _flush_async(outbox)
             return JSONResponse(data)
@@ -373,6 +377,7 @@ def create_controller_app(
             version = _extract_version(body)
             text = str(body.get("body") or "")
             visibility = str(body.get("visibility") or "thread")
+            idem = request.headers.get("Idempotency-Key")
             data = await _run_sync(
                 portal_store.add_human_note,
                 case_id,
@@ -380,6 +385,7 @@ def create_controller_app(
                 body=text,
                 expected_version=version,
                 visibility=visibility,
+                idempotency_key=idem,
             )
             return JSONResponse(data, status_code=201)
         except (ValueError, TypeError) as exc:
@@ -396,12 +402,14 @@ def create_controller_app(
             body = await _read_json_body(request, required=True)
             version = _extract_version(body)
             resolution = str(body.get("resolution") or body.get("body") or "")
+            idem = request.headers.get("Idempotency-Key")
             data = await _run_sync(
                 portal_store.resolve_case,
                 case_id,
                 actor=user,
                 resolution=resolution,
                 expected_version=version,
+                idempotency_key=idem,
             )
             return JSONResponse(data)
         except (ValueError, TypeError) as exc:
@@ -509,8 +517,14 @@ def create_controller_app(
         if err:
             return err
         run_id = request.path_params["run_id"]
+        idem = request.headers.get("Idempotency-Key")
         try:
-            data = await _run_sync(portal_store.trigger_human_overlap, run_id, actor=user)
+            data = await _run_sync(
+                portal_store.trigger_human_overlap,
+                run_id,
+                actor=user,
+                idempotency_key=idem,
+            )
             return JSONResponse(data)
         except PortalError as exc:
             return _error_response(exc.status_code, str(exc), exc.code)
@@ -736,6 +750,22 @@ def create_controller_app(
         summary["dispatched_outbox"] = dispatched
         return JSONResponse(summary)
 
+    async def internal_seed(request: Request) -> JSONResponse:
+        err = _check_auth(request, config.allowed_seed_callers)
+        if err:
+            return err
+        try:
+            body = await _read_json_body(request, required=False)
+            raw_enable = body.get("enable_intake", False)
+            if not isinstance(raw_enable, bool):
+                return _error_response(400, "enable_intake must be a boolean", "BAD_REQUEST")
+            data = await _run_sync(portal_store.seed_base_store, enable_intake=raw_enable)
+            return JSONResponse(data, status_code=200)
+        except ValueError as exc:
+            return _error_response(400, str(exc), "BAD_REQUEST")
+        except PortalError as exc:
+            return _error_response(exc.status_code, str(exc), exc.code)
+
     return Starlette(
         routes=[
             Route("/health", health, methods=["GET"]),
@@ -778,8 +808,9 @@ def create_controller_app(
             Route("/internal/work/{work_id}/finish", internal_finish, methods=["POST"]),
             Route("/internal/work/{work_id}/fail", internal_fail, methods=["POST"]),
             Route("/internal/work/{work_id}/quarantined", internal_quarantined, methods=["POST"]),
-            # Scheduler internal
+            # Scheduler & deployment internal
             Route("/internal/reconcile", internal_reconcile, methods=["POST"]),
+            Route("/internal/seed", internal_seed, methods=["POST"]),
         ],
         lifespan=lifespan,
     )

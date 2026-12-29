@@ -1,36 +1,31 @@
-"""Spanner-backed store for the Cloud Support Portal controller (M10).
+"""Spanner-backed store for the Cloud Support Portal controller (M10, M13.3).
 
-Wraps ``retcon.Client`` (for tracked business writes with atomic lineage) and
-``spanner.Database`` (for untracked operational state in ``portal.*`` and
-quarantine-aware read queries).
+Executes all tracked business writes and handoffs through ``retcon-mcp``
+(``SyncMCPClient``) using the two-phase reserve/stage/commit/finalize protocol
+in ``docs/contracts.md`` §16.1 (implemented by ``pending_ops.py``), and uses
+``spanner.Database`` strictly for untracked operational state in ``portal.*``,
+read-only operational projections, and quarantine-aware desk reads.
 
-Never executes DML with ``PENDING_COMMIT_TIMESTAMP()`` before reading a table:
-all write paths use buffered mutations inside ``run_in_transaction`` (or
-``Turn.commit(in_transaction=...)``) after completing their reads.
+Never issues MCP calls inside a retryable Spanner transaction, and never
+executes DML with ``PENDING_COMMIT_TIMESTAMP()`` before reading a table: all
+``portal.*`` write paths use buffered mutations inside ``run_in_transaction``
+after completing their reads.
 """
 
 from __future__ import annotations
 
 import datetime
-import hashlib
 import json
+import logging
 import re
 import uuid
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn, TypeVar
 
 from google.cloud import spanner
 from google.cloud.spanner_v1 import param_types
 from google.cloud.spanner_v1.data_types import JsonObject
-from retcon.rowkey import encode_row_key
-from retcon.types import (
-    INDEX_HANDOFFS_BY_STEP,
-    TABLE_HANDOFFS,
-    TABLE_INCIDENTS,
-    TABLE_QUARANTINED_ROWS,
-    format_timestamp_rfc3339_utc,
-    normalize_timestamp,
-)
 
 from retcon_demo.portal.budget import (
     case_scope_key,
@@ -49,7 +44,53 @@ from retcon_demo.portal.catalog import (
     render_issue_defaults,
 )
 from retcon_demo.portal.config import ControllerConfig
+from retcon_demo.portal.mcp_client import (
+    SyncMCPClient,
+    SyncStreamableHTTPMCPClient,
+    encode_wire_value,
+)
+from retcon_demo.portal.pending_ops import (
+    COMMIT_TIMESTAMP_MARKER,
+    DEFAULT_SEED_MAX_STATE_BYTES,
+    INDEX_HANDOFFS_BY_STEP,
+    SEED_BASE_KEY,
+    TABLE_HANDOFFS,
+    TABLE_INCIDENTS,
+    TABLE_QUARANTINED_ROWS,
+    BatchSpec,
+    FinalizeResult,
+    OpHandler,
+    OpOutcome,
+    PendingOp,
+    PendingOpError,
+    PendingOpRunner,
+    ReserveResult,
+    StagedBatch,
+    TerminalOpError,
+    batch_run_id,
+    case_lock_key,
+    check_idempotency_in_txn,
+    encode_row_key,
+    estimate_turn_state_bytes,
+    format_timestamp_rfc3339_utc,
+    get_meta_json,
+    has_case_lock,
+    list_unresolved_run_ids_in_txn,
+    new_op_id,
+    normalize_timestamp,
+    parse_timestamp_rfc3339,
+    payload_fingerprint,
+    require_no_case_lock_in_txn,
+    require_no_lock_in_txn,
+    run_lock_key,
+    write_idempotency_in_txn,
+    write_reserved_op_in_txn,
+)
 from retcon_demo.portal.vip_seed import build_vip_seed_bundle
+from retcon_demo.seed import ScenarioIds
+
+logger = logging.getLogger("retcon_demo.portal.store")
+_T = TypeVar("_T")
 
 QUARANTINE_PLACEHOLDER = "Restricted — under Retcon investigation"
 QUARANTINED_TIER_PLACEHOLDER = "RESTRICTED"
@@ -102,13 +143,120 @@ class ServiceUnavailableError(PortalError):
     code = "SERVICE_UNAVAILABLE"
 
 
-class _IdempotentHit(Exception):
-    """Internal control-flow signal to abort a duplicate commit and return cached output."""
+def _raise_portal_error(exc: PendingOpError) -> NoReturn:
+    msg = str(exc)
+    if exc.status_code == 400:
+        raise BadRequestError(msg, code=exc.code) from exc
+    if exc.status_code == 404:
+        raise NotFoundError(msg, code=exc.code) from exc
+    if exc.status_code == 409:
+        raise ConflictError(msg, code=exc.code) from exc
+    if exc.status_code == 503:
+        raise ServiceUnavailableError(msg, code=exc.code) from exc
+    err = PortalError(msg, code=exc.code)
+    err.status_code = exc.status_code
+    raise err from exc
 
-    def __init__(self, status_code: int, response: dict[str, Any]) -> None:
-        super().__init__("idempotent hit")
-        self.status_code = status_code
-        self.response = response
+
+def _encode_wire_row(
+    row: Mapping[str, Any], *, commit_ts_cols: Collection[str] = ()
+) -> dict[str, Any]:
+    out = {k: encode_wire_value(v) for k, v in row.items()}
+    for col in commit_ts_cols:
+        out[col] = dict(COMMIT_TIMESTAMP_MARKER)
+    return out
+
+
+def _case_control_exists_in_txn(txn: Any, ticket_id: str) -> bool:
+    rows = list(
+        txn.execute_sql(
+            "SELECT 1 FROM portal.CaseControl WHERE TicketId = @tid",
+            params={"tid": ticket_id},
+            param_types={"tid": param_types.STRING},
+        )
+    )
+    return bool(rows)
+
+
+def _split_catalog_inserts(
+    rows_spec: Sequence[tuple[str, list[str], dict[str, Any]]],
+    *,
+    max_state_bytes: int,
+) -> list[list[tuple[str, list[str], dict[str, Any]]]]:
+    if not rows_spec:
+        return []
+    limit = max(1, int(max_state_bytes))
+    batches: list[list[tuple[str, list[str], dict[str, Any]]]] = []
+    cur_batch: list[tuple[str, list[str], dict[str, Any]]] = []
+    cur_ops: list[dict[str, Any]] = []
+    for entry in rows_spec:
+        table, _pk_parts, wire_row = entry
+        op_dict = {"op": "insert", "table": table, "row": wire_row}
+        if cur_batch and estimate_turn_state_bytes(cur_ops, extra_op=op_dict) > limit:
+            batches.append(cur_batch)
+            cur_batch = []
+            cur_ops = []
+        cur_batch.append(entry)
+        cur_ops.append(op_dict)
+    if cur_batch:
+        batches.append(cur_batch)
+    return batches
+
+
+def _build_seed_batches_from_inputs(
+    inputs: Mapping[str, Any],
+) -> tuple[list[list[tuple[str, list[str], dict[str, Any]]]], list[dict[str, Any]]]:
+    pinned_now = parse_timestamp_rfc3339(str(inputs["now"]))
+    fixtures = build_base_fixtures(now=pinned_now)
+    want_custs = {str(x) for x in inputs.get("new_customer_ids") or ()}
+    want_orders = {str(x) for x in inputs.get("new_order_ids") or ()}
+    want_tickets = {str(x) for x in inputs.get("new_ticket_ids") or ()}
+
+    catalog_rows: list[tuple[str, list[str], dict[str, Any]]] = []
+    for row in fixtures["customers"]:
+        if row["CustomerId"] in want_custs:
+            catalog_rows.append(("Customers", [row["CustomerId"]], _encode_wire_row(row)))
+    for row in fixtures["orders"]:
+        if row["OrderId"] in want_orders:
+            catalog_rows.append(("Orders", [row["OrderId"]], _encode_wire_row(row)))
+    for row in fixtures["order_items"]:
+        if row["OrderId"] in want_orders:
+            catalog_rows.append(
+                ("OrderItems", [row["OrderId"], row["ItemId"]], _encode_wire_row(row))
+            )
+    for row in fixtures["shipment_events"]:
+        if row["OrderId"] in want_orders:
+            catalog_rows.append(("ShipmentEvents", [row["EventId"]], _encode_wire_row(row)))
+
+    max_bytes = int(inputs.get("max_state_bytes") or DEFAULT_SEED_MAX_STATE_BYTES)
+    catalog_batches = _split_catalog_inserts(catalog_rows, max_state_bytes=max_bytes)
+    ticket_entries = [
+        entry for entry in fixtures["sample_tickets"] if entry["ticket"]["TicketId"] in want_tickets
+    ]
+    return catalog_batches, ticket_entries
+
+
+def _read_meta_intake_enabled(txn_or_snap: Any, *, default: bool) -> bool:
+    rows = list(
+        txn_or_snap.execute_sql("SELECT Value FROM portal.Meta WHERE Key = 'intake_enabled'")
+    )
+    if not rows or rows[0][0] is None:
+        return default
+    return str(rows[0][0]).strip().lower() != "false"
+
+
+def _pending_wave_ops_from_meta(meta: Mapping[str, Any]) -> dict[str, dict[str, int]]:
+    raw = meta.get("pending_wave_ops")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, int]] = {}
+    for k, v in raw.items():
+        if isinstance(v, dict):
+            out[str(k)] = {
+                "start_seq": int(v.get("start_seq", 0)),
+                "count": int(v.get("count", 0)),
+            }
+    return out
 
 
 @dataclass(frozen=True)
@@ -170,11 +318,6 @@ def _display_name(actor: str) -> str:
     return " ".join(parts) if parts else "Support Staff"
 
 
-def _idempotency_hash(route: str, actor: str, key: str) -> str:
-    raw = f"{route}\0{actor.strip().lower()}\0{key.strip()}".encode()
-    return hashlib.sha256(raw).hexdigest()
-
-
 def _db_now(txn: Any) -> datetime.datetime:
     rows = list(txn.execute_sql("SELECT CURRENT_TIMESTAMP()"))
     return normalize_timestamp(rows[0][0])
@@ -214,51 +357,6 @@ def _vip_common_payload(ids_meta: dict[str, Any]) -> dict[str, Any]:
         "linked_customers": list(ids_meta.get("linked_customers") or []),
         "ticket_id": ids_meta.get("email_ticket_id", ""),
     }
-
-
-def _check_idempotency_in_txn(
-    txn: Any, *, route: str, actor: str, idempotency_key: str | None
-) -> str | None:
-    if not idempotency_key or not idempotency_key.strip():
-        return None
-    key_hash = _idempotency_hash(route, actor, idempotency_key)
-    rows = list(
-        txn.execute_sql(
-            "SELECT StatusCode, ResponseJson FROM portal.IdempotencyKeys WHERE KeyHash = @kh",
-            params={"kh": key_hash},
-            param_types={"kh": param_types.STRING},
-        )
-    )
-    if rows:
-        raise _IdempotentHit(int(rows[0][0]), _decode_json(rows[0][1], {}))
-    return key_hash
-
-
-def _write_idempotency_in_txn(
-    txn: Any,
-    *,
-    key_hash: str | None,
-    route: str,
-    actor: str,
-    status_code: int,
-    response: dict[str, Any],
-) -> None:
-    if key_hash is None:
-        return
-    txn.insert(
-        "portal.IdempotencyKeys",
-        columns=["KeyHash", "Route", "Actor", "StatusCode", "ResponseJson", "CreatedAt"],
-        values=[
-            [
-                key_hash,
-                route,
-                actor,
-                int(status_code),
-                _json_val(response),
-                spanner.COMMIT_TIMESTAMP,
-            ]
-        ],
-    )
 
 
 def _insert_activity_in_txn(
@@ -361,6 +459,9 @@ def _insert_work_item_in_txn(
     pause_after_read: bool = False,
     payload_ref: dict[str, Any] | None = None,
     max_attempts: int = 3,
+    status: str = "QUEUED",
+    stage: str = "queued",
+    finished_at: datetime.datetime | None = None,
 ) -> None:
     txn.insert(
         "portal.WorkItems",
@@ -403,7 +504,7 @@ def _insert_work_item_in_txn(
                 agent_id[:64],
                 conv_run_id[:64],
                 int(priority),
-                "QUEUED",
+                status,
                 handoff_id,
                 depends_on_step_id,
                 _json_val(depends_on_work_ids) if depends_on_work_ids else None,
@@ -416,13 +517,13 @@ def _insert_work_item_in_txn(
                 None,
                 None,
                 None,
-                "queued",
+                stage,
                 0,
                 int(max_attempts),
                 None,
                 spanner.COMMIT_TIMESTAMP,
                 None,
-                None,
+                finished_at,
                 spanner.COMMIT_TIMESTAMP,
             ]
         ],
@@ -438,6 +539,7 @@ def _insert_case_control_in_txn(
     max_model_attempts: int,
     active_work_id: str | None = None,
     assigned_human: str | None = None,
+    archived: bool = False,
 ) -> None:
     txn.insert_or_update(
         "portal.CaseControl",
@@ -463,7 +565,7 @@ def _insert_case_control_in_txn(
                 assigned_human,
                 int(max_model_attempts),
                 0,
-                False,
+                bool(archived),
                 spanner.COMMIT_TIMESTAMP,
             ]
         ],
@@ -591,6 +693,1121 @@ _WORK_SELECT_COLS = (
 )
 
 
+class _BaseOpHandler:
+    """Shared base for ``PortalStore`` two-phase MCP operation handlers."""
+
+    op_type: str = ""
+
+    def __init__(self, store: PortalStore) -> None:
+        self.store = store
+
+    def on_terminal_in_txn(self, txn: Any, op: PendingOp, error: BaseException) -> None:
+        del txn, op, error
+
+    def is_cancelled_in_txn(self, txn: Any, op: PendingOp) -> bool:
+        del txn, op
+        return False
+
+
+class _SeedBaseHandler(_BaseOpHandler):
+    """Multi-batch handler covering base catalog (#1) and sample ticket (#2) seeding."""
+
+    op_type = "seed_base"
+
+    def batch_spec(self, op: PendingOp) -> BatchSpec:
+        return BatchSpec(
+            agent_id="portal-seed",
+            kind="IMPORT",
+            run_id=batch_run_id(op.op_id, op.batch_index),
+        )
+
+    def stage_batch(self, mcp: SyncMCPClient, op: PendingOp, turn_id: str) -> StagedBatch:
+        catalog_batches, ticket_entries = _build_seed_batches_from_inputs(op.inputs)
+        n_cat = len(catalog_batches)
+        expected: list[tuple[str, str, str]] = []
+        if op.batch_index < n_cat:
+            for table, pk_parts, wire_row in catalog_batches[op.batch_index]:
+                mcp.insert_row(turn_id, table, wire_row)
+                expected.append((table, encode_row_key(pk_parts), "INSERT"))
+            return StagedBatch(handoff_ids=[], expected_writes=expected)
+
+        t_idx = op.batch_index - n_cat
+        entry = ticket_entries[t_idx]
+        t_row = _encode_wire_row(entry["ticket"], commit_ts_cols=("UpdatedAt",))
+        tid = str(entry["ticket"]["TicketId"])
+        mcp.insert_row(turn_id, "Tickets", t_row)
+        expected.append(("Tickets", encode_row_key([tid]), "INSERT"))
+        for msg in entry["messages"]:
+            m_row = _encode_wire_row(msg, commit_ts_cols=("CreatedAt",))
+            mid = str(msg["MessageId"])
+            mcp.insert_row(turn_id, "CaseMessages", m_row)
+            expected.append(("CaseMessages", encode_row_key([mid]), "INSERT"))
+        return StagedBatch(handoff_ids=[], expected_writes=expected)
+
+    def finalize_in_txn(self, txn: Any, op: PendingOp) -> FinalizeResult:
+        inp = op.inputs
+        for tid in inp.get("new_ticket_ids") or ():
+            _insert_case_control_in_txn(
+                txn,
+                ticket_id=str(tid),
+                run_id=None,
+                control_state="RESOLVED",
+                max_model_attempts=self.store.config.case_budget,
+                assigned_human="desk-lead@example.test",
+            )
+        seed_ver = str(inp.get("seed_version") or SEED_VERSION)
+        meta_rows = [["seed_version", seed_ver, spanner.COMMIT_TIMESTAMP]]
+        enable_intake = bool(inp.get("enable_intake"))
+        if enable_intake:
+            meta_rows.append(["intake_enabled", "true", spanner.COMMIT_TIMESTAMP])
+        txn.insert_or_update(
+            "portal.Meta",
+            columns=["Key", "Value", "UpdatedAt"],
+            values=meta_rows,
+        )
+        cust_n = len(inp.get("new_customer_ids") or ())
+        ord_n = len(inp.get("new_order_ids") or ())
+        tkt_n = len(inp.get("new_ticket_ids") or ())
+        _insert_activity_in_txn(
+            txn,
+            event_id=str(inp["event_id"]),
+            kind="SYSTEM",
+            summary=f"Seeded Solstice Supply catalog (v{seed_ver})",
+            meta={"customers": cust_n, "orders": ord_n, "tickets": tkt_n},
+        )
+        intake_val = (
+            True
+            if enable_intake
+            else _read_meta_intake_enabled(txn, default=self.store.config.intake_enabled)
+        )
+        return FinalizeResult(
+            status_code=200,
+            response={
+                "seeded": True,
+                "already_seeded": False,
+                "seed_version": seed_ver,
+                "customers_created": cust_n,
+                "orders_created": ord_n,
+                "tickets_created": tkt_n,
+                "intake_enabled": intake_val,
+            },
+        )
+
+
+class _IntakeHandler(_BaseOpHandler):
+    """On-demand case intake (#3); reads Orders/Customers/OrderItems inside the MCP turn."""
+
+    op_type = "intake"
+
+    def batch_spec(self, op: PendingOp) -> BatchSpec:
+        return BatchSpec(
+            agent_id="portal-intake",
+            kind="IMPORT",
+            run_id=batch_run_id(op.op_id, 0),
+        )
+
+    def stage_batch(self, mcp: SyncMCPClient, op: PendingOp, turn_id: str) -> StagedBatch:
+        inp = op.inputs
+        order_id = str(inp["order_id"])
+        issue = str(inp["issue"])
+        body = str(inp.get("body") or "")
+        short = str(inp["short"])
+        ticket_id = str(inp["ticket_id"])
+        message_id = str(inp["message_id"])
+        agent_id = str(inp["agent_id"])
+
+        order = mcp.get_row(turn_id, "Orders", {"OrderId": order_id})
+        if order is None:
+            raise TerminalOpError(NotFoundError(f"Order {order_id!r} not found"))
+        cid = str(order.get("CustomerId") or "")
+        cust = mcp.get_row(turn_id, "Customers", {"CustomerId": cid}) if cid else None
+        items = mcp.query_rows(
+            turn_id,
+            "OrderItems",
+            where={"OrderId": order_id},
+            order_by="ItemId",
+            limit=1,
+        )
+
+        amount_cents = int(order.get("AmountCents") or 0)
+        currency = str(order.get("Currency") or "USD")
+        carrier = str(order.get("Carrier") or "carrier")
+        cust_name = str((cust or {}).get("Name") or "Customer")
+        cust_tier = str((cust or {}).get("Tier") or "STANDARD")
+        item_title = str(items[0].get("Title") or "your item") if items else "your item"
+        primary_slug = items[0].get("ImageSlug") if items else None
+
+        subject, rendered_body, priority, _hint_queue = render_issue_defaults(
+            issue,
+            order_id=order_id,
+            carrier=carrier,
+            amount_cents=amount_cents,
+            currency=currency,
+            item_title=item_title,
+            variant_seed=short,
+            custom_body=body,
+        )
+
+        mcp.insert_row(
+            turn_id,
+            "Tickets",
+            _encode_wire_row(
+                {
+                    "TicketId": ticket_id,
+                    "CustomerId": cid,
+                    "OrderId": order_id,
+                    "Subject": subject,
+                    "Body": rendered_body,
+                    "Status": "OPEN",
+                    "Resolution": "",
+                    "Queue": "inbox",
+                    "Priority": priority,
+                    "Category": issue,
+                    "OwnerKind": "AI",
+                    "OwnerId": agent_id,
+                    "RunTag": "ondemand",
+                },
+                commit_ts_cols=("UpdatedAt",),
+            ),
+        )
+        mcp.insert_row(
+            turn_id,
+            "CaseMessages",
+            _encode_wire_row(
+                {
+                    "MessageId": message_id,
+                    "TicketId": ticket_id,
+                    "AuthorKind": "CUSTOMER",
+                    "AuthorId": cid,
+                    "AuthorName": cust_name,
+                    "Visibility": "thread",
+                    "Body": rendered_body,
+                    "CitedFacts": [],
+                },
+                commit_ts_cols=("CreatedAt",),
+            ),
+        )
+        payload = {
+            "ticket_id": ticket_id,
+            "customer_id": cid,
+            "order_id": order_id,
+            "issue": issue,
+            "role": "triage",
+        }
+        h_res = mcp.send_handoff(turn_id, to_agent=agent_id, payload=payload)
+        handoff_id = str(h_res["handoff_id"])
+        expected = [
+            ("Tickets", encode_row_key([ticket_id]), "INSERT"),
+            ("CaseMessages", encode_row_key([message_id]), "INSERT"),
+        ]
+        return StagedBatch(
+            handoff_ids=[handoff_id],
+            expected_writes=expected,
+            stage_data={
+                "customer_id": cid,
+                "customer_name": cust_name,
+                "customer_tier": cust_tier,
+                "order_amount_cents": amount_cents,
+                "order_currency": currency,
+                "primary_image_slug": primary_slug,
+                "subject": subject,
+                "priority": priority,
+                "payload": payload,
+            },
+        )
+
+    def finalize_in_txn(self, txn: Any, op: PendingOp) -> FinalizeResult:
+        inp = op.inputs
+        cb = op.committed_batches[0]
+        step_id = str(cb["step_id"])
+        commit_ts = str(cb["commit_ts"])
+        handoff_id = str(cb["handoff_ids"][0])
+        sd = cb["stage_data"]
+
+        ticket_id = str(inp["ticket_id"])
+        work_id = str(inp["work_id"])
+        outbox_id = str(inp["outbox_id"])
+        event_id = str(inp["event_id"])
+        agent_id = str(inp["agent_id"])
+        order_id = str(inp["order_id"])
+        issue = str(inp["issue"])
+        actor = str(inp["actor"])
+        conv_run_id = f"case-{ticket_id}"
+        task_name = f"work-{work_id}-a1"
+
+        _insert_case_control_in_txn(
+            txn,
+            ticket_id=ticket_id,
+            run_id=None,
+            control_state="AI_ACTIVE",
+            max_model_attempts=self.store.config.case_budget,
+            active_work_id=work_id,
+        )
+        _insert_work_item_in_txn(
+            txn,
+            work_id=work_id,
+            run_id=None,
+            ticket_id=ticket_id,
+            role="triage",
+            agent_id=agent_id,
+            conv_run_id=conv_run_id,
+            priority=10,
+            handoff_id=handoff_id,
+            payload_ref=sd["payload"],
+        )
+        outbox_item = _insert_outbox_in_txn(
+            txn, work_id=work_id, task_name=task_name, outbox_id=outbox_id
+        )
+        _insert_activity_in_txn(
+            txn,
+            event_id=event_id,
+            kind="CASE_CREATED",
+            ticket_id=ticket_id,
+            agent_id=agent_id,
+            step_id=step_id,
+            summary=f"Created case {ticket_id} ({issue}) for {order_id}",
+            meta={"created_by": actor},
+        )
+        summary = {
+            "ticket_id": ticket_id,
+            "customer_id": sd["customer_id"],
+            "customer_name": sd["customer_name"],
+            "customer_tier": sd["customer_tier"],
+            "order_id": order_id,
+            "order_amount_cents": int(sd["order_amount_cents"]),
+            "order_currency": sd["order_currency"],
+            "primary_image_slug": sd["primary_image_slug"],
+            "subject": sd["subject"],
+            "status": "OPEN",
+            "queue": "inbox",
+            "priority": sd["priority"],
+            "category": issue,
+            "owner_kind": "AI",
+            "owner_id": agent_id,
+            "run_tag": "ondemand",
+            "run_id": None,
+            "updated_at": commit_ts,
+            "step_id": step_id,
+            "control_state": "AI_ACTIVE",
+            "active_work_id": work_id,
+            "assigned_human": None,
+            "version": 1,
+            "archived": False,
+            "quarantined": False,
+            "incident_id": None,
+        }
+        response = {
+            "ticket_id": ticket_id,
+            "work_id": work_id,
+            "step_id": step_id,
+            "handoff_id": handoff_id,
+            "case": summary,
+        }
+        return FinalizeResult(status_code=201, response=response, outbox=[outbox_item])
+
+
+class _RushWaveHandler(_BaseOpHandler):
+    """Disjoint synthetic rush-shift wave batch (#4)."""
+
+    op_type = "rush_wave"
+
+    def batch_spec(self, op: PendingOp) -> BatchSpec:
+        return BatchSpec(
+            agent_id="portal-rush-seed",
+            kind="IMPORT",
+            run_id=batch_run_id(op.op_id, 0),
+        )
+
+    def is_cancelled_in_txn(self, txn: Any, op: PendingOp) -> bool:
+        run_id = str(op.inputs["run_id"])
+        run_row = self.store._get_run_row(txn, run_id)
+        if run_row is None or str(run_row[2]) != "RUNNING":
+            return True
+        expires_at = run_row[10]
+        return bool(expires_at is not None and normalize_timestamp(expires_at) <= _db_now(txn))
+
+    def on_terminal_in_txn(self, txn: Any, op: PendingOp, error: BaseException) -> None:
+        del error
+        run_id = str(op.inputs["run_id"])
+        run_row = self.store._get_run_row(txn, run_id)
+        if run_row is None:
+            return
+        meta = _decode_json(run_row[13], {})
+        if not isinstance(meta, dict):
+            return
+        pending_waves = _pending_wave_ops_from_meta(meta)
+        if pending_waves.pop(op.op_id, None) is not None:
+            meta["pending_wave_ops"] = pending_waves
+            txn.update(
+                "portal.Runs",
+                columns=["RunId", "Metadata", "UpdatedAt"],
+                values=[[run_id, _json_val(meta), spanner.COMMIT_TIMESTAMP]],
+            )
+
+    def stage_batch(self, mcp: SyncMCPClient, op: PendingOp, turn_id: str) -> StagedBatch:
+        inp = op.inputs
+        run_id = str(inp["run_id"])
+        prefix = str(inp["prefix"])
+        pinned_now = parse_timestamp_rfc3339(str(inp["now"]))
+        expected: list[tuple[str, str, str]] = []
+        handoff_ids: list[str] = []
+        entries: list[dict[str, Any]] = []
+
+        for case_spec in inp["cases"]:
+            seq = int(case_spec["seq"])
+            b = build_rush_case_bundle(run_id=run_id, prefix=prefix, seq=seq, now=pinned_now)
+            mcp.insert_row(turn_id, "Customers", _encode_wire_row(b["customer"]))
+            expected.append(("Customers", encode_row_key([b["customer"]["CustomerId"]]), "INSERT"))
+            mcp.insert_row(turn_id, "Orders", _encode_wire_row(b["order"]))
+            expected.append(("Orders", encode_row_key([b["order"]["OrderId"]]), "INSERT"))
+            for item in b["items"]:
+                mcp.insert_row(turn_id, "OrderItems", _encode_wire_row(item))
+                expected.append(
+                    ("OrderItems", encode_row_key([item["OrderId"], item["ItemId"]]), "INSERT")
+                )
+            for ev in b["shipment_events"]:
+                mcp.insert_row(turn_id, "ShipmentEvents", _encode_wire_row(ev))
+                expected.append(("ShipmentEvents", encode_row_key([ev["EventId"]]), "INSERT"))
+            t_row = _encode_wire_row(b["ticket"], commit_ts_cols=("UpdatedAt",))
+            tid = str(b["ticket"]["TicketId"])
+            mcp.insert_row(turn_id, "Tickets", t_row)
+            expected.append(("Tickets", encode_row_key([tid]), "INSERT"))
+            m_row = _encode_wire_row(b["message"], commit_ts_cols=("CreatedAt",))
+            mid = str(b["message"]["MessageId"])
+            mcp.insert_row(turn_id, "CaseMessages", m_row)
+            expected.append(("CaseMessages", encode_row_key([mid]), "INSERT"))
+
+            agent_id = str(b["ticket"]["OwnerId"])
+            payload = {
+                "ticket_id": tid,
+                "customer_id": str(b["customer"]["CustomerId"]),
+                "order_id": str(b["order"]["OrderId"]),
+                "issue": str(b["issue"]),
+                "role": "triage",
+            }
+            h_res = mcp.send_handoff(turn_id, to_agent=agent_id, payload=payload)
+            handoff_ids.append(str(h_res["handoff_id"]))
+            entries.append(
+                {
+                    "ticket_id": tid,
+                    "work_id": str(case_spec["work_id"]),
+                    "outbox_id": str(case_spec["outbox_id"]),
+                    "task_name": str(case_spec["task_name"]),
+                    "agent_id": agent_id,
+                    "payload": payload,
+                }
+            )
+        return StagedBatch(
+            handoff_ids=handoff_ids,
+            expected_writes=expected,
+            stage_data={"entries": entries},
+        )
+
+    def finalize_in_txn(self, txn: Any, op: PendingOp) -> FinalizeResult:
+        inp = op.inputs
+        cb = op.committed_batches[0]
+        step_id = str(cb["step_id"])
+        handoff_ids = list(cb["handoff_ids"])
+        entries = list(cb["stage_data"]["entries"])
+
+        run_id = str(inp["run_id"])
+        start_seq = int(inp["start_seq"])
+        count = int(inp["count"])
+        now = _db_now(txn)
+        run_row = self.store._get_run_row(txn, run_id)
+        is_running = bool(
+            run_row is not None
+            and str(run_row[2]) == "RUNNING"
+            and (run_row[10] is None or normalize_timestamp(run_row[10]) > now)
+        )
+        is_archived = bool(run_row[12]) if run_row is not None else False
+
+        next_seq = start_seq + count
+        spawned_count = len(entries)
+        if run_row is not None:
+            meta = _decode_json(run_row[13], {})
+            if not isinstance(meta, dict):
+                meta = {}
+            pending_waves = _pending_wave_ops_from_meta(meta)
+            pending_waves.pop(op.op_id, None)
+            meta["pending_wave_ops"] = pending_waves
+            spawned_count = int(meta.get("spawned_count", 0)) + len(entries)
+            next_seq = max(int(meta.get("next_seq", 1)), start_seq + count)
+            meta["spawned_count"] = spawned_count
+            meta["next_seq"] = next_seq
+            txn.update(
+                "portal.Runs",
+                columns=["RunId", "Metadata", "UpdatedAt"],
+                values=[[run_id, _json_val(meta), spanner.COMMIT_TIMESTAMP]],
+            )
+
+        work_ids: list[str] = []
+        outbox: list[OutboxItem] = []
+        for entry, hid in zip(entries, handoff_ids, strict=True):
+            tid = str(entry["ticket_id"])
+            wid = str(entry["work_id"])
+            _insert_case_control_in_txn(
+                txn,
+                ticket_id=tid,
+                run_id=run_id,
+                control_state="AI_ACTIVE",
+                max_model_attempts=self.store.config.case_budget,
+                active_work_id=wid if is_running else None,
+                archived=is_archived,
+            )
+            if is_running:
+                _insert_work_item_in_txn(
+                    txn,
+                    work_id=wid,
+                    run_id=run_id,
+                    ticket_id=tid,
+                    role="triage",
+                    agent_id=str(entry["agent_id"]),
+                    conv_run_id=f"case-{tid}",
+                    priority=5,
+                    handoff_id=str(hid),
+                    payload_ref=entry["payload"],
+                )
+                outbox.append(
+                    _insert_outbox_in_txn(
+                        txn,
+                        work_id=wid,
+                        task_name=str(entry["task_name"]),
+                        outbox_id=str(entry["outbox_id"]),
+                    )
+                )
+                work_ids.append(wid)
+            else:
+                _insert_work_item_in_txn(
+                    txn,
+                    work_id=wid,
+                    run_id=run_id,
+                    ticket_id=tid,
+                    role="triage",
+                    agent_id=str(entry["agent_id"]),
+                    conv_run_id=f"case-{tid}",
+                    priority=5,
+                    handoff_id=str(hid),
+                    payload_ref=entry["payload"],
+                    status="CANCELLED",
+                    stage="cancelled",
+                    finished_at=now,
+                )
+
+        summary = (
+            f"Queued {len(entries)} synthetic rush case(s) for {run_id}"
+            if is_running
+            else f"Recorded {len(entries)} late rush case(s) for {run_id} (cancelled)"
+        )
+        _insert_activity_in_txn(
+            txn,
+            event_id=str(inp["event_id"]),
+            kind="RUSH_WAVE",
+            run_id=run_id,
+            step_id=step_id,
+            summary=summary,
+        )
+        return FinalizeResult(
+            status_code=200,
+            response={
+                "work_ids": work_ids,
+                "next_seq": next_seq,
+                "spawned_count": spawned_count,
+            },
+            outbox=outbox,
+        )
+
+
+class _VipStartHandler(_BaseOpHandler):
+    """Synthetic VIP incident drill start (#5)."""
+
+    op_type = "vip_start"
+
+    def batch_spec(self, op: PendingOp) -> BatchSpec:
+        return BatchSpec(
+            agent_id="portal-vip-seed",
+            kind="IMPORT",
+            run_id=batch_run_id(op.op_id, 0),
+        )
+
+    def stage_batch(self, mcp: SyncMCPClient, op: PendingOp, turn_id: str) -> StagedBatch:
+        inp = op.inputs
+        ids = ScenarioIds(prefix=str(inp["prefix"]), run_suffix=str(inp["run_suffix"]))
+        pinned_now = parse_timestamp_rfc3339(str(inp["now"]))
+        bundle = build_vip_seed_bundle(run_id=str(inp["run_id"]), ids=ids, now=pinned_now)
+        expected: list[tuple[str, str, str]] = []
+
+        for row in bundle.customers:
+            mcp.insert_row(turn_id, "Customers", _encode_wire_row(row))
+            expected.append(("Customers", encode_row_key([row["CustomerId"]]), "INSERT"))
+        for row in bundle.customer_links:
+            mcp.insert_row(turn_id, "CustomerLinks", _encode_wire_row(row))
+            expected.append(
+                (
+                    "CustomerLinks",
+                    encode_row_key([row["CustomerId"], row["LinkedCustomerId"]]),
+                    "INSERT",
+                )
+            )
+        for row in bundle.orders:
+            mcp.insert_row(turn_id, "Orders", _encode_wire_row(row))
+            expected.append(("Orders", encode_row_key([row["OrderId"]]), "INSERT"))
+        for row in bundle.order_items:
+            mcp.insert_row(turn_id, "OrderItems", _encode_wire_row(row))
+            expected.append(
+                ("OrderItems", encode_row_key([row["OrderId"], row["ItemId"]]), "INSERT")
+            )
+        for row in bundle.shipment_events:
+            mcp.insert_row(turn_id, "ShipmentEvents", _encode_wire_row(row))
+            expected.append(("ShipmentEvents", encode_row_key([row["EventId"]]), "INSERT"))
+        for row in bundle.memories:
+            mcp.insert_row(turn_id, "AgentMemory", _encode_wire_row(row))
+            expected.append(("AgentMemory", encode_row_key([row["MemoryId"]]), "INSERT"))
+        for row in bundle.tickets:
+            mcp.insert_row(turn_id, "Tickets", _encode_wire_row(row, commit_ts_cols=("UpdatedAt",)))
+            expected.append(("Tickets", encode_row_key([row["TicketId"]]), "INSERT"))
+        for row in bundle.messages:
+            mcp.insert_row(
+                turn_id, "CaseMessages", _encode_wire_row(row, commit_ts_cols=("CreatedAt",))
+            )
+            expected.append(("CaseMessages", encode_row_key([row["MessageId"]]), "INSERT"))
+
+        root_h = mcp.send_handoff(
+            turn_id, to_agent=bundle.root_agent_id, payload=bundle.root_handoff_payload
+        )
+        followup_h = mcp.send_handoff(
+            turn_id, to_agent=bundle.followup_agent_id, payload=bundle.followup_handoff_payload
+        )
+        return StagedBatch(
+            handoff_ids=[str(root_h["handoff_id"]), str(followup_h["handoff_id"])],
+            expected_writes=expected,
+            stage_data={
+                "ids_metadata": bundle.ids_metadata,
+                "email_ticket_id": bundle.ids.email_ticket,
+                "followup_ticket_id": bundle.followup_ticket_id,
+                "root_agent_id": bundle.root_agent_id,
+            },
+        )
+
+    def finalize_in_txn(self, txn: Any, op: PendingOp) -> FinalizeResult:
+        inp = op.inputs
+        cb = op.committed_batches[0]
+        step_id = str(cb["step_id"])
+        root_handoff_id = str(cb["handoff_ids"][0])
+        followup_handoff_id = str(cb["handoff_ids"][1])
+        sd = cb["stage_data"]
+
+        run_id = str(inp["run_id"])
+        prefix = str(inp["prefix"])
+        suffix = str(inp["run_suffix"])
+        dur = int(inp["duration_seconds"])
+        actor = str(inp["actor"])
+        root_work_id = str(inp["root_work_id"])
+        outbox_id = str(inp["outbox_id"])
+        event_id = str(inp["event_id"])
+        ids_metadata = sd["ids_metadata"]
+        email_ticket_id = str(sd["email_ticket_id"])
+        followup_ticket_id = str(sd["followup_ticket_id"])
+        root_agent_id = str(sd["root_agent_id"])
+
+        run_meta: dict[str, Any] = {
+            "ids": ids_metadata,
+            "root_handoff_id": root_handoff_id,
+            "followup_handoff_id": followup_handoff_id,
+            "seed_step_id": step_id,
+            "root_step_id": None,
+            "root_outcome": None,
+            "human_overlap_step_id": None,
+        }
+        root_payload = {
+            **_vip_common_payload(ids_metadata),
+            "ticket_id": email_ticket_id,
+            "order_id": ids_metadata["orders"][0],
+        }
+        now = _db_now(txn)
+        expires_at = now + datetime.timedelta(seconds=dur)
+        txn.insert(
+            "portal.Runs",
+            columns=[
+                "RunId",
+                "Mode",
+                "Status",
+                "Prefix",
+                "CreatedBy",
+                "DurationSeconds",
+                "MaxModelAttempts",
+                "UsedModelAttempts",
+                "TargetWorkers",
+                "StartedAt",
+                "ExpiresAt",
+                "StoppedAt",
+                "Archived",
+                "Metadata",
+                "UpdatedAt",
+            ],
+            values=[
+                [
+                    run_id,
+                    "vip",
+                    "RUNNING",
+                    prefix,
+                    actor,
+                    dur,
+                    self.store.config.vip_budget,
+                    0,
+                    1,
+                    now,
+                    expires_at,
+                    None,
+                    False,
+                    _json_val(run_meta),
+                    spanner.COMMIT_TIMESTAMP,
+                ]
+            ],
+        )
+        init_counter_in_txn(txn, run_scope_key(run_id), self.store.config.vip_budget)
+        _insert_case_control_in_txn(
+            txn,
+            ticket_id=email_ticket_id,
+            run_id=run_id,
+            control_state="AI_ACTIVE",
+            max_model_attempts=self.store.config.vip_budget,
+            active_work_id=root_work_id,
+        )
+        _insert_case_control_in_txn(
+            txn,
+            ticket_id=followup_ticket_id,
+            run_id=run_id,
+            control_state="AI_ACTIVE",
+            max_model_attempts=self.store.config.case_budget,
+        )
+        _insert_work_item_in_txn(
+            txn,
+            work_id=root_work_id,
+            run_id=run_id,
+            ticket_id=email_ticket_id,
+            role="vip_root",
+            agent_id=root_agent_id,
+            conv_run_id=f"vip-{suffix}-07",
+            priority=15,
+            handoff_id=root_handoff_id,
+            payload_ref=root_payload,
+        )
+        outbox_item = _insert_outbox_in_txn(
+            txn,
+            work_id=root_work_id,
+            task_name=f"work-{root_work_id}-a1",
+            outbox_id=outbox_id,
+        )
+        _insert_activity_in_txn(
+            txn,
+            event_id=event_id,
+            kind="RUN_STARTED",
+            run_id=run_id,
+            ticket_id=email_ticket_id,
+            agent_id=root_agent_id,
+            step_id=step_id,
+            summary=f"Started synthetic VIP incident drill {run_id}",
+        )
+        wc = _empty_work_counts()
+        wc["queued"] = 1
+        run_dict = {
+            "run_id": run_id,
+            "mode": "vip",
+            "status": "RUNNING",
+            "prefix": prefix,
+            "created_by": actor,
+            "duration_seconds": dur,
+            "max_model_attempts": self.store.config.vip_budget,
+            "used_model_attempts": 0,
+            "target_workers": 1,
+            "started_at": _ts_iso(now),
+            "expires_at": _ts_iso(expires_at),
+            "stopped_at": None,
+            "archived": False,
+            "metadata": run_meta,
+            "updated_at": _ts_iso(now),
+            "root_step_id": None,
+            "root_outcome": None,
+            "work_counts": wc,
+        }
+        return FinalizeResult(
+            status_code=201,
+            response={"run_id": run_id, "run": run_dict, "work_ids": [root_work_id]},
+            outbox=[outbox_item],
+        )
+
+
+class _HumanOverlapHandler(_BaseOpHandler):
+    """Blind independent HUMAN update on VIP customer's Notes (#6, I7)."""
+
+    op_type = "human_overlap"
+
+    def batch_spec(self, op: PendingOp) -> BatchSpec:
+        suffix = str(op.inputs["suffix"])
+        return BatchSpec(
+            agent_id=f"human-ops-{suffix}",
+            kind="HUMAN",
+            run_id=batch_run_id(op.op_id, 0),
+        )
+
+    def stage_batch(self, mcp: SyncMCPClient, op: PendingOp, turn_id: str) -> StagedBatch:
+        cid = str(op.inputs["customer_id"])
+        notes = str(op.inputs["notes"])
+        # Blind update: NO prior read of Customers[cid], preserving I7 clean human lineage.
+        mcp.update_row(turn_id, "Customers", {"CustomerId": cid, "Notes": notes})
+        return StagedBatch(
+            handoff_ids=[],
+            expected_writes=[("Customers", encode_row_key([cid]), "UPDATE")],
+        )
+
+    def finalize_in_txn(self, txn: Any, op: PendingOp) -> FinalizeResult:
+        inp = op.inputs
+        step_id = str(op.committed_batches[0]["step_id"])
+        run_id = str(inp["run_id"])
+        cid = str(inp["customer_id"])
+        suffix = str(inp["suffix"])
+        notes = str(inp["notes"])
+        r_row = self.store._get_run_row(txn, run_id)
+        if r_row is not None:
+            r_meta = _decode_json(r_row[13], {})
+            if not isinstance(r_meta, dict):
+                r_meta = {}
+            r_meta["human_overlap_step_id"] = step_id
+            txn.update(
+                "portal.Runs",
+                columns=["RunId", "Metadata", "UpdatedAt"],
+                values=[[run_id, _json_val(r_meta), spanner.COMMIT_TIMESTAMP]],
+            )
+        _insert_activity_in_txn(
+            txn,
+            event_id=str(inp["event_id"]),
+            kind="HUMAN_OVERLAP",
+            run_id=run_id,
+            ticket_id=inp.get("email_ticket_id"),
+            agent_id=f"human-ops-{suffix}",
+            step_id=step_id,
+            summary=f"Recorded independent human correction on {cid}",
+        )
+        return FinalizeResult(
+            status_code=200,
+            response={"run_id": run_id, "customer_id": cid, "step_id": step_id, "notes": notes},
+        )
+
+
+class _ReleaseRequeueHandler(_BaseOpHandler):
+    """Release case with requeue (#7); reads Tickets inside the HUMAN MCP turn."""
+
+    op_type = "release_requeue"
+
+    def batch_spec(self, op: PendingOp) -> BatchSpec:
+        actor = str(op.inputs["actor"])
+        return BatchSpec(
+            agent_id=f"human-{_slug(actor)}",
+            kind="HUMAN",
+            run_id=batch_run_id(op.op_id, 0),
+        )
+
+    def stage_batch(self, mcp: SyncMCPClient, op: PendingOp, turn_id: str) -> StagedBatch:
+        ticket_id = str(op.inputs["ticket_id"])
+        agent_id = str(op.inputs["agent_id"])
+        t_row = mcp.get_row(turn_id, "Tickets", {"TicketId": ticket_id})
+        if t_row is None:
+            raise TerminalOpError(NotFoundError(f"Case {ticket_id!r} not found"))
+        cid = str(t_row.get("CustomerId") or "")
+        oid = t_row.get("OrderId")
+        category = str(t_row.get("Category") or "general")
+        payload = {
+            "ticket_id": ticket_id,
+            "customer_id": cid,
+            "order_id": oid,
+            "issue": category,
+            "role": "triage",
+        }
+        h_res = mcp.send_handoff(turn_id, to_agent=agent_id, payload=payload)
+        return StagedBatch(
+            handoff_ids=[str(h_res["handoff_id"])],
+            expected_writes=[],
+            stage_data={"payload": payload},
+        )
+
+    def finalize_in_txn(self, txn: Any, op: PendingOp) -> FinalizeResult:
+        inp = op.inputs
+        cb = op.committed_batches[0]
+        step_id = str(cb["step_id"])
+        handoff_id = str(cb["handoff_ids"][0])
+        payload = cb["stage_data"]["payload"]
+
+        ticket_id = str(inp["ticket_id"])
+        actor = str(inp["actor"])
+        expected_version = int(inp["expected_version"])
+        new_version = expected_version + 1
+        work_id = str(inp["work_id"])
+        outbox_id = str(inp["outbox_id"])
+        agent_id = str(inp["agent_id"])
+        run_id = inp.get("run_id")
+
+        now = _db_now(txn)
+        self.store._cancel_queued_for_ticket_in_txn(txn, ticket_id, now)
+        exists = _case_control_exists_in_txn(txn, ticket_id)
+        self.store._upsert_case_control_in_txn(
+            txn,
+            ticket_id=ticket_id,
+            exists=exists,
+            run_id=run_id,
+            version=new_version,
+            control_state="AI_ACTIVE",
+            active_work_id=work_id,
+            assigned_human=None,
+        )
+        _insert_work_item_in_txn(
+            txn,
+            work_id=work_id,
+            run_id=run_id,
+            ticket_id=ticket_id,
+            role="triage",
+            agent_id=agent_id,
+            conv_run_id=f"case-{ticket_id}",
+            priority=10,
+            handoff_id=handoff_id,
+            payload_ref=payload,
+        )
+        outbox_item = _insert_outbox_in_txn(
+            txn, work_id=work_id, task_name=f"work-{work_id}-a1", outbox_id=outbox_id
+        )
+        _insert_activity_in_txn(
+            txn,
+            event_id=str(inp["event_id"]),
+            kind="CASE_RELEASED",
+            ticket_id=ticket_id,
+            step_id=step_id,
+            summary=f"{_display_name(actor)} handed case back and requeued triage",
+        )
+        return FinalizeResult(
+            status_code=200,
+            response={
+                "ticket_id": ticket_id,
+                "version": new_version,
+                "control_state": "AI_ACTIVE",
+                "assigned_human": None,
+                "active_work_id": work_id,
+                "work_id": work_id,
+            },
+            outbox=[outbox_item],
+        )
+
+
+class _HumanNoteHandler(_BaseOpHandler):
+    """Blind HUMAN note/message append (#8, I7)."""
+
+    op_type = "human_note"
+
+    def batch_spec(self, op: PendingOp) -> BatchSpec:
+        actor = str(op.inputs["actor"])
+        return BatchSpec(
+            agent_id=f"human-{_slug(actor)}",
+            kind="HUMAN",
+            run_id=batch_run_id(op.op_id, 0),
+        )
+
+    def stage_batch(self, mcp: SyncMCPClient, op: PendingOp, turn_id: str) -> StagedBatch:
+        inp = op.inputs
+        ticket_id = str(inp["ticket_id"])
+        mid = str(inp["message_id"])
+        actor = str(inp["actor"])
+        # Blind write: no tracked pre-read of Tickets/CaseMessages (I7).
+        mcp.insert_row(
+            turn_id,
+            "CaseMessages",
+            _encode_wire_row(
+                {
+                    "MessageId": mid,
+                    "TicketId": ticket_id,
+                    "AuthorKind": "HUMAN",
+                    "AuthorId": actor,
+                    "AuthorName": str(inp["author_name"]),
+                    "Visibility": str(inp["visibility"]),
+                    "Body": str(inp["body"]),
+                    "CitedFacts": [],
+                },
+                commit_ts_cols=("CreatedAt",),
+            ),
+        )
+        mcp.update_row(
+            turn_id,
+            "Tickets",
+            _encode_wire_row(
+                {
+                    "TicketId": ticket_id,
+                    "OwnerKind": "HUMAN",
+                    "OwnerId": actor,
+                },
+                commit_ts_cols=("UpdatedAt",),
+            ),
+        )
+        return StagedBatch(
+            handoff_ids=[],
+            expected_writes=[
+                ("CaseMessages", encode_row_key([mid]), "INSERT"),
+                ("Tickets", encode_row_key([ticket_id]), "UPDATE"),
+            ],
+        )
+
+    def finalize_in_txn(self, txn: Any, op: PendingOp) -> FinalizeResult:
+        inp = op.inputs
+        cb = op.committed_batches[0]
+        step_id = str(cb["step_id"])
+        commit_ts = str(cb["commit_ts"])
+        ticket_id = str(inp["ticket_id"])
+        actor = str(inp["actor"])
+        author_name = str(inp["author_name"])
+        clean_vis = str(inp["visibility"])
+        new_version = int(inp["expected_version"]) + 1
+
+        now = _db_now(txn)
+        self.store._cancel_queued_for_ticket_in_txn(txn, ticket_id, now)
+        exists = _case_control_exists_in_txn(txn, ticket_id)
+        self.store._upsert_case_control_in_txn(
+            txn,
+            ticket_id=ticket_id,
+            exists=exists,
+            run_id=inp.get("run_id"),
+            version=new_version,
+            control_state="HUMAN_OWNED",
+            active_work_id=None,
+            assigned_human=actor,
+        )
+        _insert_activity_in_txn(
+            txn,
+            event_id=str(inp["event_id"]),
+            kind="HUMAN_NOTE",
+            ticket_id=ticket_id,
+            step_id=step_id,
+            summary=f"{author_name} posted a {clean_vis} note",
+        )
+        return FinalizeResult(
+            status_code=201,
+            response={
+                "message": {
+                    "message_id": str(inp["message_id"]),
+                    "ticket_id": ticket_id,
+                    "author_kind": "HUMAN",
+                    "author_id": actor,
+                    "author_name": author_name,
+                    "visibility": clean_vis,
+                    "body": str(inp["body"]),
+                    "cited_facts": [],
+                    "created_at": commit_ts,
+                    "step_id": step_id,
+                    "quarantined": False,
+                    "incident_id": None,
+                },
+                "step_id": step_id,
+                "version": new_version,
+                "control_state": "HUMAN_OWNED",
+            },
+        )
+
+
+class _ResolveCaseHandler(_BaseOpHandler):
+    """Blind HUMAN case resolution (#9, I7)."""
+
+    op_type = "resolve_case"
+
+    def batch_spec(self, op: PendingOp) -> BatchSpec:
+        actor = str(op.inputs["actor"])
+        return BatchSpec(
+            agent_id=f"human-{_slug(actor)}",
+            kind="HUMAN",
+            run_id=batch_run_id(op.op_id, 0),
+        )
+
+    def stage_batch(self, mcp: SyncMCPClient, op: PendingOp, turn_id: str) -> StagedBatch:
+        inp = op.inputs
+        ticket_id = str(inp["ticket_id"])
+        actor = str(inp["actor"])
+        clean_res = str(inp["resolution"])
+        mid = inp.get("message_id")
+        # Blind write: no tracked pre-read of Tickets/CaseMessages (I7).
+        mcp.update_row(
+            turn_id,
+            "Tickets",
+            _encode_wire_row(
+                {
+                    "TicketId": ticket_id,
+                    "Status": "RESOLVED",
+                    "Queue": "resolved",
+                    "Resolution": clean_res or "Resolved by support staff.",
+                    "OwnerKind": "HUMAN",
+                    "OwnerId": actor,
+                },
+                commit_ts_cols=("UpdatedAt",),
+            ),
+        )
+        expected = [("Tickets", encode_row_key([ticket_id]), "UPDATE")]
+        if mid:
+            mid_str = str(mid)
+            mcp.insert_row(
+                turn_id,
+                "CaseMessages",
+                _encode_wire_row(
+                    {
+                        "MessageId": mid_str,
+                        "TicketId": ticket_id,
+                        "AuthorKind": "HUMAN",
+                        "AuthorId": actor,
+                        "AuthorName": str(inp["author_name"]),
+                        "Visibility": "thread",
+                        "Body": clean_res,
+                        "CitedFacts": [],
+                    },
+                    commit_ts_cols=("CreatedAt",),
+                ),
+            )
+            expected.append(("CaseMessages", encode_row_key([mid_str]), "INSERT"))
+        return StagedBatch(handoff_ids=[], expected_writes=expected)
+
+    def finalize_in_txn(self, txn: Any, op: PendingOp) -> FinalizeResult:
+        inp = op.inputs
+        step_id = str(op.committed_batches[0]["step_id"])
+        ticket_id = str(inp["ticket_id"])
+        actor = str(inp["actor"])
+        author_name = str(inp["author_name"])
+        new_version = int(inp["expected_version"]) + 1
+
+        now = _db_now(txn)
+        self.store._cancel_queued_for_ticket_in_txn(txn, ticket_id, now)
+        exists = _case_control_exists_in_txn(txn, ticket_id)
+        self.store._upsert_case_control_in_txn(
+            txn,
+            ticket_id=ticket_id,
+            exists=exists,
+            run_id=inp.get("run_id"),
+            version=new_version,
+            control_state="RESOLVED",
+            active_work_id=None,
+            assigned_human=actor,
+        )
+        _insert_activity_in_txn(
+            txn,
+            event_id=str(inp["event_id"]),
+            kind="CASE_RESOLVED",
+            ticket_id=ticket_id,
+            step_id=step_id,
+            summary=f"{author_name} resolved case {ticket_id}",
+        )
+        return FinalizeResult(
+            status_code=200,
+            response={
+                "ticket_id": ticket_id,
+                "step_id": step_id,
+                "version": new_version,
+                "control_state": "RESOLVED",
+                "status": "RESOLVED",
+            },
+        )
+
+
 class PortalStore:
     """Transactional persistence layer for the Cloud Support Portal controller."""
 
@@ -598,24 +1815,99 @@ class PortalStore:
         self,
         config: ControllerConfig,
         *,
-        retcon_client: Any = None,
+        mcp_client: SyncMCPClient | None = None,
         database: Any = None,
+        seed_max_state_bytes: int | None = None,
     ) -> None:
         self.config = config
-        if retcon_client is not None:
-            self.client = retcon_client
-            self.db = database if database is not None else retcon_client.database
-            self._owns_client = False
+        self._spanner_client: spanner.Client | None = None
+        self._owns_spanner = False
+        if database is not None:
+            self.db = database
         else:
-            import retcon
+            self._spanner_client = spanner.Client(project=config.project)
+            self.db = self._spanner_client.instance(config.instance).database(config.database)
+            self._owns_spanner = True
 
-            self.client = retcon.Client(config.project, config.instance, config.database)
-            self.db = database if database is not None else self.client.database
-            self._owns_client = True
+        self._owns_mcp = False
+        if mcp_client is not None:
+            self.mcp: SyncMCPClient = mcp_client
+        else:
+            mcp_url = str(getattr(config, "mcp_url", "") or "").strip()
+            if not mcp_url:
+                if self._spanner_client is not None:
+                    self._spanner_client.close()
+                raise ValueError(
+                    "PORTAL_MCP_URL (config.mcp_url) or an explicit mcp_client is required"
+                )
+            self.mcp = SyncStreamableHTTPMCPClient(
+                mcp_url,
+                auth_mode=config.auth_mode,
+                client_name="retcon-portal-controller",
+            )
+            self._owns_mcp = True
+
+        self._seed_max_state_bytes = (
+            int(seed_max_state_bytes)
+            if seed_max_state_bytes is not None
+            else DEFAULT_SEED_MAX_STATE_BYTES
+        )
+        self._ops = PendingOpRunner(
+            self.db,
+            self.mcp,
+            lease_seconds=config.lease_seconds,
+        )
+        self._handlers: dict[str, OpHandler] = {
+            h.op_type: h
+            for h in (
+                _SeedBaseHandler(self),
+                _IntakeHandler(self),
+                _RushWaveHandler(self),
+                _VipStartHandler(self),
+                _HumanOverlapHandler(self),
+                _ReleaseRequeueHandler(self),
+                _HumanNoteHandler(self),
+                _ResolveCaseHandler(self),
+            )
+        }
 
     def close(self) -> None:
-        if self._owns_client and self.client is not None:
-            self.client.close()
+        if self._owns_mcp:
+            close_fn = getattr(self.mcp, "close", None)
+            if callable(close_fn):
+                close_fn()
+        if self._owns_spanner and self._spanner_client is not None:
+            self._spanner_client.close()
+
+    def _run_txn(self, fn: Callable[[Any], _T]) -> _T:
+        try:
+            return self.db.run_in_transaction(fn)
+        except PendingOpError as exc:
+            _raise_portal_error(exc)
+
+    def _execute_op(
+        self,
+        op_type: str,
+        reserve_fn: Callable[[Any, datetime.datetime], ReserveResult],
+    ) -> OpOutcome:
+        try:
+            return self._ops.execute(self._handlers[op_type], reserve_fn)
+        except PendingOpError as exc:
+            _raise_portal_error(exc)
+
+    def _resume_op(
+        self,
+        op_type: str,
+        op_id: str,
+        *,
+        owned_generation: int | None = None,
+    ) -> OpOutcome:
+        try:
+            return self._ops.resume(
+                self._handlers[op_type], op_id, owned_generation=owned_generation
+            )
+        except PendingOpError as exc:
+            _raise_portal_error(exc)
 
     # ------------------------------------------------------------------
     # Internal metadata / helpers
@@ -628,13 +1920,6 @@ class PortalStore:
         if not rows or rows[0][0] is None:
             return True
         return str(rows[0][0]).strip().lower() != "false"
-
-    def _require_intake_enabled(self) -> None:
-        with self.db.snapshot() as snap:
-            if not self._is_intake_enabled(snap):
-                raise ServiceUnavailableError(
-                    "Support portal intake is currently paused.", code="INTAKE_PAUSED"
-                )
 
     def _get_run_row(self, txn_or_snap: Any, run_id: str) -> Any:
         rows = list(
@@ -778,6 +2063,8 @@ class PortalStore:
             rows[0][2],
             rows[0][3],
         )
+        if has_case_lock(txn, ticket_id):
+            return state
         other_in_flight = self._in_flight_work_for_ticket_in_txn(
             txn, ticket_id, exclude_work_id=work_id
         )
@@ -819,8 +2106,8 @@ class PortalStore:
     # Bootstrap seeding (idempotent, zero LLM calls)
     # ------------------------------------------------------------------
 
-    def seed_base_store(self) -> dict[str, Any]:
-        """Idempotently initialize worker slots and Solstice Supply base catalog fixtures."""
+    def seed_base_store(self, *, enable_intake: bool = False) -> dict[str, Any]:
+        """Idempotently initialize worker slots and Solstice Supply base catalog via MCP."""
 
         # 1. Ensure worker slots 1..max_slots exist.
         def _ensure_slots(txn: Any) -> int:
@@ -860,101 +2147,167 @@ class PortalStore:
             return len(missing)
 
         slots_created = self.db.run_in_transaction(_ensure_slots)
+        want_enable = bool(enable_intake)
 
-        with self.db.snapshot(multi_use=True) as snap:
+        def _reserve(txn: Any, now: datetime.datetime) -> ReserveResult:
             meta_rows = list(
-                snap.execute_sql("SELECT Value FROM portal.Meta WHERE Key = 'seed_version'")
+                txn.execute_sql("SELECT Value FROM portal.Meta WHERE Key = 'seed_version'")
             )
             if meta_rows and str(meta_rows[0][0]) == SEED_VERSION:
-                return {
-                    "seeded": False,
-                    "seed_version": SEED_VERSION,
-                    "slots_created": slots_created,
-                }
-            existing_custs = {
-                str(r[0]) for r in snap.execute_sql("SELECT CustomerId FROM Customers")
-            }
-            existing_orders = {str(r[0]) for r in snap.execute_sql("SELECT OrderId FROM Orders")}
-            existing_tickets = {str(r[0]) for r in snap.execute_sql("SELECT TicketId FROM Tickets")}
-
-        fixtures = build_base_fixtures()
-        new_custs = [c for c in fixtures["customers"] if c["CustomerId"] not in existing_custs]
-        new_orders = [o for o in fixtures["orders"] if o["OrderId"] not in existing_orders]
-        new_order_ids = {o["OrderId"] for o in new_orders}
-        new_items = [i for i in fixtures["order_items"] if i["OrderId"] in new_order_ids]
-        new_events = [e for e in fixtures["shipment_events"] if e["OrderId"] in new_order_ids]
-
-        if new_custs or new_orders or new_items or new_events:
-            importer = self.client.agent(
-                "portal-seed", run_id=f"portal-seed-catalog-v{SEED_VERSION}", kind="IMPORT"
-            )
-            turn = importer.turn()
-            for row in new_custs:
-                turn.insert("Customers", row)
-            for row in new_orders:
-                turn.insert("Orders", row)
-            for row in new_items:
-                turn.insert("OrderItems", row)
-            for row in new_events:
-                turn.insert("ShipmentEvents", row)
-            turn.commit()
-
-        tickets_created = 0
-        for entry in fixtures["sample_tickets"]:
-            t_row = dict(entry["ticket"])
-            tid = t_row["TicketId"]
-            if tid in existing_tickets:
-                continue
-            t_row["UpdatedAt"] = spanner.COMMIT_TIMESTAMP
-            importer = self.client.agent(
-                "portal-seed", run_id=f"portal-seed-ticket-{tid}", kind="IMPORT"
-            )
-            turn = importer.turn()
-            turn.insert("Tickets", t_row)
-            for msg in entry["messages"]:
-                m_row = dict(msg)
-                m_row["CreatedAt"] = spanner.COMMIT_TIMESTAMP
-                turn.insert("CaseMessages", m_row)
-
-            def _ctrl_hook(txn: Any, ticket_id: str = tid) -> None:
-                _insert_case_control_in_txn(
-                    txn,
-                    ticket_id=ticket_id,
-                    run_id=None,
-                    control_state="RESOLVED",
-                    max_model_attempts=self.config.case_budget,
-                    assigned_human="desk-lead@example.test",
+                if want_enable:
+                    txn.insert_or_update(
+                        "portal.Meta",
+                        columns=["Key", "Value", "UpdatedAt"],
+                        values=[["intake_enabled", "true", spanner.COMMIT_TIMESTAMP]],
+                    )
+                intake_val = (
+                    True
+                    if want_enable
+                    else _read_meta_intake_enabled(txn, default=self.config.intake_enabled)
+                )
+                return ReserveResult(
+                    already_done=(
+                        200,
+                        {
+                            "seeded": True,
+                            "already_seeded": True,
+                            "seed_version": SEED_VERSION,
+                            "intake_enabled": intake_val,
+                        },
+                    )
                 )
 
-            turn.commit(in_transaction=_ctrl_hook)
-            tickets_created += 1
+            lock = get_meta_json(txn, SEED_BASE_KEY)
+            if lock is not None and lock.get("op_id"):
+                return ReserveResult(join_op_id=str(lock["op_id"]))
 
-        def _mark_seeded(txn: Any) -> None:
-            txn.insert_or_update(
-                "portal.Meta",
-                columns=["Key", "Value", "UpdatedAt"],
-                values=[["seed_version", SEED_VERSION, spanner.COMMIT_TIMESTAMP]],
-            )
-            _insert_activity_in_txn(
-                txn,
-                kind="SYSTEM",
-                summary=f"Seeded Solstice Supply catalog (v{SEED_VERSION})",
-                meta={
-                    "customers": len(new_custs),
-                    "orders": len(new_orders),
-                    "tickets": tickets_created,
-                },
-            )
+            fixtures = build_base_fixtures(now=now)
+            all_cids = [str(c["CustomerId"]) for c in fixtures["customers"]]
+            all_oids = [str(o["OrderId"]) for o in fixtures["orders"]]
+            all_tids = [str(e["ticket"]["TicketId"]) for e in fixtures["sample_tickets"]]
+            existing_custs = {
+                str(r[0])
+                for r in txn.execute_sql(
+                    "SELECT CustomerId FROM Customers WHERE CustomerId IN UNNEST(@ids)",
+                    params={"ids": all_cids},
+                    param_types={"ids": param_types.Array(param_types.STRING)},
+                )
+            }
+            existing_orders = {
+                str(r[0])
+                for r in txn.execute_sql(
+                    "SELECT OrderId FROM Orders WHERE OrderId IN UNNEST(@ids)",
+                    params={"ids": all_oids},
+                    param_types={"ids": param_types.Array(param_types.STRING)},
+                )
+            }
+            existing_tickets = {
+                str(r[0])
+                for r in txn.execute_sql(
+                    "SELECT TicketId FROM Tickets WHERE TicketId IN UNNEST(@ids)",
+                    params={"ids": all_tids},
+                    param_types={"ids": param_types.Array(param_types.STRING)},
+                )
+            }
+            new_cids = [cid for cid in all_cids if cid not in existing_custs]
+            new_oids = [oid for oid in all_oids if oid not in existing_orders]
+            new_tids = [tid for tid in all_tids if tid not in existing_tickets]
 
-        self.db.run_in_transaction(_mark_seeded)
-        return {
-            "seeded": True,
-            "seed_version": SEED_VERSION,
-            "slots_created": slots_created,
-            "customers_created": len(new_custs),
-            "orders_created": len(new_orders),
-            "tickets_created": tickets_created,
-        }
+            inputs: dict[str, Any] = {
+                "seed_version": SEED_VERSION,
+                "now": format_timestamp_rfc3339_utc(now),
+                "enable_intake": want_enable,
+                "max_state_bytes": self._seed_max_state_bytes,
+                "new_customer_ids": new_cids,
+                "new_order_ids": new_oids,
+                "new_ticket_ids": new_tids,
+                "event_id": f"ev-{uuid.uuid4().hex[:12]}",
+            }
+            cat_batches, tkt_entries = _build_seed_batches_from_inputs(inputs)
+            batch_count = len(cat_batches) + len(tkt_entries)
+            if batch_count == 0:
+                meta_vals = [["seed_version", SEED_VERSION, spanner.COMMIT_TIMESTAMP]]
+                if want_enable:
+                    meta_vals.append(["intake_enabled", "true", spanner.COMMIT_TIMESTAMP])
+                txn.insert_or_update(
+                    "portal.Meta",
+                    columns=["Key", "Value", "UpdatedAt"],
+                    values=meta_vals,
+                )
+                _insert_activity_in_txn(
+                    txn,
+                    event_id=str(inputs["event_id"]),
+                    kind="SYSTEM",
+                    summary=f"Seeded Solstice Supply catalog (v{SEED_VERSION})",
+                    meta={"customers": 0, "orders": 0, "tickets": 0},
+                )
+                intake_val = (
+                    True
+                    if want_enable
+                    else _read_meta_intake_enabled(txn, default=self.config.intake_enabled)
+                )
+                return ReserveResult(
+                    already_done=(
+                        200,
+                        {
+                            "seeded": True,
+                            "already_seeded": False,
+                            "seed_version": SEED_VERSION,
+                            "customers_created": 0,
+                            "orders_created": 0,
+                            "tickets_created": 0,
+                            "intake_enabled": intake_val,
+                        },
+                    )
+                )
+
+            op = PendingOp(
+                op_id=new_op_id(),
+                op_type="seed_base",
+                lock_keys=[SEED_BASE_KEY],
+                inputs=inputs,
+                batch_count=batch_count,
+            )
+            return ReserveResult(op=op)
+
+        try:
+            outcome = self._execute_op("seed_base", _reserve)
+            resp = dict(outcome.response)
+        except ServiceUnavailableError as exc:
+            if exc.code != "OPERATION_IN_PROGRESS":
+                raise
+            with self.db.snapshot(multi_use=True) as snap:
+                rows = list(
+                    snap.execute_sql("SELECT Value FROM portal.Meta WHERE Key = 'seed_version'")
+                )
+                if not rows or str(rows[0][0]) != SEED_VERSION:
+                    raise
+                intake_val = _read_meta_intake_enabled(snap, default=self.config.intake_enabled)
+            resp = {
+                "seeded": True,
+                "already_seeded": True,
+                "seed_version": SEED_VERSION,
+                "intake_enabled": intake_val,
+            }
+        resp["slots_created"] = slots_created
+        if want_enable and not resp.get("intake_enabled"):
+
+            def _enable_if_seeded(txn: Any) -> bool:
+                rows = list(
+                    txn.execute_sql("SELECT Value FROM portal.Meta WHERE Key = 'seed_version'")
+                )
+                if not rows or str(rows[0][0]) != SEED_VERSION:
+                    return False
+                txn.insert_or_update(
+                    "portal.Meta",
+                    columns=["Key", "Value", "UpdatedAt"],
+                    values=[["intake_enabled", "true", spanner.COMMIT_TIMESTAMP]],
+                )
+                return True
+
+            if self.db.run_in_transaction(_enable_if_seeded):
+                resp["intake_enabled"] = True
+        return resp
 
     # ------------------------------------------------------------------
     # Outbox management
@@ -1014,8 +2367,7 @@ class PortalStore:
         actor: str = "staff",
         idempotency_key: str | None = None,
     ) -> tuple[dict[str, Any], list[OutboxItem], int]:
-        """Atomically create a new support case, initial message, handoff, and queued work item."""
-        self._require_intake_enabled()
+        """Create a support case, initial message, handoff, and queued work item via MCP."""
         clean_order = order_id.strip()
         clean_issue = issue.strip().lower()
         if not clean_order:
@@ -1025,352 +2377,138 @@ class PortalStore:
                 f"Unsupported issue {issue!r}; expected one of {sorted(ALLOWED_ISSUES)}"
             )
 
-        with self.db.snapshot(multi_use=True) as snap:
-            order_rows = list(
-                snap.execute_sql(
-                    "SELECT o.OrderId, o.CustomerId, o.AmountCents, o.Currency, o.Carrier, "
-                    "c.Name, c.Tier "
-                    "FROM Orders o LEFT JOIN Customers c ON c.CustomerId = o.CustomerId "
-                    "WHERE o.OrderId = @oid",
-                    params={"oid": clean_order},
-                    param_types={"oid": param_types.STRING},
-                )
-            )
-            if not order_rows:
-                raise NotFoundError(f"Order {clean_order!r} not found")
-            o_row = order_rows[0]
-            item_rows = list(
-                snap.execute_sql(
-                    "SELECT Title, ImageSlug FROM OrderItems WHERE OrderId = @oid "
-                    "ORDER BY ItemId LIMIT 1",
-                    params={"oid": clean_order},
-                    param_types={"oid": param_types.STRING},
-                )
-            )
-
-        cid = str(o_row[1])
-        amount_cents = int(o_row[2] or 0)
-        currency = str(o_row[3] or "USD")
-        carrier = str(o_row[4] or "carrier")
-        cust_name = str(o_row[5] or "Customer")
-        cust_tier = str(o_row[6] or "STANDARD")
-        item_title = str(item_rows[0][0]) if item_rows else "your item"
-        primary_slug = item_rows[0][1] if item_rows else None
-
-        short = uuid.uuid4().hex[:10]
-        ticket_id = f"tkt-{short}"
-        message_id = f"msg-{short}-1"
-        work_id = f"wk-{uuid.uuid4().hex[:12]}"
-        outbox_id = f"ob-{uuid.uuid4().hex[:12]}"
-        event_id = f"ev-{uuid.uuid4().hex[:12]}"
-        step_id = str(uuid.uuid4())
-        agent_id = f"triage-{short[-8:]}"
-        conv_run_id = f"case-{ticket_id}"
-        task_name = f"work-{work_id}-a1"
-
-        subject, rendered_body, priority, _hint_queue = render_issue_defaults(
-            clean_issue,
-            order_id=clean_order,
-            carrier=carrier,
-            amount_cents=amount_cents,
-            currency=currency,
-            item_title=item_title,
-            variant_seed=short,
-            custom_body=body,
-        )
-
-        importer = self.client.agent("portal-intake", run_id=f"intake-{ticket_id}", kind="IMPORT")
-        turn = importer.turn()
-        turn.insert(
-            "Tickets",
-            {
-                "TicketId": ticket_id,
-                "CustomerId": cid,
-                "OrderId": clean_order,
-                "Subject": subject,
-                "Body": rendered_body,
-                "Status": "OPEN",
-                "Resolution": "",
-                "Queue": "inbox",
-                "Priority": priority,
-                "Category": clean_issue,
-                "OwnerKind": "AI",
-                "OwnerId": agent_id,
-                "RunTag": "ondemand",
-                "UpdatedAt": spanner.COMMIT_TIMESTAMP,
-            },
-        )
-        turn.insert(
-            "CaseMessages",
-            {
-                "MessageId": message_id,
-                "TicketId": ticket_id,
-                "AuthorKind": "CUSTOMER",
-                "AuthorId": cid,
-                "AuthorName": cust_name,
-                "Visibility": "thread",
-                "Body": rendered_body,
-                "CitedFacts": [],
-                "CreatedAt": spanner.COMMIT_TIMESTAMP,
-            },
-        )
-        payload = {
-            "ticket_id": ticket_id,
-            "customer_id": cid,
-            "order_id": clean_order,
-            "issue": clean_issue,
-            "role": "triage",
-        }
-        handoff_id = turn.handoff(agent_id, payload)
-
-        now_iso = _ts_iso(_utcnow())
-        summary = {
-            "ticket_id": ticket_id,
-            "customer_id": cid,
-            "customer_name": cust_name,
-            "customer_tier": cust_tier,
-            "order_id": clean_order,
-            "order_amount_cents": amount_cents,
-            "order_currency": currency,
-            "primary_image_slug": primary_slug,
-            "subject": subject,
-            "status": "OPEN",
-            "queue": "inbox",
-            "priority": priority,
-            "category": clean_issue,
-            "owner_kind": "AI",
-            "owner_id": agent_id,
-            "run_tag": "ondemand",
-            "run_id": None,
-            "updated_at": now_iso,
-            "step_id": step_id,
-            "control_state": "AI_ACTIVE",
-            "active_work_id": work_id,
-            "assigned_human": None,
-            "version": 1,
-            "archived": False,
-            "quarantined": False,
-            "incident_id": None,
-        }
-        response = {
-            "ticket_id": ticket_id,
-            "work_id": work_id,
-            "step_id": step_id,
-            "handoff_id": handoff_id,
-            "case": summary,
-        }
         route = "POST /api/desk/cases"
-        outbox_holder: list[OutboxItem] = []
+        fp = payload_fingerprint({"order_id": clean_order, "issue": clean_issue, "body": body})
 
-        def _hook(txn: Any) -> None:
-            outbox_holder.clear()
-            key_hash = _check_idempotency_in_txn(
-                txn, route=route, actor=actor, idempotency_key=idempotency_key
-            )
-            _insert_case_control_in_txn(
+        def _reserve(txn: Any, now: datetime.datetime) -> ReserveResult:
+            del now
+            idem = check_idempotency_in_txn(
                 txn,
-                ticket_id=ticket_id,
-                run_id=None,
-                control_state="AI_ACTIVE",
-                max_model_attempts=self.config.case_budget,
-                active_work_id=work_id,
-            )
-            _insert_work_item_in_txn(
-                txn,
-                work_id=work_id,
-                run_id=None,
-                ticket_id=ticket_id,
-                role="triage",
-                agent_id=agent_id,
-                conv_run_id=conv_run_id,
-                priority=10,
-                handoff_id=handoff_id,
-                payload_ref=payload,
-            )
-            outbox_holder.append(
-                _insert_outbox_in_txn(
-                    txn, work_id=work_id, task_name=task_name, outbox_id=outbox_id
-                )
-            )
-            _insert_activity_in_txn(
-                txn,
-                event_id=event_id,
-                kind="CASE_CREATED",
-                ticket_id=ticket_id,
-                agent_id=agent_id,
-                step_id=step_id,
-                summary=f"Created case {ticket_id} ({clean_issue}) for {clean_order}",
-                meta={"created_by": actor},
-            )
-            _write_idempotency_in_txn(
-                txn,
-                key_hash=key_hash,
                 route=route,
                 actor=actor,
-                status_code=201,
-                response=response,
+                idempotency_key=idempotency_key,
+                fingerprint=fp,
             )
+            if idem.hit is not None:
+                return ReserveResult(already_done=idem.hit)
+            if idem.pending_op_id is not None:
+                return ReserveResult(join_op_id=idem.pending_op_id)
+            if not self._is_intake_enabled(txn):
+                raise ServiceUnavailableError(
+                    "Support portal intake is currently paused.", code="INTAKE_PAUSED"
+                )
 
-        try:
-            res = turn.commit(step_id=step_id, in_transaction=_hook)
-        except _IdempotentHit as hit:
-            return hit.response, [], hit.status_code
+            short = uuid.uuid4().hex[:10]
+            ticket_id = f"tkt-{short}"
+            op = PendingOp(
+                op_id=new_op_id(),
+                op_type="intake",
+                route=route,
+                actor=actor,
+                idem_key_hash=idem.key_hash,
+                idem_meta_key=idem.meta_key,
+                fingerprint=fp,
+                inputs={
+                    "order_id": clean_order,
+                    "issue": clean_issue,
+                    "body": body,
+                    "actor": actor,
+                    "short": short,
+                    "ticket_id": ticket_id,
+                    "message_id": f"msg-{short}-1",
+                    "work_id": f"wk-{uuid.uuid4().hex[:12]}",
+                    "outbox_id": f"ob-{uuid.uuid4().hex[:12]}",
+                    "event_id": f"ev-{uuid.uuid4().hex[:12]}",
+                    "agent_id": f"triage-{short[-8:]}",
+                },
+            )
+            return ReserveResult(op=op)
 
-        response["case"]["updated_at"] = _ts_iso(res.commit_ts)
-        return response, outbox_holder, 201
+        outcome = self._execute_op("intake", _reserve)
+        return outcome.response, list(outcome.outbox), outcome.status_code
 
-    def _spawn_rush_wave(
+    def _reserve_rush_wave_ops_in_txn(
         self,
+        txn: Any,
         *,
+        meta: dict[str, Any],
         run_id: str,
         prefix: str,
-        start_seq: int,
         count: int,
         now: datetime.datetime,
-    ) -> tuple[list[str], list[OutboxItem]]:
-        work_ids: list[str] = []
-        outbox: list[OutboxItem] = []
+    ) -> list[PendingOp]:
+        """Transactionally reserve disjoint ``[start_seq, start_seq + batch_n)`` rush waves."""
+        if count <= 0:
+            return []
+        pending_waves = _pending_wave_ops_from_meta(meta)
+        next_seq = max(int(meta.get("next_seq", 1)), int(meta.get("reserved_next_seq", 1)))
+        for info in pending_waves.values():
+            next_seq = max(next_seq, info["start_seq"] + info["count"])
+
+        now_iso = format_timestamp_rfc3339_utc(now)
+        ops: list[PendingOp] = []
         remaining = count
-        seq = start_seq
+        seq = next_seq
         while remaining > 0:
             batch_n = min(RUSH_BATCH_SIZE, remaining)
-            bundles = [
-                build_rush_case_bundle(run_id=run_id, prefix=prefix, seq=seq + i, now=now)
-                for i in range(batch_n)
-            ]
-            batch_step_id = str(uuid.uuid4())
-            importer = self.client.agent(
-                "portal-rush-seed",
-                run_id=f"rush-seed-{run_id}-{seq:04d}",
-                kind="IMPORT",
-            )
-            turn = importer.turn()
-            planned: list[dict[str, Any]] = []
-            for b in bundles:
-                turn.insert("Customers", b["customer"])
-                turn.insert("Orders", b["order"])
-                for item in b["items"]:
-                    turn.insert("OrderItems", item)
-                for ev in b["shipment_events"]:
-                    turn.insert("ShipmentEvents", ev)
-                t_row = dict(b["ticket"])
-                t_row["UpdatedAt"] = spanner.COMMIT_TIMESTAMP
-                turn.insert("Tickets", t_row)
-                m_row = dict(b["message"])
-                m_row["CreatedAt"] = spanner.COMMIT_TIMESTAMP
-                turn.insert("CaseMessages", m_row)
-                tid = t_row["TicketId"]
-                agent_id = t_row["OwnerId"]
+            op_id = new_op_id()
+            cases: list[dict[str, Any]] = []
+            for i in range(batch_n):
                 wid = f"wk-{uuid.uuid4().hex[:12]}"
                 oid = f"ob-{uuid.uuid4().hex[:12]}"
-                payload = {
-                    "ticket_id": tid,
-                    "customer_id": b["customer"]["CustomerId"],
-                    "order_id": b["order"]["OrderId"],
-                    "issue": b["issue"],
-                    "role": "triage",
-                }
-                hid = turn.handoff(agent_id, payload)
-                planned.append(
+                cases.append(
                     {
-                        "ticket_id": tid,
+                        "seq": seq + i,
                         "work_id": wid,
                         "outbox_id": oid,
                         "task_name": f"work-{wid}-a1",
-                        "agent_id": agent_id,
-                        "handoff_id": hid,
-                        "payload": payload,
                     }
                 )
-
-            batch_outbox: list[OutboxItem] = []
-
-            def _hook(
-                txn: Any,
-                entries: list[dict[str, Any]] = planned,
-                step_id: str = batch_step_id,
-                next_seq: int = seq + batch_n,
-                outbox_sink: list[OutboxItem] = batch_outbox,
-            ) -> None:
-                outbox_sink.clear()
-                run_row = self._get_run_row(txn, run_id)
-                if run_row is None or str(run_row[2]) != "RUNNING":
-                    raise _IdempotentHit(200, {})
-                meta = _decode_json(run_row[13], {})
-                if not isinstance(meta, dict):
-                    meta = {}
-                meta["spawned_count"] = int(meta.get("spawned_count", 0)) + len(entries)
-                meta["next_seq"] = max(int(meta.get("next_seq", 1)), next_seq)
-                txn.update(
-                    "portal.Runs",
-                    columns=["RunId", "Metadata", "UpdatedAt"],
-                    values=[[run_id, _json_val(meta), spanner.COMMIT_TIMESTAMP]],
-                )
-                for e in entries:
-                    _insert_case_control_in_txn(
-                        txn,
-                        ticket_id=e["ticket_id"],
-                        run_id=run_id,
-                        control_state="AI_ACTIVE",
-                        max_model_attempts=self.config.case_budget,
-                        active_work_id=e["work_id"],
-                    )
-                    _insert_work_item_in_txn(
-                        txn,
-                        work_id=e["work_id"],
-                        run_id=run_id,
-                        ticket_id=e["ticket_id"],
-                        role="triage",
-                        agent_id=e["agent_id"],
-                        conv_run_id=f"case-{e['ticket_id']}",
-                        priority=5,
-                        handoff_id=e["handoff_id"],
-                        payload_ref=e["payload"],
-                    )
-                    outbox_sink.append(
-                        _insert_outbox_in_txn(
-                            txn,
-                            work_id=e["work_id"],
-                            task_name=e["task_name"],
-                            outbox_id=e["outbox_id"],
-                        )
-                    )
-                _insert_activity_in_txn(
-                    txn,
-                    kind="RUSH_WAVE",
-                    run_id=run_id,
-                    step_id=step_id,
-                    summary=f"Queued {len(entries)} synthetic rush case(s) for {run_id}",
-                )
-
-            try:
-                turn.commit(step_id=batch_step_id, in_transaction=_hook)
-            except _IdempotentHit:
-                break
-            work_ids.extend(e["work_id"] for e in planned)
-            outbox.extend(batch_outbox)
+            op = PendingOp(
+                op_id=op_id,
+                op_type="rush_wave",
+                run_id=run_id,
+                inputs={
+                    "run_id": run_id,
+                    "prefix": prefix,
+                    "start_seq": seq,
+                    "count": batch_n,
+                    "now": now_iso,
+                    "event_id": f"ev-{uuid.uuid4().hex[:12]}",
+                    "cases": cases,
+                },
+            )
+            write_reserved_op_in_txn(txn, op, now=now, lease_seconds=self.config.lease_seconds)
+            pending_waves[op_id] = {"start_seq": seq, "count": batch_n}
+            ops.append(op)
             seq += batch_n
             remaining -= batch_n
-        return work_ids, outbox
+
+        meta["reserved_next_seq"] = seq
+        meta["pending_wave_ops"] = pending_waves
+        return ops
 
     def _replenish_rush_run(self, run_id: str, *, max_new: int = 20) -> list[OutboxItem]:
-        with self.db.snapshot(multi_use=True) as snap:
-            now = _utcnow()
-            run_row = self._get_run_row(snap, run_id)
+        def _reserve_txn(txn: Any) -> list[PendingOp]:
+            now = _db_now(txn)
+            run_row = self._get_run_row(txn, run_id)
             if run_row is None or str(run_row[1]) != "rush" or str(run_row[2]) != "RUNNING":
                 return []
             expires_at = run_row[10]
-            if expires_at is not None and expires_at <= now:
+            if expires_at is not None and normalize_timestamp(expires_at) <= now:
                 return []
             run_max = int(run_row[6] or 0)
             run_used = int(run_row[7] or 0)
             meta = _decode_json(run_row[13], {})
-            next_seq = int(meta.get("next_seq", 1)) if isinstance(meta, dict) else 1
+            if not isinstance(meta, dict):
+                meta = {}
+            pending_waves = _pending_wave_ops_from_meta(meta)
+            reserved_count = sum(info["count"] for info in pending_waves.values())
             prefix = str(run_row[3] or f"{run_id}-")
 
             d_key = day_scope_key(now)
             d_rows = list(
-                snap.execute_sql(
+                txn.execute_sql(
                     "SELECT MaxAttempts, UsedAttempts FROM portal.BudgetCounters WHERE ScopeKey = @k",
                     params={"k": d_key},
                     param_types={"k": param_types.STRING},
@@ -1383,7 +2521,7 @@ class PortalStore:
             )
             run_rem = max(0, run_max - run_used)
             active_rows = list(
-                snap.execute_sql(
+                txn.execute_sql(
                     "SELECT COUNT(*) FROM portal.WorkItems@{FORCE_INDEX=`portal.WorkItemsByRun`} "
                     "WHERE RunId = @rid AND Status IN ('QUEUED', 'CLAIMED', 'COMMITTING')",
                     params={"rid": run_id},
@@ -1392,17 +2530,43 @@ class PortalStore:
             )
             active_count = int(active_rows[0][0]) if active_rows else 0
 
-        budget_rem = min(day_rem, run_rem)
-        target = min(self.config.max_slots, 20)
-        deficit = target - active_count
-        # Keep roughly 2 model attempts headroom per newly spawned rush case.
-        budget_allows = max(0, budget_rem // 2)
-        to_spawn = min(max_new, deficit, budget_allows)
-        if to_spawn <= 0:
-            return []
-        _, outbox = self._spawn_rush_wave(
-            run_id=run_id, prefix=prefix, start_seq=next_seq, count=to_spawn, now=_utcnow()
-        )
+            budget_rem = min(day_rem, run_rem)
+            target = min(self.config.max_slots, 20)
+            deficit = target - (active_count + reserved_count)
+            # Keep roughly 2 model attempts headroom per newly spawned/reserved rush case.
+            budget_allows = max(0, (budget_rem // 2) - reserved_count)
+            to_spawn = min(max_new, deficit, budget_allows)
+            if to_spawn <= 0:
+                return []
+
+            ops = self._reserve_rush_wave_ops_in_txn(
+                txn,
+                meta=meta,
+                run_id=run_id,
+                prefix=prefix,
+                count=to_spawn,
+                now=now,
+            )
+            txn.update(
+                "portal.Runs",
+                columns=["RunId", "Metadata", "UpdatedAt"],
+                values=[[run_id, _json_val(meta), spanner.COMMIT_TIMESTAMP]],
+            )
+            return ops
+
+        wave_ops = self._run_txn(_reserve_txn)
+        outbox: list[OutboxItem] = []
+        for wave_op in wave_ops:
+            try:
+                outcome = self._resume_op("rush_wave", wave_op.op_id, owned_generation=1)
+            except PortalError:
+                logger.warning(
+                    "Rush replenishment wave op %s for %s deferred/failed",
+                    wave_op.op_id,
+                    run_id,
+                )
+                continue
+            outbox.extend(outcome.outbox)
         return outbox
 
     def start_run(
@@ -1413,8 +2577,7 @@ class PortalStore:
         actor: str = "supervisor",
         idempotency_key: str | None = None,
     ) -> tuple[dict[str, Any], list[OutboxItem], int]:
-        """Start an isolated ``rush`` shift or ``vip`` synthetic incident drill."""
-        self._require_intake_enabled()
+        """Start an isolated ``rush`` shift or ``vip`` synthetic incident drill via MCP."""
         clean_mode = mode.strip().lower()
         if clean_mode not in {"rush", "vip"}:
             raise BadRequestError(f"Unsupported run mode {mode!r}; expected 'rush' or 'vip'")
@@ -1423,68 +2586,32 @@ class PortalStore:
         raw_dur = default_dur if duration_seconds is None else int(duration_seconds)
         dur = max(MIN_RUN_DURATION_SECONDS, min(MAX_RUN_DURATION_SECONDS, raw_dur))
         route = "POST /api/desk/runs"
+        fp = payload_fingerprint({"mode": clean_mode, "duration_seconds": dur})
 
         if clean_mode == "vip":
-            run_id = f"vip-{uuid.uuid4().hex[:8]}"
-            bundle = build_vip_seed_bundle(run_id=run_id)
-            suffix = bundle.ids.run_suffix
-            step_id = str(uuid.uuid4())
-            root_work_id = f"wk-{uuid.uuid4().hex[:12]}"
-            outbox_id = f"ob-{uuid.uuid4().hex[:12]}"
-            event_id = f"ev-{uuid.uuid4().hex[:12]}"
+            vip_lock = run_lock_key("mode:vip")
 
-            importer = self.client.agent(
-                "portal-vip-seed", run_id=f"vip-seed-{suffix}", kind="IMPORT"
-            )
-            turn = importer.turn()
-            for row in bundle.customers:
-                turn.insert("Customers", row)
-            for row in bundle.customer_links:
-                turn.insert("CustomerLinks", row)
-            for row in bundle.orders:
-                turn.insert("Orders", row)
-            for row in bundle.order_items:
-                turn.insert("OrderItems", row)
-            for row in bundle.shipment_events:
-                turn.insert("ShipmentEvents", row)
-            for row in bundle.memories:
-                turn.insert("AgentMemory", row)
-            for row in bundle.tickets:
-                t_row = dict(row)
-                t_row["UpdatedAt"] = spanner.COMMIT_TIMESTAMP
-                turn.insert("Tickets", t_row)
-            for row in bundle.messages:
-                m_row = dict(row)
-                m_row["CreatedAt"] = spanner.COMMIT_TIMESTAMP
-                turn.insert("CaseMessages", m_row)
-
-            root_handoff_id = turn.handoff(bundle.root_agent_id, bundle.root_handoff_payload)
-            followup_handoff_id = turn.handoff(
-                bundle.followup_agent_id, bundle.followup_handoff_payload
-            )
-
-            run_meta: dict[str, Any] = {
-                "ids": bundle.ids_metadata,
-                "root_handoff_id": root_handoff_id,
-                "followup_handoff_id": followup_handoff_id,
-                "seed_step_id": step_id,
-                "root_step_id": None,
-                "root_outcome": None,
-                "human_overlap_step_id": None,
-            }
-            root_payload = {
-                **_vip_common_payload(bundle.ids_metadata),
-                "ticket_id": bundle.ids.email_ticket,
-                "order_id": bundle.ids_metadata["orders"][0],
-            }
-            outbox_holder: list[OutboxItem] = []
-            response_holder: list[dict[str, Any]] = []
-
-            def _vip_hook(txn: Any) -> None:
-                outbox_holder.clear()
-                response_holder.clear()
-                key_hash = _check_idempotency_in_txn(
-                    txn, route=route, actor=actor, idempotency_key=idempotency_key
+            def _reserve_vip(txn: Any, now: datetime.datetime) -> ReserveResult:
+                idem = check_idempotency_in_txn(
+                    txn,
+                    route=route,
+                    actor=actor,
+                    idempotency_key=idempotency_key,
+                    fingerprint=fp,
+                )
+                if idem.hit is not None:
+                    return ReserveResult(already_done=idem.hit)
+                if idem.pending_op_id is not None:
+                    return ReserveResult(join_op_id=idem.pending_op_id)
+                if not self._is_intake_enabled(txn):
+                    raise ServiceUnavailableError(
+                        "Support portal intake is currently paused.", code="INTAKE_PAUSED"
+                    )
+                require_no_lock_in_txn(
+                    txn,
+                    vip_lock,
+                    code="RUN_ALREADY_ACTIVE",
+                    message="A VIP run start is already in progress; wait and retry.",
                 )
                 active = list(
                     txn.execute_sql(
@@ -1497,141 +2624,58 @@ class PortalStore:
                         f"VIP run {active[0][0]!r} is already active; stop it first.",
                         code="RUN_ALREADY_ACTIVE",
                     )
-                now = _db_now(txn)
-                expires_at = now + datetime.timedelta(seconds=dur)
-                txn.insert(
-                    "portal.Runs",
-                    columns=[
-                        "RunId",
-                        "Mode",
-                        "Status",
-                        "Prefix",
-                        "CreatedBy",
-                        "DurationSeconds",
-                        "MaxModelAttempts",
-                        "UsedModelAttempts",
-                        "TargetWorkers",
-                        "StartedAt",
-                        "ExpiresAt",
-                        "StoppedAt",
-                        "Archived",
-                        "Metadata",
-                        "UpdatedAt",
-                    ],
-                    values=[
-                        [
-                            run_id,
-                            "vip",
-                            "RUNNING",
-                            bundle.ids.prefix,
-                            actor,
-                            dur,
-                            self.config.vip_budget,
-                            0,
-                            1,
-                            now,
-                            expires_at,
-                            None,
-                            False,
-                            _json_val(run_meta),
-                            spanner.COMMIT_TIMESTAMP,
-                        ]
-                    ],
-                )
-                init_counter_in_txn(txn, run_scope_key(run_id), self.config.vip_budget)
-                _insert_case_control_in_txn(
-                    txn,
-                    ticket_id=bundle.ids.email_ticket,
-                    run_id=run_id,
-                    control_state="AI_ACTIVE",
-                    max_model_attempts=self.config.vip_budget,
-                    active_work_id=root_work_id,
-                )
-                _insert_case_control_in_txn(
-                    txn,
-                    ticket_id=bundle.followup_ticket_id,
-                    run_id=run_id,
-                    control_state="AI_ACTIVE",
-                    max_model_attempts=self.config.case_budget,
-                )
-                _insert_work_item_in_txn(
-                    txn,
-                    work_id=root_work_id,
-                    run_id=run_id,
-                    ticket_id=bundle.ids.email_ticket,
-                    role="vip_root",
-                    agent_id=bundle.root_agent_id,
-                    conv_run_id=f"vip-{suffix}-07",
-                    priority=15,
-                    handoff_id=root_handoff_id,
-                    payload_ref=root_payload,
-                )
-                outbox_holder.append(
-                    _insert_outbox_in_txn(
-                        txn,
-                        work_id=root_work_id,
-                        task_name=f"work-{root_work_id}-a1",
-                        outbox_id=outbox_id,
-                    )
-                )
-                _insert_activity_in_txn(
-                    txn,
-                    event_id=event_id,
-                    kind="RUN_STARTED",
-                    run_id=run_id,
-                    ticket_id=bundle.ids.email_ticket,
-                    agent_id=bundle.root_agent_id,
-                    step_id=step_id,
-                    summary=f"Started synthetic VIP incident drill {run_id}",
-                )
-                wc = _empty_work_counts()
-                wc["queued"] = 1
-                run_dict = {
-                    "run_id": run_id,
-                    "mode": "vip",
-                    "status": "RUNNING",
-                    "prefix": bundle.ids.prefix,
-                    "created_by": actor,
-                    "duration_seconds": dur,
-                    "max_model_attempts": self.config.vip_budget,
-                    "used_model_attempts": 0,
-                    "target_workers": 1,
-                    "started_at": _ts_iso(now),
-                    "expires_at": _ts_iso(expires_at),
-                    "stopped_at": None,
-                    "archived": False,
-                    "metadata": run_meta,
-                    "updated_at": _ts_iso(now),
-                    "root_step_id": None,
-                    "root_outcome": None,
-                    "work_counts": wc,
-                }
-                resp = {"run_id": run_id, "run": run_dict, "work_ids": [root_work_id]}
-                response_holder.append(resp)
-                _write_idempotency_in_txn(
-                    txn,
-                    key_hash=key_hash,
+
+                run_id = f"vip-{uuid.uuid4().hex[:8]}"
+                ids = ScenarioIds.unique("vip")
+                op = PendingOp(
+                    op_id=new_op_id(),
+                    op_type="vip_start",
                     route=route,
                     actor=actor,
-                    status_code=201,
-                    response=resp,
+                    idem_key_hash=idem.key_hash,
+                    idem_meta_key=idem.meta_key,
+                    fingerprint=fp,
+                    lock_keys=[vip_lock],
+                    run_id=run_id,
+                    inputs={
+                        "run_id": run_id,
+                        "prefix": ids.prefix,
+                        "run_suffix": ids.run_suffix,
+                        "duration_seconds": dur,
+                        "actor": actor,
+                        "now": format_timestamp_rfc3339_utc(now),
+                        "root_work_id": f"wk-{uuid.uuid4().hex[:12]}",
+                        "outbox_id": f"ob-{uuid.uuid4().hex[:12]}",
+                        "event_id": f"ev-{uuid.uuid4().hex[:12]}",
+                    },
                 )
+                return ReserveResult(op=op)
 
-            try:
-                turn.commit(step_id=step_id, in_transaction=_vip_hook)
-            except _IdempotentHit as hit:
-                return hit.response, [], hit.status_code
-
-            return response_holder[0], outbox_holder, 201
+            outcome = self._execute_op("vip_start", _reserve_vip)
+            return outcome.response, list(outcome.outbox), outcome.status_code
 
         # mode == "rush"
-        run_id = f"rush-{uuid.uuid4().hex[:8]}"
-        prefix = f"r{uuid.uuid4().hex[:5]}"
-
-        def _create_rush_txn(txn: Any) -> tuple[dict[str, Any], int, datetime.datetime]:
-            key_hash = _check_idempotency_in_txn(
-                txn, route=route, actor=actor, idempotency_key=idempotency_key
+        def _create_rush_txn(
+            txn: Any,
+        ) -> tuple[dict[str, Any], int, list[PendingOp], str, bool]:
+            idem = check_idempotency_in_txn(
+                txn,
+                route=route,
+                actor=actor,
+                idempotency_key=idempotency_key,
+                fingerprint=fp,
             )
+            if idem.hit is not None:
+                return idem.hit[1], idem.hit[0], [], "", True
+            if idem.pending_op_id is not None:
+                raise ConflictError(
+                    "An operation with this Idempotency-Key is already in progress.",
+                    code="IDEMPOTENCY_CONFLICT",
+                )
+            if not self._is_intake_enabled(txn):
+                raise ServiceUnavailableError(
+                    "Support portal intake is currently paused.", code="INTAKE_PAUSED"
+                )
             active = list(
                 txn.execute_sql(
                     "SELECT RunId FROM portal.Runs "
@@ -1661,10 +2705,25 @@ class PortalStore:
                 raise ConflictError(
                     "Daily UTC model-attempt budget is exhausted.", code="BUDGET_EXHAUSTED"
                 )
+            run_id = f"rush-{uuid.uuid4().hex[:8]}"
+            prefix = f"r{uuid.uuid4().hex[:5]}"
             remaining_budget = min(day_rem, self.config.rush_budget)
             wave_size = min(self.config.max_slots, 20, max(1, remaining_budget // 2))
             expires_at = now + datetime.timedelta(seconds=dur)
-            meta = {"spawned_count": 0, "next_seq": 1}
+            meta: dict[str, Any] = {
+                "spawned_count": 0,
+                "next_seq": 1,
+                "reserved_next_seq": 1,
+                "pending_wave_ops": {},
+            }
+            wave_ops = self._reserve_rush_wave_ops_in_txn(
+                txn,
+                meta=meta,
+                run_id=run_id,
+                prefix=prefix,
+                count=wave_size,
+                now=now,
+            )
             txn.insert(
                 "portal.Runs",
                 columns=[
@@ -1711,6 +2770,12 @@ class PortalStore:
                 run_id=run_id,
                 summary=f"Started rush shift {run_id} ({dur}s, initial wave {wave_size})",
             )
+            stored_meta = {
+                "spawned_count": 0,
+                "next_seq": 1,
+                "reserved_next_seq": meta["reserved_next_seq"],
+                "pending_wave_ops": dict(meta["pending_wave_ops"]),
+            }
             run_dict = {
                 "run_id": run_id,
                 "mode": "rush",
@@ -1725,34 +2790,56 @@ class PortalStore:
                 "expires_at": _ts_iso(expires_at),
                 "stopped_at": None,
                 "archived": False,
-                "metadata": meta,
+                "metadata": stored_meta,
                 "updated_at": _ts_iso(now),
                 "root_step_id": None,
                 "root_outcome": None,
                 "work_counts": _empty_work_counts(),
             }
-            resp = {"run_id": run_id, "run": run_dict, "work_ids": []}
-            _write_idempotency_in_txn(
+            resp = {
+                "run_id": run_id,
+                "run": run_dict,
+                "work_ids": [],
+                "initial_wave_op_ids": [op.op_id for op in wave_ops],
+            }
+            write_idempotency_in_txn(
                 txn,
-                key_hash=key_hash,
+                key_hash=idem.key_hash,
                 route=route,
                 actor=actor,
                 status_code=201,
                 response=resp,
+                fingerprint=fp,
             )
-            return resp, wave_size, now
+            return resp, 201, wave_ops, run_id, False
 
-        try:
-            resp, wave_size, started_at = self.db.run_in_transaction(_create_rush_txn)
-        except _IdempotentHit as hit:
-            return hit.response, [], hit.status_code
+        resp, status_code, wave_ops, created_run_id, replayed = self._run_txn(_create_rush_txn)
+        if replayed:
+            return resp, [], status_code
 
-        work_ids, outbox_items = self._spawn_rush_wave(
-            run_id=run_id, prefix=prefix, start_seq=1, count=wave_size, now=started_at
-        )
+        work_ids: list[str] = []
+        outbox_items: list[OutboxItem] = []
+        max_next_seq = 1
+        spawned_total = 0
+        for wave_op in wave_ops:
+            try:
+                w_outcome = self._resume_op("rush_wave", wave_op.op_id, owned_generation=1)
+            except PortalError:
+                logger.warning(
+                    "Initial rush wave op %s for %s deferred/failed",
+                    wave_op.op_id,
+                    created_run_id,
+                )
+                break
+            work_ids.extend(str(w) for w in (w_outcome.response.get("work_ids") or ()))
+            outbox_items.extend(w_outcome.outbox)
+            if "next_seq" in w_outcome.response:
+                max_next_seq = max(max_next_seq, int(w_outcome.response["next_seq"]))
+            if "spawned_count" in w_outcome.response:
+                spawned_total = max(spawned_total, int(w_outcome.response["spawned_count"]))
         resp["work_ids"] = work_ids
-        resp["run"]["metadata"]["spawned_count"] = len(work_ids)
-        resp["run"]["metadata"]["next_seq"] = len(work_ids) + 1
+        resp["run"]["metadata"]["spawned_count"] = max(spawned_total, len(work_ids))
+        resp["run"]["metadata"]["next_seq"] = max(max_next_seq, len(work_ids) + 1)
         resp["run"]["work_counts"]["queued"] = len(work_ids)
         return resp, outbox_items, 201
 
@@ -1854,10 +2941,38 @@ class PortalStore:
 
         return self.db.run_in_transaction(_txn)
 
-    def trigger_human_overlap(self, run_id: str, *, actor: str = "supervisor") -> dict[str, Any]:
-        """Run a clean blind HUMAN update on the VIP customer's Notes (uncontaminated, I7)."""
-        with self.db.snapshot() as snap:
-            row = self._get_run_row(snap, run_id)
+    def trigger_human_overlap(
+        self,
+        run_id: str,
+        *,
+        actor: str = "supervisor",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a clean blind HUMAN update on the VIP customer's Notes via MCP (I7)."""
+        route = f"POST /api/desk/runs/{run_id}/human-overlap"
+        fp = payload_fingerprint({"run_id": run_id})
+        overlap_lock = run_lock_key(f"overlap:{run_id}")
+
+        def _reserve(txn: Any, now: datetime.datetime) -> ReserveResult:
+            del now
+            idem = check_idempotency_in_txn(
+                txn,
+                route=route,
+                actor=actor,
+                idempotency_key=idempotency_key,
+                fingerprint=fp,
+            )
+            if idem.hit is not None:
+                return ReserveResult(already_done=idem.hit)
+            if idem.pending_op_id is not None:
+                return ReserveResult(join_op_id=idem.pending_op_id)
+            require_no_lock_in_txn(
+                txn,
+                overlap_lock,
+                code="OVERLAP_IN_PROGRESS",
+                message="A human overlap update is already in progress for this run.",
+            )
+            row = self._get_run_row(txn, run_id)
             if row is None:
                 raise NotFoundError(f"Run {run_id!r} not found")
             if str(row[1]) != "vip":
@@ -1867,50 +2982,33 @@ class PortalStore:
             if not isinstance(ids_meta, dict) or not ids_meta.get("customer_id"):
                 raise BadRequestError("VIP run is missing seeded customer metadata")
 
-        cid = str(ids_meta["customer_id"])
-        suffix = str(ids_meta.get("suffix") or run_id[-6:])
-        email_ticket_id = ids_meta.get("email_ticket_id")
-        notes = f"Human escalation: manual fraud review in progress (logged by {actor})"
-        step_id = str(uuid.uuid4())
-        event_id = f"ev-{uuid.uuid4().hex[:12]}"
-
-        # Blind update: NO prior read of Customers[cid], preserving I7 clean human lineage.
-        human = self.client.agent(
-            f"human-ops-{suffix}", run_id=f"human-ops-{suffix}-{uuid.uuid4().hex[:6]}", kind="HUMAN"
-        )
-        turn = human.turn()
-        turn.update("Customers", {"CustomerId": cid, "Notes": notes})
-
-        def _hook(txn: Any) -> None:
-            r_row = self._get_run_row(txn, run_id)
-            if r_row is not None:
-                r_meta = _decode_json(r_row[13], {})
-                if not isinstance(r_meta, dict):
-                    r_meta = {}
-                r_meta["human_overlap_step_id"] = step_id
-                txn.update(
-                    "portal.Runs",
-                    columns=["RunId", "Metadata", "UpdatedAt"],
-                    values=[[run_id, _json_val(r_meta), spanner.COMMIT_TIMESTAMP]],
-                )
-            _insert_activity_in_txn(
-                txn,
-                event_id=event_id,
-                kind="HUMAN_OVERLAP",
+            cid = str(ids_meta["customer_id"])
+            suffix = str(ids_meta.get("suffix") or run_id[-6:])
+            notes = f"Human escalation: manual fraud review in progress (logged by {actor})"
+            op = PendingOp(
+                op_id=new_op_id(),
+                op_type="human_overlap",
+                route=route,
+                actor=actor,
+                idem_key_hash=idem.key_hash,
+                idem_meta_key=idem.meta_key,
+                fingerprint=fp,
+                lock_keys=[overlap_lock],
                 run_id=run_id,
-                ticket_id=email_ticket_id,
-                agent_id=f"human-ops-{suffix}",
-                step_id=step_id,
-                summary=f"Recorded independent human correction on {cid}",
+                inputs={
+                    "run_id": run_id,
+                    "customer_id": cid,
+                    "suffix": suffix,
+                    "email_ticket_id": ids_meta.get("email_ticket_id"),
+                    "actor": actor,
+                    "notes": notes,
+                    "event_id": f"ev-{uuid.uuid4().hex[:12]}",
+                },
             )
+            return ReserveResult(op=op)
 
-        res = turn.commit(step_id=step_id, in_transaction=_hook)
-        return {
-            "run_id": run_id,
-            "customer_id": cid,
-            "step_id": res.step_id,
-            "notes": notes,
-        }
+        outcome = self._execute_op("human_overlap", _reserve)
+        return outcome.response
 
     def release_paused_work(
         self, run_id: str, *, actor: str = "supervisor"
@@ -2077,6 +3175,7 @@ class PortalStore:
         self, ticket_id: str, *, actor: str, expected_version: int
     ) -> dict[str, Any]:
         def _txn(txn: Any) -> dict[str, Any]:
+            require_no_case_lock_in_txn(txn, ticket_id)
             version, _state, _active_wid, exists, run_id = self._load_case_control_in_txn(
                 txn, ticket_id, expected_version
             )
@@ -2113,7 +3212,7 @@ class PortalStore:
                 "active_work_id": new_active,
             }
 
-        return self.db.run_in_transaction(_txn)
+        return self._run_txn(_txn)
 
     def release_case(
         self,
@@ -2122,15 +3221,35 @@ class PortalStore:
         actor: str,
         expected_version: int,
         requeue: bool = False,
+        idempotency_key: str | None = None,
     ) -> tuple[dict[str, Any], list[OutboxItem]]:
-        if requeue:
-            self._require_intake_enabled()
+        route = f"POST /api/desk/cases/{ticket_id}/release"
+        exp_ver = int(expected_version)
+        want_requeue = bool(requeue)
+        fp = payload_fingerprint(
+            {"ticket_id": ticket_id, "expected_version": exp_ver, "requeue": want_requeue}
+        )
 
-        if not requeue:
+        if not want_requeue:
 
             def _txn(txn: Any) -> dict[str, Any]:
+                idem = check_idempotency_in_txn(
+                    txn,
+                    route=route,
+                    actor=actor,
+                    idempotency_key=idempotency_key,
+                    fingerprint=fp,
+                )
+                if idem.hit is not None:
+                    return idem.hit[1]
+                if idem.pending_op_id is not None:
+                    raise ConflictError(
+                        "An operation with this Idempotency-Key is already in progress.",
+                        code="IDEMPOTENCY_CONFLICT",
+                    )
+                require_no_case_lock_in_txn(txn, ticket_id)
                 version, _state, active_wid, exists, run_id = self._load_case_control_in_txn(
-                    txn, ticket_id, expected_version
+                    txn, ticket_id, exp_ver
                 )
                 new_version = version + 1
                 self._upsert_case_control_in_txn(
@@ -2149,107 +3268,77 @@ class PortalStore:
                     ticket_id=ticket_id,
                     summary=f"{_display_name(actor)} handed case back to AI desk",
                 )
-                return {
+                resp = {
                     "ticket_id": ticket_id,
                     "version": new_version,
                     "control_state": "AI_ACTIVE",
                     "assigned_human": None,
                     "active_work_id": active_wid,
                 }
-
-            return self.db.run_in_transaction(_txn), []
-
-        with self.db.snapshot() as snap:
-            t_rows = list(
-                snap.execute_sql(
-                    "SELECT CustomerId, OrderId, Category FROM Tickets WHERE TicketId = @tid",
-                    params={"tid": ticket_id},
-                    param_types={"tid": param_types.STRING},
+                write_idempotency_in_txn(
+                    txn,
+                    key_hash=idem.key_hash,
+                    route=route,
+                    actor=actor,
+                    status_code=200,
+                    response=resp,
+                    fingerprint=fp,
                 )
-            )
-            if not t_rows:
-                raise NotFoundError(f"Case {ticket_id!r} not found")
-        cid, oid, category = str(t_rows[0][0]), t_rows[0][1], str(t_rows[0][2] or "general")
-        work_id = f"wk-{uuid.uuid4().hex[:12]}"
-        outbox_id = f"ob-{uuid.uuid4().hex[:12]}"
-        agent_id = f"triage-{ticket_id[-8:]}"
-        payload = {
-            "ticket_id": ticket_id,
-            "customer_id": cid,
-            "order_id": oid,
-            "issue": category,
-            "role": "triage",
-        }
-        human = self.client.agent(
-            f"human-{_slug(actor)}",
-            run_id=f"case-{ticket_id}-rel-{uuid.uuid4().hex[:6]}",
-            kind="HUMAN",
-        )
-        turn = human.turn()
-        handoff_id = turn.handoff(agent_id, payload)
-        outbox_holder: list[OutboxItem] = []
+                return resp
 
-        def _hook(txn: Any) -> None:
-            outbox_holder.clear()
-            rows = list(
-                txn.execute_sql(
-                    "SELECT Version, RunId FROM portal.CaseControl WHERE TicketId = @tid",
-                    params={"tid": ticket_id},
-                    param_types={"tid": param_types.STRING},
-                )
-            )
-            if not rows:
-                raise NotFoundError(f"Case {ticket_id!r} not found")
-            version, run_id = int(rows[0][0]), rows[0][1]
-            if version != int(expected_version):
-                raise ConflictError("Case version mismatch; refresh and retry.")
-            txn.update(
-                "portal.CaseControl",
-                columns=[
-                    "TicketId",
-                    "Version",
-                    "ControlState",
-                    "ActiveWorkId",
-                    "AssignedHuman",
-                    "UpdatedAt",
-                ],
-                values=[
-                    [ticket_id, version + 1, "AI_ACTIVE", work_id, None, spanner.COMMIT_TIMESTAMP]
-                ],
-            )
-            _insert_work_item_in_txn(
+            return self._run_txn(_txn), []
+
+        cl_key = case_lock_key(ticket_id)
+
+        def _reserve(txn: Any, now: datetime.datetime) -> ReserveResult:
+            del now
+            idem = check_idempotency_in_txn(
                 txn,
-                work_id=work_id,
+                route=route,
+                actor=actor,
+                idempotency_key=idempotency_key,
+                fingerprint=fp,
+            )
+            if idem.hit is not None:
+                return ReserveResult(already_done=idem.hit)
+            if idem.pending_op_id is not None:
+                return ReserveResult(join_op_id=idem.pending_op_id)
+            if not self._is_intake_enabled(txn):
+                raise ServiceUnavailableError(
+                    "Support portal intake is currently paused.", code="INTAKE_PAUSED"
+                )
+            require_no_case_lock_in_txn(txn, ticket_id)
+            _version, _state, _active_wid, _exists, run_id = self._load_case_control_in_txn(
+                txn, ticket_id, exp_ver
+            )
+            if self._in_flight_work_for_ticket_in_txn(txn, ticket_id):
+                raise ConflictError("Wait for in-flight AI work to finish before requeuing.")
+
+            op = PendingOp(
+                op_id=new_op_id(),
+                op_type="release_requeue",
+                route=route,
+                actor=actor,
+                idem_key_hash=idem.key_hash,
+                idem_meta_key=idem.meta_key,
+                fingerprint=fp,
+                lock_keys=[cl_key],
                 run_id=run_id,
-                ticket_id=ticket_id,
-                role="triage",
-                agent_id=agent_id,
-                conv_run_id=f"case-{ticket_id}",
-                priority=10,
-                handoff_id=handoff_id,
-                payload_ref=payload,
+                inputs={
+                    "ticket_id": ticket_id,
+                    "actor": actor,
+                    "expected_version": exp_ver,
+                    "run_id": run_id,
+                    "work_id": f"wk-{uuid.uuid4().hex[:12]}",
+                    "outbox_id": f"ob-{uuid.uuid4().hex[:12]}",
+                    "event_id": f"ev-{uuid.uuid4().hex[:12]}",
+                    "agent_id": f"triage-{ticket_id[-8:]}",
+                },
             )
-            outbox_holder.append(
-                _insert_outbox_in_txn(
-                    txn, work_id=work_id, task_name=f"work-{work_id}-a1", outbox_id=outbox_id
-                )
-            )
-            _insert_activity_in_txn(
-                txn,
-                kind="CASE_RELEASED",
-                ticket_id=ticket_id,
-                summary=f"{_display_name(actor)} handed case back and requeued triage",
-            )
+            return ReserveResult(op=op)
 
-        turn.commit(in_transaction=_hook)
-        return {
-            "ticket_id": ticket_id,
-            "version": int(expected_version) + 1,
-            "control_state": "AI_ACTIVE",
-            "assigned_human": None,
-            "active_work_id": work_id,
-            "work_id": work_id,
-        }, outbox_holder
+        outcome = self._execute_op("release_requeue", _reserve)
+        return outcome.response, list(outcome.outbox)
 
     def add_human_note(
         self,
@@ -2259,6 +3348,7 @@ class PortalStore:
         body: str,
         expected_version: int,
         visibility: str = "thread",
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         clean_body = body.strip()
         if not clean_body:
@@ -2267,90 +3357,67 @@ class PortalStore:
         if clean_vis not in {"thread", "internal"}:
             raise BadRequestError("visibility must be 'thread' or 'internal'")
 
-        mid = f"msg-{uuid.uuid4().hex[:12]}"
-        step_id = str(uuid.uuid4())
-        event_id = f"ev-{uuid.uuid4().hex[:12]}"
-        author_name = _display_name(actor)
-
-        human = self.client.agent(
-            f"human-{_slug(actor)}",
-            run_id=f"case-{ticket_id}-h-{uuid.uuid4().hex[:8]}",
-            kind="HUMAN",
-        )
-        turn = human.turn()
-        turn.insert(
-            "CaseMessages",
+        exp_ver = int(expected_version)
+        route = f"POST /api/desk/cases/{ticket_id}/notes"
+        fp = payload_fingerprint(
             {
-                "MessageId": mid,
-                "TicketId": ticket_id,
-                "AuthorKind": "HUMAN",
-                "AuthorId": actor,
-                "AuthorName": author_name,
-                "Visibility": clean_vis,
-                "Body": clean_body,
-                "CitedFacts": [],
-                "CreatedAt": spanner.COMMIT_TIMESTAMP,
-            },
+                "ticket_id": ticket_id,
+                "body": clean_body,
+                "visibility": clean_vis,
+                "expected_version": exp_ver,
+            }
         )
-        turn.update(
-            "Tickets",
-            {
-                "TicketId": ticket_id,
-                "OwnerKind": "HUMAN",
-                "OwnerId": actor,
-                "UpdatedAt": spanner.COMMIT_TIMESTAMP,
-            },
-        )
+        cl_key = case_lock_key(ticket_id)
 
-        def _hook(txn: Any) -> None:
-            version, state, _active_wid, exists, run_id = self._load_case_control_in_txn(
-                txn, ticket_id, expected_version
+        def _reserve(txn: Any, now: datetime.datetime) -> ReserveResult:
+            del now
+            idem = check_idempotency_in_txn(
+                txn,
+                route=route,
+                actor=actor,
+                idempotency_key=idempotency_key,
+                fingerprint=fp,
+            )
+            if idem.hit is not None:
+                return ReserveResult(already_done=idem.hit)
+            if idem.pending_op_id is not None:
+                return ReserveResult(join_op_id=idem.pending_op_id)
+            require_no_case_lock_in_txn(txn, ticket_id)
+            # Fallback Tickets lookup stays outside the MCP turn so blind I7 updates stay blind.
+            _version, state, _active_wid, _exists, run_id = self._load_case_control_in_txn(
+                txn, ticket_id, exp_ver
             )
             if state == "TAKING_OVER":
                 raise ConflictError("AI turn is finishing takeover; wait a moment and retry.")
             if state == "AI_ACTIVE" and self._in_flight_work_for_ticket_in_txn(txn, ticket_id):
                 raise ConflictError("Take over the case before posting while AI is working.")
-            now = _db_now(txn)
-            self._cancel_queued_for_ticket_in_txn(txn, ticket_id, now)
-            self._upsert_case_control_in_txn(
-                txn,
-                ticket_id=ticket_id,
-                exists=exists,
-                run_id=run_id,
-                version=version + 1,
-                control_state="HUMAN_OWNED",
-                active_work_id=None,
-                assigned_human=actor,
-            )
-            _insert_activity_in_txn(
-                txn,
-                event_id=event_id,
-                kind="HUMAN_NOTE",
-                ticket_id=ticket_id,
-                step_id=step_id,
-                summary=f"{author_name} posted a {clean_vis} note",
-            )
 
-        res = turn.commit(step_id=step_id, in_transaction=_hook)
-        return {
-            "message": {
-                "message_id": mid,
-                "ticket_id": ticket_id,
-                "author_kind": "HUMAN",
-                "author_id": actor,
-                "author_name": author_name,
-                "visibility": clean_vis,
-                "body": clean_body,
-                "cited_facts": [],
-                "created_at": _ts_iso(res.commit_ts),
-                "step_id": res.step_id,
-                "quarantined": False,
-                "incident_id": None,
-            },
-            "step_id": res.step_id,
-            "version": int(expected_version) + 1,
-            "control_state": "HUMAN_OWNED",
-        }
+            op = PendingOp(
+                op_id=new_op_id(),
+                op_type="human_note",
+                route=route,
+                actor=actor,
+                idem_key_hash=idem.key_hash,
+                idem_meta_key=idem.meta_key,
+                fingerprint=fp,
+                lock_keys=[cl_key],
+                run_id=run_id,
+                inputs={
+                    "ticket_id": ticket_id,
+                    "actor": actor,
+                    "author_name": _display_name(actor),
+                    "body": clean_body,
+                    "visibility": clean_vis,
+                    "expected_version": exp_ver,
+                    "run_id": run_id,
+                    "message_id": f"msg-{uuid.uuid4().hex[:12]}",
+                    "event_id": f"ev-{uuid.uuid4().hex[:12]}",
+                },
+            )
+            return ReserveResult(op=op)
+
+        outcome = self._execute_op("human_note", _reserve)
+        return outcome.response
 
     def resolve_case(
         self,
@@ -2359,83 +3426,64 @@ class PortalStore:
         actor: str,
         resolution: str,
         expected_version: int,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         clean_res = resolution.strip()
-        step_id = str(uuid.uuid4())
-        event_id = f"ev-{uuid.uuid4().hex[:12]}"
-        author_name = _display_name(actor)
+        exp_ver = int(expected_version)
+        route = f"POST /api/desk/cases/{ticket_id}/resolve"
+        fp = payload_fingerprint(
+            {"ticket_id": ticket_id, "resolution": clean_res, "expected_version": exp_ver}
+        )
+        cl_key = case_lock_key(ticket_id)
 
-        human = self.client.agent(
-            f"human-{_slug(actor)}",
-            run_id=f"case-{ticket_id}-res-{uuid.uuid4().hex[:8]}",
-            kind="HUMAN",
-        )
-        turn = human.turn()
-        turn.update(
-            "Tickets",
-            {
-                "TicketId": ticket_id,
-                "Status": "RESOLVED",
-                "Queue": "resolved",
-                "Resolution": clean_res or "Resolved by support staff.",
-                "OwnerKind": "HUMAN",
-                "OwnerId": actor,
-                "UpdatedAt": spanner.COMMIT_TIMESTAMP,
-            },
-        )
-        if clean_res:
-            turn.insert(
-                "CaseMessages",
-                {
-                    "MessageId": f"msg-{uuid.uuid4().hex[:12]}",
-                    "TicketId": ticket_id,
-                    "AuthorKind": "HUMAN",
-                    "AuthorId": actor,
-                    "AuthorName": author_name,
-                    "Visibility": "thread",
-                    "Body": clean_res,
-                    "CitedFacts": [],
-                    "CreatedAt": spanner.COMMIT_TIMESTAMP,
-                },
+        def _reserve(txn: Any, now: datetime.datetime) -> ReserveResult:
+            del now
+            idem = check_idempotency_in_txn(
+                txn,
+                route=route,
+                actor=actor,
+                idempotency_key=idempotency_key,
+                fingerprint=fp,
             )
-
-        def _hook(txn: Any) -> None:
-            version, state, _active_wid, exists, run_id = self._load_case_control_in_txn(
-                txn, ticket_id, expected_version
+            if idem.hit is not None:
+                return ReserveResult(already_done=idem.hit)
+            if idem.pending_op_id is not None:
+                return ReserveResult(join_op_id=idem.pending_op_id)
+            require_no_case_lock_in_txn(txn, ticket_id)
+            # Fallback Tickets lookup stays outside the MCP turn so blind I7 updates stay blind.
+            _version, state, _active_wid, _exists, run_id = self._load_case_control_in_txn(
+                txn, ticket_id, exp_ver
             )
             if state in {"TAKING_OVER", "AI_ACTIVE"} and self._in_flight_work_for_ticket_in_txn(
                 txn, ticket_id
             ):
                 raise ConflictError("Take over and wait for AI to finish before resolving.")
-            now = _db_now(txn)
-            self._cancel_queued_for_ticket_in_txn(txn, ticket_id, now)
-            self._upsert_case_control_in_txn(
-                txn,
-                ticket_id=ticket_id,
-                exists=exists,
-                run_id=run_id,
-                version=version + 1,
-                control_state="RESOLVED",
-                active_work_id=None,
-                assigned_human=actor,
-            )
-            _insert_activity_in_txn(
-                txn,
-                event_id=event_id,
-                kind="CASE_RESOLVED",
-                ticket_id=ticket_id,
-                step_id=step_id,
-                summary=f"{author_name} resolved case {ticket_id}",
-            )
 
-        res = turn.commit(step_id=step_id, in_transaction=_hook)
-        return {
-            "ticket_id": ticket_id,
-            "step_id": res.step_id,
-            "version": int(expected_version) + 1,
-            "control_state": "RESOLVED",
-            "status": "RESOLVED",
-        }
+            op = PendingOp(
+                op_id=new_op_id(),
+                op_type="resolve_case",
+                route=route,
+                actor=actor,
+                idem_key_hash=idem.key_hash,
+                idem_meta_key=idem.meta_key,
+                fingerprint=fp,
+                lock_keys=[cl_key],
+                run_id=run_id,
+                inputs={
+                    "ticket_id": ticket_id,
+                    "actor": actor,
+                    "author_name": _display_name(actor),
+                    "resolution": clean_res,
+                    "expected_version": exp_ver,
+                    "run_id": run_id,
+                    "message_id": f"msg-{uuid.uuid4().hex[:12]}" if clean_res else None,
+                    "event_id": f"ev-{uuid.uuid4().hex[:12]}",
+                },
+            )
+            return ReserveResult(op=op)
+
+        outcome = self._execute_op("resolve_case", _reserve)
+        return outcome.response
 
     # ------------------------------------------------------------------
     # Clean-view & quarantine-aware desk reads
@@ -3161,8 +4209,6 @@ class PortalStore:
         with self.db.snapshot() as snap:
             now = _utcnow()
             if after_ts:
-                from retcon.types import parse_timestamp_rfc3339
-
                 ts_val = parse_timestamp_rfc3339(after_ts)
                 aid_val = after_id or ""
                 rows = list(
@@ -3381,6 +4427,9 @@ class PortalStore:
                             ],
                         )
                         return {"action": "skip", "reason": "run_draining", "claim": None}
+
+            if not is_reconcile and has_case_lock(txn, str(ticket_id)):
+                return {"action": "retry_later", "reason": "case_reserved", "claim": None}
 
             if st == "QUEUED":
                 cc_rows = list(
@@ -3651,6 +4700,13 @@ class PortalStore:
                     "limits": limits,
                 }
             run_id, ticket_id = rows[0][0], str(rows[0][1])
+            if has_case_lock(txn, ticket_id):
+                return {
+                    "allowed": False,
+                    "reason": "case_reserved",
+                    "remaining": {"day": 0, "run": None, "case": 0},
+                    "limits": limits,
+                }
 
             run_max: int | None = None
             run_used = 0
@@ -3785,6 +4841,8 @@ class PortalStore:
             if rows[0][3] is not None and rows[0][3] <= now:
                 return {"active": False, "reason": "lease_expired"}
             run_id, ticket_id = rows[0][0], str(rows[0][1])
+            if has_case_lock(snap, ticket_id):
+                return {"active": False, "reason": "case_reserved"}
             if run_id:
                 r_row = self._get_run_row(snap, str(run_id))
                 if r_row is None or str(r_row[2]) != "RUNNING":
@@ -4462,11 +5520,15 @@ class PortalStore:
     # ------------------------------------------------------------------
 
     def reconcile(self) -> tuple[dict[str, Any], list[OutboxItem]]:
-        """Expire runs, recover expired leases/slots, enqueue healing replays, and load outbox."""
+        """Recover pending ops, expire runs, recover leases/slots, enqueue replays, load outbox."""
+        # 0. Recover expired pending two-phase MCP operations outside the sweep txn.
+        pending_res = self._ops.reconcile_batch(self._handlers, limit=20)
+        pending_outbox = list(pending_res.outbox)
+
         outbox_items: list[OutboxItem] = []
         active_rush_ids: list[str] = []
 
-        def _sweep_txn(txn: Any) -> dict[str, int]:
+        def _sweep_txn(txn: Any) -> dict[str, Any]:
             outbox_items.clear()
             active_rush_ids.clear()
             now = _db_now(txn)
@@ -4475,16 +5537,20 @@ class PortalStore:
             recovered_leases = 0
             freed_slots = 0
             replays_enqueued = 0
+            unresolved_runs = list_unresolved_run_ids_in_txn(txn)
 
             # 1 & 2. Run expiration & drain completion.
             run_rows = list(
                 txn.execute_sql(
-                    "SELECT RunId, Mode, Status, ExpiresAt FROM portal.Runs "
+                    "SELECT RunId, Mode, Status, ExpiresAt, Metadata FROM portal.Runs "
                     "WHERE Status IN ('RUNNING', 'DRAINING')"
                 )
             )
-            for rid, mode, status, expires_at in run_rows:
+            for rid, mode, status, expires_at, meta_raw in run_rows:
                 r_id = str(rid)
+                meta = _decode_json(meta_raw, {})
+                if isinstance(meta, dict) and _pending_wave_ops_from_meta(meta):
+                    unresolved_runs.add(r_id)
                 w_rows = list(
                     txn.execute_sql(
                         "SELECT WorkId, Status "
@@ -4519,7 +5585,7 @@ class PortalStore:
                                 columns=["OutboxId", "Status"],
                                 values=[[oid, "CANCELLED"]],
                             )
-                    new_st = "DRAINING" if in_flight > 0 else "EXPIRED"
+                    new_st = "DRAINING" if (in_flight > 0 or r_id in unresolved_runs) else "EXPIRED"
                     txn.update(
                         "portal.Runs",
                         columns=["RunId", "Status", "StoppedAt", "UpdatedAt"],
@@ -4533,7 +5599,7 @@ class PortalStore:
                         ],
                     )
                     expired_runs += 1
-                elif status == "DRAINING" and in_flight == 0:
+                elif status == "DRAINING" and in_flight == 0 and r_id not in unresolved_runs:
                     final_st = (
                         "EXPIRED" if (expires_at is not None and expires_at <= now) else "STOPPED"
                     )
@@ -4549,6 +5615,7 @@ class PortalStore:
                     and w_rows
                     and in_flight == 0
                     and not queued_ids
+                    and r_id not in unresolved_runs
                 ):
                     txn.update(
                         "portal.Runs",
@@ -4781,13 +5848,27 @@ class PortalStore:
             }
 
         summary = self.db.run_in_transaction(_sweep_txn)
+        summary["pending_ops"] = {
+            "scanned": pending_res.scanned,
+            "finalized": pending_res.finalized,
+            "retried": pending_res.retried,
+            "released": pending_res.released,
+            "needs_investigation": pending_res.needs_investigation,
+            "skipped_active_lease": pending_res.skipped_active_lease,
+        }
 
         # 5. Replenish active rush runs.
         for rid in active_rush_ids:
             outbox_items.extend(self._replenish_rush_run(rid, max_new=self.config.max_slots))
 
-        # 6. Collect pending outbox rows (up to 100) for dispatch.
-        seen_oids = {item.outbox_id for item in outbox_items}
+        # 6. Merge recovered-op outbox items and collect pending outbox rows (up to 100).
+        merged_outbox: list[OutboxItem] = []
+        seen_oids: set[str] = set()
+        for item in (*pending_outbox, *outbox_items):
+            if item.outbox_id not in seen_oids:
+                merged_outbox.append(item)
+                seen_oids.add(item.outbox_id)
+        outbox_items = merged_outbox
         with self.db.snapshot() as snap:
             pending_rows = list(
                 snap.execute_sql(

@@ -8,6 +8,7 @@ import pytest
 from google.cloud.spanner_v1 import param_types
 
 from retcon.catalog import (
+    _COLUMN_OPTIONS_SQL,
     _COLUMNS_SQL,
     _PK_SQL,
     _TABLE_POLICIES_SQL,
@@ -163,6 +164,7 @@ def test_catalog_load_queries_base_tables_and_tracked_tables() -> None:
             if "INFORMATION_SCHEMA.COLUMNS" in sql:
                 return [
                     ("", "Entities", "EntityId", "STRING(64)", "NO", "NEVER"),
+                    ("", "Entities", "UpdatedAt", "TIMESTAMP", "YES", "NEVER"),
                     ("", "Entities", "RetconStepId", "STRING(36)", "YES", "NEVER"),
                     ("app", "Assets", "AssetId", "STRING(64)", "NO", "NEVER"),
                 ]
@@ -175,6 +177,8 @@ def test_catalog_load_queries_base_tables_and_tracked_tables() -> None:
                 return [("app.Assets", "SIDECAR")]
             if "FROM retcon.TablePolicies" in sql:
                 return [("app.Assets", POLICY_READ_ONLY_TRACKED)]
+            if "INFORMATION_SCHEMA.COLUMN_OPTIONS" in sql:
+                return [("", "Entities", "UpdatedAt", "allow_commit_timestamp", "TRUE")]
             raise AssertionError(f"Unexpected SQL: {sql}")
 
     class _FakeDB:
@@ -188,16 +192,25 @@ def test_catalog_load_queries_base_tables_and_tracked_tables() -> None:
     db = _FakeDB()
     catalog = Catalog.load(db)
     assert db.multi_use_calls == [True]
-    assert executed == [_COLUMNS_SQL, _PK_SQL, _TRACKED_TABLES_SQL, _TABLE_POLICIES_SQL]
+    assert executed == [
+        _COLUMNS_SQL,
+        _PK_SQL,
+        _TRACKED_TABLES_SQL,
+        _TABLE_POLICIES_SQL,
+        _COLUMN_OPTIONS_SQL,
+    ]
     assert "t.TABLE_TYPE = 'BASE TABLE'" in _COLUMNS_SQL
     assert "c.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', 'retcon')" in _COLUMNS_SQL
     assert "t.TABLE_TYPE = 'BASE TABLE'" in _PK_SQL
     assert "ic.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', 'retcon')" in _PK_SQL
     assert "FROM retcon.TrackedTables" in _TRACKED_TABLES_SQL
     assert "FROM retcon.TablePolicies" in _TABLE_POLICIES_SQL
+    assert "INFORMATION_SCHEMA.COLUMN_OPTIONS" in _COLUMN_OPTIONS_SQL
     assert set(catalog.tables) == {"Entities", "app.Assets"}
     assert catalog.get_table("Entities").tracking_mode == TRACKING_MODE_INLINE
     assert catalog.get_table("Entities").policy == POLICY_MVCC_RESTORE
+    assert catalog.get_table("Entities").column_map["UpdatedAt"].allow_commit_timestamp is True
+    assert catalog.get_table("Entities").column_map["EntityId"].allow_commit_timestamp is False
     assert catalog.get_table("app.Assets").tracking_mode == TRACKING_MODE_SIDECAR
     assert catalog.get_table("app.Assets").policy == POLICY_READ_ONLY_TRACKED
 
@@ -228,3 +241,50 @@ def test_spanner_type_mapping() -> None:
         param_types.FLOAT32
     )
     assert spanner_param_type("ARRAY<STRING(128)>") == param_types.Array(param_types.STRING)
+
+
+def test_m13_3_i1_catalog_allow_commit_timestamp_options() -> None:
+    """I1/D38: Catalog.from_rows loads allow_commit_timestamp only for non-generated TIMESTAMP."""
+    col_rows = [
+        ("", "Events", "EventId", "STRING(64)", "NO", "NEVER"),
+        ("", "Events", "TsUpper", "TIMESTAMP", "YES", "NEVER"),
+        ("", "Events", "TsLower", "TIMESTAMP", "YES", "NEVER"),
+        ("", "Events", "TsBool", "TIMESTAMP", "YES", "NEVER"),
+        ("", "Events", "TsFalse", "TIMESTAMP", "YES", "NEVER"),
+        ("", "Events", "TsOne", "TIMESTAMP", "YES", "NEVER"),
+        ("", "Events", "TsNone", "TIMESTAMP", "YES", "NEVER"),
+        ("", "Events", "TsPlain", "TIMESTAMP", "YES", "NEVER"),
+        ("", "Events", "TsGen", "TIMESTAMP", "YES", "ALWAYS"),
+        ("", "Events", "Label", "STRING(64)", "YES", "NEVER"),
+        ("", "Events", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ("app", "Logs", "LogId", "STRING(64)", "NO", "NEVER"),
+        ("app", "Logs", "CreatedAt", "TIMESTAMP", "YES", "NEVER"),
+        ("app", "Logs", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+    ]
+    pk_rows = [("", "Events", "EventId", 1), ("app", "Logs", "LogId", 1)]
+    opt_rows = [
+        ("retcon", "AgentSteps", "CommitTs", "allow_commit_timestamp", "TRUE"),
+        ("", "Events", "TsUpper", "allow_commit_timestamp", "TRUE"),
+        ("", "Events", "TsLower", "allow_commit_timestamp", "true"),
+        ("", "Events", "TsBool", "ALLOW_COMMIT_TIMESTAMP", True),
+        ("", "Events", "TsFalse", "allow_commit_timestamp", "FALSE"),
+        ("", "Events", "TsOne", "allow_commit_timestamp", "1"),
+        ("", "Events", "TsNone", "allow_commit_timestamp", None),
+        ("", "Events", "TsPlain", "other_option", "TRUE"),
+        ("", "Events", "TsGen", "allow_commit_timestamp", "TRUE"),
+        ("", "Events", "Label", "allow_commit_timestamp", "TRUE"),
+        ("app", "Logs", "CreatedAt", "allow_commit_timestamp", "TRUE"),
+    ]
+
+    # Backwards-compatible call without column_option_rows defaults to False.
+    plain_cat = Catalog.from_rows(col_rows, pk_rows)
+    assert plain_cat.get_table("Events").column_map["TsUpper"].allow_commit_timestamp is False
+
+    cat = Catalog.from_rows(col_rows, pk_rows, column_option_rows=opt_rows)
+    ev_cols = cat.get_table("Events").column_map
+    assert ev_cols["TsUpper"].allow_commit_timestamp is True
+    assert ev_cols["TsLower"].allow_commit_timestamp is True
+    assert ev_cols["TsBool"].allow_commit_timestamp is True
+    for name in ("TsFalse", "TsOne", "TsNone", "TsPlain", "TsGen", "Label", "EventId"):
+        assert ev_cols[name].allow_commit_timestamp is False, name
+    assert cat.get_table("app.Logs").column_map["CreatedAt"].allow_commit_timestamp is True

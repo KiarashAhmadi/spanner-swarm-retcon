@@ -15,7 +15,17 @@ import anyio
 import httpx
 import pytest
 from google.api_core import datetime_helpers
+from google.api_core.exceptions import (
+    Aborted,
+    AlreadyExists,
+    DeadlineExceeded,
+    InvalidArgument,
+    NotFound,
+    OutOfRange,
+    ServiceUnavailable,
+)
 from google.cloud import spanner
+from google.cloud.spanner_v1.data_types import JsonObject
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 from retcon.catalog import Catalog
@@ -31,8 +41,11 @@ from retcon.types import KIND_AGENT, CommitResult, Handoff, normalize_timestamp
 
 from retcon_mcp import LegacyActionTurnError
 from retcon_mcp.schema import (
+    COMMIT_TIMESTAMP_MARKER,
+    COMMIT_TIMESTAMP_SENTINEL,
     coerce_key_for_table,
     coerce_row_for_table,
+    coerce_typed_value,
     is_vector_column,
     spanner_type_to_json_schema,
     table_tool_suffix,
@@ -817,6 +830,7 @@ class _FakePendingTurnsDB:
         self.commit_before_save = False
         self.quarantined_steps: set[str] = set()
         self.committed_steps: dict[str, dict[str, Any]] = {}
+        self.committed_mutations: list[tuple[Any, ...]] = []
 
     class _Snap:
         def __init__(self, db: _FakePendingTurnsDB) -> None:
@@ -963,6 +977,7 @@ class _FakePendingTurnsDB:
                 hid, status, _ = op[3][0]
                 if hid in self.handoffs:
                     self.handoffs[hid][4] = status
+        self.committed_mutations.extend(txn.pending_ops)
         txn.committed = commit_ts
         return res
 
@@ -1236,3 +1251,268 @@ def test_m11_3_i1_legacy_action_turn_rejected_offline(monkeypatch: pytest.Monkey
     assert aborted.is_error is False
     assert aborted.structured_content == {"turn_id": turn_id, "aborted": True}
     assert turn_id not in db.pending
+
+
+def test_m13_3_i1_commit_timestamp_marker_schema_staging_and_rejections() -> None:
+    """I1/D38: Verify write-only $commit_timestamp schema, sentinel staging, and rejections."""
+    col_rows = [
+        ("", "Events", "EventId", "STRING(64)", "NO", "NEVER"),
+        ("", "Events", "KeyTs", "TIMESTAMP", "NO", "NEVER"),
+        ("", "Events", "UpdatedAt", "TIMESTAMP", "YES", "NEVER"),
+        ("", "Events", "CreatedAt", "TIMESTAMP", "NO", "NEVER"),
+        ("", "Events", "PlainTs", "TIMESTAMP", "YES", "NEVER"),
+        ("", "Events", "GenTs", "TIMESTAMP", "YES", "ALWAYS"),
+        ("", "Events", "TsList", "ARRAY<TIMESTAMP>", "YES", "NEVER"),
+        ("", "Events", "Meta", "JSON", "YES", "NEVER"),
+        ("", "Events", "Label", "STRING(256)", "YES", "NEVER"),
+        ("", "Events", "RetconStepId", "STRING(36)", "YES", "NEVER"),
+        ("", "Events", "RetconCommitTs", "TIMESTAMP", "YES", "NEVER"),
+    ]
+    pk_rows = [("", "Events", "EventId", 1), ("", "Events", "KeyTs", 2)]
+    opt_rows = [
+        ("", "Events", "KeyTs", "allow_commit_timestamp", "TRUE"),
+        ("", "Events", "UpdatedAt", "allow_commit_timestamp", "TRUE"),
+        ("", "Events", "CreatedAt", "allow_commit_timestamp", "TRUE"),
+        ("", "Events", "GenTs", "allow_commit_timestamp", "TRUE"),
+        ("", "Events", "RetconCommitTs", "allow_commit_timestamp", "TRUE"),
+    ]
+    catalog = Catalog.from_rows(col_rows, pk_rows, column_option_rows=opt_rows)
+
+    now = datetime_helpers.DatetimeWithNanoseconds(2026, 12, 29, 12, 0, 0, tzinfo=datetime.UTC)
+    db = _FakePendingTurnsDB(now)
+    client = Client("p", "i", "d", spanner_database=db, catalog=catalog)
+    store = SpannerTurnStore(client, ttl_seconds=120)
+    registry = ToolRegistry(
+        client=client,
+        turns=store,
+        catalog=catalog,
+        table_policies={},
+        named_queries=(),
+    )
+
+    tools_by_name = {t.name: t.input_schema for t in registry.list_tools()}
+    ins_props = tools_by_name["insert_Events"]["properties"]["row"]["properties"]
+    upd_props = tools_by_name["update_Events"]["properties"]["row"]["properties"]
+    marker_branch = {
+        "type": "object",
+        "properties": {"$commit_timestamp": {"const": True}},
+        "required": ["$commit_timestamp"],
+        "additionalProperties": False,
+        "description": "Write-only marker resolved to Spanner PENDING_COMMIT_TIMESTAMP().",
+    }
+    for props in (ins_props, upd_props):
+        assert marker_branch in props["UpdatedAt"]["anyOf"]
+        assert {"type": "null"} in props["UpdatedAt"]["anyOf"]
+        assert marker_branch in props["CreatedAt"]["anyOf"]
+        assert {"type": "null"} not in props["CreatedAt"]["anyOf"]
+        assert "$commit_timestamp" not in json.dumps(props["PlainTs"])
+        assert "$commit_timestamp" not in json.dumps(props["KeyTs"])
+        assert "$commit_timestamp" not in json.dumps(props["TsList"])
+        assert "$commit_timestamp" not in json.dumps(props["Label"])
+    for read_tool in ("get_Events", "query_Events", "aggregate_Events", "delete_Events"):
+        assert "$commit_timestamp" not in json.dumps(tools_by_name[read_tool])
+
+    # Stage insert + update with marker, JSON literal, and raw string in STRING column.
+    beg = registry.call_tool("begin_turn", {"agent_id": "a1"})
+    assert beg.is_error is False
+    tid = beg.structured_content["turn_id"]
+    key_ts = "2026-12-29T10:00:00Z"
+
+    ins1 = registry.call_tool(
+        "insert_Events",
+        {
+            "turn_id": tid,
+            "row": {
+                "EventId": "e1",
+                "KeyTs": key_ts,
+                "UpdatedAt": dict(COMMIT_TIMESTAMP_MARKER),
+                "CreatedAt": dict(COMMIT_TIMESTAMP_MARKER),
+                "PlainTs": "2026-12-29T11:00:00Z",
+                "Meta": {"$commit_timestamp": True},
+                "Label": spanner.COMMIT_TIMESTAMP,
+            },
+        },
+    )
+    assert ins1.is_error is False, ins1.structured_content
+
+    # Staging a second row exercises replay_staged_op during stage_op without decoding to Spanner.
+    ins2 = registry.call_tool(
+        "insert_Events",
+        {
+            "turn_id": tid,
+            "row": {
+                "EventId": "e2",
+                "KeyTs": key_ts,
+                "UpdatedAt": None,
+                "CreatedAt": "2026-12-29T11:30:00Z",
+            },
+        },
+    )
+    assert ins2.is_error is False, ins2.structured_content
+
+    upd = registry.call_tool(
+        "update_Events",
+        {
+            "turn_id": tid,
+            "row": {
+                "EventId": "e3",
+                "KeyTs": key_ts,
+                "UpdatedAt": {"$commit_timestamp": True},
+            },
+        },
+    )
+    assert upd.is_error is False, upd.structured_content
+
+    state_obj = json.loads(db.pending[tid]["State"])
+    staged_e1 = state_obj["staged_ops"][0]["row"]
+    assert staged_e1["UpdatedAt"] == {"$commit_timestamp": True}
+    assert staged_e1["CreatedAt"] == {"$commit_timestamp": True}
+    assert staged_e1["Meta"] == {"$commit_timestamp": True}
+    assert staged_e1["Label"] == spanner.COMMIT_TIMESTAMP
+    assert state_obj["staged_ops"][2]["row"]["UpdatedAt"] == {"$commit_timestamp": True}
+
+    # replay_staged_op decodes only when decode_commit_timestamps=True.
+    t_no_decode = client.resume_turn(agent_id="a1", run_id="r-nd")
+    replay_staged_op(t_no_decode, catalog, state_obj["staged_ops"][0])
+    assert t_no_decode._writes[0].row["UpdatedAt"] is COMMIT_TIMESTAMP_SENTINEL
+
+    t_decode = client.resume_turn(agent_id="a1", run_id="r-d")
+    replay_staged_op(
+        t_decode,
+        catalog,
+        state_obj["staged_ops"][0],
+        decode_commit_timestamps=True,
+    )
+    assert t_decode._writes[0].row["UpdatedAt"] == spanner.COMMIT_TIMESTAMP
+    assert t_decode._writes[0].row["Meta"] == {"$commit_timestamp": True}
+
+    # Commit writes spanner.COMMIT_TIMESTAMP for marker columns and preserves JSON literal.
+    com = registry.call_tool("commit_turn", {"turn_id": tid})
+    assert com.is_error is False, com.structured_content
+    event_inserts = [m for m in db.committed_mutations if m[0] == "insert" and m[1] == "Events"]
+    assert len(event_inserts) == 2
+    e1_mut = dict(zip(event_inserts[0][2], event_inserts[0][3][0], strict=True))
+    assert e1_mut["UpdatedAt"] == spanner.COMMIT_TIMESTAMP
+    assert e1_mut["CreatedAt"] == spanner.COMMIT_TIMESTAMP
+    assert e1_mut["Label"] == spanner.COMMIT_TIMESTAMP
+    assert isinstance(e1_mut["Meta"], JsonObject)
+    assert json.loads(e1_mut["Meta"].serialize()) == {"$commit_timestamp": True}
+    event_updates = [m for m in db.committed_mutations if m[0] == "update" and m[1] == "Events"]
+    assert len(event_updates) == 1
+    e3_mut = dict(zip(event_updates[0][2], event_updates[0][3][0], strict=True))
+    assert e3_mut["UpdatedAt"] == spanner.COMMIT_TIMESTAMP
+
+    # Rejection matrix -> INVALID_ARGUMENT.
+    beg2 = registry.call_tool("begin_turn", {"agent_id": "a2"})
+    tid2 = beg2.structured_content["turn_id"]
+    bad_markers: list[Any] = [
+        {"$commit_timestamp": 1},
+        {"$commit_timestamp": "true"},
+        {"$commit_timestamp": False},
+        {"$commit_timestamp": None},
+        {"$commit_timestamp": True, "extra": 1},
+        {},
+        spanner.COMMIT_TIMESTAMP,
+    ]
+    for bad_marker in bad_markers:
+        res = registry.call_tool(
+            "update_Events",
+            {"turn_id": tid2, "row": {"EventId": "x", "KeyTs": key_ts, "UpdatedAt": bad_marker}},
+        )
+        assert res.is_error is True, bad_marker
+        assert res.structured_content["error"] == "INVALID_ARGUMENT", bad_marker
+
+    marker = {"$commit_timestamp": True}
+    disallowed_calls = [
+        ("update_Events", {"EventId": "x", "KeyTs": key_ts, "PlainTs": marker}),
+        ("update_Events", {"EventId": "x", "KeyTs": marker}),
+        ("update_Events", {"EventId": "x", "KeyTs": key_ts, "GenTs": marker}),
+        ("update_Events", {"EventId": "x", "KeyTs": key_ts, "RetconCommitTs": marker}),
+        ("update_Events", {"EventId": "x", "KeyTs": key_ts, "Label": marker}),
+        ("update_Events", {"EventId": "x", "KeyTs": key_ts, "TsList": [marker]}),
+    ]
+    for tool_name, row_payload in disallowed_calls:
+        res = registry.call_tool(tool_name, {"turn_id": tid2, "row": row_payload})
+        assert res.is_error is True, row_payload
+        assert res.structured_content["error"] == "INVALID_ARGUMENT", row_payload
+
+    for tool_name, args in (
+        ("get_Events", {"turn_id": tid2, "key": {"EventId": "x", "KeyTs": marker}}),
+        ("delete_Events", {"turn_id": tid2, "key": {"EventId": "x", "KeyTs": marker}}),
+        ("query_Events", {"turn_id": tid2, "where": {"UpdatedAt": marker}}),
+        ("aggregate_Events", {"turn_id": tid2, "op": "COUNT", "where": {"UpdatedAt": marker}}),
+    ):
+        res = registry.call_tool(tool_name, args)
+        assert res.is_error is True, (tool_name, args)
+        assert res.structured_content["error"] == "INVALID_ARGUMENT", (tool_name, args)
+
+    with pytest.raises(ValueError, match="commit timestamp"):
+        coerce_typed_value(COMMIT_TIMESTAMP_SENTINEL, "TIMESTAMP", "PlainTs")
+    with pytest.raises(TypeError, match="sentinel"):
+        coerce_typed_value(COMMIT_TIMESTAMP_SENTINEL, "JSON", "Meta")
+    assert to_json_safe(COMMIT_TIMESTAMP_SENTINEL) == {"$commit_timestamp": True}
+
+
+def test_m13_3_i8_transient_spanner_errors_are_retryable() -> None:
+    """I8/D38: Transient Spanner errors map to TRANSIENT_ERROR (retryable); permanent do not."""
+    catalog = _sample_catalog()
+    fake_client: Any = _FakeClient(catalog)
+
+    class _RaisingStore:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        def resolve_handoff(self, handoff_id: str) -> Any:
+            raise self._exc
+
+        def begin_turn(self, **kwargs: Any) -> Any:
+            raise self._exc
+
+        def run_read(self, turn_id: str, **kwargs: Any) -> Any:
+            raise self._exc
+
+        def stage_op(self, turn_id: str, **kwargs: Any) -> Any:
+            raise self._exc
+
+        def commit_turn(self, turn_id: str, **kwargs: Any) -> Any:
+            raise self._exc
+
+        def abort_turn(self, turn_id: str, **kwargs: Any) -> Any:
+            raise self._exc
+
+    for transient_exc in (
+        Aborted("txn aborted"),
+        DeadlineExceeded("timed out"),
+        ServiceUnavailable("unavailable"),
+    ):
+        reg = ToolRegistry(
+            client=fake_client,
+            turns=_RaisingStore(transient_exc),
+            catalog=catalog,
+            table_policies={},
+            named_queries=(),
+        )
+        res = reg.call_tool("commit_turn", {"turn_id": "t-1"})
+        assert res.is_error is True
+        assert res.structured_content["error"] == "TRANSIENT_ERROR"
+        assert res.structured_content["retryable"] is True
+        assert res.structured_content["stop"] is False
+
+    for perm_exc in (
+        AlreadyExists("dup"),
+        NotFound("missing"),
+        OutOfRange("check failed"),
+        InvalidArgument("bad request"),
+    ):
+        reg = ToolRegistry(
+            client=fake_client,
+            turns=_RaisingStore(perm_exc),
+            catalog=catalog,
+            table_policies={},
+            named_queries=(),
+        )
+        res = reg.call_tool("commit_turn", {"turn_id": "t-1"})
+        assert res.is_error is True
+        assert res.structured_content["error"] == "INTERNAL_ERROR"
+        assert res.structured_content["retryable"] is False
+        assert res.structured_content["stop"] is False

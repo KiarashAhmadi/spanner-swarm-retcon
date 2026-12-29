@@ -18,7 +18,9 @@ Invariant coverage:
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import fcntl
 import importlib.util
 import json
 import os
@@ -27,9 +29,12 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -142,6 +147,8 @@ SYNTHETIC_FILES: dict[str, str] = {
     "demo/src/retcon_demo/portal/budget.py": "BUDGET = 1\n",
     "demo/src/retcon_demo/portal/catalog.py": "CAT = 1\n",
     "demo/src/retcon_demo/portal/config.py": "CFG = 1\n",
+    "demo/src/retcon_demo/portal/mcp_client.py": "MCP = 1\n",
+    "demo/src/retcon_demo/portal/pending_ops.py": "OPS = 1\n",
     "demo/src/retcon_demo/portal/store.py": "STORE = 1\n",
     "demo/src/retcon_demo/portal/vip_seed.py": "VIP = 1\n",
     "demo/src/retcon_demo/portal/worker.py": "WORKER = 1\n",
@@ -253,6 +260,7 @@ _SHIM_BODY = textwrap.dedent(
                 oc[bk] = {"actions": ["update" if diff else "no-op"], "before": tv(cur, bk), "after": bv, "after_unknown": False}
             no["spanner_instance"] = {"value": tfv.get("TF_VAR_spanner_instance", tv(cur, "spanner_instance", "test-inst"))}
             no["spanner_database"] = {"value": tfv.get("TF_VAR_spanner_database", tv(cur, "spanner_database", "support-portal"))}
+            no["controller_url"] = {"value": st.get("controller_url", "https://ctrl.example.test")}
             no["portal_web_url"] = {"value": "https://portal.example.test"}
             no["dashboard_url"] = {"value": "https://dash.example.test"}
         else:
@@ -262,6 +270,10 @@ _SHIM_BODY = textwrap.dedent(
     def gcloud(a):
         if a[:3] == ["config", "get-value", "account"]:
             print(tx(lambda s: s.get("active_account", "operator@example.com"))); return 0
+        if a[:2] == ["auth", "print-identity-token"]:
+            print(tx(lambda s: s.get("seed_token", "fake-id-token"))); return 0
+        if a[:3] == ["iam", "service-accounts", "describe"]:
+            return 0 if tx(lambda s: bool(s.get("service_accounts", {}).get(a[3]))) else 1
         if a[:3] == ["storage", "buckets", "describe"]:
             return 0 if tx(lambda s: bool(s["buckets"].get(a[3].removeprefix("gs://")))) else 1
         if a[:3] == ["storage", "buckets", "create"]:
@@ -406,6 +418,8 @@ _SHIM_BODY = textwrap.dedent(
         s["seq"] += 1
         with open(LF, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"seq": s["seq"], "tool": tool, "args": args, "cwd": os.getcwd(),
+                                 "tf_data_dir": os.environ.get("TF_DATA_DIR", ""),
+                                 "cloudsdk_project": os.environ.get("CLOUDSDK_CORE_PROJECT", ""),
                                  "tf_vars": {k: v for k, v in os.environ.items() if k.startswith("TF_VAR_")}}) + "\\n")
     tx(_log)
     fn = {"gcloud": gcloud, "terraform": terraform, "go": go_cmd, "uv": uv_cmd}.get(tool)
@@ -563,7 +577,9 @@ class DeployHarness:
                 "active_account": "operator@example.com",
                 "buckets": {},
                 "ar_repos": {},
+                "service_accounts": {},
                 "spanner_dbs": {},
+                "controller_url": "https://ctrl.example.test",
                 "outputs": {"runtime": {}, "support-portal": {}},
                 "plan_queue": {},
                 "apply_exit_queue": {},
@@ -710,6 +726,7 @@ def _pt_outs(
     intake: bool = True,
     paused: bool = False,
     queue: str = "portal-work",
+    controller_url: str = "https://ctrl.example.test",
     legacy: bool = False,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
@@ -717,6 +734,7 @@ def _pt_outs(
         "queue_name": {"value": queue},
         "spanner_instance": {"value": INSTANCE},
         "spanner_database": {"value": PORTAL_DB},
+        "controller_url": {"value": controller_url},
         "portal_web_url": {"value": "https://portal.example.test"},
         "dashboard_url": {"value": "https://dash.example.test"},
     }
@@ -775,7 +793,94 @@ def _assert_no_mutations(cmds: list[dict[str, Any]]) -> None:
             assert a[:4] != ["beta", "services", "identity", "create"], a
         if t == "go":
             assert a[:3] != ["run", "./cmd/retcon", "apply"], a
-        assert t != "uv", a
+        assert t not in ("uv", "seed_http"), a
+
+
+class _SeedServer:
+    """Loopback HTTP stub for controller ``POST /internal/seed`` recording into ``harness`` log."""
+
+    def __init__(self, harness: DeployHarness) -> None:
+        self._harness = harness
+        self.queue: list[tuple[int, dict[str, Any] | str]] = []
+        self.calls: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        outer = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
+                try:
+                    body: Any = json.loads(raw) if raw else {}
+                except json.JSONDecodeError:
+                    body = raw
+                auth = self.headers.get("Authorization", "")
+                with outer._lock:
+                    if outer.queue:
+                        status, resp_obj = outer.queue.pop(0)
+                    else:
+                        status, resp_obj = (
+                            200,
+                            {
+                                "seeded": True,
+                                "already_seeded": False,
+                                "seed_version": "1",
+                                "slots_created": 20,
+                                "intake_enabled": bool(
+                                    isinstance(body, dict) and body.get("enable_intake")
+                                ),
+                            },
+                        )
+                    rec = {"path": self.path, "auth": auth, "body": body, "status": status}
+                    outer.calls.append(rec)
+                outer._append_log(rec)
+                resp_text = resp_obj if isinstance(resp_obj, str) else json.dumps(resp_obj)
+                payload = resp_text.encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    def _append_log(self, rec: dict[str, Any]) -> None:
+        lock_path = self._harness.state_dir / "lock"
+        with open(lock_path, "a+") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            st = json.loads(self._harness.state_file.read_text(encoding="utf-8"))
+            st["seq"] += 1
+            self._harness.state_file.write_text(json.dumps(st), encoding="utf-8")
+            with open(self._harness.log_file, "a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "seq": st["seq"],
+                            "tool": "seed_http",
+                            "args": [rec["path"]],
+                            "auth": rec["auth"],
+                            "body": rec["body"],
+                            "status": rec["status"],
+                            "tf_vars": {},
+                        }
+                    )
+                    + "\n"
+                )
+
+    def __enter__(self) -> Self:
+        self._thread.start()
+        self._harness.update(controller_url=self.url)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5.0)
 
 
 def _del_plan(addr: str, *, actions: list[str] | None = None) -> dict[str, Any]:
@@ -835,6 +940,8 @@ def _seed_portal_baseline(
         "operator_iap_members": '["user:op@example.com"]',
         "supervisor_emails": '["op@example.com"]',
         "extra_invokers": '["user:op@example.com"]',
+        "seed_invokers": '["user:op@example.com"]',
+        "allow_web_impersonation": "false",
         "portal_max_slots": "",
     }
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -857,9 +964,6 @@ def _seed_portal_baseline(
         "--repo-root",
         str(h.repo),
     ]
-    import contextlib
-    from io import StringIO
-
     buf = StringIO()
     with contextlib.redirect_stdout(buf):
         assert (
@@ -1663,36 +1767,46 @@ def _flow_runtime_matrix(harness: DeployHarness) -> None:
 def _flow_portal_full_matrix(harness: DeployHarness) -> None:
     """Workflow test: portal full rollout, incremental dependency matrix, pause & custom queue."""
     d1 = "1111111111111111"
-    harness.update(retcon_apply_queue=[_apply_resp(True, d1)])
-    proc, cmds = harness.run("portal-deploy.sh", env=_pt_env(TF_VAR_work_queue_name="custom-q"))
-    assert proc.returncode == 0, proc.stderr
-    assert len(_tf(cmds, "apply", "build")) == 1 and _builds(cmds) == list(PORTAL_IMAGES)
-    assert harness.read_state()["max_concurrent"] <= 2 and harness.markers() == []
-    assert not any(
-        c["tool"] == "gcloud" and c["args"][:3] == ["run", "services", "update"] for c in cmds
-    )
+    with _SeedServer(harness):
+        harness.update(retcon_apply_queue=[_apply_resp(True, d1)])
+        proc, cmds = harness.run("portal-deploy.sh", env=_pt_env(TF_VAR_work_queue_name="custom-q"))
+        assert proc.returncode == 0, proc.stderr
+        assert len(_tf(cmds, "apply", "build")) == 1 and _builds(cmds) == list(PORTAL_IMAGES)
+        assert harness.read_state()["max_concurrent"] <= 2 and harness.markers() == []
+        assert not any(
+            c["tool"] == "gcloud" and c["args"][:3] == ["run", "services", "update"] for c in cmds
+        )
+        assert not any(c["tool"] == "uv" and "--seed" in c["args"] for c in cmds)
 
-    applies = _tf(cmds, "apply", "support-portal")
-    ra = next(c for c in cmds if c["tool"] == "go" and "apply" in c["args"])
-    seed = next(c for c in cmds if c["tool"] == "uv" and "--seed" in c["args"])
-    res = next(
-        c for c in cmds if c["tool"] == "gcloud" and c["args"][:3] == ["tasks", "queues", "resume"]
-    )
-    assert len(applies) == 3 and "--json" in ra["args"]
-    assert (
-        applies[0]["seq"]
-        < ra["seq"]
-        < applies[1]["seq"]
-        < seed["seq"]
-        < applies[2]["seq"]
-        < res["seq"]
-    )
-    assert applies[1]["tf_vars"]["TF_VAR_mcp_catalog_revision"] == f"r1-{d1}"
-    assert (
-        applies[1]["tf_vars"]["TF_VAR_intake_enabled"] == "false"
-        and applies[2]["tf_vars"]["TF_VAR_intake_enabled"] == "true"
-    )
-    assert res["args"][3] == "custom-q"
+        applies = _tf(cmds, "apply", "support-portal")
+        ra = next(c for c in cmds if c["tool"] == "go" and "apply" in c["args"])
+        seed = next(c for c in cmds if c["tool"] == "seed_http")
+        res = next(
+            c
+            for c in cmds
+            if c["tool"] == "gcloud" and c["args"][:3] == ["tasks", "queues", "resume"]
+        )
+        assert len(applies) == 3 and "--json" in ra["args"]
+        assert (
+            applies[0]["seq"]
+            < ra["seq"]
+            < applies[1]["seq"]
+            < seed["seq"]
+            < applies[2]["seq"]
+            < res["seq"]
+        )
+        assert seed["args"] == ["/internal/seed"]
+        assert seed["auth"] == "Bearer fake-id-token"
+        assert seed["body"] == {"enable_intake": True}
+        assert applies[0]["cloudsdk_project"] == PROJECT
+        assert applies[0]["tf_vars"]["TF_VAR_seed_invokers"] == '["user:op@example.com"]'
+        assert applies[0]["tf_vars"]["TF_VAR_allow_web_impersonation"] == "false"
+        assert applies[1]["tf_vars"]["TF_VAR_mcp_catalog_revision"] == f"r1-{d1}"
+        assert (
+            applies[1]["tf_vars"]["TF_VAR_intake_enabled"] == "false"
+            and applies[2]["tf_vars"]["TF_VAR_intake_enabled"] == "true"
+        )
+        assert res["args"][3] == "custom-q"
 
     # Unchanged incremental preserves custom-q with 0 builds/applies.
     proc, cmds = harness.run("portal-deploy.sh", "--incremental", env=_pt_env())
@@ -1721,6 +1835,8 @@ def _flow_portal_full_matrix(harness: DeployHarness) -> None:
     # Disqualifying non-image edits via wrapper subprocess (additional files checked in-process).
     for rel in (
         "demo/src/retcon_demo/portal/bootstrap.py",
+        "demo/src/retcon_demo/portal/mcp_client.py",
+        "demo/src/retcon_demo/portal/pending_ops.py",
         "infra/terraform/live/support-portal/main.tf",
     ):
         orig = harness.edit(rel, "\n# change\n")
@@ -1781,58 +1897,91 @@ def _flow_portal_catalog_refresh(
     """Workflow test: no-op revision stability, interrupted refresh retry, skip-bootstrap, queue resume."""
     d1, d2, d3 = "1111111111111111", "2222222222222222", "3333333333333333"
     sb = _pt_env(**_img_env("support-portal", "a"))
-    harness.update(
-        buckets={BUCKET: True},
-        ar_repos={AR_REPO: True},
-        spanner_dbs={PORTAL_DB: True},
-        build_applied=True,
-        outputs={"runtime": {}, "support-portal": _pt_outs("a", rev=f"r1-{d1}", intake=True)},
-        retcon_apply_queue=[_apply_resp(False, d1)],
-    )
+    with _SeedServer(harness) as srv:
+        harness.update(
+            buckets={BUCKET: True},
+            ar_repos={AR_REPO: True},
+            spanner_dbs={PORTAL_DB: True},
+            build_applied=True,
+            outputs={
+                "runtime": {},
+                "support-portal": _pt_outs(
+                    "a", rev=f"r1-{d1}", intake=True, controller_url=srv.url
+                ),
+            },
+            retcon_apply_queue=[_apply_resp(False, d1)],
+        )
 
-    # No-op keeps r1-d1 stable (0 applies).
-    proc, cmds = harness.run(
-        "portal-deploy.sh", "--skip-build", "--skip-bootstrap", "--enable-intake", env=sb
-    )
-    assert (
-        proc.returncode == 0
-        and _tf(cmds, "apply", "support-portal") == []
-        and harness.markers() == []
-    )
+        # No-op keeps r1-d1 stable (0 applies).
+        proc, cmds = harness.run(
+            "portal-deploy.sh", "--skip-build", "--skip-bootstrap", "--enable-intake", env=sb
+        )
+        assert (
+            proc.returncode == 0
+            and _tf(cmds, "apply", "support-portal") == []
+            and harness.markers() == []
+        )
 
-    # retcon apply failure leaves applying marker and blocks --incremental before TF init.
-    harness.update(retcon_apply_queue=[_apply_resp(False, d1, exit_code=1)])
-    proc, _ = harness.run(
-        "portal-deploy.sh", "--skip-build", "--skip-bootstrap", "--enable-intake", env=sb
-    )
-    assert (
-        proc.returncode != 0
-        and json.loads(harness.markers()[0].read_text())["status"] == "applying"
-    )
-    proc, cmds = harness.run("portal-deploy.sh", "--incremental", env=_pt_env())
-    assert proc.returncode != 0 and _builds(cmds) == [] and _tf(cmds, "init") == []
+        # retcon apply failure leaves applying marker and blocks --incremental before TF init.
+        harness.update(retcon_apply_queue=[_apply_resp(False, d1, exit_code=1)])
+        proc, _ = harness.run(
+            "portal-deploy.sh", "--skip-build", "--skip-bootstrap", "--enable-intake", env=sb
+        )
+        assert (
+            proc.returncode != 0
+            and json.loads(harness.markers()[0].read_text())["status"] == "applying"
+        )
+        proc, cmds = harness.run("portal-deploy.sh", "--incremental", env=_pt_env())
+        assert proc.returncode != 0 and _builds(cmds) == [] and _tf(cmds, "init") == []
 
-    # Interrupted refresh TF apply leaves pending r2-d2 marker without seeding; retry reuses r2-d2 even on no-op.
-    harness.update(
-        retcon_apply_queue=[_apply_resp(True, d2)], apply_exit_queue={"support-portal": [0, 1]}
-    )
-    proc, cmds = harness.run("portal-deploy.sh", "--skip-build", env=sb)
-    assert proc.returncode != 0 and json.loads(harness.markers()[0].read_text()) == {
-        "base_revision": f"r1-{d1}",
-        "status": "pending",
-        "target_revision": f"r2-{d2}",
-    }
-    assert not any(c["tool"] == "uv" and "--seed" in c["args"] for c in cmds)
+        # Interrupted refresh TF apply leaves pending r2-d2 marker without seeding; retry reuses r2-d2 even on no-op.
+        harness.update(
+            retcon_apply_queue=[_apply_resp(True, d2)], apply_exit_queue={"support-portal": [0, 1]}
+        )
+        proc, cmds = harness.run("portal-deploy.sh", "--skip-build", env=sb)
+        assert proc.returncode != 0 and json.loads(harness.markers()[0].read_text()) == {
+            "base_revision": f"r1-{d1}",
+            "status": "pending",
+            "target_revision": f"r2-{d2}",
+        }
+        assert not any(c["tool"] == "seed_http" for c in cmds)
+        assert not any(c["tool"] == "uv" and "--seed" in c["args"] for c in cmds)
 
-    harness.update(
-        retcon_apply_queue=[_apply_resp(False, d2)], apply_exit_queue={"support-portal": []}
-    )
-    proc, _ = harness.run("portal-deploy.sh", "--skip-build", env=sb)
-    assert proc.returncode == 0 and harness.markers() == []
-    op = harness.read_state()["outputs"]["support-portal"]
-    assert (
-        op["mcp_catalog_revision"]["value"] == f"r2-{d2}" and op["intake_enabled"]["value"] is True
-    )
+        harness.update(
+            retcon_apply_queue=[_apply_resp(False, d2)], apply_exit_queue={"support-portal": []}
+        )
+        proc, cmds = harness.run("portal-deploy.sh", "--skip-build", env=sb)
+        assert proc.returncode == 0 and harness.markers() == []
+        assert sum(1 for c in cmds if c["tool"] == "seed_http") == 1
+        op = harness.read_state()["outputs"]["support-portal"]
+        assert (
+            op["mcp_catalog_revision"]["value"] == f"r2-{d2}"
+            and op["intake_enabled"]["value"] is True
+        )
+
+        # Seed failure (HTTP 500 or unconfirmed payload) aborts before enabling intake or resuming queue.
+        for bad_resp in (
+            (500, {"error": "seed failed"}),
+            (200, {"seeded": False, "intake_enabled": False}),
+            (200, {"seeded": True, "intake_enabled": False}),
+        ):
+            srv.queue.append(bad_resp)
+            harness.update(retcon_apply_queue=[_apply_resp(False, d2)])
+            proc, cmds = harness.run("portal-deploy.sh", "--skip-build", env=sb)
+            assert proc.returncode != 0, bad_resp
+            cur_out = harness.read_state()["outputs"]["support-portal"]
+            assert cur_out["intake_enabled"]["value"] is False
+            assert not any(
+                c["tool"] == "gcloud" and c["args"][:3] == ["tasks", "queues", "resume"]
+                for c in cmds
+            )
+
+        # Retry after seed failure succeeds and re-enables intake.
+        harness.update(retcon_apply_queue=[_apply_resp(False, d2)])
+        proc, _ = harness.run("portal-deploy.sh", "--skip-build", env=sb)
+        assert proc.returncode == 0, proc.stderr
+        cur_out = harness.read_state()["outputs"]["support-portal"]
+        assert cur_out["intake_enabled"]["value"] is True
 
     # --skip-bootstrap --enable-intake re-enables intake after step-6 refresh and clears baseline on bootstrap edit.
     harness.edit("demo/src/retcon_demo/portal/bootstrap.py", "B = 2\n")
@@ -1899,9 +2048,6 @@ def test_workflow_portal_disqualifying_inputs_in_process(
     harness: DeployHarness, inputs_mod: Any, tmp_path: Path
 ) -> None:
     """Workflow test: bootstrap/seed/schema/manifest/retcon_cli edits disqualify incremental."""
-    import contextlib
-    from io import StringIO
-
     _seed_portal_baseline(harness, inputs_mod, tmp_path / "seed")
     of = tmp_path / "live.json"
     of.write_text(json.dumps(_pt_outs("a")), encoding="utf-8")
@@ -1924,6 +2070,8 @@ def test_workflow_portal_disqualifying_inputs_in_process(
     for rel in (
         "demo/src/retcon_demo/seed.py",
         "demo/src/retcon_demo/llm.py",
+        "demo/src/retcon_demo/portal/mcp_client.py",
+        "demo/src/retcon_demo/portal/pending_ops.py",
         "infra/support-portal.example.yaml",
         "schema/migrations/0001_retcon_core.sql",
         "controlplane/internal/store/store.go",
@@ -1976,3 +2124,143 @@ def test_workflow_deploy_flows(tmp_path: Path, repo_template: Path, inputs_mod: 
                 fut.result()
             except Exception as exc:
                 raise AssertionError(f"workflow flow '{name}' failed: {exc}") from exc
+
+
+def test_workflow_portal_isolated_state_and_seed_guards(
+    harness: DeployHarness, plan_mod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Workflow test: isolated portal state prefix, root-scoped TF_DATA_DIR, and seed hardening."""
+    iso_prefix = "retcon/runs/m13p-a1b2/support-portal"
+    iso_env = _pt_env(
+        RETCON_TFSTATE_PREFIX=iso_prefix,
+        RETCON_PORTAL_PREFIX="m13p-a1b2",
+        RETCON_PORTAL_DATABASE="m13p-a1b2",
+    )
+
+    for bad_prefix in ("", "../x", "/abs", "a/", "a//b", "retcon/build", "retcon/runtime"):
+        proc, cmds = harness.run(
+            "portal-deploy.sh", "--plan-only", env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix}
+        )
+        assert proc.returncode == 2 and cmds == [], (bad_prefix, proc.stderr)
+        proc, cmds = harness.run(
+            "portal-teardown.sh", "--pause", env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix}
+        )
+        assert proc.returncode == 2 and cmds == [], (bad_prefix, proc.stderr)
+
+    for override in ({"RETCON_PORTAL_PREFIX": "portal"}, {"RETCON_PORTAL_DATABASE": PORTAL_DB}):
+        proc, cmds = harness.run("portal-deploy.sh", "--plan-only", env={**iso_env, **override})
+        assert proc.returncode == 2 and cmds == [], (override, proc.stderr)
+        proc, cmds = harness.run("portal-teardown.sh", "--pause", env={**iso_env, **override})
+        assert proc.returncode == 2 and cmds == [], (override, proc.stderr)
+
+    build_bucket = f"{PROJECT}-retcon-build-sources"
+    build_sa = f"retcon-build@{PROJECT}.iam.gserviceaccount.com"
+    sb = {**iso_env, **_img_env("support-portal", "a")}
+
+    # Missing shared infra fails closed without mutating bucket, IAP, or live/build.
+    for buckets, repos, sas in (
+        ({}, {AR_REPO: True}, {build_sa: True}),
+        ({BUCKET: True}, {}, {build_sa: True}),
+        ({BUCKET: True}, {AR_REPO: True}, {build_sa: True}),
+        ({BUCKET: True, build_bucket: True}, {AR_REPO: True}, {}),
+    ):
+        harness.update(buckets=buckets, ar_repos=repos, service_accounts=sas)
+        proc, cmds = harness.run("portal-deploy.sh", "--skip-build", env=sb)
+        assert proc.returncode != 0 and _tf(cmds, "apply") == []
+        _assert_no_mutations(cmds)
+
+    # Full isolated deploy uses root-scoped TF_DATA_DIR, skips shared mutations, and passes impersonation.
+    imp_sa = f"deployer@{PROJECT}.iam.gserviceaccount.com"
+    harness.update(
+        buckets={BUCKET: True, build_bucket: True},
+        ar_repos={AR_REPO: True},
+        service_accounts={build_sa: True},
+        retcon_apply_queue=[_apply_resp(True, "abcdef0123456789")],
+    )
+    secret_tok = "tok-super-secret-value"
+    with _SeedServer(harness) as srv:
+        proc, cmds = harness.run(
+            "portal-deploy.sh",
+            "--skip-build",
+            env={
+                **sb,
+                "PORTAL_SEED_IMPERSONATE_SA": imp_sa,
+                "PORTAL_ALLOW_WEB_IMPERSONATION": "true",
+            },
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert _tf(cmds, "apply", "build") == []
+        assert not any(
+            c["tool"] == "gcloud"
+            and (
+                c["args"][:3]
+                in (["storage", "buckets", "create"], ["storage", "buckets", "update"])
+                or c["args"][:4] == ["beta", "services", "identity", "create"]
+            )
+            for c in cmds
+        )
+        inits = _tf(cmds, "init", "support-portal")
+        assert inits and f"-backend-config=prefix={iso_prefix}" in inits[0]["args"]
+        tf_data = inits[0]["tf_data_dir"]
+        assert tf_data.startswith(str(harness.state_dir_repo() / "tfdata" / "support-portal-"))
+        assert all(c["tf_data_dir"] == tf_data for c in _tf(cmds, "apply", "support-portal"))
+        assert all(c["cloudsdk_project"] == PROJECT for c in cmds if c["tool"] != "seed_http")
+        applies = _tf(cmds, "apply", "support-portal")
+        assert applies[0]["tf_vars"]["TF_VAR_seed_invokers"] == f'["serviceAccount:{imp_sa}"]'
+        assert applies[0]["tf_vars"]["TF_VAR_allow_web_impersonation"] == "true"
+        tok_cmd = next(
+            c
+            for c in cmds
+            if c["tool"] == "gcloud" and c["args"][:2] == ["auth", "print-identity-token"]
+        )
+        assert f"--impersonate-service-account={imp_sa}" in tok_cmd["args"]
+        assert f"--audiences={srv.url}" in tok_cmd["args"]
+        assert "--include-email" in tok_cmd["args"]
+        assert len(srv.calls) == 1
+
+        # Reflected token in HTTP error body is scrubbed from stderr.
+        srv.queue.append((500, f"echo {secret_tok}"))
+        monkeypatch.setattr(sys, "stdin", StringIO(secret_tok))
+        err_buf = StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = plan_mod.main(
+                ["invoke-seed", "--url", f"{srv.url}/internal/seed", "--token-stdin"]
+            )
+        assert rc != 0 and secret_tok not in err_buf.getvalue()
+
+    # Explicit empty PORTAL_SEED_INVOKERS fails closed to [].
+    proc, cmds = harness.run(
+        "portal-deploy.sh", "--plan-only", env={**sb, "PORTAL_SEED_INVOKERS": ""}
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert _tf(cmds, "plan", "support-portal")[0]["tf_vars"]["TF_VAR_seed_invokers"] == "[]"
+
+    # Relative RETCON_DEPLOY_STATE_DIR is absolutized against caller cwd (not live/support-portal).
+    proc, cmds = harness.run(
+        "portal-deploy.sh",
+        "--plan-only",
+        env={**sb, "RETCON_DEPLOY_STATE_DIR": "rel-state"},
+        cwd=harness.caller,
+    )
+    assert proc.returncode == 0, proc.stderr
+    rel_tf_data = _tf(cmds, "init", "support-portal")[0]["tf_data_dir"]
+    assert os.path.isabs(rel_tf_data)
+    assert rel_tf_data.startswith(str(harness.caller / "rel-state" / "tfdata" / "support-portal-"))
+
+    # portal-teardown.sh --pause honors isolated prefix and identical root-scoped TF_DATA_DIR.
+    proc, cmds = harness.run("portal-teardown.sh", "--pause", env=iso_env)
+    assert proc.returncode == 0, proc.stderr
+    td_init = _tf(cmds, "init", "support-portal")[0]
+    assert f"-backend-config=prefix={iso_prefix}" in td_init["args"]
+    assert td_init["tf_data_dir"] == tf_data
+
+    # invoke-seed rejects non-loopback http URL and empty stdin token.
+    for argv, stdin_text in (
+        (["invoke-seed", "--url", "http://example.com/internal/seed", "--token-stdin"], secret_tok),
+        (["invoke-seed", "--url", "https://example.com/internal/seed", "--token-stdin"], "   "),
+    ):
+        monkeypatch.setattr(sys, "stdin", StringIO(stdin_text))
+        err_buf = StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            assert plan_mod.main(argv) != 0
+        assert secret_tok not in err_buf.getvalue()

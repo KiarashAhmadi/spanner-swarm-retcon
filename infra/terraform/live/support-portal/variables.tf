@@ -91,6 +91,26 @@ variable "extra_invokers" {
   default     = []
 }
 
+variable "seed_invokers" {
+  description = "IAM members (user:<email> or serviceAccount:<email>) granted roles/run.invoker on the portal controller and allowlisted to invoke POST /internal/seed. Empty fails closed."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for m in var.seed_invokers :
+      can(regex("^(serviceAccount|user):[^\\s:@]+@[^\\s:@]+$", m))
+    ])
+    error_message = "Every entry in seed_invokers must be a 'serviceAccount:<email>' or 'user:<email>' IAM member (allUsers, allAuthenticatedUsers, groups, and domains are forbidden)."
+  }
+}
+
+variable "allow_web_impersonation" {
+  description = "When true, grants var.extra_invokers roles/iam.serviceAccountTokenCreator on the portal web service account for isolated smoke tests only. Keep false on default/live stacks."
+  type        = bool
+  default     = false
+}
+
 variable "mcp_max_instances" {
   description = "Maximum instance count for the portal retcon-mcp Cloud Run service."
   type        = number

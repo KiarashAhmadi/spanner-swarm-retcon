@@ -59,6 +59,19 @@ FROM {TABLE_TABLE_POLICIES}
 ORDER BY TableName
 """
 
+_COLUMN_OPTIONS_SQL = f"""
+SELECT co.TABLE_SCHEMA, co.TABLE_NAME, co.COLUMN_NAME, co.OPTION_NAME, co.OPTION_VALUE
+FROM INFORMATION_SCHEMA.COLUMN_OPTIONS co
+JOIN INFORMATION_SCHEMA.TABLES t
+  ON co.TABLE_CATALOG = t.TABLE_CATALOG
+ AND co.TABLE_SCHEMA = t.TABLE_SCHEMA
+ AND co.TABLE_NAME = t.TABLE_NAME
+WHERE t.TABLE_TYPE = 'BASE TABLE'
+  AND co.TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', '{SCHEMA_RETCON}')
+  AND LOWER(co.OPTION_NAME) = 'allow_commit_timestamp'
+ORDER BY co.TABLE_SCHEMA, co.TABLE_NAME, co.COLUMN_NAME
+"""
+
 
 def canonical_table_name(schema: str, table_name: str) -> str:
     """Return canonical table name ('table' for default schema, else 'schema.table')."""
@@ -115,6 +128,7 @@ class ColumnSchema:
     spanner_type: str
     is_nullable: bool = True
     is_generated: bool = False
+    allow_commit_timestamp: bool = False
 
     @property
     def base_type(self) -> str:
@@ -192,8 +206,22 @@ class Catalog:
         pk_rows: Iterable[Sequence[Any]],
         tracked_rows: Iterable[Sequence[Any]] = (),
         policy_rows: Iterable[Sequence[Any]] = (),
+        column_option_rows: Iterable[Sequence[Any]] = (),
     ) -> Catalog:
-        """Build a Catalog from INFORMATION_SCHEMA, retcon.TrackedTables, and retcon.TablePolicies rows."""
+        """Build a Catalog from INFORMATION_SCHEMA, TrackedTables, and TablePolicies rows."""
+        allow_commit_ts: dict[tuple[str, str], bool] = {}
+        for table_schema, table_name, col_name, option_name, option_value in column_option_rows:
+            schema_str = "" if table_schema is None else str(table_schema)
+            if schema_str in SYSTEM_SCHEMAS:
+                continue
+            if str(option_name).strip().lower() != "allow_commit_timestamp":
+                continue
+            canonical = canonical_table_name(schema_str, str(table_name))
+            enabled = option_value is True or (
+                isinstance(option_value, str) and option_value.strip().upper() == "TRUE"
+            )
+            allow_commit_ts[(canonical, str(col_name))] = enabled
+
         cols_by_table: dict[str, list[ColumnSchema]] = {}
         meta_by_table: dict[str, tuple[str, str]] = {}
         for row in column_rows:
@@ -205,6 +233,11 @@ class Catalog:
             canonical = canonical_table_name(schema_str, raw_name)
             nullable = str(is_nullable).upper() == "YES"
             generated = str(is_generated).upper() not in ("NEVER", "", "NONE", "FALSE")
+            allows_commit = (
+                not generated
+                and spanner_base_type(str(spanner_type)) == "TIMESTAMP"
+                and allow_commit_ts.get((canonical, str(col_name)), False)
+            )
             meta_by_table.setdefault(canonical, (schema_str, raw_name))
             cols_by_table.setdefault(canonical, []).append(
                 ColumnSchema(
@@ -212,6 +245,7 @@ class Catalog:
                     spanner_type=spanner_type,
                     is_nullable=nullable,
                     is_generated=generated,
+                    allow_commit_timestamp=allows_commit,
                 )
             )
 
@@ -274,4 +308,11 @@ class Catalog:
             pk_rows = list(snap.execute_sql(_PK_SQL))
             tracked_rows = list(snap.execute_sql(_TRACKED_TABLES_SQL))
             policy_rows = list(snap.execute_sql(_TABLE_POLICIES_SQL))
-        return cls.from_rows(column_rows, pk_rows, tracked_rows, policy_rows)
+            column_option_rows = list(snap.execute_sql(_COLUMN_OPTIONS_SQL))
+        return cls.from_rows(
+            column_rows,
+            pk_rows,
+            tracked_rows,
+            policy_rows,
+            column_option_rows,
+        )

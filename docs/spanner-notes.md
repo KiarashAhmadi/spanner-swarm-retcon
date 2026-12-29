@@ -192,6 +192,14 @@ Checked on the real `200` PU Cloud Spanner Enterprise instance on `2026-12-29` u
 - **Explicit column-level watch (`FOR <Table>(<Col>)`):** Appears in both `INFORMATION_SCHEMA.CHANGE_STREAM_TABLES` and `INFORMATION_SCHEMA.CHANGE_STREAM_COLUMNS`. `ALTER TABLE <T> DROP COLUMN RetconStepId` fails (`Cannot drop column ... Column ... is tracked by 1 Change Stream`).
 - Therefore, `retcon detach --all` checks `INFORMATION_SCHEMA.CHANGE_STREAM_TABLES WHERE TABLE_SCHEMA = 'retcon'`, and `retcon detach --drop-columns` checks `INFORMATION_SCHEMA.CHANGE_STREAM_COLUMNS` for the exact tracking columns (`RetconStepId`, `RetconCommitTs`) being dropped.
 
+### M13.3 (`INFORMATION_SCHEMA.COLUMN_OPTIONS` for `allow_commit_timestamp`)
+
+Checked on the real `200` PU regional Cloud Spanner Enterprise instance (`europe-west1`) via `mcp/tests/test_mcp_integration.py::test_m13_3_i1_commit_timestamp_marker_real_spanner` (creating and dropping a throwaway table inside a `withdb` temporary database):
+
+- Columns declared with `OPTIONS (allow_commit_timestamp = true)` appear in `INFORMATION_SCHEMA.COLUMN_OPTIONS` with `TABLE_SCHEMA` (`''` for default schema, matching `INFORMATION_SCHEMA.TABLES`), `TABLE_NAME`, `COLUMN_NAME`, `OPTION_NAME = 'allow_commit_timestamp'`, `OPTION_TYPE = 'BOOL'`, and `OPTION_VALUE = 'TRUE'` (a `STRING` column; `Catalog.from_rows` compares case-insensitively with `.upper() == 'TRUE'`). Ordinary `TIMESTAMP` columns without the option emit no `allow_commit_timestamp` row.
+- Cloud Spanner also emits `('locality_group', 'STRING', 'default')` for every column in `INFORMATION_SCHEMA.COLUMN_OPTIONS`, so callers must filter by `LOWER(OPTION_NAME) = 'allow_commit_timestamp'` (or key by `(COLUMN_NAME, OPTION_NAME)`) rather than assuming one row per column.
+- Joining `INFORMATION_SCHEMA.COLUMN_OPTIONS` to `INFORMATION_SCHEMA.TABLES` on `(TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME)` with `TABLE_TYPE = 'BASE TABLE'` and `TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', 'retcon')` excludes views, queues, and system/internal tables cleanly, allowing `Catalog.load` to verify `allow_commit_timestamp` within its existing `multi_use=True` snapshot.
+
 ## From the public docs
 
 - Queues, Spanner Graph, and vector indexes all need Enterprise or Enterprise Plus edition.

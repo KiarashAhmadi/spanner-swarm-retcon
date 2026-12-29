@@ -22,7 +22,7 @@ from google.cloud.spanner_v1.data_types import JsonObject
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.memory import create_client_server_memory_streams
-from retcon.types import normalize_timestamp
+from retcon.types import format_timestamp_rfc3339_utc, normalize_timestamp
 
 from retcon_mcp.auth import AUTH_MODE_CLOUD_RUN, AgentBinding, AuthPolicy
 from retcon_mcp.server import RetconMCPServer
@@ -1460,3 +1460,162 @@ def test_m11_3_i1_legacy_action_turn_rejected_without_partial_writes() -> None:
             txn.delete("retcon.PendingTurns", spanner.KeySet(keys=[[turn_id]]))
 
         database.run_in_transaction(_cleanup_turn)
+
+
+@pytest.mark.integration
+def test_m13_3_i1_commit_timestamp_marker_real_spanner() -> None:
+    """I1/D38: Verify COLUMN_OPTIONS discovery and exact $commit_timestamp equality on Spanner."""
+    project, instance, database_id = _require_spanner_env()
+    uid = uuid.uuid4().hex[:8]
+    tbl = f"M13CommitTs_{uid}"
+    sp_client = spanner.Client(project=project)
+    database = sp_client.instance(instance).database(database_id)
+
+    ddl = (
+        f"CREATE TABLE {tbl} ("
+        "  ItemId STRING(64) NOT NULL,"
+        "  UpdatedAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),"
+        "  PlainTs TIMESTAMP,"
+        "  Meta JSON,"
+        "  RetconStepId STRING(36),"
+        "  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)"
+        ") PRIMARY KEY (ItemId)"
+    )
+    database.update_ddl([ddl]).result(timeout=120)
+    try:
+        opt_rows = _query_all(
+            database,
+            "SELECT COLUMN_NAME, OPTION_NAME, OPTION_TYPE, OPTION_VALUE "
+            "FROM INFORMATION_SCHEMA.COLUMN_OPTIONS "
+            "WHERE TABLE_SCHEMA = '' AND TABLE_NAME = @tbl "
+            "ORDER BY COLUMN_NAME",
+            {"tbl": tbl},
+            {"tbl": param_types.STRING},
+        )
+        opts_by_key = {(row[0], row[1]): (row[2], row[3]) for row in opt_rows}
+        expected = ("BOOL", "TRUE")
+        assert opts_by_key.get(("UpdatedAt", "allow_commit_timestamp")) == expected, opt_rows
+        assert opts_by_key.get(("RetconCommitTs", "allow_commit_timestamp")) == expected, opt_rows
+        assert ("PlainTs", "allow_commit_timestamp") not in opts_by_key, opt_rows
+
+        with retcon.Client(project, instance, database_id) as client:
+            table_meta = client.catalog.get_table(tbl)
+            assert table_meta.column_map["UpdatedAt"].allow_commit_timestamp is True
+            assert table_meta.column_map["PlainTs"].allow_commit_timestamp is False
+            assert table_meta.column_map["Meta"].allow_commit_timestamp is False
+
+            srv = RetconMCPServer(client)
+            reg = srv.registry
+
+            # 1. Insert with $commit_timestamp marker + identical JSON literal.
+            t1 = reg.call_tool("begin_turn", {"agent_id": f"cts-{uid}", "run_id": f"r-{uid}"})
+            assert t1.is_error is False
+            tid1 = t1.structured_content["turn_id"]
+
+            ins = reg.call_tool(
+                f"insert_{tbl}",
+                {
+                    "turn_id": tid1,
+                    "row": {
+                        "ItemId": "i1",
+                        "UpdatedAt": {"$commit_timestamp": True},
+                        "PlainTs": "2026-12-29T10:00:00Z",
+                        "Meta": {"$commit_timestamp": True},
+                    },
+                },
+            )
+            assert ins.is_error is False, ins.structured_content
+
+            # PendingTurns.State stores the marker, never raw spanner.commit_timestamp().
+            state_rows = _query_all(
+                database,
+                "SELECT State FROM retcon.PendingTurns WHERE TurnId = @tid",
+                {"tid": tid1},
+                {"tid": param_types.STRING},
+            )
+            state_raw = state_rows[0][0]
+            assert spanner.COMMIT_TIMESTAMP not in state_raw
+            staged_row = json.loads(state_raw)["staged_ops"][0]["row"]
+            assert staged_row["UpdatedAt"] == {"$commit_timestamp": True}
+            assert staged_row["Meta"] == {"$commit_timestamp": True}
+
+            c1 = reg.call_tool("commit_turn", {"turn_id": tid1})
+            assert c1.is_error is False, c1.structured_content
+            step1 = c1.structured_content["step_id"]
+            commit_ts1 = c1.structured_content["commit_ts"]
+
+            row1 = _query_all(
+                database,
+                f"SELECT UpdatedAt, RetconCommitTs, Meta FROM {tbl} WHERE ItemId = 'i1'",
+            )[0]
+            step_ts1 = _query_all(
+                database,
+                "SELECT CommitTs FROM retcon.AgentSteps WHERE StepId = @sid",
+                {"sid": step1},
+                {"sid": param_types.STRING},
+            )[0][0]
+            assert normalize_timestamp(row1[0]) == normalize_timestamp(step_ts1)
+            assert normalize_timestamp(row1[0]) == normalize_timestamp(row1[1])
+            assert format_timestamp_rfc3339_utc(row1[0]) == commit_ts1
+            meta_val = (
+                json.loads(row1[2].serialize()) if isinstance(row1[2], JsonObject) else row1[2]
+            )
+            assert meta_val == {"$commit_timestamp": True}
+
+            # 2. Update with $commit_timestamp marker advances UpdatedAt to new commit_ts.
+            t2 = reg.call_tool("begin_turn", {"agent_id": f"cts-{uid}", "run_id": f"r-{uid}"})
+            tid2 = t2.structured_content["turn_id"]
+            upd = reg.call_tool(
+                f"update_{tbl}",
+                {
+                    "turn_id": tid2,
+                    "row": {"ItemId": "i1", "UpdatedAt": {"$commit_timestamp": True}},
+                },
+            )
+            assert upd.is_error is False, upd.structured_content
+            c2 = reg.call_tool("commit_turn", {"turn_id": tid2})
+            assert c2.is_error is False, c2.structured_content
+            row2 = _query_all(
+                database,
+                f"SELECT UpdatedAt, RetconCommitTs FROM {tbl} WHERE ItemId = 'i1'",
+            )[0]
+            assert normalize_timestamp(row2[0]) == normalize_timestamp(row2[1])
+            assert format_timestamp_rfc3339_utc(row2[0]) == c2.structured_content["commit_ts"]
+            assert normalize_timestamp(row2[0]) > normalize_timestamp(row1[0])
+
+            # 3. Rejections: ordinary timestamp, tracking col, raw sentinel, and where predicate.
+            t3 = reg.call_tool("begin_turn", {"agent_id": f"cts-{uid}", "run_id": f"r-{uid}"})
+            tid3 = t3.structured_content["turn_id"]
+            for tool, args in (
+                (
+                    f"update_{tbl}",
+                    {
+                        "turn_id": tid3,
+                        "row": {"ItemId": "i1", "PlainTs": {"$commit_timestamp": True}},
+                    },
+                ),
+                (
+                    f"update_{tbl}",
+                    {
+                        "turn_id": tid3,
+                        "row": {"ItemId": "i1", "RetconCommitTs": {"$commit_timestamp": True}},
+                    },
+                ),
+                (
+                    f"update_{tbl}",
+                    {
+                        "turn_id": tid3,
+                        "row": {"ItemId": "i1", "UpdatedAt": spanner.COMMIT_TIMESTAMP},
+                    },
+                ),
+                (
+                    f"query_{tbl}",
+                    {"turn_id": tid3, "where": {"UpdatedAt": {"$commit_timestamp": True}}},
+                ),
+            ):
+                bad = reg.call_tool(tool, args)
+                assert bad.is_error is True, (tool, args)
+                assert bad.structured_content["error"] == "INVALID_ARGUMENT", bad.structured_content
+            reg.call_tool("abort_turn", {"turn_id": tid3})
+    finally:
+        database.update_ddl([f"DROP TABLE {tbl}"]).result(timeout=120)

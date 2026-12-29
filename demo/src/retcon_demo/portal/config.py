@@ -80,6 +80,8 @@ class ControllerConfig:
     allowed_web_sas: frozenset[str] = frozenset()
     allowed_worker_sas: frozenset[str] = frozenset()
     allowed_scheduler_sas: frozenset[str] = frozenset()
+    allowed_seed_callers: frozenset[str] = frozenset()
+    mcp_url: str = ""
     tasks_queue: str = ""
     tasks_sa: str = ""
     worker_url: str = ""
@@ -109,6 +111,8 @@ class ControllerConfig:
             allowed_web_sas=_env_emails(source, "PORTAL_ALLOWED_WEB_SA"),
             allowed_worker_sas=_env_emails(source, "PORTAL_ALLOWED_WORKER_SA"),
             allowed_scheduler_sas=_env_emails(source, "PORTAL_ALLOWED_SCHEDULER_SA"),
+            allowed_seed_callers=_env_emails(source, "PORTAL_ALLOWED_SEED_CALLERS"),
+            mcp_url=_env_required(source, "PORTAL_MCP_URL").rstrip("/"),
             tasks_queue=_env_str(source, "PORTAL_TASKS_QUEUE"),
             tasks_sa=_env_str(source, "PORTAL_TASKS_SA"),
             worker_url=_env_str(source, "PORTAL_WORKER_URL").rstrip("/"),

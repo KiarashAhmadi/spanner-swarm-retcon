@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import mcp.types as mcp_types
+from google.api_core.exceptions import Aborted, DeadlineExceeded, ServiceUnavailable
 from retcon.catalog import Catalog, TableSchema
 from retcon.client import Client, Turn
 from retcon.errors import (
@@ -44,6 +45,7 @@ from retcon_mcp.schema import (
     coerce_row_for_table,
     coerce_where_for_table,
     data_columns,
+    is_commit_timestamp_writable,
     spanner_type_to_json_schema,
     table_tool_suffix,
     to_json_safe,
@@ -143,10 +145,15 @@ def _build_where_object_schema(table: TableSchema, *, required_non_empty: bool) 
 
 def _build_insert_row_schema(table: TableSchema) -> dict[str, Any]:
     cols = data_columns(table)
+    pk_names = {col.name for col in table.pk_columns}
     return {
         "type": "object",
         "properties": {
-            col.name: spanner_type_to_json_schema(col.spanner_type, nullable=col.is_nullable)
+            col.name: spanner_type_to_json_schema(
+                col.spanner_type,
+                nullable=col.is_nullable,
+                allow_commit_timestamp=is_commit_timestamp_writable(col, pk_names),
+            )
             for col in cols
         },
         "required": [col.name for col in cols if not col.is_nullable],
@@ -163,6 +170,7 @@ def _build_update_row_schema(table: TableSchema) -> dict[str, Any]:
             col.name: spanner_type_to_json_schema(
                 col.spanner_type,
                 nullable=(False if col.name in pk_names else col.is_nullable),
+                allow_commit_timestamp=is_commit_timestamp_writable(col, pk_names),
             )
             for col in cols
         },
@@ -933,6 +941,13 @@ class ToolRegistry:
                 message=str(exc),
                 retryable=False,
                 stop=True,
+            )
+        except (Aborted, DeadlineExceeded, ServiceUnavailable) as exc:
+            return error_result(
+                code="TRANSIENT_ERROR",
+                message=f"{type(exc).__name__}: {exc}",
+                retryable=True,
+                stop=False,
             )
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, (ValueError, TypeError, KeyError)):

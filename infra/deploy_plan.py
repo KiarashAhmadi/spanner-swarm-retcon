@@ -16,6 +16,9 @@ import os
 import re
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +59,7 @@ _ALLOWED_OUTPUT_KEYS = frozenset(
         "TARGET_REV",
         "OUT_QUEUE_NAME",
         "OUT_MCP_CATALOG_REVISION",
+        "OUT_CONTROLLER_URL",
         "OUT_PORTAL_WEB_URL",
         "OUT_DASHBOARD_URL",
         "TF_VAR_controlplane_image",
@@ -1027,6 +1031,70 @@ def _cmd_catalog_decide(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_invoke_seed(args: argparse.Namespace) -> int:
+    parsed = urllib.parse.urlparse(args.url)
+    host = (parsed.hostname or "").lower()
+    is_loopback = parsed.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}
+    if not parsed.netloc or (parsed.scheme != "https" and not is_loopback):
+        return _die("seed URL must use https (or http for loopback).")
+    if args.timeout <= 0:
+        return _die("--timeout must be positive.", 2)
+
+    token = sys.stdin.read().strip() if args.token_stdin else ""
+    if not token:
+        return _die("empty seed identity token.")
+    if "\r" in token or "\n" in token:
+        return _die("seed identity token contains invalid whitespace.")
+
+    def _scrub(text: str) -> str:
+        return text.replace(token, "<redacted>")
+
+    payload = json.dumps({"enable_intake": bool(args.enable_intake)}).encode("utf-8")
+    req = urllib.request.Request(
+        args.url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=args.timeout) as resp:
+            status = int(resp.status)
+            raw = _scrub(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        try:
+            err_body = _scrub(exc.read().decode("utf-8", errors="replace").strip())
+        except OSError:
+            err_body = ""
+        if len(err_body) > 400:
+            err_body = err_body[:400] + "..."
+        detail = f": {err_body}" if err_body else ""
+        return _die(f"controller seed request failed with HTTP {exc.code}{detail}")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return _die(f"controller seed request failed ({type(exc).__name__}): {_scrub(str(exc))}")
+
+    if status != 200:
+        return _die(f"controller seed request returned unexpected HTTP {status}.")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return _die(f"controller seed response is not valid JSON: {exc}")
+    if not isinstance(data, dict) or data.get("seeded") is not True:
+        return _die(f"controller seed did not confirm seeded=true: {raw[:400]}")
+    if args.enable_intake and data.get("intake_enabled") is not True:
+        return _die(f"controller seed did not confirm intake_enabled=true: {raw[:400]}")
+    print(
+        "Controller seed succeeded "
+        f"(already_seeded={data.get('already_seeded')}, "
+        f"seed_version={data.get('seed_version')}, "
+        f"intake_enabled={data.get('intake_enabled')})."
+    )
+    return 0
+
+
 def _cmd_validate_json(args: argparse.Namespace) -> int:
     try:
         parsed = json.loads(args.raw)
@@ -1117,6 +1185,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--prior-marker-status", default="")
     sp.add_argument("--prior-marker-target", default="")
     sp.set_defaults(func=_cmd_catalog_decide)
+    sp = sub.add_parser("invoke-seed")
+    sp.add_argument("--url", required=True)
+    sp.add_argument("--token-stdin", action="store_true")
+    sp.add_argument("--enable-intake", action="store_true")
+    sp.add_argument("--timeout", type=float, default=300.0)
+    sp.set_defaults(func=_cmd_invoke_seed)
     return p
 
 
