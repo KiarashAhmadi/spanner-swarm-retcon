@@ -81,10 +81,10 @@ go test -v ./...
 
 ## Container Build
 
-`Dockerfile` performs a multi-stage build (Node 24 builds `web/dist`, Go 1.27 builds a static binary, final image is `gcr.io/distroless/static-debian12:nonroot`):
+`Dockerfile` performs a multi-stage build (Node 24 builds `web/dist`, Go 1.27 builds a static binary, final image is `gcr.io/distroless/static-debian12:nonroot`). Per the standing cloud-only policy ([D38](../docs/decisions.md)), build and push images in Google Cloud Build (no local Docker) via [infra/build-images.sh](../infra/build-images.sh), which invokes `dashboard/cloudbuild.yaml` (or `dashboard/cloudbuild.support.yaml` for `portal-web`) with `_IMAGE` and `_IMAGE_LATEST` substitutions and `CLOUD_LOGGING_ONLY` logging, publishing immutable `@sha256:...` digests to Artifact Registry:
 
 ```bash
-docker build -t retcon-dashboard:local ./dashboard
+./infra/build-images.sh --images dashboard
+# Or for the Cloud Support Portal SPA:
+./infra/build-images.sh --images portal-web
 ```
-
-Cloud Build uses `dashboard/cloudbuild.yaml` with `_IMAGE` and `_IMAGE_LATEST` substitutions and `CLOUD_LOGGING_ONLY` logging (invoked by `infra/build-images.sh`, which `infra/deploy.sh` runs).

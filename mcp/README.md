@@ -1,6 +1,6 @@
 # Retcon Spanner MCP Server (`retcon-mcp`)
 
-Model Context Protocol (MCP) server exposing any Retcon-attached Cloud Spanner database to MCP-compatible agent frameworks (ADK, LangGraph, CrewAI, or non-Python agents) on top of `retcon-sdk` (D25, D31). In-flight turn state is persisted in `retcon.PendingTurns` (no in-process turn state or handoff cache), and the streamable HTTP transport defaults to stateless (`stateless_http=True`) so successive calls for a turn can land on different instances.
+Model Context Protocol (MCP) server exposing any Retcon-attached Cloud Spanner database to MCP-compatible agent frameworks (ADK, LangGraph, CrewAI, or non-Python agents) and — under [D38](../docs/decisions.md) (M13) — serving as the sole tracked-access gateway for all callers, including trusted `IMPORT` and `HUMAN` backends (D25, D31, D38). The underlying Python engine currently resides in `sdk/` and folds into a private `_internal` subpackage under `mcp/src/retcon_mcp/` in M13.5 (never re-exported). In-flight turn state is persisted in `retcon.PendingTurns` (no in-process turn state or handoff cache), and the streamable HTTP transport defaults to stateless (`stateless_http=True`) so successive calls for a turn can land on different instances.
 
 ## Tools
 
@@ -59,11 +59,15 @@ cd mcp && uv run retcon-mcp --transport http --auth-mode none
 cd mcp && uv run retcon-mcp --transport stdio
 ```
 
-Docker build (build context is the repository root):
+## Container Build
+
+Per the standing cloud-only policy ([D38](../docs/decisions.md)), build and push images in Google Cloud Build (no local Docker) via [infra/build-images.sh](../infra/build-images.sh), which publishes an immutable `@sha256:...` digest to Artifact Registry:
 
 ```bash
-docker build -f mcp/Dockerfile -t retcon-mcp .
+./infra/build-images.sh --images mcp
 ```
+
+During the M13.2–M13.4 transition, `infra/deploy_inputs.py` stages a narrow repo-root context containing `mcp/` and `sdk/` using `MCP_CLOUDBUILD_YAML`. Once `sdk/` folds into `mcp/` in M13.5, `mcp/Dockerfile` uses the self-contained `mcp/` context with a dedicated `cloudbuild.yaml` under `mcp/`.
 
 ## Development & Tests
 

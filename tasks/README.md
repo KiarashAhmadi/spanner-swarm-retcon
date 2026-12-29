@@ -36,6 +36,6 @@ How to work this backlog:
 
 - [maintenance-iteration.md](maintenance-iteration.md) — Cleanup and faster iteration: reconcile active docs with D29–D37, remove proven unused symbols, add focused test targets, deterministic incremental image builds, and separate preview/incremental/full deployment flows (separate from M13).
 
-### Planned scope changes
+### Active scope changes
 
-- [m13-fold-sdk-into-mcp.md](m13-fold-sdk-into-mcp.md) — Fold `sdk/` into `mcp/` as private internals, migrate all remaining tracked callers onto `retcon-mcp`, and make `mcp/` a self-contained container build.
+- [m13-fold-sdk-into-mcp.md](m13-fold-sdk-into-mcp.md) (approved — D38, in progress) — Fold `sdk/` into `mcp/` as private internals, migrate all remaining tracked callers onto `retcon-mcp`, and make `mcp/` a self-contained Cloud Build container build.

@@ -2,7 +2,7 @@
 
 Go control plane for Retcon: multi-database recovery coordinator, SQL guardrail evaluator, onboarding & declarative `retcon` CLI, and Spanner DDL migration tool (see [docs/contracts.md](../docs/contracts.md) §6–§11).
 
-All persistent state lives in Cloud Spanner (`I8`), and the control plane shares only the Spanner schema and golden vectors in `schema/` with the Python SDK (`D4`). Business tables, columns, primary keys, referential topology, and recovery policies are discovered dynamically from `INFORMATION_SCHEMA` and `retcon.*` metadata tables.
+All persistent state lives in Cloud Spanner (`I8`), and the control plane shares only the Spanner schema and golden vectors in `schema/` with the Python engine in `retcon-mcp` (`D4`, `D38`). Business tables, columns, primary keys, referential topology, and recovery policies are discovered dynamically from `INFORMATION_SCHEMA` and `retcon.*` metadata tables.
 
 ## Binaries (`cmd/`)
 
@@ -77,10 +77,8 @@ From the repository root, `make check` runs all offline checks and `make check-i
 
 ## Container Build
 
-[Dockerfile](Dockerfile) builds static Linux binaries for `coordinator`, `guard`, and `retcon` into a single `gcr.io/distroless/static-debian12:nonroot` image:
+[Dockerfile](Dockerfile) builds static Linux binaries for `coordinator`, `guard`, and `retcon` into a single `gcr.io/distroless/static-debian12:nonroot` image. Per the standing cloud-only policy ([D38](../docs/decisions.md)), build and push images in Google Cloud Build (no local Docker) using [infra/build-images.sh](../infra/build-images.sh), which invokes [cloudbuild.yaml](cloudbuild.yaml) with `_IMAGE` and `_IMAGE_LATEST` substitutions and publishes an immutable `@sha256:...` digest to Artifact Registry:
 
 ```bash
-docker build -t retcon-controlplane:local ./controlplane
+./infra/build-images.sh --images controlplane
 ```
-
-Cloud Build uses [cloudbuild.yaml](cloudbuild.yaml) with `_IMAGE` and `_IMAGE_LATEST` substitutions (invoked by [infra/build-images.sh](../infra/build-images.sh) and [infra/deploy.sh](../infra/deploy.sh)).

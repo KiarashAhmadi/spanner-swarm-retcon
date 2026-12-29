@@ -1,6 +1,6 @@
 # Schema
 
-This directory holds the core Cloud Spanner DDL that serves as the sole contract between the Go control plane (`controlplane/`) and the Python agent SDK (`sdk/`) (D4). Domain schemas live outside `schema/` (for example, the e-commerce demo schema lives in [demo/schema/support_swarm.sql](../demo/schema/support_swarm.sql) and the neutral integration-test fixture lives in `controlplane/internal/testdb/testdata/generic_fixture.sql`).
+This directory holds the core Cloud Spanner DDL that serves as the sole contract between the Go control plane (`controlplane/`) and the Python engine in `retcon-mcp` (currently in `sdk/`, folding into `mcp/` private internals under M13 per [D38](../docs/decisions.md); D4). Domain schemas live outside `schema/` (for example, the e-commerce demo schema lives in [demo/schema/support_swarm.sql](../demo/schema/support_swarm.sql) and the neutral integration-test fixture lives in `controlplane/internal/testdb/testdata/generic_fixture.sql`).
 
 - Core migrations live in `migrations/` (`0001_<name>.sql`, ...) and are applied in lexical order in a single create-database operation (optionally alongside workload DDL passed via `migrate.CreateDatabaseWithExtraDDL` / `withdb --extra-ddl`).
 - Statements are `;`-separated with `--` line comments; `${DATABASE}` is substituted with the target database ID by the migration loader.

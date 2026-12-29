@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Retcon implements live, zero-stop-the-world causal recovery for AI agent swarms on Cloud Spanner: every agent turn records lineage transactionally so a poisoned causal cone can be contained, undone, replayed, and audited without stopping healthy traffic.
-Status: M0–M12 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 withdrawn and M4.3 dropped by D28; external actions and the dispatcher removed in M11 per D34/D35; drift detector and Change Stream requirement removed in M12 per D36/D37; M13 remains a separate, unaccepted proposal and does not replace D29).
+Status: M0–M12 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 withdrawn and M4.3 dropped by D28; external actions and the dispatcher removed in M11 per D34/D35; drift detector and Change Stream requirement removed in M12 per D36/D37). M13 is approved (D38) and in progress: `retcon-mcp` becomes the sole tracked-access gateway once M13.2–M13.5 complete, superseding the standalone-SDK clauses of D1, D4, D25, and D29 (M13.1 complete).
 
 ## Read First
 
@@ -15,14 +15,14 @@ Status: M0–M12 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.
 
 - `controlplane/` — Go control plane: multi-database `coordinator`, SQL rule `guard`, onboarding/declarative `retcon` CLI (`inspect`, `attach`, `detach`, `upgrade`, `retire-actions`, `views`, `apply`, `registry`), `migrate` CLI, and internal packages.
 - `dashboard/` — Standalone operator dashboard: Go IAP-verifying reverse proxy (with multi-DB routing, server-side identity stamping, and 403 trigger restriction) and React/Vite/TypeScript SPA (`dashboard/web/`).
-- `sdk/` — Python library (`retcon-sdk`, D29) used inside `retcon-mcp` and trusted in-process code (such as the demo and test harnesses) for single-snapshot reads, lineage capture, read-only policy checks, and quarantine-gated commits; agents connect through `retcon-mcp` with no Spanner IAM.
-- `mcp/` — Python MCP server (`retcon-mcp`, D25, D29–D32) exposing Retcon-tracked Spanner tables, durable pending turns, caller identity bindings, and operator-registered named queries over stdio and streamable HTTP (`/mcp` and `GET /health`).
+- `sdk/` — Python library (`retcon-sdk`, D29; superseded as a standalone package by D38 and being folded into private `retcon_mcp._internal` internals in M13.5 after callers migrate in M13.2–M13.4) providing single-snapshot reads, lineage capture, read-only policy checks, and quarantine-gated commits.
+- `mcp/` — Python MCP server (`retcon-mcp`, D25, D29–D32, D38) exposing Retcon-tracked Spanner tables, durable pending turns, caller identity bindings, and operator-registered named queries over stdio and streamable HTTP (`/mcp` and `GET /health`); the sole tracked-access gateway once M13 completes.
 - `schema/` — Cloud Spanner DDL migrations (`0001_retcon_core.sql`) and shared golden vectors (`rowkey_vectors.json`); the sole contract shared between Go and Python.
 - `demo/` — E-commerce support swarm proof-of-concept workload and Cloud Support Portal (M10).
 - `e2e/` — Cross-component integration, brownfield attach, MCP recovery, PoC demo, offline deploy-wrapper, and deployed smoke tests.
 - `infra/` — Reusable Terraform modules (`infra/terraform/`), `retcon.example.yaml`, Spanner setup scripts, Terraform deploy/teardown wrappers, and the documented pre-Terraform `infra/teardown-legacy.sh` tool.
 - `docs/` — High-level design, invariants, binding contracts, guardrails guide, Spanner notes, decisions, and open questions.
-- `tasks/` — Milestone task backlog (M0–M12 complete; deferred items noted per file; M13 is a separate proposal; cleanup and faster-iteration work is tracked in `tasks/maintenance-iteration.md`) with dependencies, owned files, and done criteria.
+- `tasks/` — Milestone task backlog (M0–M12 complete; deferred items noted per file; M13 approved per D38 and in progress; cleanup and faster-iteration work tracked in `tasks/maintenance-iteration.md`) with dependencies, owned files, and done criteria.
 
 ## Commands
 
@@ -42,7 +42,9 @@ Status: M0–M12 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.
 - When you learn something new about Cloud Spanner, record it in [docs/spanner-notes.md](docs/spanner-notes.md) and say how it was checked (real instance or public docs).
 - Tests run on a real Cloud Spanner instance; there is no emulator (D5). Create a temporary database per run, drop it afterwards even if the run fails, and never touch a database your run didn't create.
 - Never commit project IDs, instance names, credentials, or internal URLs (private doc links, internal package proxies). The repo is public.
-- Ask the owner before creating any billable Google Cloud resource. Temporary databases inside the approved test instance don't need asking.
+- **No local Docker (standing cloud policy, D38).** Build container images in Google Cloud Build via `infra/build-images.sh`, publish them to Artifact Registry, and verify deployments only against live Cloud Run revisions pinned to immutable `@sha256:...` digests. Local Docker is neither a prerequisite nor a fallback; a successful build alone does not prove a deployment works.
+- **Current Retcon project only (D38).** Creating and deploying billable Google Cloud infrastructure (including temporary databases, Cloud Build, Cloud Run, real-Gemini acceptance, and deployed smoke runs) is authorized in the single GCP project already configured for Retcon, without repeated cost prompts. Always verify the target from the repository's private ignored configuration (`.env` and Terraform backend config) before provisioning, and pass `--project="$RETCON_SPANNER_PROJECT"` (and export `CLOUDSDK_CORE_PROJECT`); never treat an arbitrary ambient/default `gcloud` project as approved, and stop immediately if the target is ambiguous or differs. Other GCP projects remain out of scope — ask the owner before touching or creating resources in any other project. If Google Cloud authentication fails, ask the owner to refresh it.
+- **Preserve safeguards & mandatory non-container checks.** Use temporary run-owned databases (`withdb`) and isolated run-owned stacks/fixtures (unique short prefixes `<= 15` chars, explicit isolated Terraform state prefixes, root-scoped `TF_DATA_DIR`, and dedicated run-owned databases) for mutating and deployed verification. Review Terraform plans, keep deletion protections, never overwrite or destroy existing pre-existing stacks or shared `retcon/build` infrastructure, clean up ephemeral resources created for the run, and report anything intentionally left running. Formatting, linting, unit tests (`make check`), Terraform validation (`make check-terraform`), and the real-Spanner integration harness (`make check-integration`) still run without local containers and do not substitute for deployed verification; if cloud verification is blocked, report the specific blocker and leave the gate open.
 
 ## Definition of Done
 
