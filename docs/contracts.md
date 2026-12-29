@@ -2,6 +2,8 @@
 
 Binding shared contract across the Go control plane (`controlplane/`), operator dashboard (`dashboard/`), Python agent SDK (`sdk/`), schema (`schema/`), demo (`demo/`), and end-to-end tests (`e2e/`). Do not deviate without agreement across all affected components.
 
+> **Planned scope change (M12, [D36, D37](decisions.md)):** The drift detector (`retcon-detector`), drift reporting fields on `GET /v1/overview`, `databases[].drift` / `databases[].stream` manifest settings, the CLI `--stream` flag, detector webhooks, quarantine Pub/Sub notifications, and the `RetconChanges` Change Stream requirement are being removed across M12.2–M12.5. Sections below remain binding for current code until their corresponding sub-task removes them. During transition, see [infra/README.md — Removing the drift detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook) for compatibility, subscriber checks, and rollback rules.
+
 ## 1. Row Key Encoding
 
 - `RowKey` is a compact JSON array of primary-key parts encoded as canonical strings, in primary-key ordinal order: e.g. `["c42"]`, `["42","a"]`.

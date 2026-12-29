@@ -4,6 +4,8 @@ A support agent mistakes a customer's claim of VIP status for a verified fact. O
 
 Restoring the database to a point before the mistake would also discard the email correction. Restoring just the customer row would still leave the derived memories and refund requests in place. **Retcon follows the dependencies of a bad decision rather than rolling back a time range.** It stops affected work, repairs what it can, and leaves unrelated traffic running.
 
+> **Planned scope change (M12, [D36, D37](decisions.md)):** The drift detector (`retcon-detector`), external-write classification, drift reporting, external-mutation alert generation, detector webhooks, quarantine Pub/Sub notifications, and the `RetconChanges` Change Stream requirement are being removed across M12.2–M12.5 so Retcon focuses on tracked agent work in Cloud Spanner (direct edits to quarantined rows remain protected during MVCC resolution under I7). Sections below still describe current runtime behavior until each component is updated. See [infra/README.md — Removing the drift detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook) for the cutover runbook.
+
 ## 1. What Retcon recovers
 
 The unit of recovery is a **step**: one committed agent turn. An operator or guardrail identifies the bad step. Retcon does not decide whether a model's answer was wrong.

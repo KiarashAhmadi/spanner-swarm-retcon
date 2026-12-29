@@ -9,6 +9,8 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
 
 > **Upgrading pre-M11.5 databases:** Fresh installs omit the retired external-action objects ([D34, D35](../docs/decisions.md)). Existing databases keep them until dropped explicitly via `retcon retire-actions --apply` (see [infra/README.md](../infra/README.md#removing-external-actions-m11-cutover-runbook)); `retcon upgrade` stays additive and never drops them.
 
+> **Planned scope change (M12.4, [D36, D37](../docs/decisions.md)):** `RetconChanges`, `retcon.DriftEvents`, `retcon.DriftRules`, and `retcon.StreamPartitions` will be omitted from fresh installs in M12.4, while `retcon.Alerts`, `retcon.RetconGraph`, and `version_retention_period` remain. `retcon upgrade` stays strictly additive (D20) and leaves existing streams and drift tables untouched with an informational warning; operators drop them explicitly via SQL after verifying subscribers and ownership (see [infra/README.md](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook)).
+
 ## Row Key Encoding (`rowkey_vectors.json`)
 
 `RowKey` is a compact JSON array of primary-key parts encoded as canonical strings in primary-key ordinal order (e.g. `["c42"]`, `["42","a"]`), with no extra whitespace and no HTML escaping. All 7 Cloud Spanner scalar primary-key types are supported: `STRING`, `INT64`, `BOOL` (`"true"`/`"false"`), `UUID` (lowercase hyphenated RFC 4122), `DATE` (`YYYY-MM-DD`), `TIMESTAMP` (UTC RFC3339Nano `Z` with trailing fractional zeros and trailing `.` trimmed), and `BYTES` (standard padded RFC 4648 base64, `""` for empty).

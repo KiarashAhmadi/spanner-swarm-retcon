@@ -6,7 +6,7 @@ Retcon recovers **tracked agent work**, not arbitrary database activity. The SDK
 
 **Keep:** operator flagging, Guard rules and triggers, Guard alerts, quarantine and commit checks, clean views, graph traversal, MVCC version retention, conflict review, internal handoffs, and healing replay. M11 keeps drift monitoring during Dispatcher removal; M12 retires it separately.
 
-- [ ] **M12.1 Define the cutover and compatibility plan**
+- [x] **M12.1 Define the cutover and compatibility plan**
   - **Needs:** M11.6
   - **Files:** `docs/design.md`, `docs/contracts.md`, `docs/decisions.md`, `infra/README.md`, `schema/README.md`
   - **Scope:** Document the monitoring and notification paths that disappear, affected API clients and manifests, and how to identify subscribers and shared or custom streams. Order the rollout so the old worker stops before its dependencies are retired. Separate disabling the worker from any optional cleanup of historical data or resources.

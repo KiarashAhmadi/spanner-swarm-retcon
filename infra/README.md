@@ -225,6 +225,116 @@ Milestone M11 retires external actions, escrow policies, dynamic hold rules, app
    - **Stored `ACTION` policies (safety net):** If an `APPEND_REVERSAL` `mode: "ACTION"` row ever remains in `retcon.TablePolicies`, the catalog loader does not fail the database; the planner routes affected rows to human review (preserving I12) and `apply_policy` returns `409` with migration guidance.
    - **Post-checks:** Confirm `retcon inspect` reports no legacy action objects, verify `retcon.Handoffs` / `retcon_HandoffQueue` and historical lineage (`retcon.AgentSteps`, `retcon.RowWrites`, `retcon.StepInputs`, `retcon.Incidents`) remain intact, and run a recovery smoke check.
 
+## Removing the drift detector (M12 cutover runbook)
+
+Milestone M12 retires `retcon-detector`, external-write classification, drift reporting, external-mutation alert generation, detector webhooks, quarantine Pub/Sub notifications, and the `RetconChanges` Change Stream requirement ([D36, D37](../docs/decisions.md)). Retcon recovers tracked agent work, not arbitrary database activity: direct writes outside Retcon are not monitored asynchronously because their read dependencies cannot be reconstructed. Direct edits to quarantined rows remain protected during resolution by MVCC diffing (I7).
+
+> **Separate stopping from cleanup — verify ownership first:** Disabling and removing the detector worker is decoupled from optional cleanup of legacy Change Streams, Pub/Sub topics, or historical drift tables. **Never assume a Change Stream or Pub/Sub topic belongs exclusively to Retcon based on its name.** Do not destroy a shared topic or drop any Change Stream or legacy table without verifying zero external subscribers and obtaining explicit owner approval.
+
+### What disappears vs. what stays
+
+| Area | Disappears in M12 | Stays |
+| :--- | :--- | :--- |
+| **Workers & runtime paths** | `retcon-detector-<db>` Cloud Run worker pools (`cmd/detector`, `internal/drift`), external-write classification, `retcon.DriftRules` reconciliation, `retcon.DriftEvents` and `retcon.StreamPartitions` writes, and `RetconChanges` watch-list management. | `retcon-coordinator`, `retcon-dashboard`, `retcon-mcp`, `retcon-guard-<db>` (`cmd/guard`), Cloud Scheduler jobs (`resume`, `guard`), quarantine visibility and commit-gate checks (I2), `<Table>_Clean` views (`retcon views`), MVCC diffing and conflict review (I7), internal handoffs (`retcon.Handoffs`, `retcon_HandoffQueue`), healing replay (D6), and `Kind = 'RETCON'` steps (for audit attribution only). |
+| **Alerts & notifications** | New `QUARANTINED_ROW_MUTATED_EXTERNALLY` alert generation, detector webhooks (`-alert-webhook`, `RETCON_ALERT_WEBHOOK`, `alert_webhook_url`), and quarantine Pub/Sub notifications (`-notify-topic`, `RETCON_NOTIFY_TOPIC`, `retcon-quarantine-events`, `portal-quarantine-events`). | Shared `retcon.Alerts` storage and historical alert readability (including pre-M12 `QUARANTINED_ROW_MUTATED_EXTERNALLY` rows), Guard SQL rules (`retcon.GuardRules`), external machine-to-machine triggers (`POST /v1/triggers`, `retcon.GuardTriggers`), and Guard `GUARD_BREACH` alerts and Slack/PagerDuty/webhook delivery. |
+| **HTTP API & dashboard** | `GET /v1/overview` (and `/v1/db/{id}/overview`) drops `total_drift_events`, `recent_drift`, and `partitions` (M12.2). The dashboard removes the drift alert panel, drift-events KPI card, and change-stream partition watermark table. | `GET /v1/alerts`, `open_alerts`, `active_quarantined_rows`, `open_reviews`, `incidents_by_phase`, `total_steps`, `quarantined_steps`, and all remaining coordinator/dashboard routes. |
+| **Manifests, CLI & scripts** | `retcon.yaml` `databases[].drift` is rejected (M12.2) and `databases[].stream` is rejected (M12.4) with migration guidance. `retcon` CLI `--stream` (on `inspect`, `attach`, `detach`) is rejected (M12.4). `RETCON_WORKER_INSTANCES` (`infra/deploy.sh`) and `PORTAL_WORKER_INSTANCES` (`infra/portal-deploy.sh`) are rejected if explicitly set (M12.3). | All other `retcon.yaml` sections (`tables`, `policies`, `guards`, `queries`, etc.), `retcon inspect|attach|detach|upgrade|views|apply|registry`, and `retcon retire-actions` (for pre-M11.5 upgrades). No `retcon retire-drift` subcommand is added, and `retcon attach` / `retcon apply` do not block on leftover drift tables or streams. |
+| **Terraform inputs** | `databases[*].detector_args`, `databases[*].detector_env`, `worker_instances`, `worker_cpu`, `worker_memory`, `create_pubsub_topics`, `pubsub_topic_names`, `quarantine_events_topic`, `alert_webhook_url` (M12.3). | All other `modules/retcon` inputs. In `live/support-portal`, `worker_max_instances`, `worker_concurrency`, and the portal AI agent `worker` Cloud Run service are untouched. |
+| **Terraform resources & IAM** | `google_cloud_run_v2_worker_pool.detector`, `google_pubsub_topic.retcon`, `google_pubsub_topic_iam_member.db_runtime_publisher`, and `live/runtime`'s `google_pubsub_subscription.smoke` / `google_pubsub_subscription_iam_member.smoke_subscribers` (M12.3). | `retcon-db-<id>` per-database service accounts and `roles/spanner.databaseUser` (still impersonated by `retcon-coordinator`), `retcon-smoke-agent`, all Cloud Run services/jobs/schedules, and private networking / VPC-SC resources. |
+| **Terraform outputs** | `detector_worker_pool_names`, `pubsub_topics`, and `smoke_subscriptions` (M12.3). | All remaining `modules/retcon` and `live/runtime` outputs (including `database_service_account_emails`, `guard_job_names`, `coordinator_url`, `dashboard_url`, `mcp_url`). |
+| **Schema** | Fresh installs (`0001_retcon_core.sql`, M12.4+) omit `RetconChanges`, `retcon.DriftEvents`, `retcon.DriftRules`, and `retcon.StreamPartitions`. | `retcon.Alerts`, `retcon.RetconGraph`, `version_retention_period = '7d'`, and all remaining core tables, indexes, and `retcon_HandoffQueue`. Existing drift tables and streams survive `retcon upgrade` untouched (D20). |
+
+### Fresh installs vs. existing deployments
+
+- **Fresh installs (M12.4+):** `0001_retcon_core.sql` contains no `RetconChanges` Change Stream and no `retcon.DriftEvents`, `retcon.DriftRules`, or `retcon.StreamPartitions` tables. `retcon attach` and `retcon apply` create no Change Streams. Skip the rollout below and follow Steps 1–4 directly.
+- **Existing deployments:** Follow the ordered rollout below to stop `*-detector-*` worker pools and update manifests, API clients, images, and Terraform while leaving existing Change Streams and drift tables intact. Treat dropping legacy streams or drift tables as a separate, optional, owner-approved step.
+- **This repository's own GCP project (D37):** Because nothing outside Retcon is deployed there, update `infra/terraform/live/support-portal` in place: stop `portal-detector-support-portal` first, verify zero external subscribers, apply with `--allow-deletions` to destroy the detector worker pool, `portal-quarantine-events` topic, and publisher IAM, and explicitly drop `RetconChanges`, `retcon.DriftEvents`, `retcon.DriftRules`, and `retcon.StreamPartitions` from `support-portal`. Remove `drift:` from local `retcon.yaml`. For verification, run `make check-demo` and a temporary `infra/terraform/live/runtime` stack with `--smoke-fixtures` for `make smoke-deployed`, then destroy `live/runtime` and its two temporary databases.
+
+### Identifying subscribers and shared or custom streams
+
+Before retiring any Pub/Sub topic or altering/dropping any Change Stream, inventory every potential consumer. **Never assume ownership from a name** such as `RetconChanges`, `retcon-quarantine-events`, `portal-quarantine-events`, or a custom name passed via `quarantine_events_topic`, `--stream`, or `databases[].stream` — Dataflow pipelines, analytics jobs, or other internal services may share them.
+
+1. **Pub/Sub topics and subscriptions** (check both Terraform-managed topics and any custom topic configured via `quarantine_events_topic`, `-notify-topic`, or `RETCON_NOTIFY_TOPIC`):
+   ```bash
+   gcloud pubsub topics list-subscriptions "<topic>" --project="$RETCON_SPANNER_PROJECT"
+   gcloud pubsub subscriptions describe "<subscription>" --project="$RETCON_SPANNER_PROJECT"
+   gcloud pubsub topics get-iam-policy "<topic>" --project="$RETCON_SPANNER_PROJECT"
+   ```
+   Also inspect Cloud Monitoring Pub/Sub publish/pull metrics for unexpected clients (and verify webhook targets configured via `alert_webhook_url` / `-alert-webhook` / `RETCON_ALERT_WEBHOOK`), and confirm with the owning team that no paused or external consumer expects messages on the topic.
+
+2. **Cloud Spanner Change Streams** (run read-only against every attached database):
+   ```sql
+   -- List every Change Stream and the tables it watches (regardless of stream name).
+   SELECT cs.CHANGE_STREAM_NAME, cs.ALL, cst.TABLE_SCHEMA, cst.TABLE_NAME
+   FROM INFORMATION_SCHEMA.CHANGE_STREAMS cs
+   LEFT JOIN INFORMATION_SCHEMA.CHANGE_STREAM_TABLES cst
+     ON cs.CHANGE_STREAM_NAME = cst.CHANGE_STREAM_NAME
+   ORDER BY cs.CHANGE_STREAM_NAME, cst.TABLE_SCHEMA, cst.TABLE_NAME;
+
+   -- List explicit column-level watches (e.g. RetconStepId / RetconCommitTs, which can block --drop-columns).
+   SELECT CHANGE_STREAM_NAME, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME
+   FROM INFORMATION_SCHEMA.CHANGE_STREAM_COLUMNS
+   ORDER BY CHANGE_STREAM_NAME, TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME;
+
+   -- List streams checkpointed by the detector itself (when retcon.StreamPartitions exists).
+   SELECT StreamName, MAX(Watermark) AS last_watermark, COUNT(*) AS partitions
+   FROM retcon.StreamPartitions
+   GROUP BY StreamName
+   ORDER BY StreamName;
+   ```
+   Because Spanner metadata does not list active readers of a Change Stream, also inspect **Cloud Monitoring** (Spanner change-stream read traffic after stopping the detector), **database IAM** (`gcloud spanner databases get-iam-policy "$RETCON_DATABASE" --instance="$RETCON_SPANNER_INSTANCE"` for principals other than `retcon-db-<id>`), and obtain **explicit owner confirmation** (a paused Dataflow job or batch consumer will not appear in live metrics).
+
+### Ordered rollout (stop worker before retiring dependencies)
+
+1. **Inventory subscribers and confirm ownership.** Complete the Pub/Sub, webhook, and Change Stream checks above for every attached database. Migrate any downstream consumer that relied on `retcon-quarantine-events` or `alert_webhook_url`, and record owner confirmation for every topic or stream you intend to remove.
+2. **Stop `*-detector-*` worker pools first.** Stop every running detector before removing topics, publisher IAM, manifests, or streams so no worker races against disappearing dependencies.
+   - On pre-M12.3 code, scale `worker_instances = 0` (for example `RETCON_WORKER_INSTANCES=0 ./infra/deploy.sh` or `PORTAL_WORKER_INSTANCES=0 ./infra/portal-deploy.sh`, or `./infra/teardown.sh --pause` / `./infra/portal-teardown.sh --pause`; note that `--pause` also pauses Cloud Scheduler jobs, and on the support portal disables intake and pauses the Cloud Tasks queue).
+   - Wait until every `*-detector-*` worker pool reports `0` active instances before continuing (verify via `gcloud run worker-pools describe "<pool>" --region="$RETCON_REGION" --project="$RETCON_SPANNER_PROJECT"`).
+3. **Update manifests, API clients, scripts, and images.**
+   - Remove `databases[].drift` (and `databases[].stream` on M12.4+) from `retcon.yaml` and any support-portal manifest derivatives.
+   - Remove `--stream` from any automated `retcon inspect`, `retcon attach`, or `retcon detach` calls, and unset `RETCON_WORKER_INSTANCES` / `PORTAL_WORKER_INSTANCES` in automation (wrapper scripts fail fast when either is set starting in M12.3).
+   - Update `GET /v1/overview` (and `/v1/db/{id}/overview`) callers to ignore or remove `total_drift_events`, `recent_drift`, and `partitions`. `GET /v1/alerts` and `open_alerts` are unchanged.
+   - Build and deploy the new M12 `controlplane` and `dashboard` images (plus `portal-backend` / `portal-web` if used).
+4. **Detach shared Pub/Sub topics and apply Terraform.**
+   - In any custom Terraform root calling `modules/retcon`, remove the retired inputs and any references to removed outputs (`detector_worker_pool_names`, `pubsub_topics`, `smoke_subscriptions`).
+   - If a Terraform-managed Pub/Sub topic is shared, has **any** non-Retcon subscriber, or lacks confirmed exclusive ownership, detach it from Terraform state **before** running `apply` so Terraform leaves it untouched:
+     ```bash
+     terraform state rm 'module.retcon.google_pubsub_topic.retcon["quarantine_events"]'
+     ```
+   - Generate and review `terraform plan` first (`./infra/deploy.sh --plan-only` or `./infra/portal-deploy.sh --plan-only`). Verify only the expected detector worker pools, `db_runtime_publisher` IAM bindings, Retcon-exclusive Pub/Sub topics, and (when enabled) smoke subscriptions will be destroyed — and confirm `retcon-db-<id>` service accounts, `retcon-coordinator`, `retcon-dashboard`, `retcon-mcp`, and `retcon-guard-*` stay intact.
+   - Apply with `--allow-deletions` (`./infra/deploy.sh --allow-deletions` or `./infra/portal-deploy.sh --allow-deletions`).
+5. **Run `retcon upgrade --dry-run` and verify.**
+   - Run `retcon upgrade --database="$RETCON_DATABASE" --dry-run` on each attached database (and `--apply` only if additive statements are reported). Because `retcon upgrade` is strictly additive (D20), existing Change Streams, `retcon.DriftEvents`, `retcon.DriftRules`, `retcon.StreamPartitions`, and their rows survive untouched with an informational warning.
+   - Confirm the dashboard loads without drift panels, `GET /v1/alerts` still returns `GUARD_BREACH` and any historical `QUARANTINED_ROW_MUTATED_EXTERNALLY` rows, and `retcon-guard-*` remains operational.
+   - The detector is now retired. Leftover drift tables and streams do not block `retcon attach` or `retcon apply` and may remain indefinitely or be removed in the separate step below.
+
+### Optional destructive cleanup (separate, owner-approved)
+
+Execute this phase **only** after the rollout above is verified, after confirming zero non-Retcon subscribers and exclusive ownership, and with **explicit owner approval**. There is no `retcon retire-drift` CLI subcommand (D37).
+
+1. **Optional export of historical data.** If audit retention is required, export `retcon.DriftEvents`, `retcon.DriftRules`, and `retcon.StreamPartitions` (for example via Cloud Spanner Export / Dataflow or SQL extract) before dropping them. Optionally export historical rows matching `SELECT * FROM retcon.Alerts WHERE Kind = 'QUARANTINED_ROW_MUTATED_EXTERNALLY'` (keep `retcon.Alerts` itself — it remains active and readable for Guard and historical alerts).
+2. **Alter or drop the Change Stream.** Only proceed after verifying `*-detector-*` pools are stopped and removed, and **never** run `DROP CHANGE STREAM` unless the stream is confirmed exclusively owned by Retcon.
+   - If the stream is **shared** with customer tables or other consumers that only need non-`retcon` tables, narrow its watch list instead of dropping it (list only the remaining tables to keep):
+     ```sql
+     ALTER CHANGE STREAM <stream_name> SET FOR <remaining_table_1>, <remaining_table_2>;
+     ```
+   - If the stream is **exclusively owned by Retcon** and has zero remaining subscribers:
+     ```sql
+     DROP CHANGE STREAM <stream_name>;
+     ```
+3. **Drop the legacy drift tables.** Once no Change Stream watches them, apply the following DDL explicitly (e.g., via `gcloud spanner databases ddl update`):
+   ```sql
+   DROP TABLE retcon.DriftEvents;
+   DROP TABLE retcon.DriftRules;
+   DROP TABLE retcon.StreamPartitions;
+   ```
+4. **Effect on `retcon detach`.** `retcon detach --all` refuses and reports every Change Stream referencing any `retcon.*` table (regardless of stream name) rather than silently dropping a stream (D37); `retcon detach --drop-columns` likewise refuses when a Change Stream blocks dropping `RetconStepId` or `RetconCommitTs`. Alter or drop every blocking stream above before running `retcon detach`.
+
+### Rollback
+
+- **Before optional destructive cleanup (and before deleting a Retcon-exclusive Pub/Sub topic):** Legacy drift tables, historical rows, and the Change Stream remain intact. Revert to the pre-M12 `controlplane` and `dashboard` images, restore `drift:` / `stream:` in `retcon.yaml`, revert Terraform configuration (re-importing any topic detached with `terraform state rm` via `terraform import` if Terraform should manage it again), and restore `worker_instances = 1` (or re-run `./infra/deploy.sh`) to restart the detector. If the detector stayed stopped longer than the Change Stream's `retention_period`, previously checkpointed partitions will have expired and must be restarted from a newer `-start-ts`.
+- **After optional destructive cleanup (or after dropping a stream or Pub/Sub topic):** Dropping a Change Stream, Pub/Sub topic, or `retcon.DriftEvents` / `retcon.DriftRules` / `retcon.StreamPartitions` table is irreversible. Recreate the Change Stream and legacy tables from pre-M12 DDL (or restore from a Cloud Spanner backup taken before cleanup and reload exported rows if needed), recreate any deleted Pub/Sub topic and subscriptions, and then revert images, manifests, and Terraform as above. A newly created Change Stream captures changes only from its creation time onward.
+
 ## Identity-Aware Proxy (IAP) & Local Dashboard Dev
 
 `modules/retcon` enables Cloud Run native IAP (`iap_enabled = true`), grants the project's IAP service agent (`service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com`) `roles/run.invoker` on `retcon-dashboard`, and grants each principal in `dashboard_iap_members` `roles/iap.httpsResourceAccessor`.
