@@ -172,13 +172,15 @@ init_portal() {
 }
 
 apply_portal() {
-  local plan_file
+  local plan_file plan_json deletions
   plan_file="$(mktemp "${TMP_DIR}/portal.tfplan.XXXXXX")"
+  plan_json="$(mktemp "${TMP_DIR}/portal.tfplan.json.XXXXXX")"
   terraform -chdir="${PORTAL_DIR}" plan -out="${plan_file}" -input=false
-  local deletions
-  deletions="$(terraform -chdir="${PORTAL_DIR}" show -json "${plan_file}" | python3 - <<'PY'
+  terraform -chdir="${PORTAL_DIR}" show -json "${plan_file}" > "${plan_json}"
+  deletions="$(python3 - "${plan_json}" <<'PY'
 import json, sys
-plan = json.load(sys.stdin)
+with open(sys.argv[1], encoding="utf-8") as fh:
+    plan = json.load(fh)
 for rc in plan.get("resource_changes") or []:
     actions = (rc.get("change") or {}).get("actions") or []
     if "delete" in actions:
@@ -187,6 +189,7 @@ for rc in plan.get("resource_changes") or []:
             print(addr)
 PY
 )"
+  rm -f "${plan_json}"
   if [[ -n "${deletions}" && "${ALLOW_DELETIONS}" != true ]]; then
     echo "Error: Terraform plan for infra/terraform/live/support-portal includes resource deletion(s):" >&2
     while IFS= read -r addr; do
@@ -357,6 +360,12 @@ fi
 export TF_VAR_intake_enabled="${INITIAL_INTAKE}"
 
 init_portal
+if [[ -z "${TF_VAR_work_queue_name:-}" ]]; then
+  EXISTING_QUEUE="$(terraform -chdir="${PORTAL_DIR}" output -raw queue_name 2>/dev/null || true)"
+  if [[ -n "${EXISTING_QUEUE}" && "${EXISTING_QUEUE}" != "${NAME_PREFIX}-work" ]]; then
+    export TF_VAR_work_queue_name="${EXISTING_QUEUE}"
+  fi
+fi
 apply_portal
 
 QUEUE_NAME="$(terraform -chdir="${PORTAL_DIR}" output -raw queue_name)"

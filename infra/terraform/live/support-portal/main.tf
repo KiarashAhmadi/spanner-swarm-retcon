@@ -36,6 +36,7 @@ locals {
   iap_service_agent    = "service-${data.google_project.current.number}@gcp-sa-iap.iam.gserviceaccount.com"
   operator_iap_members = length(var.operator_iap_members) > 0 ? var.operator_iap_members : var.staff_iap_members
 
+  work_queue_name         = var.work_queue_name != "" ? var.work_queue_name : "${var.name_prefix}-work"
   queue_full_name         = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.work.name}"
   budget_metric_name      = "${replace(var.name_prefix, "-", "_")}_budget_exhausted"
   portal_service_id_regex = "${var.name_prefix}-(controller|worker|web)"
@@ -141,7 +142,7 @@ module "retcon" {
 resource "google_cloud_tasks_queue" "work" {
   project  = var.project_id
   location = var.region
-  name     = "${var.name_prefix}-work"
+  name     = local.work_queue_name
 
   rate_limits {
     max_concurrent_dispatches = var.max_concurrent_dispatches
@@ -720,7 +721,7 @@ resource "google_monitoring_alert_policy" "portal_queue_depth" {
   conditions {
     display_name = "Queue depth > 100 for 5m"
     condition_threshold {
-      filter          = "resource.type=\"cloud_tasks_queue\" AND resource.labels.location=\"${var.region}\" AND resource.labels.queue_id=\"${var.name_prefix}-work\" AND metric.type=\"cloudtasks.googleapis.com/queue/depth\""
+      filter          = "resource.type=\"cloud_tasks_queue\" AND resource.labels.location=\"${var.region}\" AND resource.labels.queue_id=\"${local.work_queue_name}\" AND metric.type=\"cloudtasks.googleapis.com/queue/depth\""
       duration        = "300s"
       comparison      = "COMPARISON_GT"
       threshold_value = 100

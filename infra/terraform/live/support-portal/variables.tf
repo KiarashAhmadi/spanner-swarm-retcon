@@ -120,6 +120,12 @@ variable "worker_concurrency" {
   default     = 2
 }
 
+variable "work_queue_name" {
+  description = "Optional override for the Cloud Tasks queue name (defaults to <name_prefix>-work; useful when recreating within GCP's 7-day queue-name tombstone window)."
+  type        = string
+  default     = ""
+}
+
 variable "max_concurrent_dispatches" {
   description = "Maximum concurrent dispatches configured on the portal Cloud Tasks queue."
   type        = number

@@ -269,15 +269,18 @@ if [[ "${PLAN_ONLY}" == true ]]; then
 fi
 
 PLAN_FILE="$(mktemp)"
+PLAN_JSON="$(mktemp)"
 cleanup_plan() {
-  rm -f "${PLAN_FILE}"
+  rm -f "${PLAN_FILE}" "${PLAN_JSON}"
 }
 trap cleanup_plan EXIT
 
 terraform -chdir="${RUNTIME_DIR}" plan -out="${PLAN_FILE}" -input=false
-DELETIONS="$(terraform -chdir="${RUNTIME_DIR}" show -json "${PLAN_FILE}" | python3 - <<'PY'
+terraform -chdir="${RUNTIME_DIR}" show -json "${PLAN_FILE}" > "${PLAN_JSON}"
+DELETIONS="$(python3 - "${PLAN_JSON}" <<'PY'
 import json, sys
-plan = json.load(sys.stdin)
+with open(sys.argv[1], encoding="utf-8") as fh:
+    plan = json.load(fh)
 for rc in plan.get("resource_changes") or []:
     actions = (rc.get("change") or {}).get("actions") or []
     if "delete" in actions:

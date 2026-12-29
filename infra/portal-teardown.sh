@@ -164,6 +164,9 @@ if [[ "${ACTION}" == "pause" ]]; then
     exit 1
   fi
   export TF_VAR_spanner_instance="${INSTANCE}"
+  if [[ -z "${TF_VAR_work_queue_name:-}" && -n "${QUEUE_NAME:-}" && "${QUEUE_NAME}" != "${NAME_PREFIX}-work" ]]; then
+    export TF_VAR_work_queue_name="${QUEUE_NAME}"
+  fi
 
   export TF_VAR_controlplane_image="${RETCON_CONTROLPLANE_IMAGE:-$(read_output "${OUT_JSON}" controlplane_image)}"
   export TF_VAR_dashboard_image="${RETCON_DASHBOARD_IMAGE:-$(read_output "${OUT_JSON}" dashboard_image)}"
