@@ -845,7 +845,11 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                 assert overview_resp.status_code == 200, overview_resp.text
                 overview = overview_resp.json()
                 assert overview["open_reviews"] == 2
-                assert overview["total_drift_events"] == 1
+                assert (
+                    "total_drift_events" not in overview
+                    and "recent_drift" not in overview
+                    and "partitions" not in overview
+                )
                 assert overview["quarantined_steps"] >= 1
 
                 tables_resp = httpx.get(f"{coord_url}/v1/tables", timeout=20.0)

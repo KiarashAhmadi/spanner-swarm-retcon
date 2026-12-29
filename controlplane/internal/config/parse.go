@@ -150,6 +150,9 @@ func rejectObsoleteFields(doc *yaml.Node) error {
 		if _, ok := mappingValue(dbNode, "escrow"); ok {
 			return fmt.Errorf("retcon.yaml: databases[%d].escrow is no longer supported; external actions were removed in M11 (D34); remove the escrow block — see infra/README.md, \"Removing external actions (M11 cutover runbook)\"", i)
 		}
+		if _, ok := mappingValue(dbNode, "drift"); ok {
+			return fmt.Errorf("retcon.yaml: databases[%d].drift is no longer supported; the drift detector was removed in M12 (D36); remove the drift block — see infra/README.md, \"Removing the drift detector (M12 cutover runbook)\"", i)
+		}
 		rawTables, ok := mappingValue(dbNode, "tables")
 		if !ok {
 			continue
@@ -409,13 +412,6 @@ func (db *DatabaseConfig) normalizeAndValidate() error {
 		tableTracking[tbl.Name] = tbl.Tracking
 	}
 
-	// Drift
-	if db.Drift != nil {
-		if err := db.Drift.normalizeAndValidate(); err != nil {
-			return fmt.Errorf("drift: %w", err)
-		}
-	}
-
 	// Guards
 	seenGuards := make(map[string]bool, len(db.Guards))
 	for i := range db.Guards {
@@ -577,61 +573,6 @@ func (r *ReversalConfig) normalizeAndValidate() error {
 
 	default:
 		return fmt.Errorf("invalid mode %q (expected ROW)", r.Mode)
-	}
-	return nil
-}
-
-func (d *DriftConfig) normalizeAndValidate() error {
-	seen := make(map[string]bool)
-	addRule := func(table, tag string) error {
-		if table != "*" {
-			if len(table) > 260 || !store.IsValidTableName(table) {
-				return fmt.Errorf("invalid table %q", table)
-			}
-			if store.IsRetconTable(table) {
-				return fmt.Errorf("cannot define drift rule on internal table %q", table)
-			}
-		}
-		if tag == "" || len(tag) > 64 {
-			return fmt.Errorf("invalid transaction tag %q (must be 1-64 chars)", tag)
-		}
-		if idx := strings.IndexByte(tag, '*'); idx != -1 && idx != len(tag)-1 {
-			return fmt.Errorf("invalid transaction tag pattern %q ('*' is only allowed as a trailing prefix wildcard)", tag)
-		}
-		key := table + "\x00" + tag
-		if seen[key] {
-			return fmt.Errorf("duplicate drift rule for (%q, %q)", table, tag)
-		}
-		seen[key] = true
-		return nil
-	}
-
-	for i := range d.TrustedTags {
-		tt := &d.TrustedTags[i]
-		tt.Tag = strings.TrimSpace(tt.Tag)
-		if len(tt.Tables) == 0 {
-			return fmt.Errorf("trusted_tags[%d]: tables must contain at least one entry", i)
-		}
-		for j, tbl := range tt.Tables {
-			t := strings.TrimSpace(tbl)
-			tt.Tables[j] = t
-			if err := addRule(t, tt.Tag); err != nil {
-				return fmt.Errorf("trusted_tags[%d]: %w", i, err)
-			}
-		}
-	}
-
-	for i := range d.Rules {
-		r := &d.Rules[i]
-		r.Table = strings.TrimSpace(r.Table)
-		r.Tag = strings.TrimSpace(r.Tag)
-		r.Disposition = strings.ToUpper(strings.TrimSpace(r.Disposition))
-		if r.Disposition != DriftDispositionTrusted && r.Disposition != DriftDispositionDrift {
-			return fmt.Errorf("rules[%d]: invalid disposition %q (expected TRUSTED or DRIFT)", i, r.Disposition)
-		}
-		if err := addRule(r.Table, r.Tag); err != nil {
-			return fmt.Errorf("rules[%d]: %w", i, err)
-		}
 	}
 	return nil
 }

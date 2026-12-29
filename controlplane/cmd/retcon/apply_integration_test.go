@@ -131,10 +131,6 @@ databases:
       - name: ledger.ComplianceTags
         tracking: sidecar
         policy: READ_ONLY_TRACKED
-    drift:
-      trusted_tags:
-        - tag: core-batch
-          tables: ["*"]
     guards:
       - name: neg-balance
         sql: "SELECT StepId FROM retcon.AgentSteps WHERE Status = 'CLEAN'"
@@ -181,6 +177,33 @@ databases:
 		t.Fatalf("unexpected registry entries: %+v", regEntries)
 	}
 
+	// 1b. retcon apply rejects a manifest containing the removed drift: block with migration guidance.
+	driftManifestPath := filepath.Join(dir, "retcon-drift.yaml")
+	driftManifest := `apiVersion: retcon.dev/v1
+databases:
+  - id: brownfield-test
+    project: ${RETCON_SPANNER_PROJECT}
+    instance: ${RETCON_SPANNER_INSTANCE}
+    database: ${TEST_DB_NAME}
+    drift:
+      trusted_tags:
+        - tag: core-batch
+          tables: ["*"]
+`
+	if err := os.WriteFile(driftManifestPath, []byte(driftManifest), 0o600); err != nil {
+		t.Fatalf("WriteFile drift manifest: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"apply", "-f", driftManifestPath, "--dry-run"}, env, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected retcon apply to reject drift: block, got exit=0 stdout=%q", stdout.String())
+	}
+	if errOut := stderr.String(); !strings.Contains(errOut, "databases[0].drift is no longer supported") ||
+		!strings.Contains(errOut, "M12 (D36)") ||
+		!strings.Contains(errOut, "infra/README.md") {
+		t.Fatalf("expected M12 migration guidance in stderr, got %q", errOut)
+	}
+
 	// 2. First --dry-run (filtered to --database=brownfield-test) must report DDL + metadata adds and write nothing (I12).
 	stdout.Reset()
 	stderr.Reset()
@@ -194,7 +217,6 @@ databases:
 		"CREATE OR REPLACE VIEW `Accounts_Clean`",
 		"+ [add] retcon.TrackedTables Accounts",
 		"+ [add] retcon.TablePolicies Accounts",
-		"+ [add] retcon.DriftRules (*, core-batch)",
 		"+ [add] retcon.GuardRules neg-balance",
 		"+ [add] retcon.NamedQueries account_entries",
 		"+ [add] retcon.NamedQueries all_tags",
@@ -202,6 +224,9 @@ databases:
 		if !strings.Contains(dry1, want) {
 			t.Errorf("dry-run 1 output missing %q:\n%s", want, dry1)
 		}
+	}
+	if strings.Contains(dry1, "] retcon.DriftRules") {
+		t.Errorf("dry-run 1 metadata diff must not reconcile retcon.DriftRules:\n%s", dry1)
 	}
 	repAfterDry1, err := attach.Inspect(ctx, project, instance, dbID)
 	if err != nil {
@@ -252,7 +277,7 @@ databases:
 		}
 	}
 
-	// 5. Seed GuardRules.LastRunAt and unmanaged DriftRules / NamedQueries rows (I6),
+	// 5. Seed GuardRules.LastRunAt, a legacy DriftRules row, and an unmanaged NamedQueries row (I6),
 	// then update manifest to change guard interval and named query max_rows.
 	lastRunTs := time.Now().UTC().Truncate(time.Microsecond)
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
@@ -341,14 +366,15 @@ databases:
 		t.Fatalf("expected no changes after v2 apply, got:\n%s", stdout.String())
 	}
 
-	// 6. --prune removes manual-tag cleanly and subsequent --dry-run --prune prints no changes.
+	// 6. --prune removes unmanaged manual_query while leaving the legacy DriftRules row untouched,
+	// and subsequent --dry-run --prune prints no changes.
 	stdout.Reset()
 	stderr.Reset()
 	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--dry-run", "--prune"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply dry-run --prune exit=%d stderr=%q", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "- [remove] retcon.DriftRules (*, manual-tag)") {
-		t.Fatalf("expected manual-tag removal with --prune:\n%s", stdout.String())
+	if strings.Contains(stdout.String(), "retcon.DriftRules") || strings.Contains(stdout.String(), "manual-tag") {
+		t.Fatalf("legacy DriftRules row must not be read or pruned with --prune:\n%s", stdout.String())
 	}
 	if !strings.Contains(stdout.String(), "- [remove] retcon.NamedQueries manual_query") {
 		t.Fatalf("expected manual_query removal with --prune:\n%s", stdout.String())
@@ -358,6 +384,14 @@ databases:
 	stderr.Reset()
 	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--apply", "--prune"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply --prune exit=%d stderr=%q", code, stderr.String())
+	}
+
+	// Verify legacy DriftRules row survived --apply --prune untouched.
+	var gotDisp string
+	if row, err := client.Single().ReadRow(ctx, store.TableDriftRules, spanner.Key{"*", "manual-tag"}, []string{"Disposition"}); err != nil {
+		t.Fatalf("legacy DriftRules row manual-tag must remain untouched after --prune: %v", err)
+	} else if err := row.Columns(&gotDisp); err != nil || gotDisp != "TRUSTED" {
+		t.Fatalf("legacy DriftRules disposition = %q (err=%v), want TRUSTED", gotDisp, err)
 	}
 
 	stdout.Reset()

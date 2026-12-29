@@ -475,34 +475,7 @@ func ReadDatabaseState(
 		}
 	}
 
-	// 3. retcon.DriftRules
-	if cols := retconCols[store.TableDriftRules]; len(cols) > 0 {
-		iter := ro.Query(ctx, spanner.Statement{
-			SQL: `SELECT TableName, TransactionTag, Disposition FROM ` + store.TableDriftRules,
-		})
-		defer iter.Stop()
-		for {
-			row, err := iter.Next()
-			if err == iterator.Done {
-				break
-			}
-			if err != nil {
-				return nil, fmt.Errorf("read %s: %w", store.TableDriftRules, err)
-			}
-			var tbl, tag, disp string
-			if err := row.Columns(&tbl, &tag, &disp); err != nil {
-				return nil, fmt.Errorf("scan %s: %w", store.TableDriftRules, err)
-			}
-			k := DriftRuleKey{TableName: tbl, TransactionTag: tag}
-			state.DriftRules[k] = DriftRuleRow{
-				TableName:      tbl,
-				TransactionTag: tag,
-				Disposition:    disp,
-			}
-		}
-	}
-
-	// 4. retcon.GuardRules
+	// 3. retcon.GuardRules
 	if cols := retconCols[store.TableGuardRules]; len(cols) > 0 {
 		iter := ro.Query(ctx, spanner.Statement{
 			SQL: `SELECT RuleName, Query, IntervalSeconds, Mode, AlertChannels, Enabled FROM ` + store.TableGuardRules,
@@ -536,7 +509,7 @@ func ReadDatabaseState(
 		}
 	}
 
-	// 5. retcon.NamedQueries
+	// 4. retcon.NamedQueries
 	if cols := retconCols[store.TableNamedQueries]; len(cols) > 0 {
 		iter := ro.Query(ctx, spanner.Statement{
 			SQL: `SELECT QueryName, Description, Statement, Params, Sources, MaxRows, Enabled FROM ` + store.TableNamedQueries,
@@ -708,24 +681,7 @@ func buildMetadataMutations(diff *MetadataDiff) ([]*spanner.Mutation, error) {
 		muts = append(muts, spanner.Delete(store.TableTablePolicies, spanner.KeySets(keys...)))
 	}
 
-	// 3. retcon.DriftRules
-	for _, u := range diff.DriftUpserts {
-		muts = append(muts, spanner.InsertOrUpdateMap(store.TableDriftRules, map[string]any{
-			"TableName":      u.TableName,
-			"TransactionTag": u.TransactionTag,
-			"Disposition":    u.Disposition,
-			"UpdatedAt":      spanner.CommitTimestamp,
-		}))
-	}
-	if len(diff.DriftDeletes) > 0 {
-		keys := make([]spanner.KeySet, len(diff.DriftDeletes))
-		for i, k := range diff.DriftDeletes {
-			keys[i] = spanner.Key{k.TableName, k.TransactionTag}
-		}
-		muts = append(muts, spanner.Delete(store.TableDriftRules, spanner.KeySets(keys...)))
-	}
-
-	// 4. retcon.GuardRules (InsertMap leaves LastRunAt NULL; UpdateMap preserves LastRunAt)
+	// 3. retcon.GuardRules (InsertMap leaves LastRunAt NULL; UpdateMap preserves LastRunAt)
 	for _, ins := range diff.GuardInserts {
 		muts = append(muts, spanner.InsertMap(store.TableGuardRules, map[string]any{
 			"RuleName":        ins.RuleName,
@@ -754,7 +710,7 @@ func buildMetadataMutations(diff *MetadataDiff) ([]*spanner.Mutation, error) {
 		muts = append(muts, spanner.Delete(store.TableGuardRules, spanner.KeySets(keys...)))
 	}
 
-	// 5. retcon.NamedQueries
+	// 4. retcon.NamedQueries
 	for _, ins := range diff.QueryInserts {
 		vals, err := namedQueryMutationMap(ins)
 		if err != nil {

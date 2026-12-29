@@ -42,8 +42,7 @@ func (s *Service) newStrongSingle() (*spanner.ReadOnlyTransaction, error) {
 	return s.client.Single().WithTimestampBound(spanner.StrongRead()), nil
 }
 
-// GetOverview returns a consistent strong-read snapshot of system-wide KPIs,
-// newest drift events, and stream partitions.
+// GetOverview returns a consistent strong-read snapshot of system-wide KPIs.
 func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 	ro, err := s.newStrongRO()
 	if err != nil {
@@ -66,12 +65,9 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 		firstErr              error
 		openReviews           int64
 		activeQuarantinedRows int64
-		totalDriftEvents      int64
 		openAlerts            int64
 		totalSteps            int64
 		quarantinedSteps      int64
-		recentDrift           = []DriftEvent{}
-		partitions            = []PartitionStatus{}
 	)
 	recordErr := func(e error) {
 		if e == nil {
@@ -136,19 +132,6 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 
 	run(func() error {
 		n, e := querySingleCount(ctx, ro, spanner.Statement{
-			SQL: "SELECT COUNT(*) FROM retcon.DriftEvents",
-		})
-		if e != nil {
-			return fmt.Errorf("overview total_drift_events: %w", e)
-		}
-		mu.Lock()
-		totalDriftEvents = n
-		mu.Unlock()
-		return nil
-	})
-
-	run(func() error {
-		n, e := querySingleCount(ctx, ro, spanner.Statement{
 			SQL: "SELECT COUNT(*) FROM retcon.Alerts",
 		})
 		if e != nil {
@@ -181,82 +164,6 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 		return nil
 	})
 
-	run(func() error {
-		stmt := spanner.Statement{
-			SQL: `SELECT TableName, RowKey, CommitTs, ModType, ServerTransactionId, TransactionTag, DetectedAt
-			      FROM retcon.DriftEvents
-			      ORDER BY DetectedAt DESC, CommitTs DESC, TableName ASC, RowKey ASC
-			      LIMIT @limit`,
-			Params: map[string]any{
-				"limit": int64(OverviewRecentLimit),
-			},
-		}
-		iter := ro.Query(ctx, stmt)
-		defer iter.Stop()
-		got := []DriftEvent{}
-		for {
-			row, e := iter.Next()
-			if e == iterator.Done {
-				break
-			}
-			if e != nil {
-				return fmt.Errorf("overview recent_drift: %w", e)
-			}
-			var (
-				d     DriftEvent
-				txnID spanner.NullString
-				txTag spanner.NullString
-			)
-			if e := row.Columns(&d.Table, &d.RowKey, &d.CommitTs, &d.ModType, &txnID, &txTag, &d.DetectedAt); e != nil {
-				return fmt.Errorf("overview scan drift event: %w", e)
-			}
-			d.CommitTs = d.CommitTs.UTC()
-			d.DetectedAt = d.DetectedAt.UTC()
-			if txnID.Valid {
-				d.ServerTransactionID = txnID.StringVal
-			}
-			if txTag.Valid {
-				d.TransactionTag = txTag.StringVal
-			}
-			got = append(got, d)
-		}
-		mu.Lock()
-		recentDrift = got
-		mu.Unlock()
-		return nil
-	})
-
-	run(func() error {
-		stmt := spanner.Statement{
-			SQL: `SELECT StreamName, PartitionToken, StartTs, Watermark, State
-			      FROM retcon.StreamPartitions
-			      ORDER BY StreamName ASC, StartTs DESC, PartitionToken ASC`,
-		}
-		iter := ro.Query(ctx, stmt)
-		defer iter.Stop()
-		got := []PartitionStatus{}
-		for {
-			row, e := iter.Next()
-			if e == iterator.Done {
-				break
-			}
-			if e != nil {
-				return fmt.Errorf("overview partitions: %w", e)
-			}
-			var p PartitionStatus
-			if e := row.Columns(&p.StreamName, &p.PartitionToken, &p.StartTs, &p.Watermark, &p.State); e != nil {
-				return fmt.Errorf("overview scan partition: %w", e)
-			}
-			p.StartTs = p.StartTs.UTC()
-			p.Watermark = p.Watermark.UTC()
-			got = append(got, p)
-		}
-		mu.Lock()
-		partitions = got
-		mu.Unlock()
-		return nil
-	})
-
 	wg.Wait()
 	if firstErr != nil {
 		return nil, firstErr
@@ -268,21 +175,15 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 	} else {
 		asOf = asOf.UTC()
 	}
-	for i := range partitions {
-		partitions[i].LagSeconds = ComputeLagSeconds(asOf, partitions[i].Watermark, partitions[i].State)
-	}
 
 	return &Overview{
 		AsOf:                  asOf,
 		IncidentsByPhase:      incidentsByPhase,
 		OpenReviews:           openReviews,
 		ActiveQuarantinedRows: activeQuarantinedRows,
-		TotalDriftEvents:      totalDriftEvents,
 		OpenAlerts:            openAlerts,
 		TotalSteps:            totalSteps,
 		QuarantinedSteps:      quarantinedSteps,
-		RecentDrift:           recentDrift,
-		Partitions:            partitions,
 	}, nil
 }
 

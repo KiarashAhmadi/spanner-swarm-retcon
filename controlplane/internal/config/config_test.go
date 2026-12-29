@@ -39,12 +39,6 @@ databases:
           reference_column: ReversesEntryId
           incident_column: RetconIncidentId
       - {name: ledger.ComplianceTags, tracking: sidecar, policy: READ_ONLY_TRACKED}
-    drift:
-      trusted_tags:
-        - {tag: erp-sync, tables: ["*"]}
-        - {tag: "batch-*", tables: [Accounts, ledger.LedgerEntries]}
-      rules:
-        - {table: Accounts, tag: rogue-job, disposition: drift}
     guards:
       - name: refund-velocity
         sql: "SELECT StepId FROM retcon.AgentSteps WHERE Status = 'CLEAN'"
@@ -190,11 +184,6 @@ func TestParse_RejectsUnknownKeysDuplicateKeysAndInvalidConfigs(t *testing.T) {
 			name:    "invalid reversal mode",
 			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables:\n      - {name: Ledger, policy: APPEND_REVERSAL, reversal: {mode: BOGUS}}\n",
 			wantErr: "expected ROW",
-		},
-		{
-			name:    "drift wildcard in middle of tag",
-			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    drift:\n      trusted_tags:\n        - {tag: 'a*b', tables: ['*']}\n",
-			wantErr: "trailing prefix wildcard",
 		},
 		{
 			name:    "guard fractional second interval",
@@ -361,6 +350,42 @@ func TestParse_RejectsObsoleteExternalActionFieldsWithMigrationGuidance(t *testi
 	}
 }
 
+func TestParse_RejectsObsoleteDriftFieldWithMigrationGuidance(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{
+			name: "databases[0].drift trusted_tags",
+			yaml: "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    drift:\n      trusted_tags:\n        - {tag: erp-sync, tables: ['*']}\n",
+			want: `retcon.yaml: databases[0].drift is no longer supported; the drift detector was removed in M12 (D36); remove the drift block — see infra/README.md, "Removing the drift detector (M12 cutover runbook)"`,
+		},
+		{
+			name: "databases[0].drift rules",
+			yaml: "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    drift:\n      rules:\n        - {table: Accounts, tag: rogue-job, disposition: drift}\n",
+			want: `retcon.yaml: databases[0].drift is no longer supported; the drift detector was removed in M12 (D36); remove the drift block — see infra/README.md, "Removing the drift detector (M12 cutover runbook)"`,
+		},
+		{
+			name: "databases[1].drift null",
+			yaml: "apiVersion: retcon.dev/v1\ndatabases:\n  - {id: a, project: p, instance: i, database: db1}\n  - {id: b, project: p, instance: i, database: db2, drift: null}\n",
+			want: `retcon.yaml: databases[1].drift is no longer supported; the drift detector was removed in M12 (D36); remove the drift block — see infra/README.md, "Removing the drift detector (M12 cutover runbook)"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.yaml), mapEnv(nil))
+			if err == nil {
+				t.Fatalf("expected error %q, got nil", tc.want)
+			}
+			if err.Error() != tc.want {
+				t.Fatalf("error = %q, want %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
 func TestExampleManifestAndRegistryJSON(t *testing.T) {
 	examplePath := filepath.Join("..", "..", "..", "infra", "retcon.example.yaml")
 	env := mapEnv(map[string]string{
@@ -411,9 +436,6 @@ func TestI6_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *test
 		Policy:         PolicyAppendReversal,
 		ReversalConfig: `{"mode":"ROW","negate_columns":["Delta"]}`,
 	}
-	desired.DriftRules[DriftRuleKey{TableName: "*", TransactionTag: "erp-sync"}] = DriftRuleRow{
-		TableName: "*", TransactionTag: "erp-sync", Disposition: DriftDispositionTrusted,
-	}
 	desired.GuardRules["g1"] = GuardRuleRow{
 		RuleName: "g1", Query: "SELECT StepId FROM retcon.AgentSteps", IntervalSeconds: 60, Mode: GuardModeContain, Enabled: true,
 	}
@@ -446,9 +468,6 @@ func TestI6_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *test
 		ReversalConfig: `{ "negate_columns" : ["Delta"], "mode" : "ROW" }`,
 	}
 	current.TablePolicies["ExtraTable"] = TablePolicyRow{TableName: "ExtraTable", Policy: PolicyReviewAlways}
-	current.DriftRules[DriftRuleKey{TableName: "*", TransactionTag: "old-tag"}] = DriftRuleRow{
-		TableName: "*", TransactionTag: "old-tag", Disposition: DriftDispositionTrusted,
-	}
 	current.GuardRules["g1"] = GuardRuleRow{
 		RuleName: "g1", Query: "SELECT StepId FROM retcon.AgentSteps", IntervalSeconds: 120, Mode: GuardModeContain, Enabled: true,
 	}
@@ -475,7 +494,6 @@ func TestI6_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *test
 	// 1. Without --prune: unmanaged rows are left alone (I6).
 	diffNoPrune := DiffMetadata(current, desired, false)
 	if len(diffNoPrune.TrackedDeletes) != 0 || len(diffNoPrune.PolicyDeletes) != 0 ||
-		len(diffNoPrune.DriftDeletes) != 0 ||
 		len(diffNoPrune.GuardDeletes) != 0 || len(diffNoPrune.QueryDeletes) != 0 {
 		t.Fatalf("prune=false must not delete unmanaged rows: %+v", diffNoPrune)
 	}
@@ -497,10 +515,9 @@ func TestI6_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *test
 	diffPrune := DiffMetadata(current, desired, true)
 	if !reflect.DeepEqual(diffPrune.TrackedDeletes, []string{"ExtraTable"}) ||
 		!reflect.DeepEqual(diffPrune.PolicyDeletes, []string{"ExtraTable"}) ||
-		len(diffPrune.DriftDeletes) != 1 ||
 		!reflect.DeepEqual(diffPrune.GuardDeletes, []string{"old-guard"}) ||
 		!reflect.DeepEqual(diffPrune.QueryDeletes, []string{"old_query"}) {
-		t.Fatalf("prune=true expected deletes across all 5 tables: %+v", diffPrune)
+		t.Fatalf("prune=true expected deletes across all 4 tables: %+v", diffPrune)
 	}
 
 	// 3. Matching state produces an empty diff (I12 idempotency).

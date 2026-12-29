@@ -90,7 +90,7 @@ export function GovernanceView() {
         <div>
           <h1 className="page-title">Policies &amp; alerts</h1>
           <p className="page-subtitle">
-            Inspect read-only guard and quarantine alerts and review per-table recovery policies
+            Inspect read-only guard and historical alerts and review per-table recovery policies
             {activeDb ? (
               <>
                 {' '}
@@ -152,7 +152,7 @@ export function GovernanceView() {
               <EmptyState
                 icon="notifications_off"
                 title="No alerts recorded"
-                description="External writes to quarantined rows and guard-rule preview breaches appear here."
+                description="Guard-rule breaches appear here alongside any historical pre-M12 alerts."
               />
             </div>
           ) : (

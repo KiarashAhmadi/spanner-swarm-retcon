@@ -33,10 +33,6 @@ databases:
       - name: AgentMemory
         tracking: inline
         policy: MVCC_RESTORE
-    drift:
-      trusted_tags:
-        - tag: legacy-sync
-          tables: ["*"]
     guards:
       - name: refund-velocity
         sql: >-
@@ -101,10 +97,6 @@ databases:
       - name: ledger.ComplianceTags
         tracking: sidecar
         policy: READ_ONLY_TRACKED
-    drift:
-      trusted_tags:
-        - tag: core-batch
-          tables: ["*"]
     guards:
       - name: negative-balance-guard
         sql: >-

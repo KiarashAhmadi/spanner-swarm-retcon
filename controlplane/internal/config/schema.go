@@ -23,10 +23,6 @@ const (
 	KeyGenUUID            = "GENERATE_UUID"
 	KeyGenCommitTimestamp = "COMMIT_TIMESTAMP"
 
-	// Drift rule dispositions (re-exported from store).
-	DriftDispositionTrusted = store.DriftDispositionTrusted
-	DriftDispositionDrift   = store.DriftDispositionDrift
-
 	// Guard modes (re-exported from store).
 	GuardModeContain = store.GuardModeContain
 	GuardModePreview = store.GuardModePreview
@@ -54,7 +50,6 @@ type DatabaseConfig struct {
 	Retention      string        `yaml:"retention,omitempty"`
 	HiddenColumns  string        `yaml:"hidden_columns,omitempty"`
 	Tables         []TableConfig `yaml:"tables,omitempty"`
-	Drift          *DriftConfig  `yaml:"drift,omitempty"`
 	Guards         []GuardConfig `yaml:"guards,omitempty"`
 	Queries        []QueryConfig `yaml:"queries,omitempty"`
 }
@@ -77,25 +72,6 @@ type ReversalConfig struct {
 	SetColumns      map[string]any    `yaml:"set_columns,omitempty" json:"set_columns,omitempty"`
 	ReferenceColumn string            `yaml:"reference_column,omitempty" json:"reference_column,omitempty"`
 	IncidentColumn  string            `yaml:"incident_column,omitempty" json:"incident_column,omitempty"`
-}
-
-// DriftConfig declares legacy-traffic drift rules for retcon.DriftRules.
-type DriftConfig struct {
-	TrustedTags []TrustedTagConfig `yaml:"trusted_tags,omitempty"`
-	Rules       []DriftRuleConfig  `yaml:"rules,omitempty"`
-}
-
-// TrustedTagConfig expands to TRUSTED rows in retcon.DriftRules for each listed table.
-type TrustedTagConfig struct {
-	Tag    string   `yaml:"tag"`
-	Tables []string `yaml:"tables"`
-}
-
-// DriftRuleConfig declares an explicit row in retcon.DriftRules.
-type DriftRuleConfig struct {
-	Table       string `yaml:"table"`
-	Tag         string `yaml:"tag"`
-	Disposition string `yaml:"disposition"`
 }
 
 // GuardConfig declares one SQL guard rule stored in retcon.GuardRules.

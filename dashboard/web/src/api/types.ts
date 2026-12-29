@@ -35,7 +35,6 @@ export type ReviewReason =
   | 'CONSTRAINT_VIOLATION';
 export type ReviewStatus = 'OPEN' | 'RESOLVED';
 export type ReviewChoice = 'keep_current' | 'restore_base' | 'apply_policy';
-export type StreamState = 'CREATED' | 'RUNNING' | 'FINISHED';
 export type LineageDirection = 'both' | 'forward' | 'upstream';
 export type AlertSeverity = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL' | string;
 
@@ -118,37 +117,14 @@ export interface HandoffRecord {
   created_at?: string;
 }
 
-export interface DriftEvent {
-  table?: string;
-  table_name?: string;
-  row_key: string;
-  commit_ts: string;
-  mod_type: string;
-  transaction_tag?: string | null;
-  server_transaction_id?: string | null;
-  detected_at: string;
-}
-
-export interface StreamPartition {
-  stream_name: string;
-  partition_token: string;
-  state: StreamState;
-  start_ts: string;
-  watermark: string;
-  lag_seconds: number;
-}
-
 export interface OverviewResponse {
   as_of: string;
   incidents_by_phase: Record<string, number>;
   open_reviews: number;
   open_alerts?: number;
   active_quarantined_rows: number;
-  total_drift_events: number;
   total_steps: number;
   quarantined_steps: number;
-  recent_drift: DriftEvent[];
-  partitions: StreamPartition[];
 }
 
 export interface Incident {

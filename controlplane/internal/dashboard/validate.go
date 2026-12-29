@@ -2,7 +2,6 @@ package dashboard
 
 import (
 	"fmt"
-	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -178,19 +177,6 @@ func ValidateDiffTimestamp(commitTs, asOf time.Time) error {
 		return fmt.Errorf("%w: commit_ts %s is in the future", ErrInvalidInput, commitTs.UTC().Format(time.RFC3339Nano))
 	}
 	return nil
-}
-
-// ComputeLagSeconds returns non-negative watermark lag in seconds rounded to
-// millisecond precision. Finished partitions return 0.
-func ComputeLagSeconds(asOf, watermark time.Time, state string) float64 {
-	if state == store.StreamStateFinished {
-		return 0
-	}
-	lag := asOf.UTC().Sub(watermark.UTC()).Seconds()
-	if lag <= 0 {
-		return 0
-	}
-	return math.Round(lag*1000) / 1000
 }
 
 func paginate[T any](items []T, page Page) (trimmed []T, hasMore bool, nextOffset int) {

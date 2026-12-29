@@ -4,24 +4,10 @@ import { api, ApiError } from '../api/client';
 import { useApp } from '../context/AppContext';
 import { GlassSurface } from '../glass/GlassSurface';
 import { useAsync } from '../hooks/useAsync';
-import {
-  formatDuration,
-  formatNumber,
-  formatRelative,
-  formatRowKey,
-  formatTimestamp,
-  shortId,
-  tableRowUrl,
-} from '../utils/format';
+import { formatNumber, formatRelative } from '../utils/format';
 import { ConfirmDialog } from '../components/Dialog';
 import { Icon } from '../components/Icon';
-import {
-  Badge,
-  EmptyState,
-  ErrorBanner,
-  phaseTone,
-  SkeletonRows,
-} from '../components/Primitives';
+import { Badge, ErrorBanner, phaseTone } from '../components/Primitives';
 import { useToast } from '../components/Toast';
 
 const PHASES = ['FLAGGED', 'CONTAINING', 'CONTAINED', 'RESOLVING', 'REVIEW', 'RESOLVED'] as const;
@@ -34,7 +20,6 @@ export function OverviewView() {
     refreshKey: refreshSeq,
   });
 
-  const [driftExpanded, setDriftExpanded] = useState(false);
   const [resumeOpen, setResumeOpen] = useState(false);
   const [resuming, setResuming] = useState(false);
 
@@ -132,75 +117,6 @@ export function OverviewView() {
 
       {error && <ErrorBanner message={error} onRetry={reload} />}
 
-      {/* Compact inline expandable alert panel for drift events */}
-      {data && data.recent_drift.length > 0 && (
-        <div className="alert-panel alert-panel--warning" data-testid="overview-drift-alert">
-          <button
-            type="button"
-            className="alert-panel-trigger"
-            aria-expanded={driftExpanded}
-            onClick={() => setDriftExpanded((v) => !v)}
-          >
-            <span className="stack-row">
-              <Icon name="troubleshoot" filled />
-              <span>
-                {formatNumber(data.total_drift_events)} drift event{data.total_drift_events === 1 ? '' : 's'} detected
-                (showing {data.recent_drift.length} newest)
-              </span>
-              <Badge tone="warning">Untracked write</Badge>
-            </span>
-            <Icon name={driftExpanded ? 'expand_less' : 'expand_more'} />
-          </button>
-          {driftExpanded && (
-            <div className="alert-panel-body">
-              <div className="table-wrap" style={{ marginTop: 12 }}>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Table</th>
-                      <th>Row key</th>
-                      <th>Mod</th>
-                      <th>Transaction tag</th>
-                      <th>Commit time</th>
-                      <th>Detected</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.recent_drift.map((d) => {
-                      const tbl = d.table ?? d.table_name ?? '';
-                      return (
-                        <tr key={`${tbl}:${d.row_key}:${d.commit_ts}`}>
-                          <td className="mono">
-                            <Link to={tableRowUrl(tbl)}>{tbl}</Link>
-                          </td>
-                          <td className="mono">
-                            <Link to={tableRowUrl(tbl, d.row_key)}>{formatRowKey(d.row_key)}</Link>
-                          </td>
-                          <td><Badge tone="warning">{d.mod_type}</Badge></td>
-                          <td className="mono">
-                            {d.transaction_tag ? (
-                              <Badge tone="secondary">{d.transaction_tag}</Badge>
-                            ) : (
-                              <span className="muted">—</span>
-                            )}
-                          </td>
-                          <td className="mono" title={formatTimestamp(d.commit_ts)}>
-                            {formatRelative(d.commit_ts)}
-                          </td>
-                          <td className="mono muted" title={formatTimestamp(d.detected_at)}>
-                            {formatRelative(d.detected_at)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
       {/* KPI Cards (tonal — never glass on data cards!) */}
       <div className="card-grid card-grid--kpis" style={{ marginTop: 16 }}>
         <Link to="/incidents" className="tonal-card" style={{ textDecoration: 'none', color: 'inherit' }}>
@@ -271,22 +187,8 @@ export function OverviewView() {
           >
             {loading && !data ? '—' : formatNumber(data?.open_alerts ?? 0)}
           </div>
-          <div className="kpi-sub">Guard & quarantine alerts</div>
+          <div className="kpi-sub">Guard & historical alerts</div>
         </Link>
-
-        <div className="tonal-card">
-          <div className="kpi-label">
-            <span>Drift events</span>
-            <Icon name="troubleshoot" size="sm" />
-          </div>
-          <div
-            className="kpi-value"
-            style={{ color: data && data.total_drift_events > 0 ? 'var(--md-warning)' : undefined }}
-          >
-            {loading && !data ? '—' : formatNumber(data?.total_drift_events)}
-          </div>
-          <div className="kpi-sub">Untracked change-stream writes</div>
-        </div>
       </div>
 
       {/* Incidents by phase strip */}
@@ -307,61 +209,6 @@ export function OverviewView() {
           })}
         </div>
       </div>
-
-      {/* StreamPartitions watermark lag table */}
-      <section className="section">
-        <div className="tonal-card">
-          <div className="tonal-card-header">
-            <h2 className="tonal-card-title">Change-stream partition watermarks</h2>
-            <Badge tone="neutral">{data ? `${data.partitions.length} partitions` : '…'}</Badge>
-          </div>
-          {loading && !data ? (
-            <SkeletonRows rows={3} cols={5} />
-          ) : !data || data.partitions.length === 0 ? (
-            <EmptyState
-              icon="stream"
-              title="No stream partitions recorded"
-              description="Active Spanner change-stream partitions will appear here once the drift detector starts."
-            />
-          ) : (
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Stream</th>
-                    <th>Partition token</th>
-                    <th>State</th>
-                    <th>Watermark</th>
-                    <th>Lag</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.partitions.map((p) => {
-                    const lagTone = p.lag_seconds > 60 ? 'error' : p.lag_seconds > 15 ? 'warning' : 'success';
-                    return (
-                      <tr key={`${p.stream_name}:${p.partition_token}`}>
-                        <td className="mono">{p.stream_name}</td>
-                        <td className="mono" title={p.partition_token}>{shortId(p.partition_token, 12, 6)}</td>
-                        <td>
-                          <Badge tone={p.state === 'RUNNING' ? 'success' : p.state === 'FINISHED' ? 'neutral' : 'secondary'}>
-                            {p.state}
-                          </Badge>
-                        </td>
-                        <td className="mono" title={formatTimestamp(p.watermark)}>
-                          {formatTimestamp(p.watermark)}
-                        </td>
-                        <td>
-                          <Badge tone={lagTone}>{formatDuration(p.lag_seconds)}</Badge>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      </section>
 
       <ConfirmDialog
         open={resumeOpen}

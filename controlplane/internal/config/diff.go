@@ -33,13 +33,6 @@ type TablePolicyRow struct {
 	ReversalConfig string // canonical JSON or "" for NULL
 }
 
-// DriftRuleRow mirrors a row in retcon.DriftRules.
-type DriftRuleRow struct {
-	TableName      string
-	TransactionTag string
-	Disposition    string
-}
-
 // GuardRuleRow mirrors a row in retcon.GuardRules (excluding LastRunAt, which
 // retcon apply never overwrites).
 type GuardRuleRow struct {
@@ -74,20 +67,13 @@ type querySourceJSON struct {
 	Step  *string  `json:"step"`
 }
 
-// MetadataState holds the current or desired rows across the five metadata
+// MetadataState holds the current or desired rows across the four metadata
 // tables managed by `retcon apply`.
 type MetadataState struct {
 	TrackedTables map[string]TrackedTableRow
 	TablePolicies map[string]TablePolicyRow
-	DriftRules    map[DriftRuleKey]DriftRuleRow
 	GuardRules    map[string]GuardRuleRow
 	NamedQueries  map[string]NamedQueryRow
-}
-
-// DriftRuleKey is the composite primary key of retcon.DriftRules.
-type DriftRuleKey struct {
-	TableName      string
-	TransactionTag string
 }
 
 // NewMetadataState returns an initialized empty MetadataState.
@@ -95,7 +81,6 @@ func NewMetadataState() *MetadataState {
 	return &MetadataState{
 		TrackedTables: make(map[string]TrackedTableRow),
 		TablePolicies: make(map[string]TablePolicyRow),
-		DriftRules:    make(map[DriftRuleKey]DriftRuleRow),
 		GuardRules:    make(map[string]GuardRuleRow),
 		NamedQueries:  make(map[string]NamedQueryRow),
 	}
@@ -117,9 +102,6 @@ type MetadataDiff struct {
 
 	PolicyUpserts []TablePolicyRow
 	PolicyDeletes []string
-
-	DriftUpserts []DriftRuleRow
-	DriftDeletes []DriftRuleKey
 
 	GuardInserts []GuardRuleRow
 	GuardUpdates []GuardRuleRow
@@ -168,27 +150,6 @@ func DesiredMetadata(db *DatabaseConfig) (*MetadataState, error) {
 			Policy:         t.Policy,
 			DeltaColumns:   deltaCols,
 			ReversalConfig: revJSON,
-		}
-	}
-
-	if db.Drift != nil {
-		for _, tt := range db.Drift.TrustedTags {
-			for _, tbl := range tt.Tables {
-				k := DriftRuleKey{TableName: tbl, TransactionTag: tt.Tag}
-				st.DriftRules[k] = DriftRuleRow{
-					TableName:      tbl,
-					TransactionTag: tt.Tag,
-					Disposition:    DriftDispositionTrusted,
-				}
-			}
-		}
-		for _, r := range db.Drift.Rules {
-			k := DriftRuleKey{TableName: r.Table, TransactionTag: r.Tag}
-			st.DriftRules[k] = DriftRuleRow{
-				TableName:      r.Table,
-				TransactionTag: r.Tag,
-				Disposition:    r.Disposition,
-			}
 		}
 	}
 
@@ -347,44 +308,7 @@ func DiffMetadata(current, desired *MetadataState, prune bool) *MetadataDiff {
 		}
 	}
 
-	// 3. retcon.DriftRules
-	for _, k := range sortedDriftKeys(desired.DriftRules) {
-		want := desired.DriftRules[k]
-		cur, exists := current.DriftRules[k]
-		keyStr := fmt.Sprintf("(%s, %s)", k.TableName, k.TransactionTag)
-		if !exists {
-			diff.DriftUpserts = append(diff.DriftUpserts, want)
-			diff.Changes = append(diff.Changes, RowChange{
-				Table:  "retcon.DriftRules",
-				Key:    keyStr,
-				Op:     DiffAdd,
-				Detail: fmt.Sprintf("disposition=%s", want.Disposition),
-			})
-		} else if cur.Disposition != want.Disposition {
-			diff.DriftUpserts = append(diff.DriftUpserts, want)
-			diff.Changes = append(diff.Changes, RowChange{
-				Table:  "retcon.DriftRules",
-				Key:    keyStr,
-				Op:     DiffChange,
-				Detail: fmt.Sprintf("disposition: %s -> %s", cur.Disposition, want.Disposition),
-			})
-		}
-	}
-	if prune {
-		for _, k := range sortedDriftKeys(current.DriftRules) {
-			if _, ok := desired.DriftRules[k]; !ok {
-				diff.DriftDeletes = append(diff.DriftDeletes, k)
-				diff.Changes = append(diff.Changes, RowChange{
-					Table:  "retcon.DriftRules",
-					Key:    fmt.Sprintf("(%s, %s)", k.TableName, k.TransactionTag),
-					Op:     DiffRemove,
-					Detail: fmt.Sprintf("disposition=%s", current.DriftRules[k].Disposition),
-				})
-			}
-		}
-	}
-
-	// 4. retcon.GuardRules
+	// 3. retcon.GuardRules
 	for _, k := range sortedKeys(desired.GuardRules) {
 		want := desired.GuardRules[k]
 		cur, exists := current.GuardRules[k]
@@ -420,7 +344,7 @@ func DiffMetadata(current, desired *MetadataState, prune bool) *MetadataDiff {
 		}
 	}
 
-	// 5. retcon.NamedQueries
+	// 4. retcon.NamedQueries
 	for _, k := range sortedKeys(desired.NamedQueries) {
 		want := desired.NamedQueries[k]
 		cur, exists := current.NamedQueries[k]
@@ -623,20 +547,6 @@ func sortedKeys[V any](m map[string]V) []string {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	return keys
-}
-
-func sortedDriftKeys(m map[DriftRuleKey]DriftRuleRow) []DriftRuleKey {
-	keys := make([]DriftRuleKey, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].TableName != keys[j].TableName {
-			return keys[i].TableName < keys[j].TableName
-		}
-		return keys[i].TransactionTag < keys[j].TransactionTag
-	})
 	return keys
 }
 

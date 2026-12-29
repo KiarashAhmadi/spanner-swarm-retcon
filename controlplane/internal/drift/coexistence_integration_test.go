@@ -349,7 +349,7 @@ func TestM7_2_I6_I7_I12_LegacyCoexistence_DriftClassificationAlertsAndI7Review(t
 		t.Fatalf("ReviewItem = (%s, %s), want (OVERLAP, OPEN)", revReason, revStatus)
 	}
 
-	// Verify Coordinator HTTP API: GET /v1/alerts and GET /v1/overview (open_alerts + transaction_tag).
+	// Verify Coordinator HTTP API: GET /v1/alerts and GET /v1/overview (open_alerts).
 	srv := api.NewServer(client)
 
 	alertsRec := httptest.NewRecorder()
@@ -382,14 +382,5 @@ func TestM7_2_I6_I7_I12_LegacyCoexistence_DriftClassificationAlertsAndI7Review(t
 	}
 	if ov.OpenAlerts < 2 {
 		t.Fatalf("overview.open_alerts = %d, want >= 2", ov.OpenAlerts)
-	}
-	foundTaggedDrift := false
-	for _, d := range ov.RecentDrift {
-		if d.Table == "Entities" && d.RowKey == blockedRK && d.TransactionTag == "erp-sync-blocked" {
-			foundTaggedDrift = true
-		}
-	}
-	if !foundTaggedDrift {
-		t.Fatalf("overview.recent_drift missing blockedRK with transaction_tag='erp-sync-blocked': %+v", ov.RecentDrift)
 	}
 }

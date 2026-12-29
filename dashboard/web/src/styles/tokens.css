@@ -40,7 +40,7 @@
   --md-error-container: #8c1d18;
   --md-on-error-container: #f9dedc;
 
-  /* Warning role (derived cleanly for amber operator statuses: CONTAINING, REVIEW, SENDING, drift) */
+  /* Warning role (derived cleanly for amber operator statuses: CONTAINING, REVIEW) */
   --md-warning: #fdd663;
   --md-on-warning: #3f2e00;
   --md-warning-container: #5c4300;

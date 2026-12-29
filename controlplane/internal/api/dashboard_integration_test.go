@@ -127,27 +127,21 @@ func TestI6_I12_DashboardReadOnly_AllEndpointsAndZeroMutations(t *testing.T) {
 		SnapshotTs: s1.CommitTs,
 	})
 
-	// Seed a retcon.DriftEvents row and retcon.StreamPartitions row owned strictly by this test tag.
-	streamName := "DashStream_" + uuid.NewString()[:8]
-	partToken := "tok-" + tag
-	driftTs := s0.CommitTs.UTC()
+	// Seed a GUARD_BREACH alert row owned strictly by this test tag.
+	alertID := "alert-" + tag
+	alertSource := "guard-" + tag
 	_, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.Insert(store.TableDriftEvents,
-			[]string{"TableName", "RowKey", "CommitTs", "ModType", "ServerTransactionId", "DetectedAt"},
-			[]any{"Entities", entRK, driftTs, "UPDATE", "txn-" + tag, spanner.CommitTimestamp},
-		),
-		spanner.Insert(store.TableStreamPartitions,
-			[]string{"StreamName", "PartitionToken", "StartTs", "Watermark", "State"},
-			[]any{streamName, partToken, driftTs.Add(-2 * time.Second), driftTs, store.StreamStateRunning},
+		spanner.Insert(store.TableAlerts,
+			[]string{"AlertId", "Kind", "Severity", "StepId", "Source", "CreatedAt"},
+			[]any{alertID, store.AlertKindGuardBreach, store.AlertSeverityHigh, s0.StepID, alertSource, spanner.CommitTimestamp},
 		),
 	})
 	if err != nil {
-		t.Fatalf("seed drift/partition: %v", err)
+		t.Fatalf("seed guard alert: %v", err)
 	}
 	t.Cleanup(func() {
 		_, _ = client.Apply(context.Background(), []*spanner.Mutation{
-			spanner.Delete(store.TableDriftEvents, spanner.Key{"Entities", entRK, driftTs}),
-			spanner.Delete(store.TableStreamPartitions, spanner.Key{streamName, partToken}),
+			spanner.Delete(store.TableAlerts, spanner.Key{alertID}),
 		})
 	})
 
@@ -169,32 +163,40 @@ func TestI6_I12_DashboardReadOnly_AllEndpointsAndZeroMutations(t *testing.T) {
 	// Capture row counts across all Retcon tables before exercising read-only dashboard endpoints (I6, I12).
 	beforeCounts := snapshotTableCounts(t, client)
 
-	// 1. GET /v1/overview.
+	// 1. GET /v1/overview (verify raw JSON omits removed drift/partition fields and keeps open_alerts).
+	var rawOv map[string]json.RawMessage
+	if code := getJSON(t, srv.URL+"/v1/overview", &rawOv); code != http.StatusOK {
+		t.Fatalf("GET /v1/overview = %d", code)
+	}
+	for _, removed := range []string{"total_drift_events", "recent_drift", "partitions"} {
+		if _, exists := rawOv[removed]; exists {
+			t.Fatalf("GET /v1/overview JSON must omit removed field %q: %+v", removed, rawOv)
+		}
+	}
 	var ov dashboard.Overview
 	if code := getJSON(t, srv.URL+"/v1/overview", &ov); code != http.StatusOK {
 		t.Fatalf("GET /v1/overview = %d", code)
 	}
 	if ov.IncidentsByPhase[store.IncidentPhaseContained] < 1 ||
-		ov.ActiveQuarantinedRows < 1 || ov.TotalDriftEvents < 1 ||
+		ov.ActiveQuarantinedRows < 1 || ov.OpenAlerts < 1 ||
 		ov.TotalSteps < 3 || ov.QuarantinedSteps < 3 {
 		t.Fatalf("unexpected overview counts: %+v", ov)
 	}
-	foundDrift, foundPart := false, false
-	for _, d := range ov.RecentDrift {
-		if d.Table == "Entities" && d.RowKey == entRK {
-			foundDrift = true
+
+	// Verify GET /v1/alerts returns the seeded GUARD_BREACH alert.
+	var alertList dashboard.AlertList
+	if code := getJSON(t, srv.URL+"/v1/alerts?limit=200", &alertList); code != http.StatusOK {
+		t.Fatalf("GET /v1/alerts = %d", code)
+	}
+	foundAlert := false
+	for _, a := range alertList.Alerts {
+		if a.AlertID == alertID && a.Kind == store.AlertKindGuardBreach && a.StepID == s0.StepID && a.Source == alertSource {
+			foundAlert = true
+			break
 		}
 	}
-	for _, p := range ov.Partitions {
-		if p.StreamName == streamName && p.PartitionToken == partToken {
-			foundPart = true
-			if p.LagSeconds < 0 {
-				t.Fatalf("expected non-negative lag_seconds, got %v", p.LagSeconds)
-			}
-		}
-	}
-	if !foundDrift || !foundPart {
-		t.Fatalf("overview missing seeded rows: drift=%v part=%v", foundDrift, foundPart)
+	if !foundAlert {
+		t.Fatalf("GET /v1/alerts missing seeded GUARD_BREACH alert %s: %+v", alertID, alertList.Alerts)
 	}
 
 	// 2. GET /v1/incidents with phase filter and pagination.

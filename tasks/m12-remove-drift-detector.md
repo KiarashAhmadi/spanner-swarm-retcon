@@ -12,7 +12,7 @@ Retcon recovers **tracked agent work**, not arbitrary database activity. The SDK
   - **Scope:** Document the monitoring and notification paths that disappear, affected API clients and manifests, and how to identify subscribers and shared or custom streams. Order the rollout so the old worker stops before its dependencies are retired. Separate disabling the worker from any optional cleanup of historical data or resources.
   - **Done when:** The runbook covers fresh installs, existing deployments, rollback, and owner approval before destructive cleanup. No step assumes that a stream or topic belongs exclusively to Retcon based on its name.
 
-- [ ] **M12.2 Remove detector reporting and configuration**
+- [x] **M12.2 Remove detector reporting and configuration**
   - **Needs:** M12.1
   - **Files:** `controlplane/internal/{api,dashboard,config}/`, `controlplane/cmd/retcon/`, `dashboard/`, `infra/*.yaml`, `e2e/`, `docs/contracts.md`
   - **Scope:** Remove drift counts, recent events, partition lag, and detector-specific controls from the dashboard and API. Remove drift-rule reconciliation and reject obsolete drift configuration with migration guidance. Preserve shared alert storage, historical alert readability, Guard notifications, and quarantine visibility.

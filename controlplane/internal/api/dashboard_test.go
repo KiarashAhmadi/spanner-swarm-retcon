@@ -34,8 +34,6 @@ func (f *fakeDashboard) GetOverview(_ context.Context) (*dashboard.Overview, err
 	return &dashboard.Overview{
 		AsOf:             time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC),
 		IncidentsByPhase: map[string]int64{store.IncidentPhaseContained: 1},
-		RecentDrift:      []dashboard.DriftEvent{},
-		Partitions:       []dashboard.PartitionStatus{},
 	}, nil
 }
 
@@ -177,14 +175,23 @@ func TestI6_I12_DashboardReadOnly_NoMutationRoutesAndAllHandlers(t *testing.T) {
 		}
 	}
 
-	// 1. GET /v1/overview -> 200 with [] slices, not null.
+	// 1. GET /v1/overview -> 200 with no null values and without removed drift/partition fields.
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/overview", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /v1/overview = %d: %s", rec.Code, rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), "null") {
-		t.Fatalf("overview JSON must not contain null for empty slices: %s", rec.Body.String())
+		t.Fatalf("overview JSON must not contain null values: %s", rec.Body.String())
+	}
+	var ovRaw map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &ovRaw); err != nil {
+		t.Fatalf("decode overview JSON: %v", err)
+	}
+	for _, removed := range []string{"total_drift_events", "recent_drift", "partitions"} {
+		if _, exists := ovRaw[removed]; exists {
+			t.Fatalf("overview JSON must omit removed field %q: %s", removed, rec.Body.String())
+		}
 	}
 
 	// 2. GET /v1/incidents (valid + limit clamped + invalid phase/limit/offset).

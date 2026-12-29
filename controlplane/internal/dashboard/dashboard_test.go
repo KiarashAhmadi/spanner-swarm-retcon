@@ -115,15 +115,6 @@ func TestNormalizeLineageOptionsAndValidators(t *testing.T) {
 	}
 
 	base := time.Date(2026, 12, 26, 12, 0, 10, 0, time.UTC)
-	if got := ComputeLagSeconds(base, base.Add(-1500*time.Millisecond), store.StreamStateRunning); got != 1.5 {
-		t.Fatalf("running lag = %v, want 1.5", got)
-	}
-	if got := ComputeLagSeconds(base, base.Add(2*time.Second), store.StreamStateRunning); got != 0 {
-		t.Fatalf("negative lag should clamp to 0, got %v", got)
-	}
-	if got := ComputeLagSeconds(base, base.Add(-time.Hour), store.StreamStateFinished); got != 0 {
-		t.Fatalf("finished lag = %v, want 0", got)
-	}
 
 	ts, err := ParseCommitTimestamp("2026-12-26T14:00:00.123456+02:00")
 	if err != nil || ts.Location() != time.UTC || ts.Hour() != 12 {

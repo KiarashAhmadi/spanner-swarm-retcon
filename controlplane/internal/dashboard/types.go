@@ -24,7 +24,6 @@ const (
 	MaxLineageDepth        = 25
 	DefaultMaxNodes        = 200
 	MaxLineageNodes        = 500
-	OverviewRecentLimit    = 25
 	VectorSummaryThreshold = 8
 )
 
@@ -62,16 +61,13 @@ type Page struct {
 
 // Overview is returned by GET /v1/overview.
 type Overview struct {
-	AsOf                  time.Time         `json:"as_of"`
-	IncidentsByPhase      map[string]int64  `json:"incidents_by_phase"`
-	OpenReviews           int64             `json:"open_reviews"`
-	ActiveQuarantinedRows int64             `json:"active_quarantined_rows"`
-	TotalDriftEvents      int64             `json:"total_drift_events"`
-	OpenAlerts            int64             `json:"open_alerts"`
-	TotalSteps            int64             `json:"total_steps"`
-	QuarantinedSteps      int64             `json:"quarantined_steps"`
-	RecentDrift           []DriftEvent      `json:"recent_drift"`
-	Partitions            []PartitionStatus `json:"partitions"`
+	AsOf                  time.Time        `json:"as_of"`
+	IncidentsByPhase      map[string]int64 `json:"incidents_by_phase"`
+	OpenReviews           int64            `json:"open_reviews"`
+	ActiveQuarantinedRows int64            `json:"active_quarantined_rows"`
+	OpenAlerts            int64            `json:"open_alerts"`
+	TotalSteps            int64            `json:"total_steps"`
+	QuarantinedSteps      int64            `json:"quarantined_steps"`
 }
 
 // HandoffSummary describes an entry from Handoffs.
@@ -85,27 +81,6 @@ type HandoffSummary struct {
 	ReplayOf         string    `json:"replay_of,omitempty"`
 	IncidentID       string    `json:"incident_id,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
-}
-
-// DriftEvent describes an entry from DriftEvents.
-type DriftEvent struct {
-	Table               string    `json:"table"`
-	RowKey              string    `json:"row_key"`
-	CommitTs            time.Time `json:"commit_ts"`
-	ModType             string    `json:"mod_type"`
-	ServerTransactionID string    `json:"server_transaction_id,omitempty"`
-	TransactionTag      string    `json:"transaction_tag,omitempty"`
-	DetectedAt          time.Time `json:"detected_at"`
-}
-
-// PartitionStatus describes an entry from StreamPartitions with computed watermark lag.
-type PartitionStatus struct {
-	StreamName     string    `json:"stream_name"`
-	PartitionToken string    `json:"partition_token"`
-	State          string    `json:"state"`
-	StartTs        time.Time `json:"start_ts"`
-	Watermark      time.Time `json:"watermark"`
-	LagSeconds     float64   `json:"lag_seconds"`
 }
 
 // IncidentFilter configures GET /v1/incidents.

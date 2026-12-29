@@ -56,10 +56,6 @@ databases:
         tracking: inline
         policy: MVCC_RESTORE
         clean_view: true
-    drift:
-      trusted_tags:
-        - tag: legacy-sync
-          tables: ["*"]
     guards:
       - name: refund-velocity
         sql: >-

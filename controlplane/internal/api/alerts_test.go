@@ -68,6 +68,16 @@ func TestM7_2_I6_I12_AlertsEndpoint_ListFilterPaginationAndValidation(t *testing
 		t.Fatalf("unexpected body: %+v", got)
 	}
 
+	// GUARD_BREACH kind -> 200
+	recGuard := httptest.NewRecorder()
+	srv.ServeHTTP(recGuard, httptest.NewRequest(http.MethodGet, "/v1/alerts?kind=GUARD_BREACH", nil))
+	if recGuard.Code != http.StatusOK {
+		t.Fatalf("GET /v1/alerts?kind=GUARD_BREACH status = %d, want 200: %s", recGuard.Code, recGuard.Body.String())
+	}
+	if svc.lastFilter.Kind != store.AlertKindGuardBreach {
+		t.Fatalf("guard kind filter forwarded = %q, want %q", svc.lastFilter.Kind, store.AlertKindGuardBreach)
+	}
+
 	// Invalid kind -> 400
 	recBadKind := httptest.NewRecorder()
 	srv.ServeHTTP(recBadKind, httptest.NewRequest(http.MethodGet, "/v1/alerts?kind=BOGUS", nil))
