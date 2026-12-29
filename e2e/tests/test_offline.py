@@ -35,8 +35,9 @@ def test_format_metrics_report_contains_all_checks() -> None:
         restored_rows=62,
         retcon_written_rows=62,
         open_review_items=1,
-        rogue_drift_events=1,
-        false_positive_drift_events=0,
+        direct_disjoint_preserved=True,
+        direct_overlap_routed_to_review=True,
+        unexpected_alerts=0,
     )
     report = format_metrics_report(m)
     for needle in (
@@ -48,7 +49,10 @@ def test_format_metrics_report_contains_all_checks() -> None:
         "1 merged",
         "refund_note_preserved=True",
         "Check 4 - Surgical undo",
-        "Check 5 - Drift detector",
+        "Check 5 - Direct edits",
+        "disjoint_preserved=True",
+        "overlap_review=True",
+        "unexpected_alerts=0 [== 0]",
         "gemini-3.8-flash",
     ):
         assert needle in report

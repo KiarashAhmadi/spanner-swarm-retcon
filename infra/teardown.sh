@@ -10,8 +10,8 @@ usage() {
 Usage: ./infra/teardown.sh [OPTIONS]
 
 Options:
-  --pause            Apply worker_instances=0 and schedules_paused=true to live/runtime
-                     (zero ongoing worker-pool billing; re-run deploy.sh to resume).
+  --pause            Apply schedules_paused=true to live/runtime
+                     (re-run deploy.sh to resume).
   --yes, -y          Skip interactive confirmation prompt for full teardown.
   --config <path>    Path to retcon.yaml (defaults to ./retcon.yaml if present).
   --delete-database  Also drop the Spanner database ($RETCON_DATABASE; requires
@@ -127,7 +127,7 @@ export TF_VAR_repository_id="${AR_REPO}"
 export TF_VAR_source_bucket_name="${BUILD_BUCKET}"
 
 if [[ "${PAUSE_ONLY}" == true ]]; then
-  echo "Pausing Retcon worker pools (worker_instances=0) and Cloud Scheduler jobs (schedules_paused=true)..."
+  echo "Pausing Retcon Cloud Scheduler jobs (schedules_paused=true)..."
   init_runtime
 
   OUT_JSON="$(terraform -chdir="${RUNTIME_DIR}" output -json)"
@@ -157,17 +157,16 @@ PY
     export TF_VAR_dashboard_iap_members="$(json_array_from_csv "${RETCON_DASHBOARD_USERS:-${INVOKER_EMAIL}}")"
   fi
 
-  export TF_VAR_worker_instances=0
   export TF_VAR_schedules_paused=true
 
   terraform -chdir="${RUNTIME_DIR}" apply -auto-approve -input=false
-  echo "Paused: all worker pools scaled to 0 instances and schedules paused."
+  echo "Paused: Cloud Scheduler jobs paused."
   echo "Re-run ./infra/deploy.sh to resume."
   exit 0
 fi
 
 echo "About to destroy Terraform-managed Retcon resources in project '${PROJECT}' (${REGION}):"
-echo "  - Runtime root: infra/terraform/live/runtime (services, worker pools, jobs, schedules, Pub/Sub, IAM, smoke fixtures)"
+echo "  - Runtime root: infra/terraform/live/runtime (services, jobs, schedules, IAM, smoke fixtures)"
 echo "  - Build root:   infra/terraform/live/build (Artifact Registry repo, build bucket, build SA)"
 echo "  - State bucket: gs://${TFSTATE_BUCKET} (kept intact)"
 if [[ "${DELETE_DATABASE}" == true ]]; then

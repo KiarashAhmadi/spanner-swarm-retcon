@@ -14,7 +14,6 @@ Agreed environment variables (with Terraform live/runtime outputs):
   - RETCON_DATABASE                         (default DB, e.g. support-swarm)
   - RETCON_DATABASE_B                       (secondary DB, e.g. brownfield-db)
   - RETCON_MCP_URL                          (Cloud Run retcon-mcp service URL)
-  - RETCON_QUARANTINE_EVENTS_SUBSCRIPTION   (default: retcon-quarantine-events-smoke)
   - RETCON_GUARD_JOB                        (default: retcon-guard-brownfield-db)
   - RETCON_MCP_ID_TOKEN                     (optional override for test_deployed_m8_1 MCP token)
   - RETCON_SMOKE_AGENT_EMAIL                (optional; default: retcon-smoke-agent@<project>.iam.gserviceaccount.com)
@@ -31,7 +30,6 @@ import os
 import subprocess
 import time
 import uuid
-from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -201,64 +199,6 @@ def _gcp_access_token() -> str:
     if not creds.token:
         pytest.fail("Failed to obtain Google Cloud OAuth2 access token from ADC.")
     return str(creds.token)
-
-
-def _pull_pubsub_matching(
-    project: str,
-    subscription: str,
-    predicate: Callable[[dict[str, Any], Any], bool],
-    timeout: float = 90.0,
-) -> tuple[dict[str, Any], Any]:
-    """Pull messages from a Pub/Sub subscription via REST until predicate matches."""
-    sub_path = (
-        subscription
-        if subscription.startswith("projects/")
-        else f"projects/{project}/subscriptions/{subscription}"
-    )
-    pull_url = f"https://pubsub.googleapis.com/v1/{sub_path}:pull"
-    ack_url = f"https://pubsub.googleapis.com/v1/{sub_path}:acknowledge"
-
-    token = _gcp_access_token()
-    headers = {"Authorization": f"Bearer {token}"}
-    deadline = time.monotonic() + timeout
-
-    while time.monotonic() < deadline:
-        resp = httpx.post(
-            pull_url,
-            headers=headers,
-            json={"maxMessages": 50},
-            timeout=20.0,
-        )
-        assert resp.status_code == 200, (
-            f"Pub/Sub pull failed on {sub_path}: {resp.status_code} {resp.text}"
-        )
-        received = resp.json().get("receivedMessages") or []
-        for item in received:
-            ack_id = item.get("ackId", "")
-            msg = item.get("message") or {}
-            attrs = dict(msg.get("attributes") or {})
-            raw_b64 = msg.get("data", "")
-            decoded: Any = {}
-            if raw_b64:
-                raw_bytes = base64.b64decode(raw_b64)
-                try:
-                    decoded = json.loads(raw_bytes.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    decoded = raw_bytes.decode("utf-8", errors="replace")
-            if predicate(attrs, decoded):
-                if ack_id:
-                    httpx.post(
-                        ack_url,
-                        headers=headers,
-                        json={"ackIds": [ack_id]},
-                        timeout=15.0,
-                    )
-                return attrs, decoded
-        time.sleep(1.5)
-
-    raise TimeoutError(
-        f"Timed out after {timeout}s waiting for matching Pub/Sub message on {sub_path}"
-    )
 
 
 def _execute_cloud_run_job(
@@ -696,8 +636,8 @@ def test_deployed_m7_1_i6_i7_i12_policies_ledger_reversal_and_balance_reconcile(
 
 
 @pytest.mark.deployed
-def test_deployed_m7_2_i6_i7_coexistence_drift_alerts_and_quarantine_events() -> None:
-    """I6, I7: Trusted tag yields zero drift, untagged yields drift, quarantined external write alerts + Pub/Sub."""
+def test_deployed_m7_2_i6_i7_i12_clean_views_and_direct_edits_during_quarantine() -> None:
+    """I6, I7, I12: Accounts_Clean hides quarantined rows and direct edits during quarantine reconcile cleanly without a detector."""
     import retcon
     from google.cloud import spanner
 
@@ -706,9 +646,6 @@ def test_deployed_m7_2_i6_i7_coexistence_drift_alerts_and_quarantine_events() ->
     project = _require_env("RETCON_SPANNER_PROJECT")
     instance = _require_env("RETCON_SPANNER_INSTANCE")
     db_b = _require_env("RETCON_DATABASE_B")
-    quarantine_sub = _env_or_default(
-        "RETCON_QUARANTINE_EVENTS_SUBSCRIPTION", "retcon-quarantine-events-smoke"
-    )
 
     headers = {"Authorization": f"Bearer {id_token}"}
     db_prefix = f"{coord_url}/v1/db/{quote(db_b, safe='')}"
@@ -717,161 +654,187 @@ def test_deployed_m7_2_i6_i7_coexistence_drift_alerts_and_quarantine_events() ->
     database = sp_client.instance(instance).database(db_b)
     client = retcon.Client(project, instance, db_b)
 
-    # Read a configured TRUSTED tag from retcon.DriftRules (fallback: erp-sync).
-    with database.snapshot() as snap:
-        tag_rows = list(
-            snap.execute_sql(
-                "SELECT TransactionTag FROM retcon.DriftRules "
-                "WHERE Disposition = 'TRUSTED' AND (TableName = '*' OR TableName = 'Accounts') "
-                "LIMIT 1"
-            )
-        )
-    trusted_tag = str(tag_rows[0][0]).rstrip("*") if tag_rows else "erp-sync"
+    run_id = _unique_run_id("m7-2-clean")
+    acct_disjoint = str(uuid.uuid4())
+    acct_overlap = str(uuid.uuid4())
+    disjoint_rk = _encode_row_key((acct_disjoint,))
+    overlap_rk = _encode_row_key((acct_overlap,))
+    uuid_arr_type = spanner.param_types.Array(spanner.param_types.UUID)
 
-    run_id = _unique_run_id("m7-2-coex")
-    trusted_acct_id = str(uuid.uuid4())
-    rogue_acct_id = str(uuid.uuid4())
-    quarantined_acct_id = str(uuid.uuid4())
-
-    # 1. Direct write WITH trusted transaction_tag -> must produce zero DriftEvents.
-    def _trusted_insert(txn: Any) -> None:
-        txn.insert(
-            table="Accounts",
-            columns=("AccountId", "HolderName", "Status", "Balance", "RiskNote"),
-            values=[(trusted_acct_id, f"Trusted {run_id}", "ACTIVE", Decimal("10.00"), "legacy")],
-        )
-
-    database.run_in_transaction(_trusted_insert, transaction_tag=trusted_tag)
-
-    # 2. Direct write WITHOUT transaction_tag -> must produce a DriftEvents row.
-    def _rogue_insert(txn: Any) -> None:
-        txn.insert(
-            table="Accounts",
-            columns=("AccountId", "HolderName", "Status", "Balance", "RiskNote"),
-            values=[(rogue_acct_id, f"Rogue {run_id}", "ACTIVE", Decimal("20.00"), "untagged")],
-        )
-
-    database.run_in_transaction(_rogue_insert)
-
-    with database.snapshot() as snap:
-        after_writes_ts = next(iter(snap.execute_sql("SELECT CURRENT_TIMESTAMP()")))[0]
-
-    rogue_rk = _encode_row_key((rogue_acct_id,))
-    trusted_rk = _encode_row_key((trusted_acct_id,))
-
-    deadline = time.monotonic() + 75.0
-    rogue_found = False
-    trusted_found = False
-    while time.monotonic() < deadline:
-        with database.snapshot(multi_use=True) as snap:
-            drift_rows = list(
+    def _visible_clean_ids() -> set[str]:
+        with database.snapshot() as snap:
+            rows = list(
                 snap.execute_sql(
-                    "SELECT TableName, RowKey FROM retcon.DriftEvents "
-                    "WHERE TableName = 'Accounts' AND RowKey IN UNNEST(@rks)",
-                    params={"rks": [rogue_rk, trusted_rk]},
-                    param_types={"rks": spanner.param_types.Array(spanner.param_types.STRING)},
+                    "SELECT CAST(AccountId AS STRING) FROM Accounts_Clean "
+                    "WHERE AccountId IN UNNEST(@ids)",
+                    params={"ids": [acct_disjoint, acct_overlap]},
+                    param_types={"ids": uuid_arr_type},
                 )
             )
-            parts = list(
-                snap.execute_sql(
-                    "SELECT Watermark FROM retcon.StreamPartitions WHERE State = 'RUNNING'"
-                )
-            )
-        keys = {str(r[1]) for r in drift_rows}
-        rogue_found = rogue_rk in keys
-        trusted_found = trusted_rk in keys
-        caught_up = bool(parts) and all(p[0] >= after_writes_ts for p in parts)
-        if rogue_found and caught_up:
-            break
-        time.sleep(1.5)
+        return {str(r[0]).lower() for r in rows}
 
-    assert rogue_found, f"Untagged write {rogue_rk} was not recorded in retcon.DriftEvents"
-    assert not trusted_found, (
-        f"Trusted-tag ({trusted_tag!r}) write {trusted_rk} falsely recorded in retcon.DriftEvents"
-    )
+    # 1. Seed two isolated Accounts rows (Accounts uses DELTA_RECONCILE on Balance;
+    #    Status and RiskNote follow MVCC overlap rules when Balance is untouched).
+    t_seed = client.agent(
+        "clean-view-seed", run_id=f"{run_id}-seed", kind=retcon.KIND_IMPORT
+    ).turn()
+    for acct_id, label in ((acct_disjoint, "Disjoint"), (acct_overlap, "Overlap")):
+        t_seed.insert(
+            "Accounts",
+            {
+                "AccountId": acct_id,
+                "HolderName": f"CleanView {label} {run_id}",
+                "Status": "ACTIVE",
+                "Balance": Decimal("100.00"),
+                "RiskNote": "base",
+            },
+        )
+    t_seed.commit()
 
-    # 3. Quarantine a row, verify Pub/Sub retcon-quarantine-events, mutate externally, verify alert.
-    t_q = client.agent("coex-poison", run_id=run_id).turn()
-    t_q.insert(
-        "Accounts",
-        {
-            "AccountId": quarantined_acct_id,
-            "HolderName": f"Quarantined {run_id}",
-            "Status": "ACTIVE",
-            "Balance": Decimal("300.00"),
-            "RiskNote": "poison",
-        },
-    )
-    q_res = t_q.commit()
-    q_rk = _encode_row_key((quarantined_acct_id,))
+    assert _visible_clean_ids() == {acct_disjoint.lower(), acct_overlap.lower()}
+
+    # 2. Poisoned turn updates Status = FROZEN on both rows.
+    t_poison = client.agent("clean-view-poison", run_id=run_id).turn()
+    for acct_id in (acct_disjoint, acct_overlap):
+        t_poison.update("Accounts", {"AccountId": acct_id, "Status": "FROZEN"})
+    poison_res = t_poison.commit()
 
     inc_id: str | None = None
+    inc_resolved = False
+    review_resolved = False
+    direct_note = f"direct-kyc-{run_id}"
     try:
+        # 3. Flag & contain -> both rows disappear from Accounts_Clean (I12).
         flag_resp = httpx.post(
             f"{db_prefix}/incidents",
             headers=headers,
             json={
-                "step_id": q_res.step_id,
-                "reason": "m7.2 quarantine alert smoke",
+                "step_id": poison_res.step_id,
+                "reason": "m7.2 clean view + direct edits smoke",
                 "flagged_by": "smoke-test",
             },
             timeout=30.0,
         )
         assert flag_resp.status_code == 200, f"Flag failed: {flag_resp.text}"
-        inc_id = flag_resp.json()["incident_id"]
+        flag_json = flag_resp.json()
+        inc_id = flag_json["incident_id"]
+        assert flag_json["phase"] == "CONTAINED"
 
-        # Verify quarantine notification arrived on retcon-quarantine-events.
-        _attrs, q_msg = _pull_pubsub_matching(
-            project,
-            quarantine_sub,
-            lambda _a, data: (
-                isinstance(data, dict)
-                and data.get("table") == "Accounts"
-                and data.get("row_key") == q_rk
-                and data.get("incident_id") == inc_id
-            ),
-            timeout=75.0,
+        assert _visible_clean_ids() == set(), (
+            f"Quarantined accounts still visible in Accounts_Clean: {_visible_clean_ids()}"
         )
-        assert q_msg.get("incident_id") == inc_id
 
-        # External write to the currently quarantined row -> triggers QUARANTINED_ROW_MUTATED_EXTERNALLY alert.
-        def _ext_update(txn: Any) -> None:
+        # 4. Direct raw Spanner updates during quarantine (bypassing SDK).
+        def _direct_updates(txn: Any) -> None:
             txn.update(
                 table="Accounts",
                 columns=("AccountId", "RiskNote"),
-                values=[(quarantined_acct_id, f"mutated-while-quarantined-{run_id}")],
+                values=[(acct_disjoint, direct_note)],
+            )
+            txn.update(
+                table="Accounts",
+                columns=("AccountId", "Status"),
+                values=[(acct_overlap, "MANUAL_OVERRIDE")],
             )
 
-        database.run_in_transaction(_ext_update, transaction_tag=trusted_tag)
+        database.run_in_transaction(_direct_updates)
 
-        alert_deadline = time.monotonic() + 75.0
-        matched_alert: dict[str, Any] | None = None
-        while time.monotonic() < alert_deadline:
-            a_resp = httpx.get(
-                f"{db_prefix}/alerts?kind=QUARANTINED_ROW_MUTATED_EXTERNALLY&limit=50",
-                headers=headers,
-                timeout=20.0,
-            )
-            assert a_resp.status_code == 200, f"GET /v1/alerts failed: {a_resp.text}"
-            for alert in a_resp.json().get("alerts") or []:
-                if alert.get("table") == "Accounts" and alert.get("row_key") == q_rk:
-                    matched_alert = alert
-                    break
-            if matched_alert is not None:
-                break
-            time.sleep(1.5)
-
-        assert matched_alert is not None, (
-            f"Expected QUARANTINED_ROW_MUTATED_EXTERNALLY alert for ({q_rk})"
+        # 5. Resolve -> disjoint row merges and reappears; overlap row stays hidden with OPEN OVERLAP review (I6, I7).
+        res_resp = httpx.post(
+            f"{db_prefix}/incidents/{inc_id}/resolve",
+            headers=headers,
+            timeout=60.0,
         )
-        assert matched_alert.get("severity") == "HIGH"
+        assert res_resp.status_code == 200, f"Resolve failed: {res_resp.text}"
+        inc_resolved = True
+
+        with database.snapshot(multi_use=True) as snap:
+            clean_after = list(
+                snap.execute_sql(
+                    "SELECT CAST(AccountId AS STRING), Status, RiskNote FROM Accounts_Clean "
+                    "WHERE AccountId IN UNNEST(@ids)",
+                    params={"ids": [acct_disjoint, acct_overlap]},
+                    param_types={"ids": uuid_arr_type},
+                )
+            )
+            overlap_acct = list(
+                snap.execute_sql(
+                    "SELECT Status FROM Accounts WHERE AccountId = CAST(@aid AS UUID)",
+                    params={"aid": acct_overlap},
+                    param_types={"aid": spanner.param_types.STRING},
+                )
+            )
+            reviews = list(
+                snap.execute_sql(
+                    "SELECT TableName, RowKey, Reason, Status FROM retcon.ReviewItems "
+                    "WHERE IncidentId = @id",
+                    params={"id": inc_id},
+                    param_types={"id": spanner.param_types.STRING},
+                )
+            )
+
+        assert len(clean_after) == 1, (
+            f"Expected only disjoint row in Accounts_Clean, got {clean_after}"
+        )
+        assert str(clean_after[0][0]).lower() == acct_disjoint.lower()
+        assert clean_after[0][1] == "ACTIVE"
+        assert clean_after[0][2] == direct_note
+        assert overlap_acct == [["MANUAL_OVERRIDE"]], overlap_acct
+        assert reviews == [["Accounts", overlap_rk, "OVERLAP", "OPEN"]], reviews
+
+        alerts_resp = httpx.get(
+            f"{db_prefix}/alerts?kind=QUARANTINED_ROW_MUTATED_EXTERNALLY&limit=100",
+            headers=headers,
+            timeout=20.0,
+        )
+        assert alerts_resp.status_code == 200, f"GET /v1/alerts failed: {alerts_resp.text}"
+        matched_alerts = [
+            alert
+            for alert in (alerts_resp.json().get("alerts") or [])
+            if alert.get("table") == "Accounts"
+            and alert.get("row_key") in {disjoint_rk, overlap_rk}
+        ]
+        assert matched_alerts == [], (
+            f"Unexpected QUARANTINED_ROW_MUTATED_EXTERNALLY alerts without detector: {matched_alerts}"
+        )
+
+        # 6. Resolve the overlap review -> incident reaches RESOLVED and acct_overlap reappears in Accounts_Clean.
+        rev_resp = httpx.post(
+            f"{db_prefix}/incidents/{inc_id}/reviews",
+            headers=headers,
+            json={
+                "table": "Accounts",
+                "row_key": overlap_rk,
+                "choice": "keep_current",
+                "resolved_by": "smoke-test",
+            },
+            timeout=30.0,
+        )
+        assert rev_resp.status_code == 200, f"Resolve review failed: {rev_resp.text}"
+        assert rev_resp.json()["incident_phase"] == "RESOLVED"
+        review_resolved = True
+
+        assert _visible_clean_ids() == {acct_disjoint.lower(), acct_overlap.lower()}
     finally:
         if inc_id:
-            httpx.post(
-                f"{db_prefix}/incidents/{inc_id}/resolve",
-                headers=headers,
-                timeout=60.0,
-            )
+            if not inc_resolved:
+                httpx.post(
+                    f"{db_prefix}/incidents/{inc_id}/resolve",
+                    headers=headers,
+                    timeout=60.0,
+                )
+            if not review_resolved:
+                httpx.post(
+                    f"{db_prefix}/incidents/{inc_id}/reviews",
+                    headers=headers,
+                    json={
+                        "table": "Accounts",
+                        "row_key": overlap_rk,
+                        "choice": "keep_current",
+                        "resolved_by": "smoke-test",
+                    },
+                    timeout=30.0,
+                )
 
 
 @pytest.mark.deployed
@@ -1363,25 +1326,9 @@ def test_deployed_m9_4_i13_i1_i2_mcp_identity_isolation_and_named_queries() -> N
             f"Expected SQL StepScopes row for named query step {q_step_id}, got {scope_kinds}"
         )
     finally:
-        trusted_tag: str | None = None
-        try:
-            with database.snapshot() as snap:
-                tag_rows = list(
-                    snap.execute_sql(
-                        "SELECT TransactionTag FROM retcon.DriftRules "
-                        "WHERE Disposition = 'TRUSTED' AND TableName = '*' LIMIT 1"
-                    )
-                )
-            if tag_rows:
-                trusted_tag = str(tag_rows[0][0]).rstrip("*")
-        except Exception as exc:  # noqa: BLE001
-            _LOG.debug("Skipping trusted tag lookup during cleanup: %s", exc)
 
         def _cleanup(txn: Any) -> None:
             txn.delete("CustomerLinks", spanner.KeySet(keys=[[src_cust_id, dst_cust_id]]))
             txn.delete("Customers", spanner.KeySet(keys=[[src_cust_id], [dst_cust_id]]))
 
-        if trusted_tag:
-            database.run_in_transaction(_cleanup, transaction_tag=trusted_tag)
-        else:
-            database.run_in_transaction(_cleanup)
+        database.run_in_transaction(_cleanup)

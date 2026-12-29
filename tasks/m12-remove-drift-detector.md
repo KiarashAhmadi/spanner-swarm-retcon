@@ -18,7 +18,7 @@ Retcon recovers **tracked agent work**, not arbitrary database activity. The SDK
   - **Scope:** Remove drift counts, recent events, partition lag, and detector-specific controls from the dashboard and API. Remove drift-rule reconciliation and reject obsolete drift configuration with migration guidance. Preserve shared alert storage, historical alert readability, Guard notifications, and quarantine visibility.
   - **Done when:** The dashboard builds and loads without querying drift tables. Tests cover obsolete configuration, Guard alerts, and incident review across registered databases.
 
-- [ ] **M12.3 Retire the worker and deployment resources**
+- [x] **M12.3 Retire the worker and deployment resources**
   - **Needs:** M12.2
   - **Files:** `controlplane/`, `infra/`, `Makefile`, `demo/`, `e2e/`, `.github/`
   - **Scope:** Remove `cmd/detector`, `internal/drift`, dedicated dependencies, build targets, worker pools, IAM grants, notification settings, outputs, and lifecycle scripts. Update examples, demo acceptance checks, and deployed smoke tests. Preserve shared infrastructure and application-owned topics. Replace detector startup and drift assertions with checks of tracked recovery rather than skipping coverage.

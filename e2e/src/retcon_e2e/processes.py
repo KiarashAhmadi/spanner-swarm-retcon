@@ -1,4 +1,4 @@
-"""Subprocess manager for Go control plane binaries (coordinator, detector)."""
+"""Subprocess manager for Go control plane binaries (coordinator)."""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ class ManagedProcess:
 
 
 class ControlPlaneStack:
-    """Builds and manages coordinator and detector subprocesses."""
+    """Builds and manages control plane subprocesses (coordinator)."""
 
     def __init__(
         self,
@@ -83,7 +83,6 @@ class ControlPlaneStack:
         self._built_targets: set[str] = set()
         self.coordinator: ManagedProcess | None = None
         self.coordinator_url: str = ""
-        self.detector: ManagedProcess | None = None
 
     def _base_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = dict(os.environ)
@@ -94,7 +93,7 @@ class ControlPlaneStack:
             env.update(extra)
         return env
 
-    def build(self, targets: tuple[str, ...] = ("coordinator", "detector")) -> Path:
+    def build(self, targets: tuple[str, ...] = ("coordinator",)) -> Path:
         if self._bin_dir is None:
             self._tmpdir = tempfile.TemporaryDirectory(prefix="retcon-e2e-bins-")
             self._bin_dir = Path(self._tmpdir.name)
@@ -151,44 +150,14 @@ class ControlPlaneStack:
             f"coordinator did not become healthy within {timeout}s ({last_err}):\n{managed.logs()}"
         )
 
-    def start_detector(
-        self,
-        *,
-        extra_args: list[str] | None = None,
-        extra_env: dict[str, str] | None = None,
-    ) -> ManagedProcess:
-        bin_dir = self.build(("coordinator", "detector"))
-        env = self._base_env(extra_env)
-        args = [str(bin_dir / "detector")]
-        if extra_args is not None:
-            args.extend(extra_args)
-        else:
-            args.extend(["-heartbeat-ms", "1000"])
-        proc = subprocess.Popen(
-            args,
-            cwd=self.controlplane_dir,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        managed = ManagedProcess(name="detector", proc=proc)
-        managed.start_log_drain()
-        self.detector = managed
-        return managed
-
     def dump_logs(self) -> str:
-        parts = []
-        for proc in (self.coordinator, self.detector):
-            if proc is not None:
-                parts.append(f"=== {proc.name} (rc={proc.proc.poll()}) ===\n{proc.logs()}")
-        return "\n\n".join(parts)
+        if self.coordinator is None:
+            return ""
+        return f"=== {self.coordinator.name} (rc={self.coordinator.proc.poll()}) ===\n{self.coordinator.logs()}"
 
     def stop_all(self) -> None:
-        for proc in (self.detector, self.coordinator):
-            if proc is not None:
-                proc.stop()
-        self.detector = None
+        if self.coordinator is not None:
+            self.coordinator.stop()
         self.coordinator = None
         if self._tmpdir is not None:
             self._tmpdir.cleanup()

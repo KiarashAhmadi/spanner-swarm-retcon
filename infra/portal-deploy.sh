@@ -39,7 +39,6 @@ Environment:
   PORTAL_SUPERVISOR_EMAILS   Comma-separated supervisor emails for portal-web (default: RETCON_INVOKER_EMAIL)
   PORTAL_OPERATOR_USERS      Comma-separated IAP principals for portal-dashboard (default: PORTAL_STAFF_USERS)
   PORTAL_ENABLE_IAP          Enable Cloud Run native IAP (default: true)
-  PORTAL_WORKER_INSTANCES    Retcon detector worker pool instances (default: 1)
   PORTAL_SCHEDULES_PAUSED    Pause Cloud Scheduler jobs (default: false)
   RETCON_ALLOW_DELETIONS     Allow terraform apply to destroy or replace resources (default: false)
   RETCON_CONTROLPLANE_IMAGE  Required with --skip-build (unless --plan-only with existing state)
@@ -102,7 +101,10 @@ AR_REPO="${RETCON_AR_REPO:-retcon}"
 BUILD_BUCKET="${RETCON_BUILD_BUCKET:-${PROJECT}-retcon-build-sources}"
 TFSTATE_BUCKET="${RETCON_TFSTATE_BUCKET:-${PROJECT}-retcon-tfstate}"
 ENABLE_IAP="${PORTAL_ENABLE_IAP:-true}"
-WORKER_INSTANCES="${PORTAL_WORKER_INSTANCES:-1}"
+if [[ -n "${PORTAL_WORKER_INSTANCES+x}" ]]; then
+  echo "Error: PORTAL_WORKER_INSTANCES is no longer supported; the drift detector worker pool was removed in M12 (D36). Unset it." >&2
+  exit 1
+fi
 SCHEDULES_PAUSED="${PORTAL_SCHEDULES_PAUSED:-false}"
 
 INVOKER_EMAIL="${RETCON_INVOKER_EMAIL:-$(gcloud config get-value account 2>/dev/null || true)}"
@@ -213,7 +215,6 @@ export TF_VAR_staff_iap_members="${STAFF_JSON}"
 export TF_VAR_supervisor_emails="${SUPERVISOR_JSON}"
 export TF_VAR_operator_iap_members="${OPERATOR_JSON}"
 export TF_VAR_extra_invokers="${EXTRA_INVOKERS_JSON}"
-export TF_VAR_worker_instances="${WORKER_INSTANCES}"
 export TF_VAR_schedules_paused="${SCHEDULES_PAUSED}"
 
 if [[ "${PLAN_ONLY}" == true ]]; then

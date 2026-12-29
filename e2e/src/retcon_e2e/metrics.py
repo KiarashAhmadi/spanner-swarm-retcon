@@ -35,8 +35,9 @@ class DemoAcceptanceMetrics:
     restored_rows: int
     retcon_written_rows: int
     open_review_items: int
-    rogue_drift_events: int
-    false_positive_drift_events: int
+    direct_disjoint_preserved: bool
+    direct_overlap_routed_to_review: bool
+    unexpected_alerts: int
 
 
 def format_metrics_report(m: DemoAcceptanceMetrics) -> str:
@@ -74,6 +75,6 @@ def format_metrics_report(m: DemoAcceptanceMetrics) -> str:
             f"Check 4 - Surgical undo:   {m.restored_rows} poisoned rows restored/removed "
             f"({m.retcon_written_rows} RETCON retcon.RowWrites, all inside cone), {m.open_review_items} OPEN review item(s)"
         ),
-        f"Check 5 - Drift detector:  {m.rogue_drift_events} rogue write(s) flagged, {m.false_positive_drift_events} false positive(s) [== 0]",
+        f"Check 5 - Direct edits:    disjoint_preserved={m.direct_disjoint_preserved}, overlap_review={m.direct_overlap_routed_to_review}, unexpected_alerts={m.unexpected_alerts} [== 0]",
     ]
     return "\n".join(lines)

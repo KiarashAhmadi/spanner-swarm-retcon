@@ -1,4 +1,4 @@
-# Cloud Run services, worker pools, jobs, and Cloud Scheduler triggers.
+# Cloud Run services, jobs, and Cloud Scheduler triggers.
 
 resource "google_cloud_run_v2_service" "coordinator" {
   project             = var.project_id
@@ -307,88 +307,6 @@ moved {
 moved {
   from = google_spanner_database_iam_member.mcp_db_user[0]
   to   = google_spanner_database_iam_member.mcp_db_user
-}
-
-resource "google_cloud_run_v2_worker_pool" "detector" {
-  for_each = var.databases
-
-  project             = var.project_id
-  location            = var.region
-  name                = "${var.name_prefix}-detector-${each.key}"
-  deletion_protection = false
-  labels              = var.labels
-
-  scaling {
-    scaling_mode          = "MANUAL"
-    manual_instance_count = var.worker_instances
-  }
-
-  template {
-    service_account = google_service_account.db_runtime[each.key].email
-
-    dynamic "vpc_access" {
-      for_each = var.vpc_egress != null ? [var.vpc_egress] : []
-      content {
-        egress = vpc_access.value.egress
-        network_interfaces {
-          network    = vpc_access.value.network
-          subnetwork = vpc_access.value.subnetwork
-          tags       = vpc_access.value.tags
-        }
-      }
-    }
-
-    containers {
-      image   = var.controlplane_image
-      command = ["/usr/local/bin/detector"]
-      args = concat(
-        local.detector_notify_topic != "" ? ["-notify-topic=${local.detector_notify_topic}"] : [],
-        var.alert_webhook_url != "" ? ["-alert-webhook=${var.alert_webhook_url}"] : [],
-        each.value.detector_args,
-      )
-
-      resources {
-        limits = {
-          cpu    = var.worker_cpu
-          memory = var.worker_memory
-        }
-      }
-
-      env {
-        name  = "RETCON_SPANNER_PROJECT"
-        value = coalesce(each.value.project, var.project_id)
-      }
-
-      env {
-        name  = "RETCON_SPANNER_INSTANCE"
-        value = each.value.instance
-      }
-
-      env {
-        name  = "RETCON_DATABASE"
-        value = each.value.database
-      }
-
-      env {
-        name  = "RETCON_REGION"
-        value = var.region
-      }
-
-      dynamic "env" {
-        for_each = { for k in sort(keys(each.value.detector_env)) : k => each.value.detector_env[k] }
-        content {
-          name  = env.key
-          value = env.value
-        }
-      }
-    }
-  }
-
-  depends_on = [
-    google_project_service.runtime_apis,
-    google_spanner_database_iam_member.db_runtime_user,
-    google_pubsub_topic_iam_member.db_runtime_publisher,
-  ]
 }
 
 resource "google_cloud_run_v2_job" "guard" {

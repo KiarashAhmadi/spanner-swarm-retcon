@@ -6,8 +6,6 @@ locals {
       instance           = db.instance
       database           = db.database
       service_account_id = db.service_account_id
-      detector_args      = db.detector_args
-      detector_env       = db.detector_env
       enable_guard       = db.enable_guard
       guard_schedule     = db.guard_schedule
       guard_env          = db.guard_env
@@ -39,10 +37,7 @@ module "retcon" {
   coordinator_invokers  = var.coordinator_invokers
   enable_dashboard_iap  = var.enable_dashboard_iap
   dashboard_iap_members = var.dashboard_iap_members
-  worker_instances      = var.worker_instances
   schedules_paused      = var.schedules_paused
-  create_pubsub_topics  = var.create_pubsub_topics
-  alert_webhook_url     = var.alert_webhook_url
   ingress               = var.ingress
   dashboard_ingress     = var.dashboard_ingress
   vpc_egress            = var.vpc_egress

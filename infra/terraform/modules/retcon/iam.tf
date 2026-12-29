@@ -60,16 +60,6 @@ resource "google_service_account_iam_member" "coordinator_impersonate_db" {
   member             = "serviceAccount:${google_service_account.coordinator.email}"
 }
 
-# Per-database runtime SAs publish quarantine notifications.
-resource "google_pubsub_topic_iam_member" "db_runtime_publisher" {
-  for_each = local.db_pubsub_publisher_pairs
-
-  project = var.project_id
-  topic   = google_pubsub_topic.retcon[each.value.tkey].name
-  role    = "roles/pubsub.publisher"
-  member  = "serviceAccount:${google_service_account.db_runtime[each.value.db_id].email}"
-}
-
 # Guard SA evaluates GuardRules and updates LastRunAt on each guard-enabled database.
 resource "google_spanner_database_iam_member" "guard_db_user" {
   for_each = local.guard_databases

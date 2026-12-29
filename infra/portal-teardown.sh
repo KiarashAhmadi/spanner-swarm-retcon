@@ -10,8 +10,8 @@ usage() {
 Usage: ./infra/portal-teardown.sh (--pause | --destroy) [OPTIONS]
 
 Actions (exactly one required):
-  --pause          Scale Retcon worker pools to 0, pause Cloud Scheduler jobs, set intake_enabled=false,
-                   and pause the Cloud Tasks queue (zero ongoing worker-pool billing).
+  --pause          Pause Cloud Scheduler jobs, set intake_enabled=false,
+                   and pause the Cloud Tasks queue.
   --destroy        Destroy all Terraform-managed resources in infra/terraform/live/support-portal.
 
 Options:
@@ -196,11 +196,10 @@ if [[ "${ACTION}" == "pause" ]]; then
     export TF_VAR_enable_iap="${PORTAL_ENABLE_IAP}"
   fi
 
-  export TF_VAR_worker_instances=0
   export TF_VAR_schedules_paused=true
   export TF_VAR_intake_enabled=false
 
-  echo "Pausing Cloud Support Portal (worker_instances=0, schedules_paused=true, intake_enabled=false)..."
+  echo "Pausing Cloud Support Portal (schedules_paused=true, intake_enabled=false)..."
   terraform -chdir="${PORTAL_DIR}" apply -auto-approve -input=false
 
   echo "Pausing Cloud Tasks queue '${QUEUE_NAME}'..."

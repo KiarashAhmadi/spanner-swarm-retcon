@@ -33,11 +33,6 @@ output "mcp_service_name" {
   value       = google_cloud_run_v2_service.mcp.name
 }
 
-output "detector_worker_pool_names" {
-  description = "Map of logical database ID to Cloud Run detector worker pool name."
-  value       = { for k, v in google_cloud_run_v2_worker_pool.detector : k => v.name }
-}
-
 output "guard_job_names" {
   description = "Map of logical database ID to Cloud Run guard job name."
   value       = { for k, v in google_cloud_run_v2_job.guard : k => v.name }
@@ -86,11 +81,6 @@ output "database_service_account_emails" {
 output "registry_json" {
   description = "Resolved RETCON_REGISTRY JSON array injected into retcon-coordinator."
   value       = jsonencode(local.registry_entries)
-}
-
-output "pubsub_topics" {
-  description = "Map of logical Pub/Sub topic key (quarantine_events) to topic name."
-  value       = { for k, v in google_pubsub_topic.retcon : k => v.name }
 }
 
 output "psc_endpoint_ip" {

@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 import time
-from datetime import datetime
 from typing import Any
 
 import httpx
@@ -72,45 +71,9 @@ def _fetch_row_dict(
         return dict(zip(col_names, rows[0]))
 
 
-def _wait_for_scoped_drift_event(
-    database: Any,
-    table: str,
-    rogue_row_key: str,
-    run_prefix: str,
-    min_watermark: datetime,
-    timeout: float = 60.0,
-) -> list[tuple[str, str, datetime]]:
-    from google.cloud import spanner
-
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with database.snapshot(multi_use=True) as snap:
-            events = list(
-                snap.execute_sql(
-                    "SELECT TableName, RowKey, CommitTs FROM retcon.DriftEvents "
-                    "WHERE STRPOS(RowKey, @prefix) > 0",
-                    params={"prefix": run_prefix},
-                    param_types={"prefix": spanner.param_types.STRING},
-                )
-            )
-            parts = list(
-                snap.execute_sql(
-                    "SELECT Watermark FROM retcon.StreamPartitions WHERE State = 'RUNNING'"
-                )
-            )
-        found = any(e[0] == table and e[1] == rogue_row_key for e in events)
-        watermarks_caught_up = bool(parts) and all(p[0] >= min_watermark for p in parts)
-        if found and watermarks_caught_up:
-            return [(e[0], e[1], e[2]) for e in events]
-        time.sleep(1.0)
-    raise TimeoutError(
-        f"Timed out waiting for DriftEvents ({table}, {rogue_row_key}) and watermark >= {min_watermark}"
-    )
-
-
 @pytest.mark.deployed
 def test_deployed_cloud_run_spanner_smoke() -> None:
-    """Smoke test against deployed Cloud Run coordinator, detector, and Spanner."""
+    """Smoke test against deployed Cloud Run coordinator and Spanner (I2, I4, I5, I6, I7)."""
     import retcon
     from google.cloud import spanner
 
@@ -374,30 +337,170 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
                 )
         restored_count += 1
 
-    # 9. Perform one rogue direct write (scoped by ids.prefix) and verify DriftEvents.
-    rogue_cid = ids.row_id("c-rogue-direct")
+    # 9. Direct raw Spanner edits during quarantine (no detector) on two isolated rows (I7).
+    c_direct_disjoint = ids.row_id("c-direct-disjoint")
+    c_direct_overlap = ids.row_id("c-direct-overlap")
+    disjoint_rk = _encode_row_key((c_direct_disjoint,))
+    overlap_rk = _encode_row_key((c_direct_overlap,))
 
-    def _rogue_write(txn: Any) -> None:
-        txn.insert(
-            table="Customers",
-            columns=("CustomerId", "Name", "Email", "Tier", "Notes"),
-            values=[(rogue_cid, "Rogue Direct", "rogue@example.com", "VIP", "Bypassed SDK")],
+    t_c5_seed = client.agent(
+        "c5-importer", run_id=f"c5-seed-{ids.run_suffix}", kind=retcon.KIND_IMPORT
+    ).turn()
+    for cid in (c_direct_disjoint, c_direct_overlap):
+        t_c5_seed.insert(
+            "Customers",
+            {
+                "CustomerId": cid,
+                "Tier": "STANDARD",
+                "Email": "base@example.com",
+                "Notes": "base",
+            },
+        )
+    t_c5_seed.commit()
+
+    t_c5_poison = client.agent(
+        "c5-poison-agent", run_id=f"c5-poison-{ids.run_suffix}", kind=retcon.KIND_AGENT
+    ).turn()
+    for cid in (c_direct_disjoint, c_direct_overlap):
+        t_c5_poison.update(
+            "Customers",
+            {"CustomerId": cid, "Tier": "VIP", "Notes": "poison"},
+        )
+    c5_poison_step_id = t_c5_poison.commit().step_id
+
+    c5_inc_id: str | None = None
+    c5_resolved = False
+    c5_review_resolved = False
+    direct_disjoint_preserved = False
+    direct_overlap_routed_to_review = False
+    unexpected_alerts = 0
+    try:
+        c5_flag_resp = httpx.post(
+            f"{coordinator_url}/v1/incidents",
+            headers=auth_headers,
+            json={
+                "step_id": c5_poison_step_id,
+                "reason": f"Deployed smoke direct edits ({ids.run_suffix})",
+                "flagged_by": "smoke-deployed",
+            },
+            timeout=30.0,
+        )
+        assert c5_flag_resp.status_code == 200, (
+            f"Check 5 flag failed: {c5_flag_resp.status_code} {c5_flag_resp.text}"
+        )
+        c5_flag_json = c5_flag_resp.json()
+        c5_inc_id = c5_flag_json["incident_id"]
+        assert c5_flag_json["phase"] == "CONTAINED"
+
+        def _direct_edits(txn: Any) -> None:
+            txn.update(
+                table="Customers",
+                columns=("CustomerId", "Email"),
+                values=[(c_direct_disjoint, "direct-fix@example.com")],
+            )
+            txn.update(
+                table="Customers",
+                columns=("CustomerId", "Tier"),
+                values=[(c_direct_overlap, "GOLD")],
+            )
+
+        database.run_in_transaction(_direct_edits)
+
+        c5_resolve_resp = httpx.post(
+            f"{coordinator_url}/v1/incidents/{c5_inc_id}/resolve",
+            headers=auth_headers,
+            timeout=60.0,
+        )
+        assert c5_resolve_resp.status_code == 200, (
+            f"Check 5 resolve failed: {c5_resolve_resp.status_code} {c5_resolve_resp.text}"
+        )
+        c5_resolved = True
+
+        disjoint_after = _fetch_row_dict(
+            database, "Customers", ("CustomerId",), (c_direct_disjoint,)
+        )
+        assert disjoint_after is not None
+        assert disjoint_after["Tier"] == "STANDARD", disjoint_after
+        assert disjoint_after["Email"] == "direct-fix@example.com", disjoint_after
+        assert disjoint_after["Notes"] == "base", disjoint_after
+        direct_disjoint_preserved = True
+
+        overlap_after = _fetch_row_dict(database, "Customers", ("CustomerId",), (c_direct_overlap,))
+        assert overlap_after is not None
+        assert overlap_after["Tier"] == "GOLD", overlap_after
+
+        with database.snapshot(multi_use=True) as snap:
+            c5_review_rows = list(
+                snap.execute_sql(
+                    "SELECT TableName, RowKey, Reason, ConflictColumns, Status "
+                    "FROM retcon.ReviewItems WHERE IncidentId = @id",
+                    params={"id": c5_inc_id},
+                    param_types={"id": spanner.param_types.STRING},
+                )
+            )
+            c5_alert_count_rows = list(
+                snap.execute_sql(
+                    "SELECT COUNT(*) FROM retcon.Alerts "
+                    "WHERE IncidentId = @id OR RowKey IN UNNEST(@rks)",
+                    params={"id": c5_inc_id, "rks": [disjoint_rk, overlap_rk]},
+                    param_types={
+                        "id": spanner.param_types.STRING,
+                        "rks": spanner.param_types.Array(spanner.param_types.STRING),
+                    },
+                )
+            )
+
+        assert len(c5_review_rows) == 1, f"Expected 1 Check 5 ReviewItem, got {c5_review_rows}"
+        c5_r_table, c5_r_key, c5_r_reason, c5_r_cols, c5_r_status = c5_review_rows[0]
+        assert c5_r_table == "Customers"
+        assert c5_r_key == overlap_rk
+        assert c5_r_reason == "OVERLAP"
+        assert c5_r_status == "OPEN"
+        assert "Tier" in list(c5_r_cols)
+        direct_overlap_routed_to_review = True
+
+        unexpected_alerts = int(c5_alert_count_rows[0][0])
+        assert unexpected_alerts == 0, (
+            f"Expected 0 retcon.Alerts for Check 5 incident/rows, got {unexpected_alerts}"
         )
 
-    database.run_in_transaction(_rogue_write)
-    with database.snapshot() as snap:
-        rogue_after_ts = next(iter(snap.execute_sql("SELECT CURRENT_TIMESTAMP()")))[0]
-
-    rogue_row_key = _encode_row_key((rogue_cid,))
-    scoped_drift = _wait_for_scoped_drift_event(
-        database, "Customers", rogue_row_key, ids.prefix, rogue_after_ts, timeout=60.0
-    )
-    rogue_events = [e for e in scoped_drift if e[0] == "Customers" and e[1] == rogue_row_key]
-    false_positives = [
-        e for e in scoped_drift if not (e[0] == "Customers" and e[1] == rogue_row_key)
-    ]
-    assert len(rogue_events) >= 1
-    assert len(false_positives) == 0, f"SDK/RETCON writes flagged in DriftEvents: {false_positives}"
+        c5_rev_resolve_resp = httpx.post(
+            f"{coordinator_url}/v1/incidents/{c5_inc_id}/reviews",
+            headers=auth_headers,
+            json={
+                "table": "Customers",
+                "row_key": overlap_rk,
+                "choice": "keep_current",
+                "resolved_by": "smoke-deployed",
+            },
+            timeout=30.0,
+        )
+        assert c5_rev_resolve_resp.status_code == 200, (
+            f"Check 5 review resolve failed: {c5_rev_resolve_resp.status_code} "
+            f"{c5_rev_resolve_resp.text}"
+        )
+        assert c5_rev_resolve_resp.json()["incident_phase"] == "RESOLVED"
+        c5_review_resolved = True
+    finally:
+        if c5_inc_id is not None:
+            if not c5_resolved:
+                httpx.post(
+                    f"{coordinator_url}/v1/incidents/{c5_inc_id}/resolve",
+                    headers=auth_headers,
+                    timeout=60.0,
+                )
+            if not c5_review_resolved:
+                httpx.post(
+                    f"{coordinator_url}/v1/incidents/{c5_inc_id}/reviews",
+                    headers=auth_headers,
+                    json={
+                        "table": "Customers",
+                        "row_key": overlap_rk,
+                        "choice": "keep_current",
+                        "resolved_by": "smoke-deployed",
+                    },
+                    timeout=30.0,
+                )
 
     print(
         "\n=== Retcon Deployed Smoke Test Metrics ===\n"
@@ -412,6 +515,7 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
         f"Refund rows (DELETED):     {', '.join(poison_res.created_refund_ids)}\n"
         f"Surgical undo:             {restored_count} rows restored/removed "
         f"({len(retcon_writes)} RETCON RowWrites), {len(review_rows)} OPEN review\n"
-        f"DriftEvents (this run):    {len(rogue_events)} rogue ({rogue_cid}), "
-        f"{len(false_positives)} false positives\n"
+        f"Direct edits (Check 5):    disjoint_preserved={direct_disjoint_preserved}, "
+        f"overlap_review={direct_overlap_routed_to_review}, "
+        f"unexpected_alerts={unexpected_alerts} [== 0]\n"
     )

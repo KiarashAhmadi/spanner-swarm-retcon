@@ -198,7 +198,7 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                 ) as client,
             ):
                 coord_url = stack.start_coordinator()
-                assert stack.detector is None
+                assert not (controlplane_dir / "cmd" / "detector").exists()
 
                 # Seed via IMPORT turn.
                 t_seed = client.agent(

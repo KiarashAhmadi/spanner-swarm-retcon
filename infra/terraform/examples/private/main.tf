@@ -1,6 +1,6 @@
 # Enterprise private-network Retcon deployment:
 # - Internal-only Cloud Run ingress
-# - Direct VPC egress for all Cloud Run services, detector worker pools, and guard jobs
+# - Direct VPC egress for all Cloud Run services and guard jobs
 # - Private Service Connect endpoint for Google APIs (vpc-sc bundle) + private Cloud DNS zone
 # - Attachment of the project to an existing VPC Service Controls perimeter
 

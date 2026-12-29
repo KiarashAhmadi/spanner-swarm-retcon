@@ -103,8 +103,6 @@ variable "databases" {
     database           = string
     service_account    = optional(string)
     service_account_id = optional(string)
-    detector_args      = optional(list(string), [])
-    detector_env       = optional(map(string), {})
     enable_guard       = optional(bool, true)
     guard_schedule     = optional(string, "* * * * *")
     guard_env          = optional(map(string), {})
@@ -140,28 +138,10 @@ variable "dashboard_iap_members" {
   default     = []
 }
 
-variable "worker_instances" {
-  description = "Manual instance count for detector worker pools (0 pauses worker billing)."
-  type        = number
-  default     = 1
-}
-
 variable "schedules_paused" {
   description = "Whether Cloud Scheduler jobs (resume and guard) are paused."
   type        = bool
   default     = false
-}
-
-variable "create_pubsub_topics" {
-  description = "Whether to create the Retcon Pub/Sub topic (retcon-quarantine-events)."
-  type        = bool
-  default     = true
-}
-
-variable "alert_webhook_url" {
-  description = "Optional alert webhook URL for detector."
-  type        = string
-  default     = ""
 }
 
 variable "ingress" {
@@ -213,7 +193,7 @@ variable "vpc_sc_perimeter_name" {
 
 # Smoke-test-only fixtures (disabled by default for customer deployments).
 variable "smoke_fixtures" {
-  description = "When true, creates test-only fixtures: a pull subscription for the quarantine-events Pub/Sub topic and the Spanner-less retcon-smoke-agent service account."
+  description = "When true, creates the test-only Spanner-less retcon-smoke-agent service account."
   type        = bool
   default     = false
 }

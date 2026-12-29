@@ -1,6 +1,6 @@
 # Isolated Cloud Support Portal Terraform root (M10, D33).
-# Wraps infra/terraform/modules/retcon with distinct names, service accounts, and a
-# Pub/Sub topic so it never collides with or alters infra/terraform/live/runtime.
+# Wraps infra/terraform/modules/retcon with distinct names and service accounts so it
+# never collides with or alters infra/terraform/live/runtime.
 # Never creates, drops, or runs DDL against any Cloud Spanner database.
 
 data "google_project" "current" {
@@ -83,23 +83,19 @@ resource "google_service_account" "portal_scheduler" {
   display_name = "Support Portal Reconciler Scheduler"
 }
 
-# Isolated Retcon control plane, dashboard, MCP server, detector worker pool, and guard job.
+# Isolated Retcon control plane, dashboard, MCP server, and guard job.
 
 module "retcon" {
   source = "../../modules/retcon"
 
-  project_id           = var.project_id
-  region               = var.region
-  name_prefix          = var.name_prefix
-  controlplane_image   = var.controlplane_image
-  dashboard_image      = var.dashboard_image
-  mcp_image            = var.mcp_image
-  mcp_database_id      = var.spanner_database
-  mcp_max_instances    = var.mcp_max_instances
-  create_pubsub_topics = true
-  pubsub_topic_names = {
-    quarantine_events = "${var.name_prefix}-quarantine-events"
-  }
+  project_id         = var.project_id
+  region             = var.region
+  name_prefix        = var.name_prefix
+  controlplane_image = var.controlplane_image
+  dashboard_image    = var.dashboard_image
+  mcp_image          = var.mcp_image
+  mcp_database_id    = var.spanner_database
+  mcp_max_instances  = var.mcp_max_instances
   mcp_agent_bindings = {
     "serviceAccount:${local.worker_sa_email}" = {
       agents = [
@@ -130,7 +126,6 @@ module "retcon" {
   enable_dashboard_iap  = var.enable_iap
   dashboard_iap_members = local.operator_iap_members
   coordinator_invokers  = var.extra_invokers
-  worker_instances      = var.worker_instances
   schedules_paused      = var.schedules_paused
   labels                = local.labels
 

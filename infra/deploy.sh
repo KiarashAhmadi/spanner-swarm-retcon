@@ -6,7 +6,7 @@ set -euo pipefail
 #   1. Ensure versioned GCS bucket for Terraform remote state
 #   2. Apply infra/terraform/live/build (Artifact Registry, Cloud Build SA, source bucket)
 #   3. Build and push digest-pinned images via infra/build-images.sh
-#   4. Apply infra/terraform/live/runtime (coordinator, IAP dashboard, MCP, per-DB worker pools & guards)
+#   4. Apply infra/terraform/live/runtime (coordinator, IAP dashboard, MCP, per-DB guards)
 #
 # Never creates, drops, or runs DDL against any Cloud Spanner database (use `retcon attach` / `retcon apply`).
 
@@ -16,7 +16,7 @@ Usage: ./infra/deploy.sh [OPTIONS]
 
 Options:
   --config <path>    Path to retcon.yaml (defaults to ./retcon.yaml if present).
-  --smoke-fixtures   Enable test-only smoke fixtures (quarantine-events pull subscription and retcon-smoke-agent SA).
+  --smoke-fixtures   Enable test-only smoke fixtures (Spanner-less retcon-smoke-agent SA).
   --skip-build       Skip building images (requires RETCON_CONTROLPLANE_IMAGE, RETCON_DASHBOARD_IMAGE, and RETCON_MCP_IMAGE).
   --plan-only        Run terraform plan for live/runtime instead of apply.
   --allow-deletions  Allow terraform apply to destroy or replace existing resources.
@@ -36,7 +36,6 @@ Environment:
   RETCON_MCP_AGENT_BINDINGS Optional JSON object mapping serviceAccount:<email> or user:<email>
                            to {"agents":[...],"kinds":["AGENT"]} for retcon-mcp (default: {})
   RETCON_SMOKE_FIXTURES    Enable smoke fixtures (default: false)
-  RETCON_WORKER_INSTANCES  Manual instance count for detector worker pools (default: 1)
   RETCON_SCHEDULES_PAUSED  Pause Cloud Scheduler jobs (default: false)
   RETCON_ALLOW_DELETIONS   Allow terraform apply to destroy or replace resources (default: false)
 EOF
@@ -95,6 +94,10 @@ if [[ "${RETCON_ENABLE_MCP:-true}" != true ]]; then
   echo "Error: RETCON_ENABLE_MCP is no longer supported; retcon-mcp is always deployed. Unset it." >&2
   exit 1
 fi
+if [[ -n "${RETCON_WORKER_INSTANCES+x}" ]]; then
+  echo "Error: RETCON_WORKER_INSTANCES is no longer supported; the drift detector worker pool was removed in M12 (D36). Unset it." >&2
+  exit 1
+fi
 MCP_DATABASE_ID="${RETCON_MCP_DATABASE_ID:-}"
 MCP_AGENT_BINDINGS="${RETCON_MCP_AGENT_BINDINGS:-}"
 if [[ -z "${MCP_AGENT_BINDINGS//[[:space:]]/}" ]]; then
@@ -115,7 +118,6 @@ PY
 then
   exit 1
 fi
-WORKER_INSTANCES="${RETCON_WORKER_INSTANCES:-1}"
 SCHEDULES_PAUSED="${RETCON_SCHEDULES_PAUSED:-false}"
 
 INVOKER_EMAIL="${RETCON_INVOKER_EMAIL:-$(gcloud config get-value account 2>/dev/null || true)}"
@@ -255,7 +257,6 @@ export TF_VAR_mcp_agent_bindings="${MCP_AGENT_BINDINGS}"
 export TF_VAR_databases="${DATABASES_JSON}"
 export TF_VAR_coordinator_invokers="${COORDINATOR_INVOKERS_JSON}"
 export TF_VAR_dashboard_iap_members="${DASHBOARD_MEMBERS_JSON}"
-export TF_VAR_worker_instances="${WORKER_INSTANCES}"
 export TF_VAR_schedules_paused="${SCHEDULES_PAUSED}"
 export TF_VAR_smoke_fixtures="${SMOKE_FIXTURES}"
 

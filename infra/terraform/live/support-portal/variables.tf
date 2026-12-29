@@ -91,17 +91,6 @@ variable "extra_invokers" {
   default     = []
 }
 
-variable "worker_instances" {
-  description = "Manual instance count for the Retcon detector worker pool (0 pauses billing)."
-  type        = number
-  default     = 1
-
-  validation {
-    condition     = var.worker_instances >= 0 && floor(var.worker_instances) == var.worker_instances
-    error_message = "worker_instances must be a non-negative integer."
-  }
-}
-
 variable "mcp_max_instances" {
   description = "Maximum instance count for the portal retcon-mcp Cloud Run service."
   type        = number

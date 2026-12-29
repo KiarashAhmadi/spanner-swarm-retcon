@@ -12,8 +12,11 @@ Verifies all five checks from docs/design.md §8:
   4. Every poisoned cone row equals its exact pre-poison value after resolve, EXCEPT
      a human's overlapping edit on a poisoned row, which stays untouched with an OPEN
      ReviewItems entry (I6, I7).
-  5. A rogue direct Spanner write bypassing the SDK appears in DriftEvents, while NO
-     SDK write and NO retcon recovery write appears in DriftEvents.
+  5. Direct raw Spanner edits (bypassing the SDK) on quarantined rows are safely
+     reconciled without a drift detector: a disjoint column edit survives 3-way merge
+     while poisoned fields revert, an overlapping column edit stays untouched with an
+     OPEN OVERLAP ReviewItems entry, and no unexpected retcon.Alerts rows are emitted
+     (I7).
 """
 
 from __future__ import annotations
@@ -22,7 +25,6 @@ import json
 import os
 import threading
 import time
-from datetime import datetime
 from typing import Any
 
 import httpx
@@ -85,49 +87,6 @@ PK_COLS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _wait_for_detector_ready(database: Any, timeout: float = 30.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with database.snapshot() as snap:
-            rows = list(
-                snap.execute_sql(
-                    "SELECT COUNT(*) FROM retcon.StreamPartitions WHERE State = 'RUNNING'"
-                )
-            )
-        if rows and rows[0][0] > 0:
-            return
-        time.sleep(0.5)
-    raise TimeoutError("Drift detector did not register a RUNNING partition in StreamPartitions")
-
-
-def _wait_for_drift_event(
-    database: Any,
-    table: str,
-    row_key: str,
-    min_watermark: datetime,
-    timeout: float = 45.0,
-) -> list[tuple[str, str, datetime]]:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with database.snapshot(multi_use=True) as snap:
-            events = list(
-                snap.execute_sql("SELECT TableName, RowKey, CommitTs FROM retcon.DriftEvents")
-            )
-            parts = list(
-                snap.execute_sql(
-                    "SELECT Watermark FROM retcon.StreamPartitions WHERE State = 'RUNNING'"
-                )
-            )
-        found = any(e[0] == table and e[1] == row_key for e in events)
-        watermarks_caught_up = bool(parts) and all(p[0] >= min_watermark for p in parts)
-        if found and watermarks_caught_up:
-            return [(e[0], e[1], e[2]) for e in events]
-        time.sleep(0.5)
-    raise TimeoutError(
-        f"Timed out waiting for DriftEvents ({table}, {row_key}) and watermark >= {min_watermark}"
-    )
-
-
 @pytest.mark.demo
 def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
     spanner_env: SpannerEnv,
@@ -153,11 +112,6 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
         database=spanner_env.database,
     ) as stack:
         coord_url = stack.start_coordinator()
-        stack.start_detector()
-
-        # Wait until detector is actively reading RetconChanges so it observes EVERY write
-        # (seed IMPORT, healthy agents, poisoned agents, human edit, RETCON undo, and rogue write).
-        _wait_for_detector_ready(database)
 
         # 1. Seed initial customers, links, orders, tickets, refunds, and memories.
         seed = seed_scenario(client, llm, ids=ids)
@@ -528,34 +482,138 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             restored_count += 1
 
         # ------------------------------------------------------------------
-        # CHECK 5: Rogue direct Spanner write appears in DriftEvents; NO SDK/retcon write does
+        # CHECK 5: Direct raw Spanner edits during quarantine (no detector) (I7)
         # ------------------------------------------------------------------
-        rogue_cid = ids.row_id("c-rogue-direct")
+        c_direct_disjoint = ids.row_id("c-direct-disjoint")
+        c_direct_overlap = ids.row_id("c-direct-overlap")
+        disjoint_rk = _encode_row_key((c_direct_disjoint,))
+        overlap_rk = _encode_row_key((c_direct_overlap,))
 
-        def _rogue_write(txn: Any) -> None:
-            txn.insert(
+        t_c5_seed = client.agent(
+            "c5-importer", run_id=f"c5-seed-{ids.run_suffix}", kind=retcon.KIND_IMPORT
+        ).turn()
+        for cid in (c_direct_disjoint, c_direct_overlap):
+            t_c5_seed.insert(
+                "Customers",
+                {
+                    "CustomerId": cid,
+                    "Tier": "STANDARD",
+                    "Email": "base@example.com",
+                    "Notes": "base",
+                },
+            )
+        t_c5_seed.commit()
+
+        t_c5_poison = client.agent(
+            "c5-poison-agent", run_id=f"c5-poison-{ids.run_suffix}", kind=retcon.KIND_AGENT
+        ).turn()
+        for cid in (c_direct_disjoint, c_direct_overlap):
+            t_c5_poison.update(
+                "Customers",
+                {"CustomerId": cid, "Tier": "VIP", "Notes": "poison"},
+            )
+        c5_poison_step_id = t_c5_poison.commit().step_id
+
+        c5_flag_resp = httpx.post(
+            f"{coord_url}/v1/incidents",
+            json={
+                "step_id": c5_poison_step_id,
+                "reason": "M5.2 Check 5 direct edits during quarantine",
+                "flagged_by": "m5-2-demo",
+            },
+            timeout=30.0,
+        )
+        assert c5_flag_resp.status_code == 200, (
+            f"Check 5 flag failed: {c5_flag_resp.text}\n{stack.dump_logs()}"
+        )
+        c5_flag_json = c5_flag_resp.json()
+        c5_inc_id = c5_flag_json["incident_id"]
+        assert c5_flag_json["phase"] == "CONTAINED"
+
+        def _direct_edits(txn: Any) -> None:
+            txn.update(
                 table="Customers",
-                columns=("CustomerId", "Name", "Email", "Tier", "Notes"),
-                values=[(rogue_cid, "Rogue Direct", "rogue@example.com", "VIP", "Bypassed SDK")],
+                columns=("CustomerId", "Email"),
+                values=[(c_direct_disjoint, "direct-fix@example.com")],
+            )
+            txn.update(
+                table="Customers",
+                columns=("CustomerId", "Tier"),
+                values=[(c_direct_overlap, "GOLD")],
             )
 
-        database.run_in_transaction(_rogue_write)
-        with database.snapshot() as snap:
-            now_rows = list(snap.execute_sql("SELECT CURRENT_TIMESTAMP()"))
-        rogue_after_ts = now_rows[0][0]
+        database.run_in_transaction(_direct_edits)
 
-        rogue_row_key = _encode_row_key((rogue_cid,))
-        drift_events = _wait_for_drift_event(
-            database, "Customers", rogue_row_key, rogue_after_ts, timeout=45.0
+        c5_resolve_resp = httpx.post(
+            f"{coord_url}/v1/incidents/{c5_inc_id}/resolve",
+            timeout=60.0,
         )
-        rogue_events = [e for e in drift_events if e[0] == "Customers" and e[1] == rogue_row_key]
-        false_positives = [
-            e for e in drift_events if not (e[0] == "Customers" and e[1] == rogue_row_key)
-        ]
-        assert len(rogue_events) >= 1, f"Rogue write not detected in DriftEvents: {drift_events}"
-        assert len(false_positives) == 0, (
-            f"Unexpected SDK or retcon writes flagged in DriftEvents: {false_positives}"
+        assert c5_resolve_resp.status_code == 200, (
+            f"Check 5 resolve failed: {c5_resolve_resp.text}\n{stack.dump_logs()}"
         )
+
+        disjoint_after = _fetch_row_dict(
+            database, "Customers", ("CustomerId",), (c_direct_disjoint,)
+        )
+        assert disjoint_after is not None
+        assert disjoint_after["Tier"] == "STANDARD", disjoint_after
+        assert disjoint_after["Email"] == "direct-fix@example.com", disjoint_after
+        assert disjoint_after["Notes"] == "base", disjoint_after
+        direct_disjoint_preserved = True
+
+        overlap_after = _fetch_row_dict(database, "Customers", ("CustomerId",), (c_direct_overlap,))
+        assert overlap_after is not None
+        assert overlap_after["Tier"] == "GOLD", overlap_after
+
+        with database.snapshot(multi_use=True) as snap:
+            c5_review_rows = list(
+                snap.execute_sql(
+                    "SELECT TableName, RowKey, Reason, ConflictColumns, Status "
+                    "FROM retcon.ReviewItems WHERE IncidentId = @id",
+                    params={"id": c5_inc_id},
+                    param_types={"id": spanner.param_types.STRING},
+                )
+            )
+            c5_alert_count_rows = list(
+                snap.execute_sql(
+                    "SELECT COUNT(*) FROM retcon.Alerts "
+                    "WHERE IncidentId = @id OR RowKey IN UNNEST(@rks)",
+                    params={"id": c5_inc_id, "rks": [disjoint_rk, overlap_rk]},
+                    param_types={
+                        "id": spanner.param_types.STRING,
+                        "rks": spanner.param_types.Array(spanner.param_types.STRING),
+                    },
+                )
+            )
+
+        assert len(c5_review_rows) == 1, f"Expected 1 Check 5 ReviewItem, got {c5_review_rows}"
+        c5_r_table, c5_r_key, c5_r_reason, c5_r_cols, c5_r_status = c5_review_rows[0]
+        assert c5_r_table == "Customers"
+        assert c5_r_key == overlap_rk
+        assert c5_r_reason == "OVERLAP"
+        assert c5_r_status == "OPEN"
+        assert "Tier" in list(c5_r_cols)
+        direct_overlap_routed_to_review = True
+
+        unexpected_alerts = int(c5_alert_count_rows[0][0])
+        assert unexpected_alerts == 0, (
+            f"Expected 0 retcon.Alerts for Check 5 incident/rows, got {unexpected_alerts}"
+        )
+
+        c5_rev_resolve_resp = httpx.post(
+            f"{coord_url}/v1/incidents/{c5_inc_id}/reviews",
+            json={
+                "table": "Customers",
+                "row_key": overlap_rk,
+                "choice": "keep_current",
+                "resolved_by": "m5-2-demo",
+            },
+            timeout=30.0,
+        )
+        assert c5_rev_resolve_resp.status_code == 200, (
+            f"Check 5 review resolve failed: {c5_rev_resolve_resp.text}\n{stack.dump_logs()}"
+        )
+        assert c5_rev_resolve_resp.json()["incident_phase"] == "RESOLVED"
 
         metrics = DemoAcceptanceMetrics(
             llm_mode=poison_res.llm_mode,
@@ -586,7 +644,8 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
             restored_rows=restored_count,
             retcon_written_rows=len(retcon_write_rows),
             open_review_items=len(review_rows),
-            rogue_drift_events=len(rogue_events),
-            false_positive_drift_events=len(false_positives),
+            direct_disjoint_preserved=direct_disjoint_preserved,
+            direct_overlap_routed_to_review=direct_overlap_routed_to_review,
+            unexpected_alerts=unexpected_alerts,
         )
         print("\n" + format_metrics_report(metrics) + "\n")

@@ -14,10 +14,6 @@ output "mcp_url" {
   value = module.retcon.mcp_url
 }
 
-output "detector_worker_pool_names" {
-  value = module.retcon.detector_worker_pool_names
-}
-
 output "guard_job_names" {
   value = module.retcon.guard_job_names
 }
@@ -38,10 +34,6 @@ output "registry_json" {
   value = module.retcon.registry_json
 }
 
-output "pubsub_topics" {
-  value = module.retcon.pubsub_topics
-}
-
 output "controlplane_image" {
   value = var.controlplane_image
 }
@@ -52,10 +44,6 @@ output "dashboard_image" {
 
 output "mcp_image" {
   value = var.mcp_image
-}
-
-output "smoke_subscriptions" {
-  value = { for k, v in google_pubsub_subscription.smoke : k => v.name }
 }
 
 output "smoke_agent_email" {

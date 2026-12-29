@@ -6,7 +6,7 @@ imports) covering all 7 Spanner PK types, named schema `ledger.*`, colliding
 default-schema `Actions`, non-opted-in `LegacyAudit`, `HIDDEN` inline tracking
 columns, zero-touch `SIDECAR` mode (`retcon.RowHeads`), interleaved `ON DELETE
 CASCADE` protection (`REFERENTIAL_CONFLICT`), FK deletion ordering, 3-way merge,
-`OVERLAP` review, handoff cancellation, mid-thought commit gate, drift detection,
+`OVERLAP` review, handoff cancellation, mid-thought commit gate,
 and the read-only dashboard API.
 
 Invariants covered: I1, I2, I3, I4, I5, I6, I7, I10, I12.
@@ -21,7 +21,6 @@ import json
 import os
 import subprocess
 import threading
-import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -66,50 +65,6 @@ def _run_cmd(
             f"--- stdout ---\n{res.stdout}\n--- stderr ---\n{res.stderr}"
         )
     return res
-
-
-def _wait_for_detector_ready(database: Any, timeout: float = 45.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with database.snapshot() as snap:
-            rows = list(
-                snap.execute_sql(
-                    "SELECT COUNT(*) FROM retcon.StreamPartitions WHERE State = 'RUNNING'"
-                )
-            )
-        if rows and rows[0][0] > 0:
-            return
-        time.sleep(0.5)
-    raise TimeoutError("Drift detector did not register a RUNNING partition")
-
-
-def _wait_for_drift_event(
-    database: Any,
-    table: str,
-    row_key: str,
-    min_watermark: datetime.datetime,
-    timeout: float = 60.0,
-) -> list[tuple[str, str, datetime.datetime]]:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with database.snapshot(multi_use=True) as snap:
-            events = list(
-                snap.execute_sql("SELECT TableName, RowKey, CommitTs FROM retcon.DriftEvents")
-            )
-            parts = list(
-                snap.execute_sql(
-                    "SELECT Watermark FROM retcon.StreamPartitions WHERE State = 'RUNNING'"
-                )
-            )
-        found = any(e[0] == table and e[1] == row_key for e in events)
-        watermarks_caught_up = bool(parts) and all(p[0] >= min_watermark for p in parts)
-        if found and watermarks_caught_up:
-            return [(str(e[0]), str(e[1]), e[2]) for e in events]
-        time.sleep(0.5)
-    raise TimeoutError(
-        f"Timed out waiting for retcon.DriftEvents ({table}, {row_key}) "
-        f"and watermark >= {min_watermark}"
-    )
 
 
 def _b64_key(prefix: bytes) -> bytes:
@@ -440,8 +395,6 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                 retcon.Client(project, instance, database_id) as client,
             ):
                 coord_url = stack.start_coordinator()
-                stack.start_detector()
-                _wait_for_detector_ready(database)
 
                 # Independent healthy sidecar row (also used for Step 5 step_id= dashboard filter).
                 t_healthy_tag = client.agent("compliance-bot", run_id="run-healthy-tag").turn()
@@ -797,46 +750,30 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                     ) == [["Legacy audit entry"]]
 
                 # --------------------------------------------------------------
-                # Step 4: Drift detection on ledger.LedgerEntries
+                # Step 4: Review resolution and alert silence (no detector) (I7)
                 # --------------------------------------------------------------
-                entry_drift = uuid.uuid4()
-                entry_drift_ts = datetime_helpers.DatetimeWithNanoseconds(
-                    2026, 12, 26, 15, 30, 0, nanosecond=123456789, tzinfo=datetime.UTC
+                resolve_review_resp = httpx.post(
+                    f"{coord_url}/v1/incidents/{incident_id}/reviews",
+                    json={
+                        "table": "Accounts",
+                        "row_key": acct_overlap_rk,
+                        "choice": "keep_current",
+                        "resolved_by": "test-m6-6",
+                    },
+                    timeout=30.0,
                 )
-                expected_drift_rk = encode_row_key_typed(
-                    [acct_counterparty, "2026-12-26T15:30:00.123456789Z", entry_drift],
-                    ["UUID", "TIMESTAMP", "UUID"],
+                assert resolve_review_resp.status_code == 200, (
+                    f"Resolve review failed: {resolve_review_resp.text}\n{stack.dump_logs()}"
                 )
+                assert resolve_review_resp.json()["incident_phase"] == "REVIEW"
 
-                def _rogue_ledger_insert(txn: spanner.transaction.Transaction) -> None:
-                    txn.insert(
-                        "ledger.LedgerEntries",
-                        columns=["AccountId", "PostedAt", "EntryId", "Delta", "Memo"],
-                        values=[
-                            [
-                                acct_counterparty,
-                                entry_drift_ts,
-                                entry_drift,
-                                decimal.Decimal("0.01"),
-                                "Rogue direct insert",
-                            ]
-                        ],
-                    )
-
-                database.run_in_transaction(_rogue_ledger_insert)
-                drift_after_ts = _query_all(database, "SELECT CURRENT_TIMESTAMP()")[0][0]
-                drift_events = _wait_for_drift_event(
+                assert _query_all(
                     database,
-                    "ledger.LedgerEntries",
-                    expected_drift_rk,
-                    drift_after_ts,
-                    timeout=60.0,
-                )
-                assert len(drift_events) == 1, f"Unexpected drift events: {drift_events}"
-                assert (drift_events[0][0], drift_events[0][1]) == (
-                    "ledger.LedgerEntries",
-                    expected_drift_rk,
-                )
+                    "SELECT Status FROM Accounts WHERE AccountId = @id",
+                    params={"id": acct_overlap},
+                    param_types={"id": param_types.UUID},
+                ) == [["HUMAN_OVERRIDE"]]
+                assert _query_all(database, "SELECT COUNT(*) FROM retcon.Alerts") == [[0]]
 
                 # --------------------------------------------------------------
                 # Step 5: Read-only dashboard API (I6, I12)
@@ -844,7 +781,7 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                 overview_resp = httpx.get(f"{coord_url}/v1/overview", timeout=20.0)
                 assert overview_resp.status_code == 200, overview_resp.text
                 overview = overview_resp.json()
-                assert overview["open_reviews"] == 2
+                assert overview["open_reviews"] == 1
                 assert (
                     "total_drift_events" not in overview
                     and "recent_drift" not in overview
@@ -868,12 +805,16 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                 assert "Actions" not in dash_tables
                 assert "LegacyAudit" not in dash_tables
 
+                entry_seed_rk = encode_row_key_typed(
+                    [acct_existing, format_timestamp_rfc3339_utc(entry_seed_ts), entry_seed],
+                    ["UUID", "TIMESTAMP", "UUID"],
+                )
                 ledger_rows_resp = httpx.get(
                     f"{coord_url}/v1/tables/ledger.LedgerEntries/rows", timeout=20.0
                 )
                 assert ledger_rows_resp.status_code == 200, ledger_rows_resp.text
                 ledger_rows = ledger_rows_resp.json()["rows"]
-                assert expected_drift_rk in {r["row_key"] for r in ledger_rows}
+                assert entry_seed_rk in {r["row_key"] for r in ledger_rows}
 
                 tags_rows_resp = httpx.get(
                     f"{coord_url}/v1/tables/ledger.ComplianceTags/rows",

@@ -20,7 +20,7 @@ help: ## Show available targets
 	@echo "  make smoke-deployed        Run the deployed Cloud Run + Spanner smoke test"
 	@echo "  make smoke-support-portal  Run the deployed Cloud Support Portal smoke test"
 	@echo "  make portal-deploy         Deploy or update the isolated Cloud Support Portal stack"
-	@echo "  make portal-pause          Pause the Cloud Support Portal worker pools, schedules, queue, and intake"
+	@echo "  make portal-pause          Pause the Cloud Support Portal schedules, queue, and intake"
 
 check: check-go check-python check-dashboard ## Run all offline Go, Python, and dashboard checks
 
@@ -134,5 +134,5 @@ smoke-support-portal: ## Run deployed Cloud Support Portal smoke test
 portal-deploy: ## Deploy or update the isolated Cloud Support Portal stack
 	./infra/portal-deploy.sh
 
-portal-pause: ## Pause the Cloud Support Portal worker pools, schedules, queue, and intake
+portal-pause: ## Pause the Cloud Support Portal schedules, queue, and intake
 	./infra/portal-teardown.sh --pause

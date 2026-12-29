@@ -1,16 +1,16 @@
 variable "project_id" {
-  description = "Google Cloud project ID hosting the Retcon control plane, dashboard, worker pools, and jobs."
+  description = "Google Cloud project ID hosting the Retcon control plane, dashboard, and jobs."
   type        = string
 }
 
 variable "region" {
-  description = "Google Cloud region for Cloud Run services, worker pools, jobs, and Cloud Scheduler."
+  description = "Google Cloud region for Cloud Run services, jobs, and Cloud Scheduler."
   type        = string
   default     = "europe-west1"
 }
 
 variable "name_prefix" {
-  description = "Resource name prefix for Retcon Cloud Run services, worker pools, jobs, and service accounts."
+  description = "Resource name prefix for Retcon Cloud Run services, jobs, and service accounts."
   type        = string
   default     = "retcon"
 
@@ -21,13 +21,13 @@ variable "name_prefix" {
 }
 
 variable "enable_apis" {
-  description = "Whether this module enables required Google Cloud APIs (Cloud Run, Scheduler, IAP, IAM Credentials, Resource Manager, and optional Pub/Sub, Compute, DNS)."
+  description = "Whether this module enables required Google Cloud APIs (Cloud Run, Scheduler, IAP, IAM Credentials, Resource Manager, and optional Compute, DNS)."
   type        = bool
   default     = true
 }
 
 variable "controlplane_image" {
-  description = "Versioned container image reference (preferably digest-pinned) for the Retcon controlplane image containing coordinator, detector, guard, and retcon."
+  description = "Versioned container image reference (preferably digest-pinned) for the Retcon controlplane image containing coordinator, guard, and retcon."
   type        = string
 }
 
@@ -117,8 +117,6 @@ variable "databases" {
     instance           = string
     database           = string
     service_account_id = optional(string)
-    detector_args      = optional(list(string), [])
-    detector_env       = optional(map(string), {})
     enable_guard       = optional(bool, true)
     guard_schedule     = optional(string, "* * * * *")
     guard_env          = optional(map(string), {})
@@ -152,29 +150,6 @@ variable "dashboard_iap_members" {
   description = "IAM members (user:..., group:..., serviceAccount:..., domain:...) granted roles/iap.httpsResourceAccessor on retcon-dashboard."
   type        = list(string)
   default     = []
-}
-
-variable "worker_instances" {
-  description = "Manual instance count for every detector worker pool (set to 0 to pause worker billing)."
-  type        = number
-  default     = 1
-
-  validation {
-    condition     = var.worker_instances >= 0 && floor(var.worker_instances) == var.worker_instances
-    error_message = "worker_instances must be a non-negative integer."
-  }
-}
-
-variable "worker_cpu" {
-  description = "CPU limit for detector worker pool containers."
-  type        = string
-  default     = "1"
-}
-
-variable "worker_memory" {
-  description = "Memory limit for detector worker pool containers."
-  type        = string
-  default     = "512Mi"
 }
 
 variable "coordinator_min_instances" {
@@ -225,32 +200,6 @@ variable "resume_schedule" {
   default     = "* * * * *"
 }
 
-variable "create_pubsub_topics" {
-  description = "Whether to create the Retcon Pub/Sub topic (quarantine events) and grant publisher IAM to per-database runtime SAs."
-  type        = bool
-  default     = true
-}
-
-variable "pubsub_topic_names" {
-  description = "Names of the Pub/Sub topics created when create_pubsub_topics is true."
-  type = object({
-    quarantine_events = optional(string, "retcon-quarantine-events")
-  })
-  default = {}
-}
-
-variable "quarantine_events_topic" {
-  description = "Optional existing Pub/Sub topic ID passed to detector -notify-topic when create_pubsub_topics is false."
-  type        = string
-  default     = ""
-}
-
-variable "alert_webhook_url" {
-  description = "Optional webhook URL passed to detector -alert-webhook for quarantine/drift alerts."
-  type        = string
-  default     = ""
-}
-
 variable "ingress" {
   description = "Cloud Run ingress setting for coordinator, mcp, and (unless overridden) dashboard."
   type        = string
@@ -282,7 +231,7 @@ variable "dashboard_ingress" {
 }
 
 variable "vpc_egress" {
-  description = "Optional Direct VPC egress settings attached to Cloud Run services, worker pools, and guard jobs."
+  description = "Optional Direct VPC egress settings attached to Cloud Run services and guard jobs."
   type = object({
     network    = optional(string)
     subnetwork = optional(string)
