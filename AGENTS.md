@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Retcon implements live, zero-stop-the-world causal recovery for AI agent swarms on Cloud Spanner: every agent turn records lineage transactionally so a poisoned causal cone can be contained, undone, replayed, and audited without stopping healthy traffic.
-Status: M0–M11 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 withdrawn and M4.3 dropped by D28; external actions and the dispatcher removed in M11 per D34/D35; M12 planned).
+Status: M0–M12 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 withdrawn and M4.3 dropped by D28; external actions and the dispatcher removed in M11 per D34/D35; drift detector and Change Stream requirement removed in M12 per D36/D37).
 
 ## Read First
 
@@ -22,7 +22,7 @@ Status: M0–M11 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.
 - `e2e/` — Cross-component integration, brownfield attach, MCP recovery, PoC demo, and deployed smoke tests.
 - `infra/` — Reusable Terraform modules (`infra/terraform/`), `retcon.example.yaml`, Spanner setup scripts, and Terraform deploy/teardown wrappers.
 - `docs/` — High-level design, invariants, binding contracts, guardrails guide, Spanner notes, decisions, and open questions.
-- `tasks/` — Milestone task backlog (M0–M11 complete; deferred items noted per file; M12 planned) with dependencies, owned files, and done criteria.
+- `tasks/` — Milestone task backlog (M0–M12 complete; deferred items noted per file) with dependencies, owned files, and done criteria.
 
 ## Commands
 

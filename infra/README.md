@@ -263,7 +263,7 @@ Before retiring any Pub/Sub topic or altering/dropping any Change Stream, invent
 2. **Cloud Spanner Change Streams** (run read-only against every attached database):
    ```sql
    -- List every Change Stream and the tables it watches (regardless of stream name).
-   SELECT cs.CHANGE_STREAM_NAME, cs.ALL, cst.TABLE_SCHEMA, cst.TABLE_NAME
+   SELECT cs.CHANGE_STREAM_NAME, cs.`ALL`, cst.TABLE_SCHEMA, cst.TABLE_NAME
    FROM INFORMATION_SCHEMA.CHANGE_STREAMS cs
    LEFT JOIN INFORMATION_SCHEMA.CHANGE_STREAM_TABLES cst
      ON cs.CHANGE_STREAM_NAME = cst.CHANGE_STREAM_NAME

@@ -39,13 +39,13 @@ After `agent-08` commits, an independent human step blind-updates only `ReviewNo
 
 | What we check | Measured | Target |
 | :--- | :--- | :--- |
-| Affected work is blocked quickly after the flag | 662.0 ms (2 sweeps) | under 1 second |
-| Unrelated agents keep their pace during that time | 100.0% (40.20 vs 40.20 commits/s) | at least 80% |
-| No unrelated agent is blocked | 0 blocked, 0 / 2962 errors (0.00%) | 0 blocked, at most 1% errors |
+| Affected work is blocked quickly after the flag | 882.2 ms (2 sweeps) | under 1 second |
+| Unrelated agents keep their pace during that time | 89.2% (35.04 vs 39.30 commits/s) | at least 80% |
+| No unrelated agent is blocked | 0 blocked, 0 / 2771 errors (0.00%) | 0 blocked, at most 1% errors |
 | An agent that read the bad data and is still thinking can't save its work | Rejected | Rejected |
 | Pending handoff is cancelled and tracked `Refunds` rows are repaired | 2 deleted, 1 merged (`ReviewNote` preserved) | Pending handoff cancelled; 2 inserted refund rows deleted; `ref-c42-1` restores `AmountCents` and `Status` while keeping `ReviewNote` |
 | Changes made because of the mistake are undone | 62 repaired/merged, 1 left for review | 62 rows repaired/merged, 1 left for a person to review |
-| Direct Spanner edits during quarantine (no detector) | Pending refreshed M12 `make check-demo` run | Independent edit merges; overlapping edit routes to review; 0 alerts |
+| Direct Spanner edits during quarantine (no detector) | Disjoint edit preserved, overlapping edit routed to review, 0 alerts | Independent edit merges; overlapping edit routes to review; 0 alerts |
 
 Four of these results need a word of explanation:
 
@@ -81,13 +81,14 @@ Containment took two search passes in every run. Retcon keeps searching for affe
 
 `make smoke-deployed` runs the same story against a deployed stack: the coordinator on Cloud Run, an existing Spanner database, and `gemini-3.8-flash`.
 
-| Metric | Post-M11 (2026-12-29) | Pre-M11 Run 1 | Pre-M11 Run 2 |
-| :--- | :--- | :--- | :--- |
-| Time from flag to contained | 264.5 ms (2 sweeps) | 540.3 ms | 221.5 ms |
-| Unrelated commits blocked / failed / total | 0 / 0 / 1255 | 0 / 0 / 1258 | 0 / 0 / 1285 |
-| Tracked `Refunds` rows deleted / merged | 2 / 1 (`ReviewNote` preserved) | — | — |
-| Rows restored / left for review | 62 / 1 | 62 / 1 | 62 / 1 |
-| Direct writes flagged / false alarms | 1 / 0 | 1 / 0 | 1 / 0 |
+| Metric | Post-M12 (2026-12-29) | Post-M11 (2026-12-29) | Pre-M11 Run 1 | Pre-M11 Run 2 |
+| :--- | :--- | :--- | :--- | :--- |
+| Time from flag to contained | 245.0 ms (2 sweeps) | 264.5 ms (2 sweeps) | 540.3 ms | 221.5 ms |
+| Unrelated commits blocked / failed / total | 0 / 0 / 1352 | 0 / 0 / 1255 | 0 / 0 / 1258 | 0 / 0 / 1285 |
+| Tracked `Refunds` rows deleted / merged | 2 / 1 (`ReviewNote` preserved) | 2 / 1 (`ReviewNote` preserved) | — | — |
+| Rows restored / left for review | 62 / 1 | 62 / 1 | 62 / 1 | 62 / 1 |
+| Direct edits during quarantine (no detector) | Disjoint preserved, overlap → review, 0 alerts | — | — | — |
+| Direct writes flagged / false alarms | — | 1 / 0 | 1 / 0 | 1 / 0 |
 
 </details>
 

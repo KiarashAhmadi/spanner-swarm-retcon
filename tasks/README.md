@@ -30,8 +30,8 @@ How to work this backlog:
 ### Completed scope changes
 
 - [m11-remove-external-actions.md](m11-remove-external-actions.md) (complete — D34/D35) — Remove external actions, escrow, and the Dispatcher while preserving database recovery, internal handoffs, and healing replay.
+- [m12-remove-drift-detector.md](m12-remove-drift-detector.md) (complete — D36/D37) — Remove the drift detector and its Change Stream dependency; verify graph-based containment, MVCC repair, and healing replay without them.
 
 ### Planned scope changes
 
-- [m12-remove-drift-detector.md](m12-remove-drift-detector.md) — Remove the drift detector and its Change Stream dependency; verify graph-based containment, MVCC repair, and healing replay without them.
 - [m13-fold-sdk-into-mcp.md](m13-fold-sdk-into-mcp.md) — Fold `sdk/` into `mcp/` as private internals, migrate all remaining tracked callers onto `retcon-mcp`, and make `mcp/` a self-contained container build.
