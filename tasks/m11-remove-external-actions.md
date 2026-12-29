@@ -14,25 +14,25 @@ Retcon recovers **agent state in Spanner**. Applications own external business e
 
 - [ ] **M11.2 Move demos and operator views to database state**
   - **Needs:** M11.1
-  - **Files:** `demo/`, `dashboard/`, `e2e/`, `infra/support-portal.example.yaml`, `Makefile`
+  - **Files:** `demo/`, `dashboard/`, `e2e/`, `docs/invariants.md`, `infra/support-portal.example.yaml`, `Makefile`
   - **Scope:** Model refund decisions as tracked rows only. Remove action requests, payment mocks, portal sink and delivery receipts, approval controls, action lists, and compensation metrics from both apps and their tests. Preserve portal `WorkReceipts`, worker deduplication, handoffs, incident links, and conflict review. Replace delivery-based acceptance checks with assertions about the affected rows and independent edits.
   - **Done when:** Both frontends build without action fields. The support swarm and portal demonstrate a contaminated refund record being repaired while a healthy edit survives, without a payment endpoint or Dispatcher. No UI claims a payment was sent or reversed.
 
 - [ ] **M11.3 Remove action producers from the SDK and MCP**
   - **Needs:** M11.2
-  - **Files:** `sdk/`, `mcp/`, `e2e/`, `docs/contracts.md`
+  - **Files:** `sdk/`, `mcp/`, `e2e/`, `docs/contracts.md`, `docs/invariants.md`
   - **Scope:** Remove action APIs, `request_action`, policy discovery, hold evaluation, staged action state, action IDs in results, and action writes and queue sends. Reject legacy turns containing staged actions explicitly rather than silently committing only the remaining writes. Keep handoff send, receive, and acknowledgement in the same commit protocol as business data and lineage.
   - **Done when:** Tool discovery and SDK exports expose no external action capability. Tests cover legacy-turn rejection without partial writes, cross-instance turn resumption, atomic handoffs, quarantine races, and caller isolation (I1–I3, I10, I13).
 
 - [ ] **M11.4 Remove dispatch, escrow, and action recovery**
   - **Needs:** M11.3; approved I9 retirement from M11.1
-  - **Files:** `controlplane/`, `e2e/`, `infra/`, `docs/`, `AGENTS.md`, `Makefile`
+  - **Files:** `controlplane/`, `dashboard/`, `e2e/`, `infra/`, `docs/`, `AGENTS.md`, `Makefile`
   - **Scope:** Remove the Dispatcher binary, escrow package, sink adapters, build targets, dependencies, action APIs and approvals, and action reads/writes in lineage, preview, containment, resolution, resume, and dashboard queries. Remove escrow configuration and reject obsolete manifests and `APPEND_REVERSAL` mode `ACTION` with migration guidance. Keep `ROW` reversals atomic and idempotent. Retire I9 explicitly without renumbering other invariants; narrow I4 to pending handoffs. Remove dispatcher and portal sink resources, dedicated IAM, config, and smoke fixtures from modules, live roots, examples, and scripts. Preserve shared infrastructure and non-action notification paths.
   - **Done when:** No runtime component needs a Dispatcher or action sink. Removed routes are unavailable. Tests prove handoff cancellation, sweep convergence, read-only preview, safe repair, and restart without duplicate reversal rows (I4–I8, I12). Terraform validation passes; review planned removals separately from any live apply.
 
 - [ ] **M11.5 Remove action storage and verify upgrades**
   - **Needs:** M11.4; approved migration and retention plan from M11.1
-  - **Files:** `schema/`, `controlplane/internal/`, `controlplane/cmd/retcon/`, `sdk/`, `mcp/`, `demo/schema/`, `e2e/`, `docs/spanner-notes.md`
+  - **Files:** `schema/`, `controlplane/internal/`, `controlplane/cmd/retcon/`, `sdk/`, `mcp/`, `demo/schema/`, `e2e/`, `docs/contracts.md`, `docs/spanner-notes.md`
   - **Scope:** Remove `retcon.Actions`, its indexes, `retcon.EscrowPolicies`, `retcon_ActionQueue`, the `Action` node and `QueuedAction` edge, action change-stream references, and hold-rule vectors from fresh installs. Synchronize embedded DDL, attach/inspect, schema checks, layered DDL, fixtures, documentation, and Go/Python contract tests in one commit (D4). Provide an explicit legacy transition; do not turn the additive `retcon upgrade` into a destructive operation. Preserve `retcon.Handoffs`, `retcon_HandoffQueue`, and all non-action graph and stream coverage.
   - **Done when:** On temporary real Spanner databases, test fresh installation, blocked cutover with unresolved work, and the approved transition from a populated legacy fixture. Verify business rows, historical lineage, handoffs, and incident recovery survive. No normal startup or upgrade drops audit data or requires action objects.
 
