@@ -1,0 +1,667 @@
+"""M11.6 End-to-End recovery verification without external actions or the Dispatcher.
+
+Exercises the full post-M11 (D34/D35) recovery lifecycle against a fresh, self-contained
+temporary Cloud Spanner database running ONLY `coordinator` (no dispatcher, no detector,
+no payment server, no sink configuration):
+- Fresh `0001_retcon_core.sql` + `demo/schema/support_swarm.sql` schema with no legacy
+  action tables/queue (`retcon.Actions`, `retcon.EscrowPolicies`, `retcon_ActionQueue`)
+  while preserving `retcon.Handoffs` and `retcon_HandoffQueue`.
+- Atomic handoff and row lineage capture (I1).
+- Dry-run blast-radius preview with zero mutations and no action fields (I12).
+- Causal containment quarantining only the poisoned cone, cancelling pending internal
+  handoffs and draining `retcon_HandoffQueue` while preserving healthy steps and queued
+  healthy handoffs (I4, I5, I6).
+- Mid-thought commit-gate rejection of a paused turn via `QuarantinedError` (I2).
+- Removal of legacy `/v1/actions` HTTP routes (404).
+- Surgical MVCC resolution: deleting poisoned inserts, 3-way merging disjoint edits,
+  opening an `OVERLAP` review item without overwriting concurrent human edits, and
+  resolving the review with `keep_current` (I6, I7).
+- Idempotent healing replay re-queueing only eligible outside-originated handoffs
+  consumed inside the cone (excluding the root and cone-internal handoffs).
+- SDK export sanity confirming no external-action APIs remain.
+
+Invariants covered: I1, I2, I4, I5, I6, I7, I12.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import uuid
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from retcon_e2e import ControlPlaneStack
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _require_env(name: str) -> str:
+    val = os.environ.get(name, "").strip()
+    if not val:
+        pytest.fail(f"Missing required environment variable {name} for M11.6 E2E test.")
+    return val
+
+
+def _run_cmd(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float = 300.0,
+) -> subprocess.CompletedProcess[str]:
+    res = subprocess.run(
+        args,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise AssertionError(
+            f"Command failed (rc={res.returncode}): {' '.join(args)}\n"
+            f"--- stdout ---\n{res.stdout}\n--- stderr ---\n{res.stderr}"
+        )
+    return res
+
+
+def _query_all(
+    database: Any,
+    sql: str,
+    params: dict[str, Any] | None = None,
+    param_types: dict[str, Any] | None = None,
+) -> list[list[Any]]:
+    with database.snapshot() as snap:
+        return list(snap.execute_sql(sql, params=params, param_types=param_types))
+
+
+def _query_one(
+    database: Any,
+    sql: str,
+    params: dict[str, Any] | None = None,
+    param_types: dict[str, Any] | None = None,
+) -> list[Any] | None:
+    rows = _query_all(database, sql, params=params, param_types=param_types)
+    return rows[0] if rows else None
+
+
+def _queued_handoff_ids(database: Any) -> set[str]:
+    rows = _query_all(database, "SELECT HandoffId FROM retcon_HandoffQueue")
+    return {str(r[0]) for r in rows}
+
+
+@pytest.mark.integration
+def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None:
+    """M11.6: Full live recovery lifecycle without external actions (I1, I2, I4, I5, I6, I7, I12)."""
+    import retcon
+    from google.cloud import spanner
+    from google.cloud.spanner_v1 import param_types
+
+    # SDK export sanity (D34/D35).
+    assert not hasattr(retcon.Turn, "action")
+    assert not hasattr(retcon, "ACTION_PENDING")
+
+    project = _require_env("RETCON_SPANNER_PROJECT")
+    instance = _require_env("RETCON_SPANNER_INSTANCE")
+    database_id = f"rt_m11_6_{uuid.uuid4().hex[:12]}"
+    assert len(database_id) <= 30
+
+    repo_root = _repo_root()
+    controlplane_dir = repo_root / "controlplane"
+    base_env = dict(os.environ)
+    base_env["RETCON_SPANNER_PROJECT"] = project
+    base_env["RETCON_SPANNER_INSTANCE"] = instance
+
+    # Create fresh temporary DB with 0001_retcon_core.sql + demo/schema/support_swarm.sql
+    # (no escrow policies). cmd/migrate loads *.sql files in lexical order in one RPC.
+    db_created = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="retcon-m11-6-ddl-") as ddl_dir:
+            ddl_path = Path(ddl_dir)
+            shutil.copyfile(
+                repo_root / "schema" / "migrations" / "0001_retcon_core.sql",
+                ddl_path / "0001_retcon_core.sql",
+            )
+            shutil.copyfile(
+                repo_root / "demo" / "schema" / "support_swarm.sql",
+                ddl_path / "0002_support_swarm.sql",
+            )
+            _run_cmd(
+                [
+                    "go",
+                    "run",
+                    "./cmd/migrate",
+                    "create",
+                    f"--database={database_id}",
+                    f"--dir={ddl_path}",
+                ],
+                cwd=controlplane_dir,
+                env=base_env,
+            )
+            db_created = True
+
+        sp_client = spanner.Client(project=project)
+        try:
+            database = sp_client.instance(instance).database(database_id)
+
+            # ------------------------------------------------------------------
+            # 1. Verify schema via INFORMATION_SCHEMA.TABLES
+            # ------------------------------------------------------------------
+            schema_objects = {
+                (str(schema or ""), str(name)): str(table_type)
+                for schema, name, table_type in _query_all(
+                    database,
+                    "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE "
+                    "FROM INFORMATION_SCHEMA.TABLES "
+                    "WHERE TABLE_SCHEMA IN ('', 'retcon')",
+                )
+            }
+            assert ("retcon", "Actions") not in schema_objects
+            assert ("retcon", "EscrowPolicies") not in schema_objects
+            assert ("", "retcon_ActionQueue") not in schema_objects
+            assert schema_objects.get(("retcon", "Handoffs")) == "BASE TABLE"
+            assert schema_objects.get(("", "retcon_HandoffQueue")) == "QUEUE"
+
+            # ------------------------------------------------------------------
+            # 2. Start ONLY the coordinator (no dispatcher, detector, or sinks)
+            # ------------------------------------------------------------------
+            uid = uuid.uuid4().hex[:12]
+            c1 = f"c1-{uid}"
+            c_healthy = f"c-healthy-{uid}"
+            o1 = f"o1-{uid}"
+            r1 = f"r1-{uid}"
+            r2 = f"r2-{uid}"
+            r3 = f"r3-{uid}"
+            r_rejected = f"r-rejected-{uid}"
+
+            with (
+                ControlPlaneStack(
+                    project=project,
+                    instance=instance,
+                    database=database_id,
+                ) as stack,
+                retcon.Client(
+                    project,
+                    instance,
+                    database_id,
+                    spanner_client=sp_client,
+                    spanner_database=database,
+                ) as client,
+            ):
+                coord_url = stack.start_coordinator()
+                assert stack.detector is None
+
+                # Seed via IMPORT turn.
+                t_seed = client.agent(
+                    f"importer-{uid}", run_id=f"run-seed-{uid}", kind=retcon.KIND_IMPORT
+                ).turn()
+                t_seed.insert("Customers", {"CustomerId": c1, "Tier": "STANDARD", "Notes": "base"})
+                t_seed.insert(
+                    "Customers", {"CustomerId": c_healthy, "Tier": "STANDARD", "Notes": "ok"}
+                )
+                t_seed.insert(
+                    "Orders",
+                    {"OrderId": o1, "CustomerId": c1, "AmountCents": 10000, "Status": "PAID"},
+                )
+                t_seed.insert(
+                    "Refunds",
+                    {
+                        "RefundId": r1,
+                        "OrderId": o1,
+                        "CustomerId": c1,
+                        "AmountCents": 0,
+                        "Status": "PENDING_REVIEW",
+                        "ReviewNote": None,
+                    },
+                )
+                s_seed = t_seed.commit().step_id
+
+                # Clean outside step h_outside (HUMAN): sends ho_in_bad & ho_in_downstream
+                # atomically in the same turn (I1).
+                payload_in_bad = {"customer_id": c1, "task": "triage-bad"}
+                payload_in_downstream = {"customer_id": c1, "task": "triage-downstream"}
+                t_outside = client.agent(
+                    f"human-outside-{uid}", run_id=f"run-outside-{uid}", kind=retcon.KIND_HUMAN
+                ).turn()
+                ho_in_bad_id = t_outside.handoff("agent-bad", payload_in_bad)
+                ho_in_downstream_id = t_outside.handoff("agent-downstream", payload_in_downstream)
+                h_outside = t_outside.commit().step_id
+
+                assert {ho_in_bad_id, ho_in_downstream_id}.issubset(_queued_handoff_ids(database))
+                outside_handoffs = _query_all(
+                    database,
+                    "SELECT HandoffId, StepId, Status FROM retcon.Handoffs "
+                    "WHERE HandoffId IN UNNEST(@ids)",
+                    params={"ids": [ho_in_bad_id, ho_in_downstream_id]},
+                    param_types={"ids": param_types.Array(param_types.STRING)},
+                )
+                assert {r[0]: (r[1], r[2]) for r in outside_handoffs} == {
+                    ho_in_bad_id: (h_outside, retcon.HANDOFF_QUEUED),
+                    ho_in_downstream_id: (h_outside, retcon.HANDOFF_QUEUED),
+                }
+
+                # Bad root step s_bad (AGENT, consumes ho_in_bad).
+                ho_in_bad = retcon.Handoff(
+                    handoff_id=ho_in_bad_id,
+                    step_id=h_outside,
+                    to_agent="agent-bad",
+                    payload=payload_in_bad,
+                )
+                payload_mid = {"customer_id": c1, "refund_id": r1}
+                t_bad = client.agent(
+                    "agent-bad", run_id=f"run-bad-{uid}", kind=retcon.KIND_AGENT
+                ).turn(handoff=ho_in_bad)
+                t_bad.update("Customers", {"CustomerId": c1, "Tier": "VIP"})
+                ho_mid_id = t_bad.handoff("agent-mid", payload_mid)
+                s_bad = t_bad.commit().step_id
+
+                # Dependent step s_mid (AGENT, consumes ho_mid).
+                ho_mid = retcon.Handoff(
+                    handoff_id=ho_mid_id,
+                    step_id=s_bad,
+                    to_agent="agent-mid",
+                    payload=payload_mid,
+                )
+                t_mid = client.agent(
+                    "agent-mid", run_id=f"run-mid-{uid}", kind=retcon.KIND_AGENT
+                ).turn(handoff=ho_mid)
+                mid_cust = t_mid.get("Customers", c1)
+                assert mid_cust is not None and mid_cust["Tier"] == "VIP"
+                t_mid.update("Refunds", {"RefundId": r1, "AmountCents": 5000, "Status": "APPROVED"})
+                t_mid.insert(
+                    "Refunds",
+                    {
+                        "RefundId": r2,
+                        "OrderId": o1,
+                        "CustomerId": c1,
+                        "AmountCents": 2500,
+                        "Status": "APPROVED",
+                    },
+                )
+                ho_pending_id = t_mid.handoff("agent-idle", {"refund_id": r2})
+                s_mid = t_mid.commit().step_id
+
+                # Dependent step s_downstream (AGENT, consumes ho_in_downstream from OUTSIDE
+                # the cone, contaminated via reading Customers[c1]).
+                ho_in_downstream = retcon.Handoff(
+                    handoff_id=ho_in_downstream_id,
+                    step_id=h_outside,
+                    to_agent="agent-downstream",
+                    payload=payload_in_downstream,
+                )
+                t_downstream = client.agent(
+                    "agent-downstream", run_id=f"run-downstream-{uid}", kind=retcon.KIND_AGENT
+                ).turn(handoff=ho_in_downstream)
+                down_cust = t_downstream.get("Customers", c1)
+                assert down_cust is not None and down_cust["Tier"] == "VIP"
+                t_downstream.insert(
+                    "Refunds",
+                    {
+                        "RefundId": r3,
+                        "OrderId": o1,
+                        "CustomerId": c1,
+                        "AmountCents": 1000,
+                        "Status": "PENDING_REVIEW",
+                    },
+                )
+                s_downstream = t_downstream.commit().step_id
+
+                # Healthy independent step h_note (HUMAN, blind update on Refunds[r1]).
+                t_note = client.agent(
+                    "human-note", run_id=f"run-note-{uid}", kind=retcon.KIND_HUMAN
+                ).turn()
+                t_note.update("Refunds", {"RefundId": r1, "ReviewNote": "verified receipt"})
+                h_note = t_note.commit().step_id
+
+                # Healthy overlapping step h_overlap (HUMAN, blind update on Customers[c1]).
+                t_overlap = client.agent(
+                    "human-overlap", run_id=f"run-overlap-{uid}", kind=retcon.KIND_HUMAN
+                ).turn()
+                t_overlap.update("Customers", {"CustomerId": c1, "Tier": "GOLD"})
+                h_overlap = t_overlap.commit().step_id
+
+                # Healthy unrelated step h_healthy (AGENT).
+                t_healthy = client.agent(
+                    "agent-healthy", run_id=f"run-healthy-{uid}", kind=retcon.KIND_AGENT
+                ).turn()
+                t_healthy.update("Customers", {"CustomerId": c_healthy, "Notes": "healthy-edit"})
+                ho_healthy_id = t_healthy.handoff("agent-healthy-2", {"customer_id": c_healthy})
+                h_healthy = t_healthy.commit().step_id
+
+                # Paused mid-thought turn (I2): read Customers[c1] while still CLEAN; do NOT commit.
+                t_paused = client.agent(
+                    "agent-paused", run_id=f"run-paused-{uid}", kind=retcon.KIND_AGENT
+                ).turn()
+                paused_cust = t_paused.get("Customers", c1)
+                assert paused_cust is not None and paused_cust["Tier"] == "GOLD"
+
+                # --------------------------------------------------------------
+                # 3. Dry-run preview (I12): no action fields, zero mutations
+                # --------------------------------------------------------------
+                preview_resp = httpx.post(
+                    f"{coord_url}/v1/preview",
+                    json={"step_id": s_bad},
+                    timeout=30.0,
+                )
+                assert preview_resp.status_code == 200, (
+                    f"Preview failed: {preview_resp.text}\n{stack.dump_logs()}"
+                )
+                preview = preview_resp.json()
+                assert "actions" not in preview
+                assert "summary" in preview
+                assert "actions_to_cancel" not in preview["summary"]
+                assert "actions_to_compensate" not in preview["summary"]
+                assert set(preview["steps"]) == {s_bad, s_mid, s_downstream}
+
+                with database.snapshot(multi_use=True) as snap:
+                    bad_status = list(
+                        snap.execute_sql(
+                            "SELECT Status FROM retcon.AgentSteps WHERE StepId = @sid",
+                            params={"sid": s_bad},
+                            param_types={"sid": param_types.STRING},
+                        )
+                    )
+                    pending_status = list(
+                        snap.execute_sql(
+                            "SELECT Status FROM retcon.Handoffs WHERE HandoffId = @hid",
+                            params={"hid": ho_pending_id},
+                            param_types={"hid": param_types.STRING},
+                        )
+                    )
+                    inc_count = list(snap.execute_sql("SELECT COUNT(*) FROM retcon.Incidents"))
+                    qrow_count = list(
+                        snap.execute_sql("SELECT COUNT(*) FROM retcon.QuarantinedRows")
+                    )
+                assert bad_status == [[retcon.STATUS_CLEAN]]
+                assert pending_status == [[retcon.HANDOFF_QUEUED]]
+                assert inc_count == [[0]]
+                assert qrow_count == [[0]]
+                assert ho_pending_id in _queued_handoff_ids(database)
+
+                # --------------------------------------------------------------
+                # 4. Containment (I4, I5)
+                # --------------------------------------------------------------
+                flag_resp = httpx.post(
+                    f"{coord_url}/v1/incidents",
+                    json={
+                        "step_id": s_bad,
+                        "reason": "M11.6 recovery without external actions",
+                        "flagged_by": "test-m11-6",
+                    },
+                    timeout=30.0,
+                )
+                assert flag_resp.status_code == 200, (
+                    f"Containment failed: {flag_resp.text}\n{stack.dump_logs()}"
+                )
+                inc = flag_resp.json()
+                incident_id = inc["incident_id"]
+                assert inc["phase"] == "CONTAINED"
+
+                all_step_ids = [
+                    s_seed,
+                    s_bad,
+                    s_mid,
+                    s_downstream,
+                    h_outside,
+                    h_note,
+                    h_overlap,
+                    h_healthy,
+                ]
+                step_statuses = {
+                    str(sid): str(st)
+                    for sid, st in _query_all(
+                        database,
+                        "SELECT StepId, Status FROM retcon.AgentSteps WHERE StepId IN UNNEST(@ids)",
+                        params={"ids": all_step_ids},
+                        param_types={"ids": param_types.Array(param_types.STRING)},
+                    )
+                }
+                assert step_statuses == {
+                    s_seed: retcon.STATUS_CLEAN,
+                    s_bad: retcon.STATUS_QUARANTINED,
+                    s_mid: retcon.STATUS_QUARANTINED,
+                    s_downstream: retcon.STATUS_QUARANTINED,
+                    h_outside: retcon.STATUS_CLEAN,
+                    h_note: retcon.STATUS_CLEAN,
+                    h_overlap: retcon.STATUS_CLEAN,
+                    h_healthy: retcon.STATUS_CLEAN,
+                }
+
+                handoff_statuses = {
+                    str(hid): str(st)
+                    for hid, st in _query_all(
+                        database,
+                        "SELECT HandoffId, Status FROM retcon.Handoffs "
+                        "WHERE HandoffId IN UNNEST(@ids)",
+                        params={"ids": [ho_pending_id, ho_healthy_id]},
+                        param_types={"ids": param_types.Array(param_types.STRING)},
+                    )
+                }
+                assert handoff_statuses == {
+                    ho_pending_id: retcon.HANDOFF_CANCELLED,
+                    ho_healthy_id: retcon.HANDOFF_QUEUED,
+                }
+                queued_after_contain = _queued_handoff_ids(database)
+                assert ho_pending_id not in queued_after_contain
+                assert ho_healthy_id in queued_after_contain
+
+                # --------------------------------------------------------------
+                # 5. Paused mid-thought turn rejected at commit gate (I2)
+                # --------------------------------------------------------------
+                t_paused.insert(
+                    "Refunds",
+                    {
+                        "RefundId": r_rejected,
+                        "OrderId": o1,
+                        "CustomerId": c1,
+                        "AmountCents": 999,
+                        "Status": "REJECTED",
+                    },
+                )
+                with pytest.raises(retcon.QuarantinedError):
+                    t_paused.commit()
+
+                assert (
+                    _query_one(
+                        database,
+                        "SELECT RefundId FROM Refunds WHERE RefundId = @rid",
+                        params={"rid": r_rejected},
+                        param_types={"rid": param_types.STRING},
+                    )
+                    is None
+                )
+
+                # --------------------------------------------------------------
+                # 6. Removed action routes return HTTP 404
+                # --------------------------------------------------------------
+                list_actions_resp = httpx.get(f"{coord_url}/v1/actions", timeout=15.0)
+                assert list_actions_resp.status_code == 404, list_actions_resp.text
+                approve_action_resp = httpx.post(
+                    f"{coord_url}/v1/actions/fake-id/approval",
+                    json={"decision": "approve"},
+                    timeout=15.0,
+                )
+                assert approve_action_resp.status_code == 404, approve_action_resp.text
+
+                # --------------------------------------------------------------
+                # 7. Resolution (I6, I7) & human review
+                # --------------------------------------------------------------
+                resolve_resp = httpx.post(
+                    f"{coord_url}/v1/incidents/{incident_id}/resolve",
+                    timeout=60.0,
+                )
+                assert resolve_resp.status_code == 200, (
+                    f"Resolve failed: {resolve_resp.text}\n{stack.dump_logs()}"
+                )
+                resolve_body = resolve_resp.json()
+                assert resolve_body["open_reviews"] == 1
+                assert resolve_body["phase"] == "REVIEW"
+
+                with database.snapshot(multi_use=True) as snap:
+                    r2_row = list(
+                        snap.execute_sql(
+                            "SELECT RefundId FROM Refunds WHERE RefundId = @rid",
+                            params={"rid": r2},
+                            param_types={"rid": param_types.STRING},
+                        )
+                    )
+                    r3_row = list(
+                        snap.execute_sql(
+                            "SELECT RefundId FROM Refunds WHERE RefundId = @rid",
+                            params={"rid": r3},
+                            param_types={"rid": param_types.STRING},
+                        )
+                    )
+                    r1_row = list(
+                        snap.execute_sql(
+                            "SELECT AmountCents, Status, ReviewNote FROM Refunds "
+                            "WHERE RefundId = @rid",
+                            params={"rid": r1},
+                            param_types={"rid": param_types.STRING},
+                        )
+                    )
+                    c_healthy_row = list(
+                        snap.execute_sql(
+                            "SELECT Tier, Notes FROM Customers WHERE CustomerId = @cid",
+                            params={"cid": c_healthy},
+                            param_types={"cid": param_types.STRING},
+                        )
+                    )
+                    c1_row = list(
+                        snap.execute_sql(
+                            "SELECT Tier FROM Customers WHERE CustomerId = @cid",
+                            params={"cid": c1},
+                            param_types={"cid": param_types.STRING},
+                        )
+                    )
+                assert r2_row == []
+                assert r3_row == []
+                assert r1_row == [[0, "PENDING_REVIEW", "verified receipt"]]
+                assert c_healthy_row == [["STANDARD", "healthy-edit"]]
+                assert c1_row == [["GOLD"]]
+
+                reviews_resp = httpx.get(
+                    f"{coord_url}/v1/incidents/{incident_id}/reviews",
+                    timeout=20.0,
+                )
+                assert reviews_resp.status_code == 200, (
+                    f"List reviews failed: {reviews_resp.text}\n{stack.dump_logs()}"
+                )
+                reviews = reviews_resp.json()["reviews"]
+                assert len(reviews) == 1
+                review = reviews[0]
+                assert review["table"] == "Customers"
+                assert review["row_key"] == retcon.encode_row_key([c1])
+                assert review["reason"] == "OVERLAP"
+                assert review["status"] == "OPEN"
+
+                resolve_review_resp = httpx.post(
+                    f"{coord_url}/v1/incidents/{incident_id}/reviews",
+                    json={
+                        "table": review["table"],
+                        "row_key": review["row_key"],
+                        "choice": "keep_current",
+                        "resolved_by": "test-m11-6",
+                    },
+                    timeout=30.0,
+                )
+                assert resolve_review_resp.status_code == 200, (
+                    f"Resolve review failed: {resolve_review_resp.text}\n{stack.dump_logs()}"
+                )
+                assert resolve_review_resp.json()["incident_phase"] == "RESOLVED"
+
+                inc_after_resp = httpx.get(
+                    f"{coord_url}/v1/incidents/{incident_id}",
+                    timeout=15.0,
+                )
+                assert inc_after_resp.status_code == 200, inc_after_resp.text
+                assert inc_after_resp.json()["phase"] == "RESOLVED"
+                assert _query_one(
+                    database,
+                    "SELECT Tier FROM Customers WHERE CustomerId = @cid",
+                    params={"cid": c1},
+                    param_types={"cid": param_types.STRING},
+                ) == ["GOLD"]
+
+                # --------------------------------------------------------------
+                # 8. Healing replay (include_root=false) and idempotency
+                # --------------------------------------------------------------
+                replay1_resp = httpx.post(
+                    f"{coord_url}/v1/incidents/{incident_id}/replay",
+                    json={"include_root": False},
+                    timeout=30.0,
+                )
+                assert replay1_resp.status_code == 200, (
+                    f"Replay failed: {replay1_resp.text}\n{stack.dump_logs()}"
+                )
+                replay1 = replay1_resp.json()
+                assert len(replay1["replayed"]) == 1
+                assert replay1["replayed"][0]["original_handoff_id"] == ho_in_downstream_id
+                assert replay1["replayed"][0]["already_existed"] is False
+                replay_handoff_id = replay1["replayed"][0]["new_handoff_id"]
+
+                replayed_rows = _query_all(
+                    database,
+                    "SELECT HandoffId, ReplayOf, Status, ToAgent FROM retcon.Handoffs "
+                    "WHERE ReplayOf IS NOT NULL",
+                )
+                assert replayed_rows == [
+                    [
+                        replay_handoff_id,
+                        ho_in_downstream_id,
+                        retcon.HANDOFF_QUEUED,
+                        "agent-downstream",
+                    ]
+                ]
+                replayed_origins = {str(r[1]) for r in replayed_rows}
+                assert ho_in_bad_id not in replayed_origins
+                assert ho_mid_id not in replayed_origins
+                assert ho_pending_id not in replayed_origins
+                assert replay_handoff_id in _queued_handoff_ids(database)
+
+                replay2_resp = httpx.post(
+                    f"{coord_url}/v1/incidents/{incident_id}/replay",
+                    json={"include_root": False},
+                    timeout=30.0,
+                )
+                assert replay2_resp.status_code == 200, (
+                    f"Second replay failed: {replay2_resp.text}\n{stack.dump_logs()}"
+                )
+                replay2 = replay2_resp.json()
+                assert len(replay2["replayed"]) == 1
+                assert replay2["replayed"][0]["new_handoff_id"] == replay_handoff_id
+                assert replay2["replayed"][0]["already_existed"] is True
+
+                assert _query_all(
+                    database,
+                    "SELECT COUNT(*) FROM retcon.Handoffs WHERE ReplayOf = @orig",
+                    params={"orig": ho_in_downstream_id},
+                    param_types={"orig": param_types.STRING},
+                ) == [[1]]
+        finally:
+            sp_client.close()
+    finally:
+        if db_created:
+            drop_res = subprocess.run(
+                ["go", "run", "./cmd/migrate", "drop", f"--database={database_id}"],
+                cwd=controlplane_dir,
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=180.0,
+                check=False,
+            )
+            if drop_res.returncode != 0:
+                print(
+                    f"WARNING: failed to drop temporary database {database_id}: "
+                    f"{drop_res.stdout}\n{drop_res.stderr}"
+                )

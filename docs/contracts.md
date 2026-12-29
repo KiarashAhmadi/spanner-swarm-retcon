@@ -2,8 +2,6 @@
 
 Binding shared contract across the Go control plane (`controlplane/`), operator dashboard (`dashboard/`), Python agent SDK (`sdk/`), schema (`schema/`), demo (`demo/`), and end-to-end tests (`e2e/`). Do not deviate without agreement across all affected components.
 
-> **Scope change in progress (M11, [D34, D35](decisions.md)):** External actions, escrow, hold rules, action approvals, compensation delivery, `APPEND_REVERSAL` `mode: "ACTION"`, the Dispatcher, and their unused schema objects have been removed in M11.2–M11.5; only M11.6 final E2E and documentation cleanup remains. During transition on existing databases, see [infra/README.md — Removing external actions](../infra/README.md#removing-external-actions-m11-cutover-runbook) for compatibility, stop/go checks, `retcon retire-actions`, and rollback rules.
-
 ## 1. Row Key Encoding
 
 - `RowKey` is a compact JSON array of primary-key parts encoded as canonical strings, in primary-key ordinal order: e.g. `["c42"]`, `["42","a"]`.
@@ -353,7 +351,7 @@ All containment operations are idempotent; no leases or locks between coordinato
 
 ## 7. External Actions (Removed in M11.4, D34)
 
-External actions, the escrow dispatcher, dynamic hold rules, approval gating, multi-sink routing, and the compensation sweeper were removed in M11.4 per [D34](decisions.md), and invariant I9 was retired without renumbering (see [invariants.md](invariants.md)). Retcon recovers tracked agent state in Cloud Spanner only; applications own any external side effects and their compensation. The unused schema tables, indexes, queue, graph elements, and change-stream entry were removed from fresh installs in M11.5 (D35); existing databases drop them only via `retcon retire-actions --apply`.
+External actions, the escrow dispatcher, dynamic hold rules, approval gating, multi-sink routing, and the compensation sweeper were removed in M11.4 per [D34](decisions.md), and invariant I9 was retired without renumbering (see [invariants.md](invariants.md)). Retcon recovers tracked agent state in Cloud Spanner only; applications own any external side effects and their compensation. The unused schema tables, indexes, queue, graph elements, and change-stream entry were removed from fresh installs in M11.5 (D35); existing databases drop them only via `retcon retire-actions --apply` (see [infra/README.md — Removing external actions](../infra/README.md#removing-external-actions-m11-cutover-runbook)).
 
 ## 8. Surgical Undo & Review (D7, D9, I6, I7, I12)
 
@@ -403,6 +401,7 @@ For a `RESOLVED` incident:
 - Find handoffs consumed by contaminated steps whose sender step is outside the contaminated cone, excluding the handoff consumed by `FlaggedStepId` unless `include_root = true`.
 - In one transaction, create a `RETCON` step, insert new `retcon.Handoffs` rows with `ReplayOf = <original HandoffId>`, and send corresponding `retcon_HandoffQueue` messages.
 - The unique index on `ReplayOf` (`retcon.HandoffsByReplayOf`) makes replay idempotent.
+- Replay creates internal handoffs only and never sends or reverses external business requests; applications own deduplication, idempotency, and compensation for any external effects triggered when replayed work executes.
 
 ## 10. Drift Detection & Legacy Coexistence (M4.1, M7.2)
 
@@ -543,7 +542,7 @@ Python MCP server package (`mcp/`, depending on `retcon-sdk` and the official `m
   - `receive_handoffs({to_agent?, max_duration?, limit?})` -> `{handoffs, count}`
 - **Structured errors:** Tool failures return `CallToolResult(is_error=True)` with JSON payload `{error, retryable, stop, message}`. `UnauthenticatedError` maps to `{"error": "UNAUTHENTICATED", "retryable": false, "stop": true, "message": "..."}`, and `ForbiddenAgentError` maps to `{"error": "FORBIDDEN_AGENT", "retryable": false, "stop": true, "message": "..."}`. `QuarantinedError` maps to `{"error": "QUARANTINED", "retryable": false, "stop": true, "message": "..."}` and deletes the `OPEN` turn row so the agent stops rather than retries. `LegacyActionTurnError` maps to `{"error": "LEGACY_ACTION_TURN", "retryable": false, "stop": true, "message": "..."}` (leaving the `OPEN` turn row intact without committing partial writes until `abort_turn` or expiry). `TurnConflictError` maps to `{"error": "TURN_CONFLICT", "retryable": true, "stop": false, "message": "..."}`, `TurnTooLargeError` maps to `{"error": "TURN_TOO_LARGE", "retryable": false, "stop": false, "message": "..."}`, and `UnboundedQueryError` (unfiltered `aggregate_<S>` or `run_<name>` exceeding `MaxRows`) maps to `{"error": "UNBOUNDED_QUERY", "retryable": false, "stop": false, "message": "..."}`.
 
-## 15. Cloud Support Portal Contract (M10, in progress, D33)
+## 15. Cloud Support Portal Contract (M10, D33)
 
 The isolated Cloud Support Portal layers `demo/schema/support_portal.sql` strictly after `schema/migrations/0001_retcon_core.sql` and `demo/schema/support_swarm.sql` (adding `OrderItems`, `ShipmentEvents`, `CaseMessages`, `WorkReceipts`, `RetconChanges` updates, and untracked `portal.*` operational tables excluded from lineage and `RetconChanges`). Core `schema/` is unchanged.
 

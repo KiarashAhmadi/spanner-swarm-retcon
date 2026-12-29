@@ -4,8 +4,6 @@ A support agent mistakes a customer's claim of VIP status for a verified fact. O
 
 Restoring the database to a point before the mistake would also discard the email correction. Restoring just the customer row would still leave the derived memories and refund requests in place. **Retcon follows the dependencies of a bad decision rather than rolling back a time range.** It stops affected work, repairs what it can, and leaves unrelated traffic running.
 
-> **Scope change in progress (M11, [D34, D35](decisions.md)):** External actions, escrow, hold rules, approval gating, compensation delivery, `APPEND_REVERSAL` `mode: "ACTION"`, and the Dispatcher have been removed from runtime components (M11.2–M11.4) so Retcon recovers agent state in Cloud Spanner only. Only M11.5 (dropping unused schema tables and queue) and M11.6 (final E2E and documentation cleanup) remain. See [infra/README.md — Removing external actions](../infra/README.md#removing-external-actions-m11-cutover-runbook) for the cutover runbook.
-
 ## 1. What Retcon recovers
 
 The unit of recovery is a **step**: one committed agent turn. An operator or guardrail identifies the bad step. Retcon does not decide whether a model's answer was wrong.
@@ -16,7 +14,7 @@ Recovery proceeds in three stages:
 
 - **Containment** blocks new commits that depend on quarantined inputs and cancels pending work. The bad values may still be in the database.
 - **Resolution** repairs affected rows according to per-table recovery policies (MVCC restore/merge, append-only reversal, additive delta reconciliation, or mandatory human review) and routes ambiguous edits to a person.
-- **Healing replay** optionally returns legitimate incoming work to the queue so agents can process it against current data.
+- **Healing replay** optionally returns legitimate incoming work to the queue so agents can process it against current data; applications own deduplication and idempotency for any external side effects triggered when replayed work executes.
 
 ## 2. Architecture
 
@@ -91,13 +89,17 @@ A reviewer can choose `keep_current`, `restore_base` (returning `409` on `APPEND
 
 ## 6. Healing replay
 
-Retcon recovers tracked agent state in Cloud Spanner only; applications own any external side effects and their compensation ([D34](decisions.md)).
+Retcon recovers tracked agent state in Cloud Spanner only; it never sends or reverses external requests during replay or undo ([D34](decisions.md)).
 
 ### Which work is replayed?
 
 For a resolved incident, healing replay selects handoffs **sent from outside the cone and consumed inside it**. It skips the flagged step's own incoming handoff by default, so the original prompt-injected ticket is not automatically reintroduced. It does not reproduce the model's previous output.
 
 The coordinator creates new handoffs under a `RETCON` step. Each points to its original through a unique `ReplayOf` reference, so retrying replay does not enqueue the same work twice. Agents process the new handoffs against current data and record fresh lineage.
+
+### Application responsibility for external effects
+
+Replaying an incoming handoff causes an agent to run again against current database state and write new tracked rows. If an application triggers external side effects (such as payments, emails, or webhooks) in response to agent-written rows, the application owns deduplication, idempotency, and compensation. Retcon never sends, suppresses, or reverses external requests during replay or undo.
 
 ## 7. Legacy coexistence, guardrails, and limits
 
@@ -106,7 +108,7 @@ The coordinator creates new handoffs under a `RETCON` step. Each points to its o
 - **Missing rows.** The SDK records query scopes in `retcon.StepScopes`, but containment and the commit check do not yet use them to infer dependencies on absent results (deferred in M2.4). Messages exchanged outside tracked channels are also invisible.
 - **History and retention.** The schema configures seven days of MVCC row versions (`version_retention_period = '7d'`). Expired versions route to `RETENTION_EXPIRED` human review; forensic replay (M5.3) remains deferred.
 
-Milestones **M0–M10** are complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 was withdrawn and M4.3 dropped by D28). See the [roadmap](../tasks/README.md), [decisions](decisions.md), [invariants](invariants.md), [guardrails](guardrails.md), and [contracts](contracts.md).
+Milestones **M0–M11** are complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 was withdrawn and M4.3 dropped by D28; M12 is planned). See the [roadmap](../tasks/README.md), [decisions](decisions.md), [invariants](invariants.md), [guardrails](guardrails.md), and [contracts](contracts.md).
 
 ## 8. Support swarm acceptance checks
 
@@ -127,5 +129,5 @@ The performance thresholds apply to this workload, not to every deployment. The 
 To exercise Retcon interactively in a live, all-Gemini deployment without touching the M5 benchmark or existing databases, M10 adds the **Cloud Support Portal** (D33; see [m10-cloud-support-portal.md](../tasks/m10-cloud-support-portal.md)). It runs in its own isolated Spanner database (`demo/schema/support_portal.sql`, layered after `demo/schema/support_swarm.sql` with an untracked `portal` schema for operational tables) and isolated Terraform root (`infra/terraform/live/support-portal`), reusing `infra/terraform/modules/retcon` with distinct `portal-*` names and Pub/Sub topics.
 
 - **Enforced MCP path:** Agent workers (`demo/src/retcon_demo/portal/`) hold zero Spanner IAM and execute every read, write, vector search, named query (`run_customer_links`), and handoff strictly through `retcon-mcp` (D29–D32, I13). Every Gemini call is metered against daily, run, and per-case attempt ceilings by the controller, which owns `roles/spanner.databaseUser` only on the portal database and dispatches work through Cloud Tasks.
-- **Tracked work records:** Refund rows and `WorkReceipts` are written directly as tracked Spanner tables through `retcon-mcp` (D34); Retcon contains and repairs them in Spanner without an external escrow sink.
+- **Tracked work records:** Refund rows and `WorkReceipts` are written directly as tracked Spanner tables through `retcon-mcp` (D34); Retcon contains and repairs them in Spanner directly, while applications own any external payment effects.
 - **Support UI & operator handoff:** A separate Google Liquid Glass SPA (`dashboard/web/src/support/`) sits behind `dashboard/support.go` (`RETCON_APP_MODE=support`, Cloud Run IAP, zero Spanner or coordinator IAM). Quarantined records render as restricted placeholders and link directly to the companion Retcon operator dashboard (`?db=`) for containment, MVCC repair, and conflict review.

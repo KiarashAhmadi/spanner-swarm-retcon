@@ -39,9 +39,9 @@ After `agent-08` commits, an independent human step blind-updates only `ReviewNo
 
 | What we check | Measured | Target |
 | :--- | :--- | :--- |
-| Affected work is blocked quickly after the flag | 578.7 ms (2 sweeps) | under 1 second |
-| Unrelated agents keep their pace during that time | 108.7% (34.90 vs 32.10 commits/s) | at least 80% |
-| No unrelated agent is blocked | 0 blocked, 0 / 2572 errors (0.00%) | 0 blocked, at most 1% errors |
+| Affected work is blocked quickly after the flag | 662.0 ms (2 sweeps) | under 1 second |
+| Unrelated agents keep their pace during that time | 100.0% (40.20 vs 40.20 commits/s) | at least 80% |
+| No unrelated agent is blocked | 0 blocked, 0 / 2962 errors (0.00%) | 0 blocked, at most 1% errors |
 | An agent that read the bad data and is still thinking can't save its work | Rejected | Rejected |
 | Pending handoff is cancelled and tracked `Refunds` rows are repaired | 2 deleted, 1 merged (`ReviewNote` preserved) | Pending handoff cancelled; 2 inserted refund rows deleted; `ref-c42-1` restores `AmountCents` and `Status` while keeping `ReviewNote` |
 | Changes made because of the mistake are undone | 62 repaired/merged, 1 left for review | 62 rows repaired/merged, 1 left for a person to review |
@@ -156,6 +156,6 @@ If Gemini reports a tier other than VIP, or declines a refund, the run fails. Th
 
 For how containment, undo, and review work, see the [design](../docs/design.md).
 
-## Cloud Support Portal (M10, in progress)
+## Cloud Support Portal (M10)
 
 An interactive, all-Gemini cloud support portal builds on this schema without changing the M5 benchmark (D33). It layers `demo/schema/support_portal.sql` on top of `demo/schema/support_swarm.sql` in an isolated Spanner database, runs Spanner-less workers (`demo/src/retcon_demo/portal/`) through `retcon-mcp`, and deploys behind Cloud Run IAP via `infra/terraform/live/support-portal`. See the [deployment guide](../infra/README.md#cloud-support-portal-isolated-stack-m10) and [M10 backlog](../tasks/m10-cloud-support-portal.md).

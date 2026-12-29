@@ -14,13 +14,13 @@ Retcon asks a different question: **Which work depended on the mistake?**
 
 For each tracked step, Retcon records what the agent read, what it changed, and what work it passed to other agents. You can preview the impact without changing anything. Recovery starts when a person or an automated rule flags the mistaken step.
 
-1. **Contain.** Retcon blocks agents from saving new work based on the incorrect VIP status and cancels pending requests tied to it. Other customers’ requests keep moving.
+1. **Contain.** Retcon blocks agents from saving new work based on the incorrect VIP status and cancels pending handoffs tied to it. Other customers’ requests keep moving.
 2. **Repair.** Retcon can restore the original tier and keep the corrected email address. If someone also changed the tier, Retcon asks a person to review the conflict.
 3. **Replay, if needed.** You can put legitimate tasks back in the queue so agents can try again with the corrected data.
 
 ![Recovery flowchart: flag a mistake, contain affected work, repair records or request human review, then optionally replay tasks.](docs/images/recovery.png)
 
-In the [support demo](demo/README.md), Retcon cancelled two pending refunds while unrelated agents kept working. The third refund request had already gone out. Retcon flagged it for follow-up because changing a database record can’t reverse a payment.
+In the [support demo](demo/README.md), Retcon deleted two newly inserted refund rows, merged the third (restoring its amount and status while keeping a rep’s independent review note), cancelled the pending handoff, and left an overlapping customer edit for human review while unrelated agents kept working. Retcon recovers agent state in Spanner; applications own external payments and side effects.
 
 [See the measured results](demo/README.md#results) · [View the architecture diagram](docs/images/architecture.png)
 
@@ -30,7 +30,7 @@ These screenshots use fictional sample data.
 
 **Trace the mistake.** One refund agent read the VIP status directly. The other two picked it up through a saved note and a handoff from the benefits agent.
 
-![Lineage graph tracing the support agent’s VIP update to three refund requests, directly and through Memory and Benefits.](docs/images/dashboard-lineage.png)
+![Lineage graph tracing the support agent’s VIP update to downstream steps and handoffs, directly and through Memory and Benefits.](docs/images/dashboard-lineage.png)
 
 **Review a conflict.** The customer started on Standard. The agent changed the tier to VIP, then someone changed it again to Plus. The dashboard shows all three values so a reviewer can decide whether to keep Plus or restore Standard.
 
@@ -39,7 +39,7 @@ These screenshots use fictional sample data.
 ## Where to go next
 
 - **Try the example:** [Run the support demo](demo/README.md#run-it) with Cloud Spanner and Gemini.
-- **Cloud Support Portal (M10, in progress):** Deploy the isolated, all-Gemini portal stack via the [portal deployment guide](infra/README.md#cloud-support-portal-isolated-stack-m10) ([backlog](tasks/m10-cloud-support-portal.md)).
+- **Cloud Support Portal (M10):** Deploy the isolated, all-Gemini portal stack via the [portal deployment guide](infra/README.md#cloud-support-portal-isolated-stack-m10) ([backlog](tasks/m10-cloud-support-portal.md)).
 - **Connect your agents:** Use the [Python SDK](sdk/README.md) or the [Model Context Protocol (MCP) server](mcp/README.md).
 - **Set up Retcon:** [Connect a database and deploy](infra/README.md), [configure guardrails](docs/guardrails.md), or [run the dashboard locally](dashboard/README.md#local-development).
 - **Explore the design:** Read [how recovery works and where its limits are](docs/design.md) or see the [safety guarantees and tests](docs/invariants.md).

@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1370" viewBox="0 0 1400 1370" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1140" viewBox="0 0 1400 1140" role="img" aria-labelledby="title desc">
   <title id="title">Retcon architecture</title>
-  <desc id="desc">Agents use the Retcon SDK and operators use the Coordinator. Both work against one Cloud Spanner database, which feeds the Escrow Dispatcher and the Drift Detector.</desc>
+  <desc id="desc">Agents use the Retcon SDK and operators use the Coordinator. Both work against one Cloud Spanner database, which feeds the Drift Detector.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="15" markerHeight="15" markerUnits="userSpaceOnUse" orient="auto">
       <path d="M0 0 L10 5 L0 10 Z" fill="#3c4043"/>
@@ -19,7 +19,7 @@
       .a { stroke: #3c4043; stroke-width: 2.5; fill: none; marker-end: url(#arrow); }
     </style>
   </defs>
-  <rect width="1400" height="1370" fill="#ffffff"/>
+  <rect width="1400" height="1140" fill="#ffffff"/>
 
   <!-- Who starts work -->
   <rect class="outside" x="60" y="40" width="580" height="104" rx="14"/>
@@ -50,7 +50,7 @@
 
   <path class="a" d="M110 356 V458"/>
   <text class="l" x="128" y="400">One transaction: data,</text>
-  <text class="l" x="128" y="428">lineage, queued work</text>
+  <text class="l" x="128" y="428">lineage, queued handoffs</text>
   <path class="a" d="M410 460 V358"/>
   <text class="l" x="428" y="400">Snapshot reads,</text>
   <text class="l" x="428" y="428">handoffs</text>
@@ -83,21 +83,13 @@
   <text class="p" x="939" y="640">human reviews, drift events</text>
 
   <rect class="part" x="84" y="692" width="556" height="140" rx="10"/>
-  <text class="h2" x="104" y="733">Queues</text>
-  <text class="p" x="104" y="771">Handoffs between agents, and external</text>
-  <text class="p" x="104" y="802">actions held in escrow</text>
+  <text class="h2" x="104" y="733">Queue</text>
+  <text class="p" x="104" y="771">Handoffs between agents</text>
 
   <rect class="part" x="760" y="692" width="556" height="140" rx="10"/>
   <text class="h2" x="780" y="733">Change stream</text>
-  <text class="p" x="780" y="771">Every change to business data, actions</text>
+  <text class="p" x="780" y="771">Every change to business data</text>
   <text class="p" x="780" y="802">and recovery records</text>
-
-  <path class="a" d="M110 832 V956"/>
-  <text class="l" x="128" y="898">Actions whose hold</text>
-  <text class="l" x="128" y="926">window has passed</text>
-  <path class="a" d="M410 958 V858"/>
-  <text class="l" x="428" y="898">Status: sending,</text>
-  <text class="l" x="428" y="926">then sent</text>
 
   <path class="a" d="M810 832 V956"/>
   <text class="l" x="828" y="912">Change records</text>
@@ -105,32 +97,18 @@
   <text class="l" x="1128" y="898">Drift events for</text>
   <text class="l" x="1128" y="926">untracked writes</text>
 
-  <!-- Retcon workers -->
-  <rect class="retcon" x="60" y="958" width="580" height="140" rx="14"/>
-  <text class="h" x="84" y="1002">Escrow Dispatcher</text>
-  <text class="tag" x="616" y="1001" text-anchor="end">Go, Cloud Run worker pool</text>
-  <text class="p" x="84" y="1041">Sends an action only if the step that</text>
-  <text class="p" x="84" y="1072">requested it is still clean</text>
-
+  <!-- Retcon worker -->
   <rect class="retcon" x="760" y="958" width="580" height="140" rx="14"/>
   <text class="h" x="784" y="1002">Drift Detector</text>
   <text class="tag" x="1316" y="1001" text-anchor="end">Go, Cloud Run worker pool</text>
   <text class="p" x="784" y="1041">Finds writes that bypassed the SDK and</text>
   <text class="p" x="784" y="1072">records drift events in Spanner</text>
 
-  <path class="a" d="M110 1098 V1168"/>
-  <text class="l" x="128" y="1140">HTTP call with an idempotency key</text>
-
-  <!-- Destinations -->
-  <rect class="outside" x="60" y="1170" width="580" height="104" rx="14"/>
-  <text class="h" x="84" y="1214">External APIs</text>
-  <text class="p" x="84" y="1250">Refunds, emails and other side effects</text>
-
   <!-- Key -->
-  <rect class="retcon" x="60" y="1308" width="22" height="18" rx="4"/>
-  <text class="l" x="92" y="1324">Retcon component</text>
-  <rect class="spanner" x="300" y="1308" width="22" height="18" rx="4"/>
-  <text class="l" x="332" y="1324">Cloud Spanner</text>
-  <rect class="outside" x="506" y="1308" width="22" height="18" rx="4"/>
-  <text class="l" x="538" y="1324">Outside Retcon</text>
+  <rect class="retcon" x="60" y="1080" width="22" height="18" rx="4"/>
+  <text class="l" x="92" y="1096">Retcon component</text>
+  <rect class="spanner" x="300" y="1080" width="22" height="18" rx="4"/>
+  <text class="l" x="332" y="1096">Cloud Spanner</text>
+  <rect class="outside" x="506" y="1080" width="22" height="18" rx="4"/>
+  <text class="l" x="538" y="1096">Outside Retcon</text>
 </svg>

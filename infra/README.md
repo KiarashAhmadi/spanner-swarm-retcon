@@ -133,7 +133,7 @@ Destroys `live/runtime` and `live/build` via Terraform. Prompts unless `--yes` i
 
 ## Cloud Support Portal (Isolated Stack, M10)
 
-The interactive all-Gemini Cloud Support Portal (D33, in progress) runs in its own Terraform root (`infra/terraform/live/support-portal`, GCS backend prefix `retcon/support-portal`) with `name_prefix = "portal"`, a dedicated Pub/Sub topic (`portal-quarantine-events`), and an isolated Spanner database (default `support-portal`). It never modifies `infra/terraform/live/runtime` or existing databases.
+The interactive all-Gemini Cloud Support Portal (D33) runs in its own Terraform root (`infra/terraform/live/support-portal`, GCS backend prefix `retcon/support-portal`) with `name_prefix = "portal"`, a dedicated Pub/Sub topic (`portal-quarantine-events`), and an isolated Spanner database (default `support-portal`). It never modifies `infra/terraform/live/runtime` or existing databases.
 
 - **Declarative manifest:** [support-portal.example.yaml](support-portal.example.yaml) declares all 10 tracked business tables (`clean_view: true`), `legacy-sync` trusted tag, `refund-velocity` preview guard, and the `customer_links` named query.
 - **Images:** `./infra/build-images.sh --with-portal` adds `portal-backend` (`demo/cloudbuild.yaml`) and `portal-web` (`dashboard/cloudbuild.support.yaml`); `--portal-only` builds only those two images. Default invocations without either flag are unchanged.
@@ -181,7 +181,7 @@ Milestone M11 retires external actions, escrow policies, dynamic hold rules, app
    - Migrate any `APPEND_REVERSAL` table policy with `mode: "ACTION"` to `mode: "ROW"` or another recovery policy (`REVIEW_ALWAYS`, `MVCC_RESTORE`, etc.) via `retcon apply` (using the pre-M11 CLI) before switching versions.
    - Wait for any active incidents in `FLAGGED`, `CONTAINING`, or `RESOLVING` to reach `CONTAINED`, `REVIEW`, or `RESOLVED` on the pre-M11 coordinator.
 2. **Inventory outstanding work (stop/go checks).**
-   - Run all seven read-only checks below against each target database (or run `retcon retire-actions` in default dry-run mode once M11.5 is built). Cutover is **BLOCKED** unless every check returns zero rows/count (or every unresolvable action is explicitly reconciled and acknowledged in Step 3).
+   - Run all seven read-only checks below against each target database (or run `retcon retire-actions` in default dry-run mode). Cutover is **BLOCKED** unless every check returns zero rows/count (or every unresolvable action is explicitly reconciled and acknowledged in Step 3).
 
 | # | Check | Verifiable Spanner SQL (must return `0` / empty) | How it clears |
 | :--- | :--- | :--- | :--- |
