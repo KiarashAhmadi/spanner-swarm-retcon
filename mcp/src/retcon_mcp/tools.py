@@ -1,18 +1,15 @@
-"""Dynamic MCP tool generation and dispatch from Spanner catalog, policies, and escrow config."""
+"""Dynamic MCP tool generation and dispatch from Spanner catalog and policies."""
 
 from __future__ import annotations
 
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
 from typing import Any
 
 import mcp.types as mcp_types
-from google.cloud.spanner_v1.data_types import JsonObject
 from retcon.catalog import Catalog, TableSchema
 from retcon.client import Client, Turn
-from retcon.committer import evaluate_hold_rules
 from retcon.errors import (
     DuplicateWriteError,
     HandoffConsumedError,
@@ -22,11 +19,9 @@ from retcon.errors import (
     UnboundedQueryError,
 )
 from retcon.types import (
-    DEFAULT_HOLD_SECONDS,
     KIND_AGENT,
     POLICY_MVCC_RESTORE,
     POLICY_READ_ONLY_TRACKED,
-    TABLE_ESCROW_POLICIES,
     VALID_STEP_KINDS,
     format_timestamp_rfc3339_utc,
 )
@@ -56,6 +51,7 @@ from retcon_mcp.schema import (
 )
 from retcon_mcp.turns import (
     DEFAULT_PRINCIPAL,
+    LegacyActionTurnError,
     TurnConflictError,
     TurnStore,
     TurnTooLargeError,
@@ -66,33 +62,6 @@ TABLE_POLICIES_NAME = "retcon.TablePolicies"
 
 _AGGREGATE_OPS = ("COUNT", "SUM", "MIN", "MAX", "AVG")
 _logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class EscrowPolicyInfo:
-    """Loaded metadata for a configured retcon.EscrowPolicies row."""
-
-    action_type: str
-    risk_tier: str
-    hold_seconds: int
-    hold_rules: tuple[dict[str, Any], ...] = field(default_factory=tuple)
-
-
-def _decode_json_list(raw: Any) -> tuple[dict[str, Any], ...]:
-    if raw is None:
-        return ()
-    if isinstance(raw, JsonObject):
-        serialized = raw.serialize()
-        if not serialized:
-            return ()
-        parsed = json.loads(serialized)
-    elif isinstance(raw, str):
-        parsed = json.loads(raw)
-    else:
-        parsed = raw
-    if not isinstance(parsed, list):
-        return ()
-    return tuple(item for item in parsed if isinstance(item, dict))
 
 
 def load_table_policies(database: Any, catalog: Catalog) -> dict[str, str]:
@@ -114,50 +83,6 @@ def load_table_policies(database: Any, catalog: Catalog) -> dict[str, str]:
     except Exception as exc:  # noqa: BLE001
         # Tolerate databases that have not applied M7 schema yet (e.g. offline mocks).
         _logger.debug("Skipping retcon.TablePolicies lookup: %s", exc)
-    return policies
-
-
-def load_escrow_policies(database: Any) -> dict[str, EscrowPolicyInfo]:
-    """Load configured action types, holds, and hold rules from retcon.EscrowPolicies."""
-    if database is None:
-        return {}
-    policies: dict[str, EscrowPolicyInfo] = {}
-    try:
-        with database.snapshot() as snap:
-            rows = list(
-                snap.execute_sql(
-                    "SELECT ActionType, RiskTier, HoldSeconds, HoldRules "
-                    f"FROM {TABLE_ESCROW_POLICIES} ORDER BY ActionType"
-                )
-            )
-        for action_type, risk_tier, hold_seconds, hold_rules in rows:
-            policies[str(action_type)] = EscrowPolicyInfo(
-                action_type=str(action_type),
-                risk_tier=str(risk_tier),
-                hold_seconds=int(hold_seconds),
-                hold_rules=_decode_json_list(hold_rules),
-            )
-        return policies
-    except Exception as exc:  # noqa: BLE001
-        _logger.debug("Retrying retcon.EscrowPolicies lookup without HoldRules: %s", exc)
-
-    # Fallback for pre-M7 schema without HoldRules column.
-    try:
-        with database.snapshot() as snap:
-            rows = list(
-                snap.execute_sql(
-                    "SELECT ActionType, RiskTier, HoldSeconds "
-                    f"FROM {TABLE_ESCROW_POLICIES} ORDER BY ActionType"
-                )
-            )
-        for action_type, risk_tier, hold_seconds in rows:
-            policies[str(action_type)] = EscrowPolicyInfo(
-                action_type=str(action_type),
-                risk_tier=str(risk_tier),
-                hold_seconds=int(hold_seconds),
-            )
-    except Exception as exc:  # noqa: BLE001
-        _logger.debug("Skipping retcon.EscrowPolicies lookup: %s", exc)
     return policies
 
 
@@ -264,7 +189,6 @@ class ToolRegistry:
         turns: TurnStore,
         catalog: Catalog,
         table_policies: Mapping[str, str],
-        escrow_policies: Mapping[str, EscrowPolicyInfo],
         named_queries: Sequence[NamedQuerySpec] | None = None,
         auth: AuthPolicy | None = None,
     ) -> None:
@@ -272,7 +196,6 @@ class ToolRegistry:
         self._turns = turns
         self._catalog = catalog
         self._table_policies = {k: v.upper() for k, v in table_policies.items()}
-        self._escrow_policies = dict(escrow_policies)
         self._named_queries_input = tuple(named_queries) if named_queries is not None else ()
         self._named_queries: dict[str, NamedQuerySpec] = {}
         self._auth = auth if auth is not None else AuthPolicy(mode=AUTH_MODE_NONE)
@@ -283,10 +206,6 @@ class ToolRegistry:
     @property
     def table_policies(self) -> dict[str, str]:
         return dict(self._table_policies)
-
-    @property
-    def escrow_policies(self) -> dict[str, EscrowPolicyInfo]:
-        return dict(self._escrow_policies)
 
     @property
     def named_queries(self) -> dict[str, NamedQuerySpec]:
@@ -315,7 +234,6 @@ class ToolRegistry:
     def _build(self) -> None:
         self._register_lifecycle_tools()
         self._register_handoff_tools()
-        self._register_action_tool()
         for table_name in sorted(self._catalog.tables):
             self._register_table_tools(self._catalog.tables[table_name])
         self._register_named_query_tools()
@@ -329,7 +247,7 @@ class ToolRegistry:
             name="begin_turn",
             description=(
                 "Start a Retcon agent turn. Returns a turn_id used by all read, write, "
-                "handoff, and action tools until commit_turn or abort_turn is called."
+                "and handoff tools until commit_turn or abort_turn is called."
             ),
             input_schema={
                 "type": "object",
@@ -352,7 +270,7 @@ class ToolRegistry:
         self._register(
             name="commit_turn",
             description=(
-                "Atomically commit all staged writes, handoffs, actions, and causal lineage "
+                "Atomically commit all staged writes, handoffs, and causal lineage "
                 "for turn_id through the serializable Retcon quarantine gate (I1, I2, I10)."
             ),
             input_schema={
@@ -559,81 +477,6 @@ class ToolRegistry:
                 for h in received
             ],
             "count": len(received),
-        }
-
-    # ------------------------------------------------------------------
-    # Escrowed action tool (from retcon.EscrowPolicies)
-    # ------------------------------------------------------------------
-
-    def _register_action_tool(self) -> None:
-        configured_types = sorted(self._escrow_policies.keys())
-        action_type_schema: dict[str, Any] = {"type": "string", "minLength": 1}
-        if configured_types:
-            action_type_schema["enum"] = configured_types
-
-        self._register(
-            name="request_action",
-            description=(
-                "Stage an escrowed external action to be queued atomically on commit_turn (I9). "
-                "Returns the action_id, effective hold window in seconds, and whether operator "
-                "approval is required."
-            ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "turn_id": {"type": "string", "minLength": 1},
-                    "action_type": action_type_schema,
-                    "payload": {"description": "JSON payload sent to the configured action sink."},
-                },
-                "required": ["turn_id", "action_type", "payload"],
-                "additionalProperties": False,
-            },
-            handler=self._handle_request_action,
-        )
-
-    def _handle_request_action(self, args: Mapping[str, Any], principal: str) -> dict[str, Any]:
-        turn_id = _turn_id_arg(args)
-        action_type = args.get("action_type")
-        if not isinstance(action_type, str) or not action_type:
-            raise ValueError("action_type must be a non-empty string")
-        if self._escrow_policies and action_type not in self._escrow_policies:
-            raise ValueError(
-                f"Unknown action_type {action_type!r}; configured types: "
-                f"{sorted(self._escrow_policies)}"
-            )
-        if "payload" not in args:
-            raise ValueError("payload is required")
-        payload = args["payload"]
-
-        def _apply(turn: Turn) -> tuple[dict[str, Any], str]:
-            action_id = turn.action(action_type, payload)
-            op = {
-                "op": "action",
-                "action_id": action_id,
-                "action_type": action_type,
-                "payload": to_json_safe(payload),
-            }
-            return op, action_id
-
-        action_id = self._turns.stage_op(turn_id, principal=principal, apply_fn=_apply)
-
-        policy = self._escrow_policies.get(action_type)
-        if policy is not None:
-            hold_seconds, approval_required = evaluate_hold_rules(
-                policy.hold_seconds, list(policy.hold_rules), payload
-            )
-            risk_tier: str | None = policy.risk_tier
-        else:
-            hold_seconds = DEFAULT_HOLD_SECONDS
-            approval_required = False
-            risk_tier = None
-
-        return {
-            "action_id": action_id,
-            "action_type": action_type,
-            "hold_seconds": hold_seconds,
-            "approval_required": approval_required,
-            "risk_tier": risk_tier,
         }
 
     # ------------------------------------------------------------------
@@ -1083,6 +926,13 @@ class ToolRegistry:
                 message=str(exc),
                 retryable=False,
                 stop=False,
+            )
+        except LegacyActionTurnError as exc:
+            return error_result(
+                code="LEGACY_ACTION_TURN",
+                message=str(exc),
+                retryable=False,
+                stop=True,
             )
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, (ValueError, TypeError, KeyError)):

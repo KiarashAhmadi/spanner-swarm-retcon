@@ -589,7 +589,6 @@ def test_m9_2_i13_asgi_http_auth_enforcement_and_audit_logs(
         fake_client,
         catalog=catalog,
         table_policies={},
-        escrow_policies={},
         turn_store=store,
         auth=auth,
     )

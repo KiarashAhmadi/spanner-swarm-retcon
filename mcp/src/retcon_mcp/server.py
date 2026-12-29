@@ -26,10 +26,8 @@ from retcon_mcp.auth import (
 )
 from retcon_mcp.queries import NamedQuerySpec, load_named_queries
 from retcon_mcp.tools import (
-    EscrowPolicyInfo,
     ToolRegistry,
     error_result,
-    load_escrow_policies,
     load_table_policies,
 )
 from retcon_mcp.turns import (
@@ -50,7 +48,6 @@ class RetconMCPServer:
         version: str = "0.1.0",
         catalog: Catalog | None = None,
         table_policies: Mapping[str, str] | None = None,
-        escrow_policies: Mapping[str, EscrowPolicyInfo] | None = None,
         named_queries: Sequence[NamedQuerySpec] | None = None,
         turn_store: TurnStore | None = None,
         turn_ttl_seconds: int = DEFAULT_TURN_TTL_SECONDS,
@@ -65,7 +62,6 @@ class RetconMCPServer:
         self._auth = auth if auth is not None else AuthPolicy(mode=AUTH_MODE_NONE)
         self._registry_lock = threading.Lock()
         self._explicit_table_policies = table_policies is not None
-        self._explicit_escrow_policies = escrow_policies is not None
         self._explicit_named_queries = named_queries is not None
         self._initial_named_queries = tuple(named_queries) if named_queries is not None else ()
 
@@ -74,11 +70,6 @@ class RetconMCPServer:
             dict(table_policies)
             if table_policies is not None
             else load_table_policies(client.database, resolved_catalog)
-        )
-        resolved_escrow_policies = (
-            dict(escrow_policies)
-            if escrow_policies is not None
-            else load_escrow_policies(client.database)
         )
         resolved_named_queries: Sequence[NamedQuerySpec] = (
             self._initial_named_queries
@@ -91,7 +82,6 @@ class RetconMCPServer:
             turns=self._turns,
             catalog=resolved_catalog,
             table_policies=resolved_table_policies,
-            escrow_policies=resolved_escrow_policies,
             named_queries=resolved_named_queries,
             auth=self._auth,
         )
@@ -101,7 +91,7 @@ class RetconMCPServer:
             version=version,
             instructions=(
                 "Retcon Spanner MCP server. Call begin_turn first to obtain a turn_id, "
-                "pass turn_id to all read/write/handoff/action tools, and finish with "
+                "pass turn_id to all read/write/handoff tools, and finish with "
                 "commit_turn (or abort_turn). If any tool returns error='QUARANTINED' with "
                 "stop=true, stop immediately and do not retry the turn."
             ),
@@ -130,7 +120,6 @@ class RetconMCPServer:
         """Reload catalog, policies, and retcon.NamedQueries from Spanner."""
         catalog = self._client.refresh_catalog()
         table_policies = load_table_policies(self._client.database, catalog)
-        escrow_policies = load_escrow_policies(self._client.database)
         named_queries: Sequence[NamedQuerySpec] = (
             self._initial_named_queries
             if self._explicit_named_queries
@@ -141,7 +130,6 @@ class RetconMCPServer:
             turns=self._turns,
             catalog=catalog,
             table_policies=table_policies,
-            escrow_policies=escrow_policies,
             named_queries=named_queries,
             auth=self._auth,
         )

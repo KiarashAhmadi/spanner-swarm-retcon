@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import datetime
 import decimal
-import json
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from google.cloud import spanner
@@ -17,8 +16,6 @@ from retcon.catalog import Catalog, ColumnSchema
 from retcon.errors import HandoffConsumedError, QuarantinedError, ReadOnlyTableError
 from retcon.rowkey import normalize_base64_bytes
 from retcon.types import (
-    ACTION_PENDING,
-    DEFAULT_HOLD_SECONDS,
     HANDOFF_CANCELLED,
     HANDOFF_CONSUMED,
     HANDOFF_QUEUED,
@@ -29,15 +26,12 @@ from retcon.types import (
     OP_INSERT,
     OP_UPDATE,
     POLICY_READ_ONLY_TRACKED,
-    QUEUE_ACTION,
     QUEUE_HANDOFF,
     RETCON_COMMIT_TS_COL,
     RETCON_STEP_ID_COL,
     STATUS_CLEAN,
     STATUS_QUARANTINED,
-    TABLE_ACTIONS,
     TABLE_AGENT_STEPS,
-    TABLE_ESCROW_POLICIES,
     TABLE_HANDOFFS,
     TABLE_QUARANTINED_ROWS,
     TABLE_ROW_HEADS,
@@ -49,7 +43,6 @@ from retcon.types import (
     UNTRACKED_STEP_ID,
     CommitResult,
     Handoff,
-    PendingAction,
     PendingHandoff,
     ReadRecord,
     ScopeRecord,
@@ -78,177 +71,10 @@ QUARANTINED_ROWS_GATE_SQL = (
 )
 
 
-APPROVAL_REQUIRED = "REQUIRED"
-
-
 def _to_json_value(value: Any) -> JsonObject:
     if isinstance(value, JsonObject):
         return value
     return JsonObject(value)
-
-
-def _decode_hold_rules(raw: Any) -> list[dict[str, Any]]:
-    if raw is None:
-        return []
-    if isinstance(raw, JsonObject):
-        serialized = raw.serialize()
-        if not serialized:
-            return []
-        try:
-            raw = json.loads(serialized)
-        except json.JSONDecodeError:
-            return []
-    elif isinstance(raw, str):
-        stripped = raw.strip()
-        if not stripped:
-            return []
-        try:
-            raw = json.loads(stripped)
-        except json.JSONDecodeError:
-            return []
-    if isinstance(raw, list):
-        return [r for r in raw if isinstance(r, Mapping)]
-    return []
-
-
-def _to_decimal(val: Any) -> decimal.Decimal | None:
-    if isinstance(val, bool):
-        return None
-    if isinstance(val, decimal.Decimal):
-        return val if val.is_finite() else None
-    if isinstance(val, int):
-        return decimal.Decimal(val)
-    if isinstance(val, float):
-        d = decimal.Decimal(str(val))
-        return d if d.is_finite() else None
-    return None
-
-
-def _lookup_payload_path(root: Any, path: str) -> tuple[Any, bool]:
-    if not path:
-        return None, False
-    cur = root
-    for seg in path.split("."):
-        if not seg:
-            return None, False
-        if isinstance(cur, Mapping):
-            if seg not in cur:
-                return None, False
-            cur = cur[seg]
-        elif isinstance(cur, list):
-            if not seg.isascii() or not seg.isdigit():
-                return None, False
-            idx = int(seg)
-            if idx < 0 or idx >= len(cur):
-                return None, False
-            cur = cur[idx]
-        else:
-            return None, False
-    return cur, True
-
-
-def _json_values_equal(a: Any, b: Any) -> bool:
-    if a is None and b is None:
-        return True
-    if a is None or b is None:
-        return False
-    da = _to_decimal(a)
-    db = _to_decimal(b)
-    if da is not None or db is not None:
-        return da is not None and db is not None and da == db
-    if isinstance(a, bool) or isinstance(b, bool):
-        return isinstance(a, bool) and isinstance(b, bool) and a is b
-    if isinstance(a, str) or isinstance(b, str):
-        return isinstance(a, str) and isinstance(b, str) and a == b
-    if isinstance(a, list) or isinstance(b, list):
-        if not (isinstance(a, list) and isinstance(b, list)) or len(a) != len(b):
-            return False
-        return all(_json_values_equal(x, y) for x, y in zip(a, b, strict=True))
-    if isinstance(a, Mapping) or isinstance(b, Mapping):
-        if not (isinstance(a, Mapping) and isinstance(b, Mapping)) or len(a) != len(b):
-            return False
-        return all(k in b and _json_values_equal(v, b[k]) for k, v in a.items())
-    return False
-
-
-def _match_hold_rule(rule: Mapping[str, Any], root: Any) -> bool:
-    path = rule.get("path")
-    op = rule.get("op")
-    if not isinstance(path, str) or not path or not isinstance(op, str) or not op:
-        return False
-    rule_val = rule.get("value")
-
-    field_val, exists = _lookup_payload_path(root, path)
-    if op == "exists":
-        if not isinstance(rule_val, bool):
-            return False
-        return exists is rule_val
-
-    if not exists:
-        return False
-
-    if op in (">", ">=", "<", "<="):
-        lhs = _to_decimal(field_val)
-        rhs = _to_decimal(rule_val)
-        if lhs is None or rhs is None:
-            return False
-        if op == ">":
-            return lhs > rhs
-        if op == ">=":
-            return lhs >= rhs
-        if op == "<":
-            return lhs < rhs
-        return lhs <= rhs
-    if op == "==":
-        return _json_values_equal(field_val, rule_val)
-    if op == "!=":
-        return not _json_values_equal(field_val, rule_val)
-    if op == "in":
-        if not isinstance(rule_val, list):
-            return False
-        return any(_json_values_equal(field_val, item) for item in rule_val)
-    if op == "not_in":
-        if not isinstance(rule_val, list):
-            return False
-        return not any(_json_values_equal(field_val, item) for item in rule_val)
-    return False
-
-
-def evaluate_hold_rules(
-    base_hold_seconds: int,
-    rules: Any,
-    payload: Any,
-) -> tuple[int, bool]:
-    """Evaluate dynamic escrow HoldRules against an action payload (M7.3, I9).
-
-    Returns ``(effective_hold_seconds, require_approval)`` where
-    ``effective_hold_seconds`` is the largest matching rule ``hold_seconds`` and
-    never less than ``base_hold_seconds``. Semantics match Go's
-    ``escrow.EvaluateHoldRules`` and ``schema/hold_rule_vectors.json``.
-    """
-    effective = max(int(base_hold_seconds), 0)
-    require_approval = False
-    parsed_rules = _decode_hold_rules(rules)
-    if not parsed_rules:
-        return effective, False
-
-    root = payload
-    if isinstance(root, JsonObject):
-        serialized = root.serialize()
-        root = json.loads(serialized) if serialized else None
-
-    for rule in parsed_rules:
-        if _match_hold_rule(rule, root):
-            raw_hold = rule.get("hold_seconds")
-            if (
-                isinstance(raw_hold, int)
-                and not isinstance(raw_hold, bool)
-                and raw_hold > effective
-            ):
-                effective = raw_hold
-            if rule.get("require_approval") is True:
-                require_approval = True
-    return effective, require_approval
 
 
 def _encode_business_value(value: Any, col: ColumnSchema) -> Any:
@@ -324,7 +150,6 @@ class TurnCommitter:
         scopes: Sequence[ScopeRecord],
         writes: Sequence[WriteOp],
         pending_handoffs: Sequence[PendingHandoff],
-        pending_actions: Sequence[PendingAction],
         consumed_handoff: Handoff | None,
         step_id: str | None = None,
         in_transaction: Callable[[Any], None] | None = None,
@@ -471,32 +296,15 @@ class TurnCommitter:
                     )
 
             # ------------------------------------------------------------------
-            # 2. Escrow policy lookup and CURRENT_TIMESTAMP()
+            # 2. CURRENT_TIMESTAMP() lookup
             # ------------------------------------------------------------------
-            need_now = bool(pending_actions) or (
-                snapshot_ts is None and (prev_step_id is not None or consumed_handoff is not None)
+            need_now = snapshot_ts is None and (
+                prev_step_id is not None or consumed_handoff is not None
             )
             now: datetime.datetime | None = None
             if need_now:
                 ts_rows = list(txn.execute_sql("SELECT CURRENT_TIMESTAMP()"))
                 now = normalize_timestamp(ts_rows[0][0])
-
-            policy_map: dict[str, tuple[int, list[dict[str, Any]]]] = {}
-            if pending_actions:
-                action_types = sorted({a.action_type for a in pending_actions})
-                policy_rows = list(
-                    txn.execute_sql(
-                        f"SELECT ActionType, HoldSeconds, HoldRules FROM {TABLE_ESCROW_POLICIES} "
-                        "WHERE ActionType IN UNNEST(@action_types)",
-                        params={"action_types": action_types},
-                        param_types={"action_types": param_types.Array(param_types.STRING)},
-                    )
-                )
-                for row in policy_rows:
-                    action_type = row[0]
-                    hold_seconds = int(row[1])
-                    hold_rules = _decode_hold_rules(row[2]) if len(row) >= 3 else []
-                    policy_map[action_type] = (hold_seconds, hold_rules)
 
             # ------------------------------------------------------------------
             # 3. Mutations only (no DML), strict parent-before-child ordering
@@ -727,54 +535,6 @@ class TurnCommitter:
                     key=[h.handoff_id],
                     payload=_to_json_value({"to_agent": h.to_agent}),
                 )
-
-            # 3g. retcon.Actions + optional retcon_ActionQueue send (D23, I9)
-            for a in pending_actions:
-                assert now is not None
-                base_hold, hold_rules = policy_map.get(a.action_type, (DEFAULT_HOLD_SECONDS, []))
-                hold_seconds, require_approval = evaluate_hold_rules(
-                    base_hold, hold_rules, a.payload
-                )
-                hold_until = now + datetime.timedelta(seconds=hold_seconds)
-                approval_status = APPROVAL_REQUIRED if require_approval else None
-                txn.insert(
-                    TABLE_ACTIONS,
-                    columns=[
-                        "ActionId",
-                        "StepId",
-                        "ActionType",
-                        "Payload",
-                        "Status",
-                        "ApprovalStatus",
-                        "HoldUntil",
-                        "SendingAt",
-                        "SentAt",
-                        "IncidentId",
-                        "CreatedAt",
-                    ],
-                    values=[
-                        [
-                            a.action_id,
-                            resolved_step_id,
-                            a.action_type,
-                            _to_json_value(a.payload),
-                            ACTION_PENDING,
-                            approval_status,
-                            hold_until,
-                            None,
-                            None,
-                            None,
-                            spanner.COMMIT_TIMESTAMP,
-                        ]
-                    ],
-                )
-                if not require_approval:
-                    txn.send(
-                        QUEUE_ACTION,
-                        key=[a.action_id],
-                        payload=_to_json_value({"action_type": a.action_type}),
-                        deliver_time=hold_until,
-                    )
 
             # 3h. Consumed handoff update + ack on retcon_HandoffQueue
             if consumed_handoff is not None:

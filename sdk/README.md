@@ -1,10 +1,10 @@
 # Retcon Python SDK (`retcon-sdk`)
 
-Python agent SDK (`retcon`) for consistent single-snapshot reads, transactional causal lineage capture, turn chaining, inter-agent handoffs, escrowed external actions, and serializable quarantine-gated commits on Cloud Spanner (see [docs/contracts.md](../docs/contracts.md) §12).
+Python agent SDK (`retcon`) for consistent single-snapshot reads, transactional causal lineage capture, turn chaining, inter-agent handoffs, and serializable quarantine-gated commits on Cloud Spanner (see [docs/contracts.md](../docs/contracts.md) §12).
 
 ## Core Guarantees
 
-- **Atomic lineage (`I1`, `I10`):** Business writes, `retcon.AgentSteps`, `retcon.RowWrites`, `retcon.StepInputs`, `retcon.StepScopes`, `retcon.Handoffs`/`retcon_HandoffQueue`, and `retcon.Actions`/`retcon_ActionQueue` commit together in one mutations-only Spanner read-write transaction. Lineage rows store IDs, query scopes, and timestamps only (no payload copies).
+- **Atomic lineage (`I1`, `I10`):** Business writes, `retcon.AgentSteps`, `retcon.RowWrites`, `retcon.StepInputs`, `retcon.StepScopes`, and `retcon.Handoffs`/`retcon_HandoffQueue` commit together in one mutations-only Spanner read-write transaction. Lineage rows store IDs, query scopes, and timestamps only (no payload copies).
 - **Serializable quarantine gate (`I2`, `D8`):** Every read performs an early strong quarantine check and raises `QuarantinedError` early; `commit()` re-checks every read source step, previous turn, consumed handoff, and `[PoisonTs, RestoredTs)` row interval in `retcon.QuarantinedRows` inside the serializable commit transaction (and on every Spanner retry).
 - **Lock-free thinking (`I3`):** The first read in a turn captures a strong single-use snapshot timestamp; all subsequent reads reuse that exact timestamp, keeping no transaction open during `turn.think(...)`.
 - **Bounded queries (`I11`):** `turn.aggregate(...)` requires a `where` filter and caps rows locally (1,000 rows); `turn.sql(...)` rejects `GROUP BY`, `HAVING`, and SQL aggregate functions.
@@ -12,7 +12,6 @@ Python agent SDK (`retcon`) for consistent single-snapshot reads, transactional 
 - **Universal primary-key types:** Single and composite primary keys support all 7 Cloud Spanner scalar PK types: `STRING`, `INT64`, `BOOL`, `UUID`, `DATE`, `TIMESTAMP`, and `BYTES` (canonicalized per [docs/contracts.md](../docs/contracts.md) §1 and [schema/rowkey_vectors.json](../schema/rowkey_vectors.json)). Following `google-cloud-spanner`'s wire convention, `BYTES` values are standard padded RFC 4648 base64-encoded `bytes` (e.g. `b"3q2+7w=="`, `b""`; ASCII base64 `str` is also accepted) — raw non-base64 bytes are rejected and values are never double-encoded.
 - **Zero-touch sidecar mode (`SIDECAR`):** Tables registered in `retcon.TrackedTables` with `TrackingMode = 'SIDECAR'` require zero tracking columns on the customer table. Writes atomically upsert or delete `(TableName, RowKey)` head pointers in `retcon.RowHeads` alongside the business mutation, and reads (`get`, `query`, `aggregate`, `vector_search`, and `sql`) batch-resolve `LastStepId` from `retcon.RowHeads` at the turn's exact `snapshot_ts` (missing rows default to `'untracked'`). For `turn.sql()` on a sidecar table, pass `RowSource(table="SidecarItems", key=["ItemId"], step=None)` (or omit `step` when `RetconStepId` is not selected); `INLINE` tables continue to require an explicit `step` column.
 - **Per-table policy enforcement (`READ_ONLY_TRACKED`, M7.1):** `Catalog.load()` loads policies from `retcon.TablePolicies` onto `TableSchema.policy` (defaulting to `MVCC_RESTORE`). Calling `turn.insert`, `turn.update`, or `turn.delete` on a `READ_ONLY_TRACKED` table raises `ReadOnlyTableError`, and `commit()` re-reads `retcon.TablePolicies` inside the commit transaction so stale catalogs cannot write to newly read-only tables.
-- **Dynamic escrow holds & approval gating (`I9`, M7.3):** At commit time, `turn.commit()` loads `retcon.EscrowPolicies` (including `HoldRules`), evaluates rules via `evaluate_hold_rules` matching [schema/hold_rule_vectors.json](../schema/hold_rule_vectors.json) (never shorter than `HoldSeconds`), and when a matching rule requires approval, inserts `retcon.Actions` with `ApprovalStatus = 'REQUIRED'` without sending a `retcon_ActionQueue` message until an operator approves it.
 
 ## Usage
 
@@ -46,11 +45,10 @@ with retcon.Client(project, instance, database) as client:
     # 2. Think (strictly outside any Spanner transaction; I3)
     decision = turn.think(call_llm, entity, asset, records, matches, linked)
 
-    # 3. Stage writes, handoffs, and escrowed external actions, then commit atomically
+    # 3. Stage writes and handoffs, then commit atomically
     turn.update("Entities", {"EntityId": "e42", "Notes": decision.note})
     turn.update("app.Assets", {"AssetId": "a42", "Status": decision.status})
     turn.handoff("worker-agent", {"entity_id": "e42", "reason": decision.reason})
-    turn.action("notify_webhook", {"record_id": "r42-1", "amount": 2500})
 
     try:
         result = turn.commit()  # CommitResult(step_id=..., commit_ts=...)
@@ -70,7 +68,7 @@ for handoff in client.receive_handoffs(max_duration="5s", to_agent="worker-agent
 
 ## Public API Summary
 
-- **Client & turns:** `Client` (including `resume_turn(...)` to reconstruct a `Turn` from persisted metadata without querying Spanner), `Agent`, `Turn` (including `export_read_state()`, `restore_read_state(...)`, optional `handoff_id`/`action_id` on `handoff()`/`action()`, and optional `step_id`/`in_transaction` on `commit()`), `CommitResult`, `Handoff`, `RowSource`
+- **Client & turns:** `Client` (including `resume_turn(...)` to reconstruct a `Turn` from persisted metadata without querying Spanner), `Agent`, `Turn` (including `export_read_state()`, `restore_read_state(...)`, optional `handoff_id` on `handoff()`, and optional `step_id`/`in_transaction` on `commit()`), `CommitResult`, `Handoff`, `RowSource`
 - **Catalog, policies & keys:** `Catalog`, `TableSchema`, `ColumnSchema`, `POLICY_MVCC_RESTORE`, `POLICY_APPEND_REVERSAL`, `POLICY_DELTA_RECONCILE`, `POLICY_REVIEW_ALWAYS`, `POLICY_READ_ONLY_TRACKED`, `encode_row_key`, `parse_row_key`
 - **Errors:** `RetconError`, `QuarantinedError`, `ReadOnlyTableError`, `UnboundedQueryError`, `HandoffConsumedError`, `DuplicateWriteError`, `TransactionStateError`
 

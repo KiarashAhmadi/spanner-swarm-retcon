@@ -19,7 +19,7 @@ from google.cloud import spanner
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 from retcon.catalog import Catalog
-from retcon.client import Client
+from retcon.client import Client, Turn
 from retcon.errors import (
     DuplicateWriteError,
     HandoffConsumedError,
@@ -29,6 +29,7 @@ from retcon.errors import (
 )
 from retcon.types import KIND_AGENT, CommitResult, Handoff, normalize_timestamp
 
+from retcon_mcp import LegacyActionTurnError
 from retcon_mcp.schema import (
     coerce_key_for_table,
     coerce_row_for_table,
@@ -41,8 +42,7 @@ from retcon_mcp.server import RetconMCPServer
 from retcon_mcp.tools import (
     POLICY_MVCC_RESTORE,
     POLICY_READ_ONLY_TRACKED,
-    EscrowPolicyInfo,
-    evaluate_hold_rules,
+    ToolRegistry,
 )
 from retcon_mcp.turns import (
     DEFAULT_PRINCIPAL,
@@ -183,11 +183,6 @@ class _FakeTurn:
         hid = handoff_id or "ho-123"
         self.calls.append(("handoff", (to_agent, payload, hid)))
         return hid
-
-    def action(self, action_type: str, payload: Any, *, action_id: str | None = None) -> str:
-        aid = action_id or "act-123"
-        self.calls.append(("action", (action_type, payload, aid)))
-        return aid
 
     def commit(
         self,
@@ -393,7 +388,7 @@ class _FakeClient:
 
 
 def test_tool_generation_schemas_policies_and_no_raw_sql() -> None:
-    """Offline check: tool naming (schema__table), vector detection, READ_ONLY_TRACKED omission, I11 schema, escrow enum, no raw SQL."""
+    """Offline check: tool naming (schema__table), vector detection, READ_ONLY_TRACKED omission, I11 schema, no raw SQL."""
     catalog = _sample_catalog()
     fake_client: Any = _FakeClient(catalog)
     srv = RetconMCPServer(
@@ -403,27 +398,6 @@ def test_tool_generation_schemas_policies_and_no_raw_sql() -> None:
         table_policies={
             "Entities": POLICY_MVCC_RESTORE,
             "AuditRef": POLICY_READ_ONLY_TRACKED,
-        },
-        escrow_policies={
-            "refund.issue": EscrowPolicyInfo(
-                action_type="refund.issue",
-                risk_tier="HIGH",
-                hold_seconds=900,
-                hold_rules=(
-                    {
-                        "path": "amount",
-                        "op": ">=",
-                        "value": 1000,
-                        "hold_seconds": 86400,
-                        "require_approval": True,
-                    },
-                ),
-            ),
-            "notify.email": EscrowPolicyInfo(
-                action_type="notify.email",
-                risk_tier="LOW",
-                hold_seconds=60,
-            ),
         },
         named_queries=(),
     )
@@ -437,9 +411,9 @@ def test_tool_generation_schemas_policies_and_no_raw_sql() -> None:
         "abort_turn",
         "send_handoff",
         "receive_handoffs",
-        "request_action",
     ):
         assert fixed in tools
+    assert "request_action" not in tools
 
     # No raw SQL tool is ever exposed
     assert not any("sql" in name.lower() for name in tools)
@@ -491,10 +465,6 @@ def test_tool_generation_schemas_policies_and_no_raw_sql() -> None:
     agg_schema = tools["aggregate_Entities"].input_schema
     assert "where" in agg_schema["required"]
     assert agg_schema["properties"]["where"]["minProperties"] == 1
-
-    # Escrow enum populated from retcon.EscrowPolicies
-    action_schema = tools["request_action"].input_schema
-    assert action_schema["properties"]["action_type"]["enum"] == ["notify.email", "refund.issue"]
 
     # Typed PK schema for all 7 Spanner PK types
     pk_props = tools["get_TypedItems"].input_schema["properties"]["key"]["properties"]
@@ -566,67 +536,6 @@ def test_schema_helpers_coercion_and_json_serialization() -> None:
     assert safe["Amount"] == "123.45"
 
 
-def test_evaluate_hold_rules_and_request_action_reporting() -> None:
-    """Verify request_action reports effective hold and approval_required from HoldRules."""
-    rules = [
-        {
-            "path": "amount",
-            "op": ">=",
-            "value": 1000,
-            "hold_seconds": 86400,
-            "require_approval": True,
-        },
-        {
-            "path": "country",
-            "op": "in",
-            "value": ["US", "CA"],
-            "hold_seconds": 1800,
-            "require_approval": False,
-        },
-    ]
-    assert evaluate_hold_rules(900, rules, {"amount": 50, "country": "GB"}) == (900, False)
-    assert evaluate_hold_rules(900, rules, {"amount": 50, "country": "US"}) == (1800, False)
-    assert evaluate_hold_rules(900, rules, {"amount": 1500, "country": "US"}) == (86400, True)
-
-    catalog = _sample_catalog()
-    fake_client: Any = _FakeClient(catalog)
-    srv = RetconMCPServer(
-        fake_client,
-        catalog=catalog,
-        turn_store=_InMemoryTurnStore(fake_client),
-        table_policies={},
-        escrow_policies={
-            "refund.issue": EscrowPolicyInfo(
-                action_type="refund.issue",
-                risk_tier="HIGH",
-                hold_seconds=900,
-                hold_rules=tuple(rules),
-            )
-        },
-        named_queries=(),
-    )
-
-    t_res = srv.registry.call_tool("begin_turn", {"agent_id": "a1"})
-    assert not t_res.is_error
-    turn_id = t_res.structured_content["turn_id"]
-
-    low = srv.registry.call_tool(
-        "request_action",
-        {"turn_id": turn_id, "action_type": "refund.issue", "payload": {"amount": 50}},
-    )
-    assert not low.is_error
-    assert low.structured_content["hold_seconds"] == 900
-    assert low.structured_content["approval_required"] is False
-
-    high = srv.registry.call_tool(
-        "request_action",
-        {"turn_id": turn_id, "action_type": "refund.issue", "payload": {"amount": 2500}},
-    )
-    assert not high.is_error
-    assert high.structured_content["hold_seconds"] == 86400
-    assert high.structured_content["approval_required"] is True
-
-
 def test_structured_errors_quarantined_i11_and_read_only() -> None:
     """I2/I11/M7.1: QuarantinedError, UnboundedQueryError, and ReadOnlyTableError return structured MCP tool errors."""
     catalog = _sample_catalog()
@@ -639,7 +548,6 @@ def test_structured_errors_quarantined_i11_and_read_only() -> None:
         catalog=catalog,
         turn_store=q_store,
         table_policies={},
-        escrow_policies={},
         named_queries=(),
     )
     turn_id = q_srv.registry.call_tool("begin_turn", {"agent_id": "a1"}).structured_content[
@@ -661,7 +569,6 @@ def test_structured_errors_quarantined_i11_and_read_only() -> None:
         catalog=catalog,
         turn_store=ok_store,
         table_policies={},
-        escrow_policies={},
         named_queries=(),
     )
     tid2 = ok_srv.registry.call_tool("begin_turn", {"agent_id": "a2"}).structured_content["turn_id"]
@@ -685,7 +592,6 @@ def test_structured_errors_quarantined_i11_and_read_only() -> None:
         catalog=catalog,
         turn_store=_InMemoryTurnStore(ro_client),
         table_policies={},
-        escrow_policies={},
         named_queries=(),
     )
     tid3 = ro_srv.registry.call_tool("begin_turn", {"agent_id": "a3"}).structured_content["turn_id"]
@@ -706,7 +612,6 @@ def test_mcp_client_session_over_memory_streams_and_http_health() -> None:
         catalog=catalog,
         turn_store=_InMemoryTurnStore(fake_client),
         table_policies={"AuditRef": POLICY_READ_ONLY_TRACKED},
-        escrow_policies={},
         named_queries=(),
     )
 
@@ -792,7 +697,6 @@ def test_handoffs_and_cli_parser_offline(monkeypatch: pytest.MonkeyPatch) -> Non
         catalog=catalog,
         turn_store=store,
         table_policies={},
-        escrow_policies={},
         named_queries=(),
     )
 
@@ -849,7 +753,6 @@ def test_turn_conflict_too_large_errors_and_principal_isolation() -> None:
         catalog=catalog,
         turn_store=_FailingStore(TurnConflictError("retries exhausted")),
         table_policies={},
-        escrow_policies={},
         named_queries=(),
     )
     c_res = conflict_srv.registry.call_tool(
@@ -865,7 +768,6 @@ def test_turn_conflict_too_large_errors_and_principal_isolation() -> None:
         catalog=catalog,
         turn_store=_FailingStore(TurnTooLargeError("too big")),
         table_policies={},
-        escrow_policies={},
         named_queries=(),
     )
     l_res = large_srv.registry.call_tool(
@@ -883,7 +785,6 @@ def test_turn_conflict_too_large_errors_and_principal_isolation() -> None:
         catalog=catalog,
         turn_store=iso_store,
         table_policies={},
-        escrow_policies={},
         named_queries=(),
     )
     beg = iso_srv.registry.call_tool(
@@ -1027,7 +928,7 @@ class _FakePendingTurnsDB:
         if "FROM retcon.AgentSteps " in sql and "Status = @status" in sql:
             sids = params.get("step_ids") or []
             return [[s] for s in sids if s in self.quarantined_steps]
-        if "FROM retcon.TablePolicies " in sql or "FROM retcon.EscrowPolicies " in sql:
+        if "FROM retcon.TablePolicies " in sql:
             return []
         if "retcon.QuarantinedRows" in sql:
             return []
@@ -1214,3 +1115,124 @@ def test_spanner_turn_store_roundtrip_all_pk_types_bytes_and_concurrency() -> No
         store.commit_turn(meta_exp.turn_id, principal="alice@example.com")
     with pytest.raises(UnknownTurnError):
         store.abort_turn(meta_exp.turn_id, principal="alice@example.com")
+
+
+def test_m11_3_i1_legacy_action_turn_rejected_offline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """I1/D34: Legacy OPEN PendingTurns with staged action fail with LEGACY_ACTION_TURN without committing or deleting the row."""
+    now = datetime_helpers.DatetimeWithNanoseconds(2026, 12, 28, 14, 0, 0, tzinfo=datetime.UTC)
+    db = _FakePendingTurnsDB(now)
+    catalog = _sample_catalog()
+    client = Client("p", "i", "d", spanner_database=db, catalog=catalog)
+    store = SpannerTurnStore(client, ttl_seconds=60)
+    registry = ToolRegistry(
+        client=client,
+        turns=store,
+        catalog=catalog,
+        table_policies={},
+        named_queries=(),
+    )
+
+    turn_id = str(uuid.uuid4())
+    step_id = str(uuid.uuid4())
+    legacy_state = json.dumps(
+        {
+            "handoff": None,
+            "read_state": {},
+            "staged_ops": [
+                {
+                    "op": "insert",
+                    "table": "Entities",
+                    "row": {"EntityId": "e-legacy", "Label": "Should-Not-Write"},
+                },
+                {
+                    "op": "handoff",
+                    "handoff_id": "ho-legacy",
+                    "to_agent": "a2",
+                    "payload": {"k": "v"},
+                },
+                {
+                    "op": "action",
+                    "action_id": "act-legacy",
+                    "action_type": "legacy.op",
+                    "payload": {"amount": 42},
+                },
+            ],
+        }
+    )
+    db.pending[turn_id] = {
+        "TurnId": turn_id,
+        "Principal": DEFAULT_PRINCIPAL,
+        "AgentId": "a1",
+        "RunId": "run-legacy",
+        "TurnSeq": 0,
+        "Kind": KIND_AGENT,
+        "PrevStepId": None,
+        "StepId": step_id,
+        "Status": "OPEN",
+        "State": legacy_state,
+        "Version": 0,
+        "CreatedAt": now,
+        "UpdatedAt": now,
+        "ExpiresAt": now + datetime.timedelta(seconds=60),
+    }
+
+    commit_calls = 0
+
+    def _forbid_commit(*args: Any, **kwargs: Any) -> Any:
+        nonlocal commit_calls
+        commit_calls += 1
+        raise AssertionError("Turn.commit must not be called for legacy action turns")
+
+    monkeypatch.setattr(Turn, "commit", _forbid_commit)
+
+    orig_run_in_txn = db.run_in_transaction
+    txn_calls = 0
+
+    def _counting_txn(func: Any) -> Any:
+        nonlocal txn_calls
+        txn_calls += 1
+        return orig_run_in_txn(func)
+
+    monkeypatch.setattr(db, "run_in_transaction", _counting_txn)
+
+    expected_msg = (
+        "This turn staged an external action with an older retcon-mcp. "
+        "Nothing was committed. Call abort_turn and begin a new turn."
+    )
+    for tool_name, args in (
+        ("get_Entities", {"turn_id": turn_id, "key": {"EntityId": "e-legacy"}}),
+        (
+            "insert_Entities",
+            {"turn_id": turn_id, "row": {"EntityId": "e-new", "Label": "Blocked"}},
+        ),
+        ("commit_turn", {"turn_id": turn_id}),
+    ):
+        res = registry.call_tool(tool_name, args)
+        assert res.is_error is True, f"{tool_name} unexpectedly succeeded"
+        assert res.structured_content == {
+            "error": "LEGACY_ACTION_TURN",
+            "retryable": False,
+            "stop": True,
+            "message": expected_msg,
+        }
+
+    # Defense in depth: replay_staged_op rejects staged action directly with the same error.
+    resumed = client.resume_turn(agent_id="a1", run_id="run-legacy")
+    with pytest.raises(LegacyActionTurnError, match=r"^" + expected_msg.replace(".", r"\.") + "$"):
+        replay_staged_op(
+            resumed,
+            catalog,
+            {"op": "action", "action_id": "act-legacy", "action_type": "legacy.op", "payload": {}},
+        )
+
+    assert commit_calls == 0
+    assert txn_calls == 0
+    assert db.committed_steps == {}
+    assert db.pending[turn_id]["Status"] == "OPEN"
+    assert db.pending[turn_id]["Version"] == 0
+    assert db.pending[turn_id]["State"] == legacy_state
+
+    aborted = registry.call_tool("abort_turn", {"turn_id": turn_id})
+    assert aborted.is_error is False
+    assert aborted.structured_content == {"turn_id": turn_id, "aborted": True}
+    assert turn_id not in db.pending

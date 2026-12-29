@@ -6,10 +6,10 @@ imports) covering all 7 Spanner PK types, named schema `ledger.*`, colliding
 default-schema `Actions`, non-opted-in `LegacyAudit`, `HIDDEN` inline tracking
 columns, zero-touch `SIDECAR` mode (`retcon.RowHeads`), interleaved `ON DELETE
 CASCADE` protection (`REFERENTIAL_CONFLICT`), FK deletion ordering, 3-way merge,
-`OVERLAP` review, escrow cancellation, mid-thought commit gate, drift detection,
+`OVERLAP` review, handoff cancellation, mid-thought commit gate, drift detection,
 and the read-only dashboard API.
 
-Invariants covered: I1, I2, I3, I4, I5, I6, I7, I9, I10, I12.
+Invariants covered: I1, I2, I3, I4, I5, I6, I7, I10, I12.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ import httpx
 import pytest
 from google.api_core import datetime_helpers
 
-from retcon_e2e import ControlPlaneStack, FakePaymentServer
+from retcon_e2e import ControlPlaneStack
 
 
 def _repo_root() -> Path:
@@ -130,7 +130,7 @@ def _query_all(
 
 @pytest.mark.integration
 def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
-    """M6.6: Brownfield attach + live causal recovery (I1, I2, I3, I4, I5, I6, I7, I9, I10, I12)."""
+    """M6.6: Brownfield attach + live causal recovery (I1, I2, I3, I4, I5, I6, I7, I10, I12)."""
     import retcon
     from google.cloud import spanner
     from google.cloud.spanner_v1 import param_types
@@ -433,7 +433,6 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
             )
 
             with (
-                FakePaymentServer() as webhook_server,
                 ControlPlaneStack(
                     project=project,
                     instance=instance,
@@ -442,7 +441,6 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                 retcon.Client(project, instance, database_id) as client,
             ):
                 coord_url = stack.start_coordinator()
-                stack.start_dispatcher(http_url=webhook_server.url)
                 stack.start_detector()
                 _wait_for_detector_ready(database)
 
@@ -525,10 +523,6 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                         "Label": "POISON_TAG",
                     },
                 )
-                wire_action_id = t_root.action(
-                    "wire_transfer",
-                    {"from": str(acct_poison_clean), "to": str(acct_counterparty), "amount": "100"},
-                )
                 handoff_id = t_root.handoff(
                     "downstream-worker", {"account_id": str(acct_poison_clean)}
                 )
@@ -598,7 +592,6 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                 assert preview["step_id"] == root_step_id
                 assert root_step_id in preview["steps"]
                 assert len(preview["rows"]) == 8
-                assert len(preview["actions"]) == 1
                 assert len(preview["handoffs"]) == 1
                 assert _query_all(database, "SELECT COUNT(*) FROM retcon.Incidents") == [[0]]
 
@@ -628,15 +621,8 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                     f"Expected QuarantinedError for mid-thought agent, got {mid_outcome!r}"
                 )
 
-                # Verify wire_transfer CANCELLED, queues drained, zero external calls (I4, I9).
+                # Verify handoff CANCELLED and handoff queue drained (I4).
                 with database.snapshot(multi_use=True) as snap:
-                    act_rows = list(
-                        snap.execute_sql(
-                            "SELECT Status FROM retcon.Actions WHERE ActionId = @id",
-                            params={"id": wire_action_id},
-                            param_types={"id": param_types.STRING},
-                        )
-                    )
                     h_rows = list(
                         snap.execute_sql(
                             "SELECT Status FROM retcon.Handoffs WHERE HandoffId = @id",
@@ -644,13 +630,9 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                             param_types={"id": param_types.STRING},
                         )
                     )
-                    aq_rows = list(snap.execute_sql("SELECT COUNT(*) FROM retcon_ActionQueue"))
                     hq_rows = list(snap.execute_sql("SELECT COUNT(*) FROM retcon_HandoffQueue"))
-                assert act_rows == [["CANCELLED"]]
                 assert h_rows == [["CANCELLED"]]
-                assert aq_rows == [[0]]
                 assert hq_rows == [[0]]
-                assert webhook_server.requests() == []
 
                 # Resolve incident (I6, I7).
                 resolve_resp = httpx.post(
@@ -923,7 +905,6 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                 assert lineage_body["root_step_id"] == root_step_id
                 assert root_step_id in {n["step_id"] for n in lineage_body["nodes"]}
                 assert len(lineage_body["rows"]) == 8
-                assert len(lineage_body["actions"]) == 1
                 assert len(lineage_body["handoffs"]) == 1
         finally:
             sp_client.close()

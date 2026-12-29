@@ -19,7 +19,6 @@ from retcon.types import (
     HANDOFF_QUEUED,
     KIND_AGENT,
     KIND_HUMAN,
-    TABLE_ACTIONS,
     TABLE_AGENT_STEPS,
     TABLE_HANDOFFS,
     TABLE_PENDING_TURNS,
@@ -168,8 +167,6 @@ class _FakeDB:
     def eval_sql(self, sql: str, params: dict[str, Any]) -> list[list[Any]]:
         if "CURRENT_TIMESTAMP()" in sql:
             return [[self.now_ts]]
-        if "FROM retcon.EscrowPolicies " in sql:
-            return []
         if "FROM retcon.TablePolicies " in sql:
             return []
         if "FROM retcon.AgentSteps " in sql and "Status = @status" in sql:
@@ -418,8 +415,8 @@ def test_m9_1_i1_resume_turn_validation_and_no_query() -> None:
             client.resume_turn(**bad_kwargs)  # type: ignore[arg-type]
 
 
-def test_m9_1_i1_handoff_and_action_explicit_ids() -> None:
-    """I1: Turn.handoff and Turn.action accept explicit IDs and persist them atomically on commit."""
+def test_m9_1_i1_handoff_explicit_id() -> None:
+    """I1: Turn.handoff accepts an explicit ID and persists it atomically on commit."""
     now = datetime.datetime(2026, 12, 28, 12, 0, 0, tzinfo=datetime.UTC)
     db = _FakeDB(now, now, now)
     catalog = _all_pk_catalog()
@@ -427,28 +424,20 @@ def test_m9_1_i1_handoff_and_action_explicit_ids() -> None:
 
     turn = client.resume_turn(agent_id="a1", run_id="r1")
     hid = turn.handoff("b1", {"k": "v"}, handoff_id="ho-fixed-1")
-    aid = turn.action("notify.email", {"to": "x"}, action_id="act-fixed-1")
     auto_hid = turn.handoff("b2", {})
-    auto_aid = turn.action("notify.email", {})
 
     assert hid == "ho-fixed-1"
-    assert aid == "act-fixed-1"
     assert uuid.UUID(auto_hid)
-    assert uuid.UUID(auto_aid)
 
     with pytest.raises(ValueError):
         turn.handoff("b1", {}, handoff_id="")
-    with pytest.raises(ValueError):
-        turn.action("notify.email", {}, action_id="")
 
     turn.commit()
     txn = db.committed_txns[-1]
     handoff_inserts = [
         op[3][0][0] for op in txn.ops if op[0] == "insert" and op[1] == TABLE_HANDOFFS
     ]
-    action_inserts = [op[3][0][0] for op in txn.ops if op[0] == "insert" and op[1] == TABLE_ACTIONS]
     assert "ho-fixed-1" in handoff_inserts
-    assert "act-fixed-1" in action_inserts
 
 
 def test_m9_1_i1_i2_commit_step_id_and_in_transaction_hook_order() -> None:
@@ -507,7 +496,6 @@ def test_m9_1_i1_i2_commit_step_id_and_in_transaction_hook_order() -> None:
     turn_ok.get("Entities", "e1")
     turn_ok.insert("Entities", {"EntityId": "e2", "Label": "new"})
     turn_ok.handoff("b1", {"m": 1}, handoff_id="ho-out")
-    turn_ok.action("act.type", {"x": 1}, action_id="act-out")
 
     res = turn_ok.commit(step_id="step-explicit-42", in_transaction=_hook_buffer)
     assert res.step_id == "step-explicit-42"

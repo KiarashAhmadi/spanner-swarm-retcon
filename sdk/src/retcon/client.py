@@ -33,7 +33,6 @@ from retcon.types import (
     VALID_STEP_KINDS,
     CommitResult,
     Handoff,
-    PendingAction,
     PendingHandoff,
     RowSource,
     WriteOp,
@@ -109,7 +108,6 @@ class Turn:
         self._writes: list[WriteOp] = []
         self._written_keys: set[tuple[str, str]] = set()
         self._pending_handoffs: list[PendingHandoff] = []
-        self._pending_actions: list[PendingAction] = []
         self._in_commit = False
         self._committed = False
         self._commit_result: CommitResult | None = None
@@ -217,7 +215,7 @@ class Turn:
         return fn(*args, **kwargs)
 
     # ------------------------------------------------------------------
-    # Staged write / handoff / action methods
+    # Staged write / handoff methods
     # ------------------------------------------------------------------
 
     def _validate_row_columns(
@@ -312,18 +310,6 @@ class Turn:
         )
         return resolved_handoff_id
 
-    def action(self, action_type: str, payload: Any, *, action_id: str | None = None) -> str:
-        self._ensure_open()
-        if not action_type:
-            raise ValueError("action_type must be non-empty")
-        if action_id is not None and (not isinstance(action_id, str) or not action_id):
-            raise ValueError("action_id must be a non-empty string when provided")
-        resolved_action_id = action_id if action_id is not None else str(uuid.uuid4())
-        self._pending_actions.append(
-            PendingAction(action_id=resolved_action_id, action_type=action_type, payload=payload)
-        )
-        return resolved_action_id
-
     # ------------------------------------------------------------------
     # Commit phase (serializable quarantine gate + atomic mutations; I1, I2)
     # ------------------------------------------------------------------
@@ -349,7 +335,6 @@ class Turn:
                 scopes=self._reader.scopes,
                 writes=self._writes,
                 pending_handoffs=self._pending_handoffs,
-                pending_actions=self._pending_actions,
                 consumed_handoff=self._handoff,
                 step_id=step_id,
                 in_transaction=in_transaction,

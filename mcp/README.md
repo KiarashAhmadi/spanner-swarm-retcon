@@ -4,13 +4,13 @@ Model Context Protocol (MCP) server exposing any Retcon-attached Cloud Spanner d
 
 ## Tools
 
-All tools are generated dynamically from `INFORMATION_SCHEMA`, `retcon.TrackedTables`, `retcon.TablePolicies`, `retcon.EscrowPolicies`, and enabled `retcon.NamedQueries`. No raw SQL tool is exposed.
+All tools are generated dynamically from `INFORMATION_SCHEMA`, `retcon.TrackedTables`, `retcon.TablePolicies`, and enabled `retcon.NamedQueries`. No raw SQL tool is exposed.
 
 - **Turn lifecycle:** `begin_turn`, `commit_turn`, `abort_turn`
 - **Reads (per table):** `get_<table>`, `query_<table>`, `aggregate_<table>` (requires a non-empty `where` filter, I11), `vector_search_<table>` (tables with a vector column)
 - **Writes (per writable table):** `insert_<table>`, `update_<table>`, `delete_<table>` (omitted for `READ_ONLY_TRACKED` tables)
 - **Named queries (operator-registered, D32):** `run_<name>({turn_id, params?})` generated for each valid enabled row in `retcon.NamedQueries` (managed via `queries:` in `retcon.yaml`). Runs via `turn.sql(..., max_rows=MaxRows)` so every declared source row is recorded in lineage and checked for quarantine (`I1`, `I2`); invalid, malformed, or colliding entries are logged as errors and skipped without crashing startup.
-- **Handoffs & escrowed actions:** `send_handoff`, `receive_handoffs`, `request_action` (`action_type` enum from `retcon.EscrowPolicies`; returns effective hold seconds and whether approval is required)
+- **Handoffs:** `send_handoff`, `receive_handoffs`
 
 Named-schema tables map `.` to `__` in tool names (for example `app.Assets` becomes `get_app__Assets`).
 
@@ -25,6 +25,7 @@ Tool failures return `CallToolResult(is_error=True)` with JSON payload `{"error"
 - `UNBOUNDED_QUERY` — returned when `aggregate_<table>` is invoked without a non-empty `where` filter or when `run_<name>` exceeds its configured `MaxRows` (`I11`).
 - `TURN_CONFLICT` (`retryable: true`, `stop: false`) — returned when concurrent updates to the same `turn_id` exhaust the 3 optimistic-concurrency retries.
 - `TURN_TOO_LARGE` (`retryable: false`, `stop: false`) — returned when serialized pending turn state would exceed the 4 MiB UTF-8 limit.
+- `LEGACY_ACTION_TURN` (`retryable: false`, `stop: true`) — returned when a persisted `OPEN` turn in `retcon.PendingTurns` contains a legacy staged external action from an older `retcon-mcp` (D34); nothing is read, staged, or committed and the row remains `OPEN` until the caller explicitly invokes `abort_turn`.
 
 ## Authentication & Caller Binding (D30, I13)
 

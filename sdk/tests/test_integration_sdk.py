@@ -38,9 +38,7 @@ from retcon.rowkey import encode_row_key_typed
 from retcon.types import (
     GRAPH_RETCON,
     QUEUE_HANDOFF,
-    TABLE_ACTIONS,
     TABLE_AGENT_STEPS,
-    TABLE_ESCROW_POLICIES,
     TABLE_HANDOFFS,
     TABLE_QUARANTINED_ROWS,
     TABLE_REVIEW_ITEMS,
@@ -106,26 +104,14 @@ def _quarantine_step_and_rows(
 
 @pytest.mark.integration
 def test_I1_I10_atomic_lineage_and_business_writes(retcon_client: Client) -> None:
-    """I1 & I10: Business writes, lineage rows, handoffs, and escrowed actions commit atomically
+    """I1 & I10: Business writes, lineage rows, and handoffs commit atomically
     with IDs/scopes/timestamps only in lineage."""
     db = retcon_client.database
     eid = _uid("ent")
     rid = _uid("rec")
-    action_type_custom = _uid("notify")
-    action_type_unknown = _uid("dispatch")
     secret_notes = "PRIVATE_NOTES_DO_NOT_COPY_TO_LINEAGE"
 
-    # Seed an escrow policy for custom action type.
-    def _seed_policy(txn: spanner.transaction.Transaction) -> None:
-        txn.insert_or_update(
-            TABLE_ESCROW_POLICIES,
-            columns=["ActionType", "RiskTier", "HoldSeconds"],
-            values=[[action_type_custom, "MEDIUM", 120]],
-        )
-
-    db.run_in_transaction(_seed_policy)
-
-    # Turn 1: insert Entity + Record, send handoff + two actions (custom & unknown policy).
+    # Turn 1: insert Entity + Record, send handoff.
     agent = retcon_client.agent(_uid("agent"))
     t1 = agent.turn()
     t1.insert(
@@ -149,8 +135,6 @@ def test_I1_I10_atomic_lineage_and_business_writes(retcon_client: Client) -> Non
         },
     )
     hid = t1.handoff("worker-agent", {"record_id": rid, "secret": secret_notes})
-    aid_custom = t1.action(action_type_custom, {"record_id": rid, "amount": 4200})
-    aid_unknown = t1.action(action_type_unknown, {"record_id": rid, "amount": 9999})
     res1 = t1.commit()
 
     # Seed an untracked row directly (bypassing SDK) so we also verify SourceStepId='untracked'.
@@ -254,23 +238,6 @@ def test_I1_I10_atomic_lineage_and_business_writes(retcon_client: Client) -> Non
         assert scopes2[0][0] == "Entities"
         assert scopes2[0][1] == "GET"
         assert all(secret_notes not in s[2] for s in scopes2)  # I10: no payload copies in lineage
-
-        actions = {
-            r[0]: (r[1], r[2], r[3])
-            for r in snap.execute_sql(
-                f"SELECT ActionId, Status, HoldUntil, CreatedAt FROM {TABLE_ACTIONS} "
-                "WHERE ActionId IN UNNEST(@ids)",
-                params={"ids": [aid_custom, aid_unknown]},
-                param_types={"ids": param_types.Array(param_types.STRING)},
-            )
-        }
-        assert actions[aid_custom][0] == "PENDING"
-        assert actions[aid_unknown][0] == "PENDING"
-        # HoldUntil respects retcon.EscrowPolicies (120s) and default (900s)
-        delta_custom = (actions[aid_custom][1] - actions[aid_custom][2]).total_seconds()
-        delta_unknown = (actions[aid_unknown][1] - actions[aid_unknown][2]).total_seconds()
-        assert 100 <= delta_custom <= 140
-        assert 880 <= delta_unknown <= 920
 
         handoff_rows = list(
             snap.execute_sql(
@@ -721,7 +688,7 @@ def test_I1_I2_named_schema_table_and_catalog_exclusions(retcon_client: Client) 
         "Actions",
         "UntrackedNotes",
         TABLE_AGENT_STEPS,
-        TABLE_ACTIONS,
+        "retcon.Actions",
         TABLE_REVIEW_ITEMS,
         TABLE_TRACKED_TABLES,
         QUEUE_HANDOFF,
@@ -810,7 +777,7 @@ def test_I1_I2_named_schema_table_and_catalog_exclusions(retcon_client: Client) 
         assert (res1.step_id, "app.Assets", encode_row_key([a2])) in inputs2
         retcon_action_rows = list(
             snap.execute_sql(
-                f"SELECT ActionId FROM {TABLE_ACTIONS} WHERE ActionId = @aid",
+                "SELECT ActionId FROM retcon.Actions WHERE ActionId = @aid",
                 params={"aid": cust_action_id},
                 param_types={"aid": param_types.STRING},
             )

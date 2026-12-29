@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import socket
@@ -21,9 +22,11 @@ from google.cloud.spanner_v1.data_types import JsonObject
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.memory import create_client_server_memory_streams
+from retcon.types import normalize_timestamp
 
 from retcon_mcp.auth import AUTH_MODE_CLOUD_RUN, AgentBinding, AuthPolicy
 from retcon_mcp.server import RetconMCPServer
+from retcon_mcp.turns import DEFAULT_PRINCIPAL
 
 
 def _require_spanner_env() -> tuple[str, str, str]:
@@ -59,8 +62,8 @@ def _query_all(
 
 
 @pytest.mark.integration
-def test_m8_1_i1_i3_i10_i11_mcp_multi_turn_reads_writes_actions_and_lineage() -> None:
-    """I1, I3, I10, I11: Drive multi-turn reads, writes, vector search, filtered aggregate, handoffs, and actions via MCP ClientSession on real Spanner."""
+def test_m8_1_i1_i3_i10_i11_mcp_multi_turn_reads_writes_and_lineage() -> None:
+    """I1, I3, I10, I11: Drive multi-turn reads, writes, vector search, filtered aggregate, and handoffs via MCP ClientSession on real Spanner."""
     project, instance, database_id = _require_spanner_env()
     uid = uuid.uuid4().hex[:8]
     eid = f"mcp-ent-{uid}"
@@ -68,41 +71,12 @@ def test_m8_1_i1_i3_i10_i11_mcp_multi_turn_reads_writes_actions_and_lineage() ->
     rid2 = f"mcp-rec-2-{uid}"
     aid = f"mcp-asset-{uid}"
     emb_id = f"mcp-emb-{uid}"
-    action_type = f"mcp.action.{uid}"
     agent_a = f"mcp-agent-a-{uid}"
     agent_b = f"mcp-agent-b-{uid}"
     run_id = f"mcp-run-{uid}"
 
     sp_client = spanner.Client(project=project)
     database = sp_client.instance(instance).database(database_id)
-
-    # Seed an escrow policy with dynamic HoldRules so request_action includes action_type
-    # in its enum and reports dynamic hold escalation and approval_required (I9).
-    def _seed_escrow(txn: Any) -> None:
-        txn.insert_or_update(
-            "retcon.EscrowPolicies",
-            columns=["ActionType", "RiskTier", "HoldSeconds", "HoldRules"],
-            values=[
-                [
-                    action_type,
-                    "HIGH",
-                    1200,
-                    JsonObject(
-                        [
-                            {
-                                "path": "amount",
-                                "op": ">=",
-                                "value": 1000,
-                                "hold_seconds": 86400,
-                                "require_approval": True,
-                            }
-                        ]
-                    ),
-                ]
-            ],
-        )
-
-    database.run_in_transaction(_seed_escrow)
 
     with retcon.Client(project, instance, database_id) as client:
         srv = RetconMCPServer(client)
@@ -130,14 +104,6 @@ def test_m8_1_i1_i3_i10_i11_mcp_multi_turn_reads_writes_actions_and_lineage() ->
                         assert "get_Entities" in tool_map
                         assert "insert_app__Assets" in tool_map
                         assert "vector_search_Embeddings" in tool_map
-                        assert (
-                            action_type
-                            in (
-                                tool_map["request_action"].input_schema["properties"][
-                                    "action_type"
-                                ]["enum"]
-                            )
-                        )
                         assert not any("sql" in name.lower() for name in tool_map)
 
                         # Turn 1: seed Entities, Records, Embeddings, app.Assets, and send a handoff
@@ -224,8 +190,8 @@ def test_m8_1_i1_i3_i10_i11_mcp_multi_turn_reads_writes_actions_and_lineage() ->
                         results["step1"] = c1["step_id"]
 
                         # Turn 2 (Agent B consuming handoff): read via get, query, filtered aggregate,
-                        # vector_search, test I11 rejection, think outside txn (I3), insert derived
-                        # record, update Entities, and request escrowed action.
+                        # vector_search, test I11 rejection, think outside txn (I3), and insert a derived
+                        # record.
                         t2 = _parse_tool_json(
                             await session.call_tool(
                                 "begin_turn",
@@ -307,34 +273,6 @@ def test_m8_1_i1_i3_i10_i11_mcp_multi_turn_reads_writes_actions_and_lineage() ->
                         )
                         assert not ins2.is_error
 
-                        act = _parse_tool_json(
-                            await session.call_tool(
-                                "request_action",
-                                {
-                                    "turn_id": tid2,
-                                    "action_type": action_type,
-                                    "payload": {"entity_id": eid, "amount": 500},
-                                },
-                            )
-                        )
-                        assert act["hold_seconds"] == 1200
-                        assert act["approval_required"] is False
-                        results["action_id"] = act["action_id"]
-
-                        act_high = _parse_tool_json(
-                            await session.call_tool(
-                                "request_action",
-                                {
-                                    "turn_id": tid2,
-                                    "action_type": action_type,
-                                    "payload": {"entity_id": eid, "amount": 2500},
-                                },
-                            )
-                        )
-                        assert act_high["hold_seconds"] == 86400
-                        assert act_high["approval_required"] is True
-                        results["high_action_id"] = act_high["action_id"]
-
                         c2 = _parse_tool_json(
                             await session.call_tool("commit_turn", {"turn_id": tid2})
                         )
@@ -415,22 +353,6 @@ def test_m8_1_i1_i3_i10_i11_mcp_multi_turn_reads_writes_actions_and_lineage() ->
         {"hid": param_types.STRING},
     )
     assert handoff_rows == [["CONSUMED", out["step2"]]]
-
-    action_rows = _query_all(
-        database,
-        "SELECT StepId, ActionType, Status, ApprovalStatus FROM retcon.Actions WHERE ActionId = @aid",
-        {"aid": out["action_id"]},
-        {"aid": param_types.STRING},
-    )
-    assert action_rows == [[out["step2"], action_type, "PENDING", None]]
-
-    high_action_rows = _query_all(
-        database,
-        "SELECT StepId, ActionType, Status, ApprovalStatus FROM retcon.Actions WHERE ActionId = @aid",
-        {"aid": out["high_action_id"]},
-        {"aid": param_types.STRING},
-    )
-    assert high_action_rows == [[out["step2"], action_type, "PENDING", "REQUIRED"]]
 
 
 @pytest.mark.integration
@@ -571,7 +493,6 @@ def test_m9_1_i1_i3_i10_cross_instance_turn_lifecycle_and_snapshot() -> None:
     eid1 = f"m91-ent-1-{uid}"
     eid2 = f"m91-ent-2-{uid}"
     rid = f"m91-rec-{uid}"
-    action_type = f"m91.action.{uid}"
     agent_a = f"m91-agent-a-{uid}"
     agent_b = f"m91-agent-b-{uid}"
     run_id = f"m91-run-{uid}"
@@ -580,11 +501,6 @@ def test_m9_1_i1_i3_i10_cross_instance_turn_lifecycle_and_snapshot() -> None:
     database = sp_client.instance(instance).database(database_id)
 
     def _seed(txn: Any) -> None:
-        txn.insert_or_update(
-            "retcon.EscrowPolicies",
-            columns=["ActionType", "RiskTier", "HoldSeconds"],
-            values=[[action_type, "LOW", 60]],
-        )
         txn.insert(
             "Entities",
             columns=["EntityId", "Label"],
@@ -624,7 +540,7 @@ def test_m9_1_i1_i3_i10_cross_instance_turn_lifecycle_and_snapshot() -> None:
         assert not r2.is_error
         assert r2.structured_content["row"]["Label"] == "Before-Snapshot-2"
 
-        # Stage insert, update, handoff, and action on srv2.
+        # Stage insert, update, and handoff on srv2.
         for name, args in (
             (
                 "insert_Records",
@@ -654,13 +570,6 @@ def test_m9_1_i1_i3_i10_cross_instance_turn_lifecycle_and_snapshot() -> None:
         )
         assert not ho.is_error, ho.structured_content
         handoff_id = ho.structured_content["handoff_id"]
-
-        act = srv2.registry.call_tool(
-            "request_action",
-            {"turn_id": tid, "action_type": action_type, "payload": {"record_id": rid}},
-        )
-        assert not act.is_error, act.structured_content
-        action_id = act.structured_content["action_id"]
 
         # Commit on srv3.
         com = srv3.registry.call_tool("commit_turn", {"turn_id": tid})
@@ -707,12 +616,6 @@ def test_m9_1_i1_i3_i10_cross_instance_turn_lifecycle_and_snapshot() -> None:
         {"hid": handoff_id},
         {"hid": param_types.STRING},
     ) == [[step_id, agent_b, "QUEUED"]]
-    assert _query_all(
-        database,
-        "SELECT StepId, ActionType, Status FROM retcon.Actions WHERE ActionId = @aid",
-        {"aid": action_id},
-        {"aid": param_types.STRING},
-    ) == [[step_id, action_type, "PENDING"]]
 
     pending_rows = _query_all(
         database,
@@ -1377,3 +1280,183 @@ def test_m9_3_i1_i2_i11_named_query_lineage_quarantine_and_bounds() -> None:
             )
 
         database.run_in_transaction(_cleanup_queries)
+
+
+@pytest.mark.integration
+def test_m11_3_i1_legacy_action_turn_rejected_without_partial_writes() -> None:
+    """I1/D34: Legacy OPEN PendingTurns with staged action returns LEGACY_ACTION_TURN on read/write/commit with zero partial writes until abort_turn."""
+    project, instance, database_id = _require_spanner_env()
+    uid = uuid.uuid4().hex[:8]
+    turn_id = str(uuid.uuid4())
+    step_id = str(uuid.uuid4())
+    handoff_id = str(uuid.uuid4())
+    eid = f"m113-ent-{uid}"
+    extra_eid = f"m113-extra-{uid}"
+    agent_id = f"m113-agent-{uid}"
+    run_id = f"m113-run-{uid}"
+
+    legacy_state = json.dumps(
+        {
+            "handoff": None,
+            "read_state": {},
+            "staged_ops": [
+                {
+                    "op": "insert",
+                    "table": "Entities",
+                    "row": {"EntityId": eid, "Label": "Legacy-Should-Not-Write"},
+                },
+                {
+                    "op": "handoff",
+                    "handoff_id": handoff_id,
+                    "to_agent": f"m113-target-{uid}",
+                    "payload": {"entity_id": eid},
+                },
+                {
+                    "op": "action",
+                    "action_id": str(uuid.uuid4()),
+                    "action_type": f"m113.legacy.{uid}",
+                    "payload": {"entity_id": eid},
+                },
+            ],
+        },
+        separators=(",", ":"),
+    )
+
+    sp_client = spanner.Client(project=project)
+    database = sp_client.instance(instance).database(database_id)
+
+    def _seed_legacy_turn(txn: Any) -> None:
+        now_rows = list(txn.execute_sql("SELECT CURRENT_TIMESTAMP()"))
+        now_ts = normalize_timestamp(now_rows[0][0])
+        expires_at = now_ts + datetime.timedelta(seconds=1800)
+        txn.insert(
+            "retcon.PendingTurns",
+            columns=[
+                "TurnId",
+                "Principal",
+                "AgentId",
+                "RunId",
+                "TurnSeq",
+                "Kind",
+                "PrevStepId",
+                "StepId",
+                "Status",
+                "State",
+                "Version",
+                "CreatedAt",
+                "UpdatedAt",
+                "ExpiresAt",
+            ],
+            values=[
+                [
+                    turn_id,
+                    DEFAULT_PRINCIPAL,
+                    agent_id,
+                    run_id,
+                    0,
+                    "AGENT",
+                    None,
+                    step_id,
+                    "OPEN",
+                    legacy_state,
+                    0,
+                    spanner.COMMIT_TIMESTAMP,
+                    spanner.COMMIT_TIMESTAMP,
+                    expires_at,
+                ]
+            ],
+        )
+
+    database.run_in_transaction(_seed_legacy_turn)
+    try:
+        with retcon.Client(project, instance, database_id) as client:
+            srv = RetconMCPServer(client)
+
+            for tool_name, args in (
+                ("get_Entities", {"turn_id": turn_id, "key": {"EntityId": eid}}),
+                (
+                    "insert_Entities",
+                    {"turn_id": turn_id, "row": {"EntityId": extra_eid, "Label": "Blocked"}},
+                ),
+                ("commit_turn", {"turn_id": turn_id}),
+            ):
+                res = srv.registry.call_tool(tool_name, args)
+                assert res.is_error is True, f"{tool_name} unexpectedly succeeded"
+                assert res.structured_content["error"] == "LEGACY_ACTION_TURN"
+                assert res.structured_content["retryable"] is False
+                assert res.structured_content["stop"] is True
+
+            # Zero partial writes across lineage, user table, and handoffs.
+            assert (
+                _query_all(
+                    database,
+                    "SELECT StepId FROM retcon.AgentSteps WHERE StepId = @sid",
+                    {"sid": step_id},
+                    {"sid": param_types.STRING},
+                )
+                == []
+            )
+            assert (
+                _query_all(
+                    database,
+                    "SELECT EntityId FROM Entities WHERE EntityId IN UNNEST(@eids)",
+                    {"eids": [eid, extra_eid]},
+                    {"eids": param_types.Array(param_types.STRING)},
+                )
+                == []
+            )
+            assert (
+                _query_all(
+                    database,
+                    "SELECT HandoffId FROM retcon.Handoffs WHERE HandoffId = @hid OR StepId = @sid",
+                    {"hid": handoff_id, "sid": step_id},
+                    {"hid": param_types.STRING, "sid": param_types.STRING},
+                )
+                == []
+            )
+            assert (
+                _query_all(
+                    database,
+                    "SELECT TableName FROM retcon.RowWrites WHERE StepId = @sid",
+                    {"sid": step_id},
+                    {"sid": param_types.STRING},
+                )
+                == []
+            )
+            assert (
+                _query_all(
+                    database,
+                    "SELECT TableName FROM retcon.StepInputs WHERE StepId = @sid",
+                    {"sid": step_id},
+                    {"sid": param_types.STRING},
+                )
+                == []
+            )
+
+            # Row stays OPEN until caller explicitly calls abort_turn.
+            assert _query_all(
+                database,
+                "SELECT Status, State, Version FROM retcon.PendingTurns WHERE TurnId = @tid",
+                {"tid": turn_id},
+                {"tid": param_types.STRING},
+            ) == [["OPEN", legacy_state, 0]]
+
+            aborted = srv.registry.call_tool("abort_turn", {"turn_id": turn_id})
+            assert aborted.is_error is False, aborted.structured_content
+            assert aborted.structured_content == {"turn_id": turn_id, "aborted": True}
+
+            assert (
+                _query_all(
+                    database,
+                    "SELECT TurnId FROM retcon.PendingTurns WHERE TurnId = @tid",
+                    {"tid": turn_id},
+                    {"tid": param_types.STRING},
+                )
+                == []
+            )
+    finally:
+
+        def _cleanup_turn(txn: Any) -> None:
+            txn.delete("retcon.PendingTurns", spanner.KeySet(keys=[[turn_id]]))
+
+        database.run_in_transaction(_cleanup_turn)

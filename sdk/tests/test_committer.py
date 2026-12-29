@@ -23,7 +23,6 @@ from retcon.errors import (
     ReadOnlyTableError,
 )
 from retcon.types import (
-    DEFAULT_HOLD_SECONDS,
     HANDOFF_CANCELLED,
     HANDOFF_CONSUMED,
     HANDOFF_QUEUED,
@@ -148,7 +147,6 @@ class _FakeSpannerDB:
             tuple[str, str, datetime.datetime, datetime.datetime | None]
         ] = []
         self.handoffs: dict[str, tuple[str, str]] = {}  # id -> (status, sender_step_id)
-        self.escrow_policies: dict[str, int] = {}
         self.table_policies: dict[str, str] = {}
         self.conversation_last: dict[tuple[str, str], tuple[str, int]] = {}
         self.receive_queue_rows: list[tuple[str, str]] = []
@@ -177,12 +175,6 @@ class _FakeSpannerDB:
                 [k, self.row_heads[(tbl, k)]]
                 for k in params["rh_keys"]
                 if (tbl, k) in self.row_heads
-            ]
-        if "FROM retcon.EscrowPolicies " in sql:
-            return [
-                [at, self.escrow_policies[at]]
-                for at in params["action_types"]
-                if at in self.escrow_policies
             ]
         if "FROM retcon.AgentSteps@{FORCE_INDEX=`retcon.AgentStepsByConversation`}" in sql:
             key = (params["agent_id"], params["run_id"])
@@ -293,16 +285,15 @@ def _sample_catalog() -> Catalog:
     return Catalog.from_rows(col_rows, pk_rows)
 
 
-def test_I1_I10_atomic_commit_mutations_ordering_and_escrow() -> None:
-    """I1 & I10: Commit uses mutations only, writes lineage + business rows + handoffs/actions +
-    consumed handoff ack in parent-before-child order, with custom and default (900s) escrow."""
+def test_I1_I10_atomic_commit_mutations_ordering() -> None:
+    """I1 & I10: Commit uses mutations only, writes lineage + business rows + handoffs +
+    consumed handoff ack in parent-before-child order."""
     snap_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 0, tzinfo=datetime.UTC))
     now_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 5, tzinfo=datetime.UTC))
     commit_ts = normalize_timestamp(datetime.datetime(2026, 6, 1, 12, 0, 6, tzinfo=datetime.UTC))
     db = _FakeSpannerDB(snap_ts, now_ts, commit_ts)
     db.read_rows[("Entities", ("e1",))] = [["e1", "Ada", "NORMAL", "step-src", snap_ts]]
     db.handoffs["h-in"] = (HANDOFF_QUEUED, "step-sender")
-    db.escrow_policies["notify_webhook"] = 60
     db.conversation_last[("agent-1", "run-1")] = ("step-prev", 2)
 
     client = Client("p", "i", "d", spanner_database=db, catalog=_sample_catalog())
@@ -320,8 +311,6 @@ def test_I1_I10_atomic_commit_mutations_ordering_and_escrow() -> None:
     turn.insert("Entities", {"EntityId": "e2", "Label": "Grace", "AttrB": "NORMAL"})
     turn.delete("Entities", "e3")
     out_handoff_id = turn.handoff("worker-agent", {"entity_id": "e1"})
-    webhook_action_id = turn.action("notify_webhook", {"target": "ada@example.com"})
-    unknown_action_id = turn.action("dispatch_custom", {"amount": 999})
 
     res = turn.commit()
     assert res.commit_ts == commit_ts
@@ -334,7 +323,6 @@ def test_I1_I10_atomic_commit_mutations_ordering_and_escrow() -> None:
     # Verify ordering:
     # 1. retcon.AgentSteps before interleaved retcon.RowWrites and retcon.StepScopes
     # 2. retcon.Handoffs before retcon_HandoffQueue send
-    # 3. retcon.Actions before retcon_ActionQueue send
     op_names = [(op[0], op[1]) for op in ops]
     assert op_names.index(("insert", "retcon.AgentSteps")) < op_names.index(
         ("insert", "retcon.RowWrites")
@@ -345,9 +333,6 @@ def test_I1_I10_atomic_commit_mutations_ordering_and_escrow() -> None:
     assert op_names.index(("insert", "retcon.Handoffs")) < op_names.index(
         ("send", "retcon_HandoffQueue")
     )
-    first_action_idx = op_names.index(("insert", "retcon.Actions"))
-    first_action_send_idx = op_names.index(("send", "retcon_ActionQueue"))
-    assert first_action_idx < first_action_send_idx
 
     # Verify retcon.AgentSteps values
     agent_step_op = next(op for op in ops if op[0] == "insert" and op[1] == "retcon.AgentSteps")
@@ -384,17 +369,6 @@ def test_I1_I10_atomic_commit_mutations_ordering_and_escrow() -> None:
     hq_send = next(op for op in ops if op[0] == "send" and op[1] == "retcon_HandoffQueue")
     assert hq_send[2] == [out_handoff_id]
     assert json.loads(hq_send[3].serialize()) == {"to_agent": "worker-agent"}
-
-    # Verify retcon_ActionQueue send deliver_time matches EscrowPolicies (60s) and default (900s)
-    aq_sends = [op for op in ops if op[0] == "send" and op[1] == "retcon_ActionQueue"]
-    assert len(aq_sends) == 2
-    assert aq_sends[0][2] == [webhook_action_id]
-    assert aq_sends[0][4] == now_ts + datetime.timedelta(seconds=60)
-    assert json.loads(aq_sends[0][3].serialize()) == {"action_type": "notify_webhook"}
-
-    assert aq_sends[1][2] == [unknown_action_id]
-    assert aq_sends[1][4] == now_ts + datetime.timedelta(seconds=DEFAULT_HOLD_SECONDS)
-    assert json.loads(aq_sends[1][3].serialize()) == {"action_type": "dispatch_custom"}
 
     # Verify consumed handoff updated to CONSUMED and acked on retcon_HandoffQueue
     h_upd = next(op for op in ops if op[0] == "update" and op[1] == "retcon.Handoffs")

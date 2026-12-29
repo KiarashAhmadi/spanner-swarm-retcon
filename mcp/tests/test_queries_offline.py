@@ -434,7 +434,6 @@ def test_M9_3_server_registers_named_queries_skips_invalid_and_enforces_principa
             catalog=catalog,
             turn_store=store,
             table_policies={},
-            escrow_policies={},
             named_queries=[valid, valid_dup, disabled, bad_table, bad_pk, bad_agg],
         )
 

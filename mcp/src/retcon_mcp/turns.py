@@ -52,6 +52,16 @@ class TurnTooLargeError(ValueError):
     """Raised when serialized pending turn state exceeds MAX_TURN_STATE_BYTES."""
 
 
+class LegacyActionTurnError(RuntimeError):
+    """The persisted turn staged an external action; external actions were removed (D34)."""
+
+
+_LEGACY_ACTION_TURN_MESSAGE = (
+    "This turn staged an external action with an older retcon-mcp. "
+    "Nothing was committed. Call abort_turn and begin a new turn."
+)
+
+
 class _VersionConflictError(Exception):
     """Internal sentinel signalling an optimistic-concurrency version mismatch."""
 
@@ -153,6 +163,13 @@ def serialize_turn_state(
     return encoded
 
 
+def reject_legacy_actions(state: Mapping[str, Any]) -> None:
+    """Reject persisted turns containing legacy staged action operations."""
+    for op in state.get("staged_ops") or ():
+        if isinstance(op, Mapping) and op.get("op") == "action":
+            raise LegacyActionTurnError(_LEGACY_ACTION_TURN_MESSAGE)
+
+
 def replay_staged_op(turn: Turn, catalog: Catalog, op: Mapping[str, Any]) -> None:
     """Replay a single persisted staged operation onto a resumed SDK Turn."""
     kind = op.get("op")
@@ -175,11 +192,7 @@ def replay_staged_op(turn: Turn, catalog: Catalog, op: Mapping[str, Any]) -> Non
             handoff_id=str(op["handoff_id"]),
         )
     elif kind == "action":
-        turn.action(
-            str(op["action_type"]),
-            op.get("payload"),
-            action_id=str(op["action_id"]),
-        )
+        raise LegacyActionTurnError(_LEGACY_ACTION_TURN_MESSAGE)
     else:
         raise ValueError(f"Unsupported staged operation type: {kind!r}")
 
@@ -500,6 +513,7 @@ class SpannerTurnStore:
                 raise UnknownTurnError(f"Unknown or closed turn_id: {tid!r}")
 
             state = loaded.parse_state()
+            reject_legacy_actions(state)
             turn = self._rebuild_turn(loaded.meta, state, replay_ops=False)
             try:
                 result = fn(turn)
@@ -536,7 +550,7 @@ class SpannerTurnStore:
         principal: str = DEFAULT_PRINCIPAL,
         apply_fn: Callable[[Turn], tuple[dict[str, Any], T]],
     ) -> T:
-        """Validate and append a staged write, handoff, or action onto a pending turn."""
+        """Validate and append a staged write or handoff onto a pending turn."""
         tid = _validate_turn_id(turn_id)
         for _ in range(MAX_CONFLICT_RETRIES + 1):
             loaded = self._load_turn(tid)
@@ -548,6 +562,7 @@ class SpannerTurnStore:
                 raise UnknownTurnError(f"Unknown or closed turn_id: {tid!r}")
 
             state = loaded.parse_state()
+            reject_legacy_actions(state)
             turn = self._rebuild_turn(loaded.meta, state, replay_ops=True)
             try:
                 op_dict, result = apply_fn(turn)
@@ -600,6 +615,7 @@ class SpannerTurnStore:
                 raise UnknownTurnError(f"Unknown or closed turn_id: {tid!r}")
 
             state = loaded.parse_state()
+            reject_legacy_actions(state)
             try:
                 turn = self._rebuild_turn(loaded.meta, state, replay_ops=True)
             except (QuarantinedError, HandoffConsumedError):

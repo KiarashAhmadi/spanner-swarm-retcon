@@ -16,12 +16,13 @@ from retcon_mcp.schema import (
     to_json_safe,
 )
 from retcon_mcp.server import RetconMCPServer, create_http_app
-from retcon_mcp.tools import EscrowPolicyInfo, ToolRegistry, evaluate_hold_rules
+from retcon_mcp.tools import ToolRegistry
 from retcon_mcp.turns import (
     DEFAULT_PRINCIPAL,
     DEFAULT_TURN_TTL_SECONDS,
     MAX_CONFLICT_RETRIES,
     MAX_TURN_STATE_BYTES,
+    LegacyActionTurnError,
     SpannerTurnStore,
     TurnConflictError,
     TurnMeta,
@@ -39,8 +40,8 @@ __all__ = [
     "MAX_TURN_STATE_BYTES",
     "AgentBinding",
     "AuthPolicy",
-    "EscrowPolicyInfo",
     "ForbiddenAgentError",
+    "LegacyActionTurnError",
     "NamedQueryParam",
     "NamedQuerySpec",
     "RetconMCPServer",
@@ -53,7 +54,6 @@ __all__ = [
     "UnauthenticatedError",
     "UnknownTurnError",
     "create_http_app",
-    "evaluate_hold_rules",
     "is_vector_column",
     "spanner_type_to_json_schema",
     "table_tool_suffix",

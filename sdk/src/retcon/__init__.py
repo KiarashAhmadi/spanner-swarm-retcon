@@ -13,12 +13,6 @@ from retcon.errors import (
 )
 from retcon.rowkey import encode_row_key, parse_row_key
 from retcon.types import (
-    ACTION_CANCELLED,
-    ACTION_COMPENSATION_REQUIRED,
-    ACTION_PENDING,
-    ACTION_SENDING,
-    ACTION_SENT,
-    DEFAULT_HOLD_SECONDS,
     HANDOFF_CANCELLED,
     HANDOFF_CONSUMED,
     HANDOFF_QUEUED,
@@ -53,12 +47,6 @@ from retcon.types import (
 )
 
 __all__ = [
-    "ACTION_CANCELLED",
-    "ACTION_COMPENSATION_REQUIRED",
-    "ACTION_PENDING",
-    "ACTION_SENDING",
-    "ACTION_SENT",
-    "DEFAULT_HOLD_SECONDS",
     "HANDOFF_CANCELLED",
     "HANDOFF_CONSUMED",
     "HANDOFF_QUEUED",

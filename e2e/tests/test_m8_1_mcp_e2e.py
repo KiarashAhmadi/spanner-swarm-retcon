@@ -2,7 +2,7 @@
 
 Drives a live `retcon-mcp` HTTP server process (`--transport http`) and a local Go
 coordinator (`ControlPlaneStack`) against a real Cloud Spanner database:
-- Multi-turn MCP reads, writes, filtered aggregates (I11), and escrowed actions (I1, I10)
+- Multi-turn MCP reads, writes, filtered aggregates (I11), and lineage (I1, I10)
 - Mid-turn pause between MCP tool calls with no open Spanner transaction (I3)
 - Live containment rejecting the mid-turn `commit_turn` with a structured QUARANTINED
   tool error and zero leaked rows (I2)
@@ -219,33 +219,19 @@ def test_m8_1_i1_i2_i3_i6_i10_i11_i12_mcp_containment_and_surgical_undo(
     healthy_eid = f"e-mcp-healthy-{uid}"
     poison_rid = f"r-mcp-poison-{uid}"
     rejected_rid = f"r-mcp-rejected-{uid}"
-    action_type = f"mcp.refund.{uid}"
 
     sp_client = spanner.Client(project=spanner_env.project)
     database = sp_client.instance(spanner_env.instance).database(spanner_env.database)
-
-    # Seed an escrow policy before starting retcon-mcp so it appears in request_action enum.
-    def _seed_policy(txn: Any) -> None:
-        txn.insert_or_update(
-            "retcon.EscrowPolicies",
-            columns=["ActionType", "RiskTier", "HoldSeconds"],
-            values=[[action_type, "HIGH", 900]],
-        )
-
-    database.run_in_transaction(_seed_policy)
 
     mcp_proc, mcp_base_url = _start_mcp_process(spanner_env)
     mcp_client = _StreamableHTTPMCPClient(f"{mcp_base_url}/mcp")
     try:
         mcp_client.initialize()
-        tools = {t["name"]: t for t in mcp_client.list_tools()}
-        assert "begin_turn" in tools
-        assert "get_Entities" in tools
-        assert (
-            action_type
-            in tools["request_action"]["inputSchema"]["properties"]["action_type"]["enum"]
-        )
-        assert not any("sql" in name.lower() for name in tools)
+        tool_names = {t["name"] for t in mcp_client.list_tools()}
+        assert "begin_turn" in tool_names
+        assert "get_Entities" in tool_names
+        assert "request_action" not in tool_names
+        assert not any("sql" in name.lower() for name in tool_names)
 
         # 1. Seed base rows via MCP IMPORT turn
         err, t_imp = mcp_client.call_tool(
@@ -272,7 +258,7 @@ def test_m8_1_i1_i2_i3_i6_i10_i11_i12_mcp_containment_and_surgical_undo(
         err, _ = mcp_client.call_tool("commit_turn", {"turn_id": tid_imp})
         assert not err
 
-        # 2. Poison step via MCP: updates poison_eid, inserts poison_rid, requests escrowed action
+        # 2. Poison step via MCP: updates poison_eid and inserts poison_rid
         err, t_poison = mcp_client.call_tool(
             "begin_turn",
             {"agent_id": f"mcp-poison-{uid}", "run_id": f"run-{uid}"},
@@ -313,17 +299,6 @@ def test_m8_1_i1_i2_i3_i6_i10_i11_i12_mcp_containment_and_surgical_undo(
             },
         )
         assert not err
-        err, act_res = mcp_client.call_tool(
-            "request_action",
-            {
-                "turn_id": tid_p,
-                "action_type": action_type,
-                "payload": {"entity_id": poison_eid, "amount": 999},
-            },
-        )
-        assert not err and act_res["hold_seconds"] == 900
-        poison_action_id = act_res["action_id"]
-
         err, com_p = mcp_client.call_tool("commit_turn", {"turn_id": tid_p})
         assert not err
         poison_step_id = com_p["step_id"]
@@ -430,15 +405,6 @@ def test_m8_1_i1_i2_i3_i6_i10_i11_i12_mcp_containment_and_surgical_undo(
                 {"rid": spanner.param_types.STRING},
             )
             assert leaked is None
-
-            # Verify escrowed action from poisoned step was cancelled by containment
-            act_row = _query_one(
-                database,
-                "SELECT Status FROM retcon.Actions WHERE ActionId = @aid",
-                {"aid": poison_action_id},
-                {"aid": spanner.param_types.STRING},
-            )
-            assert act_row == ["CANCELLED"]
 
             # 6. Resolve incident -> surgical undo restores poison_eid and deletes poison_rid (I6)
             res_resp = httpx.post(

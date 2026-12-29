@@ -18,7 +18,7 @@ Retcon recovers **agent state in Spanner**. Applications own external business e
   - **Scope:** Model refund decisions as tracked rows only. Remove action requests, payment mocks, portal sink and delivery receipts, approval controls, action lists, and compensation metrics from both apps and their tests. Preserve portal `WorkReceipts`, worker deduplication, handoffs, incident links, and conflict review. Replace delivery-based acceptance checks with assertions about the affected rows and independent edits.
   - **Done when:** Both frontends build without action fields. The support swarm and portal demonstrate a contaminated refund record being repaired while a healthy edit survives, without a payment endpoint or Dispatcher. No UI claims a payment was sent or reversed.
 
-- [ ] **M11.3 Remove action producers from the SDK and MCP**
+- [x] **M11.3 Remove action producers from the SDK and MCP**
   - **Needs:** M11.2
   - **Files:** `sdk/`, `mcp/`, `e2e/`, `docs/contracts.md`, `docs/invariants.md`
   - **Scope:** Remove action APIs, `request_action`, policy discovery, hold evaluation, staged action state, action IDs in results, and action writes and queue sends. Reject legacy turns containing staged actions explicitly rather than silently committing only the remaining writes. Keep handoff send, receive, and acknowledgement in the same commit protocol as business data and lineage.

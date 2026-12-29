@@ -24,8 +24,6 @@ TABLE_ROW_WRITES = f"{SCHEMA_RETCON}.RowWrites"
 TABLE_STEP_INPUTS = f"{SCHEMA_RETCON}.StepInputs"
 TABLE_STEP_SCOPES = f"{SCHEMA_RETCON}.StepScopes"
 TABLE_HANDOFFS = f"{SCHEMA_RETCON}.Handoffs"
-TABLE_ESCROW_POLICIES = f"{SCHEMA_RETCON}.EscrowPolicies"
-TABLE_ACTIONS = f"{SCHEMA_RETCON}.Actions"
 TABLE_INCIDENTS = f"{SCHEMA_RETCON}.Incidents"
 TABLE_QUARANTINED_ROWS = f"{SCHEMA_RETCON}.QuarantinedRows"
 TABLE_REVIEW_ITEMS = f"{SCHEMA_RETCON}.ReviewItems"
@@ -66,19 +64,15 @@ INDEX_STEP_INPUTS_BY_STEP = f"{SCHEMA_RETCON}.StepInputsByStep"
 INDEX_HANDOFFS_BY_STEP = f"{SCHEMA_RETCON}.HandoffsByStep"
 INDEX_HANDOFFS_BY_CONSUMER = f"{SCHEMA_RETCON}.HandoffsByConsumer"
 INDEX_HANDOFFS_BY_REPLAY_OF = f"{SCHEMA_RETCON}.HandoffsByReplayOf"
-INDEX_ACTIONS_BY_STEP = f"{SCHEMA_RETCON}.ActionsByStep"
-INDEX_ACTIONS_BY_STATUS = f"{SCHEMA_RETCON}.ActionsByStatus"
 INDEX_INCIDENTS_BY_STEP = f"{SCHEMA_RETCON}.IncidentsByStep"
 INDEX_QUARANTINED_ROWS_BY_INCIDENT = f"{SCHEMA_RETCON}.QuarantinedRowsByIncident"
 
 # Core property graph (retcon named schema)
 GRAPH_RETCON = f"{SCHEMA_RETCON}.RetconGraph"
 
-# Core queues and TVFs (top-level non-interleaved; Spanner does not support queues in named schemas)
+# Core queue and TVF (top-level non-interleaved; Spanner does not support queues in named schemas)
 QUEUE_HANDOFF = "retcon_HandoffQueue"
-QUEUE_ACTION = "retcon_ActionQueue"
 TVF_RECEIVE_HANDOFF_QUEUE = f"RECEIVE_{QUEUE_HANDOFF}"
-TVF_RECEIVE_ACTION_QUEUE = f"RECEIVE_{QUEUE_ACTION}"
 
 # Core change stream and TVF (top-level; Spanner does not support change streams in named schemas)
 DEFAULT_CHANGE_STREAM = "RetconChanges"
@@ -117,13 +111,6 @@ HANDOFF_QUEUED = "QUEUED"
 HANDOFF_CONSUMED = "CONSUMED"
 HANDOFF_CANCELLED = "CANCELLED"
 
-# retcon.Actions.Status
-ACTION_PENDING = "PENDING"
-ACTION_SENDING = "SENDING"
-ACTION_SENT = "SENT"
-ACTION_CANCELLED = "CANCELLED"
-ACTION_COMPENSATION_REQUIRED = "COMPENSATION_REQUIRED"
-
 # Business-table tracking columns (docs/contracts.md §2)
 RETCON_STEP_ID_COL = "RetconStepId"
 RETCON_COMMIT_TS_COL = "RetconCommitTs"
@@ -131,9 +118,6 @@ TRACKING_COLUMNS = frozenset({RETCON_STEP_ID_COL, RETCON_COMMIT_TS_COL})
 
 # Sentinel source step ID for rows without a RetconStepId (docs/contracts.md §3)
 UNTRACKED_STEP_ID = "untracked"
-
-# Default escrow hold window in seconds for unknown action types (docs/contracts.md §12)
-DEFAULT_HOLD_SECONDS = 900
 
 # Row limit for local aggregate computation (docs/contracts.md §12)
 AGGREGATE_ROW_LIMIT = 1000
@@ -330,13 +314,4 @@ class PendingHandoff:
 
     handoff_id: str
     to_agent: str
-    payload: Any
-
-
-@dataclass(frozen=True)
-class PendingAction:
-    """Staged external action to be inserted into retcon.Actions and sent to retcon_ActionQueue on commit."""
-
-    action_id: str
-    action_type: str
     payload: Any
