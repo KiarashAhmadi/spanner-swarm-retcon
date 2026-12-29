@@ -54,6 +54,26 @@ func columnNames(t *testing.T, ctx context.Context, client *spanner.Client, sche
 	return cols
 }
 
+func listChangeStreams(t *testing.T, ctx context.Context, client *spanner.Client) []string {
+	t.Helper()
+	iter := client.Single().WithTimestampBound(spanner.StrongRead()).Query(ctx, spanner.Statement{
+		SQL: `SELECT CHANGE_STREAM_NAME FROM INFORMATION_SCHEMA.CHANGE_STREAMS ORDER BY CHANGE_STREAM_NAME`,
+	})
+	defer iter.Stop()
+	var streams []string
+	if err := iter.Do(func(r *spanner.Row) error {
+		var s string
+		if err := r.Columns(&s); err != nil {
+			return err
+		}
+		streams = append(streams, s)
+		return nil
+	}); err != nil {
+		t.Fatalf("list change streams: %v", err)
+	}
+	return streams
+}
+
 func TestM6_4_AttachInspectDetachLifecycle(t *testing.T) {
 	project := strings.TrimSpace(os.Getenv("RETCON_SPANNER_PROJECT"))
 	instance := strings.TrimSpace(os.Getenv("RETCON_SPANNER_INSTANCE"))
@@ -124,7 +144,7 @@ func TestM6_4_AttachInspectDetachLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inspect(before): %v", err)
 	}
-	if rep0.Dialect != attach.DialectGoogleSQL || rep0.Retcon.SchemaExists || rep0.Retcon.StreamExists {
+	if rep0.Dialect != attach.DialectGoogleSQL || rep0.Retcon.SchemaExists || len(rep0.Retcon.BlockingChangeStreams) != 0 {
 		t.Fatalf("unexpected pre-attach report: dialect=%q retcon=%+v", rep0.Dialect, rep0.Retcon)
 	}
 	if rep0.Edition == attach.EditionUnknown && len(rep0.Warnings) == 0 {
@@ -228,17 +248,13 @@ func TestM6_4_AttachInspectDetachLifecycle(t *testing.T) {
 		t.Fatalf("unexpected catalog after attach: %+v", catalog)
 	}
 
-	// 5. Inspect & verify idempotent re-attach is a noop, and Untouched/Actions are not watched.
+	// 5. Inspect & verify zero change streams were created and idempotent re-attach is a noop.
 	rep2, err := attach.Inspect(ctx, project, instance, dbID)
 	if err != nil {
 		t.Fatalf("Inspect(after sidecar): %v", err)
 	}
-	wantWatched := []string{
-		"PrimaryItems", "SidecarNote", "ext.SubItems",
-		store.TableIncidents, store.TableQuarantinedRows, store.TableReviewItems,
-	}
-	if !reflect.DeepEqual(rep2.Retcon.WatchedTables, wantWatched) {
-		t.Fatalf("WatchedTables = %v, want %v", rep2.Retcon.WatchedTables, wantWatched)
+	if streams := listChangeStreams(t, ctx, client); len(streams) != 0 {
+		t.Fatalf("expected 0 change streams after fresh attach, got %v", streams)
 	}
 	noopPlan, err := attach.BuildAttachPlan(rep2, attach.AttachOptions{
 		DatabaseID: dbID,
@@ -299,6 +315,35 @@ func TestM6_4_AttachInspectDetachLifecycle(t *testing.T) {
 	if err != nil || countsEmpty.HandoffQueue != 0 {
 		t.Fatalf("CountQueueMessages after ack = (%+v, %v), want zero", countsEmpty, err)
 	}
+
+	// Verify detach refuses when custom change streams block dropping retcon.* tables or tracking columns.
+	if err := migrate.UpdateDatabaseDDL(ctx, project, instance, dbID, []string{
+		"CREATE CHANGE STREAM CustomGuard FOR retcon.Incidents",
+		"CREATE CHANGE STREAM CustomCol FOR PrimaryItems(RetconStepId)",
+	}); err != nil {
+		t.Fatalf("create custom change streams: %v", err)
+	}
+	repBlocked, err := attach.Inspect(ctx, project, instance, dbID)
+	if err != nil {
+		t.Fatalf("Inspect(with custom streams): %v", err)
+	}
+	if _, err := attach.BuildDetachPlan(repBlocked, attach.DetachOptions{All: true, Force: true}, countsEmpty); err == nil || !strings.Contains(err.Error(), "CustomGuard") {
+		t.Fatalf("expected BuildDetachPlan(--all) refusal naming CustomGuard, got %v", err)
+	}
+	if _, err := attach.BuildDetachPlan(repBlocked, attach.DetachOptions{Tables: []string{"PrimaryItems"}, DropColumns: true}, countsEmpty); err == nil || !strings.Contains(err.Error(), "CustomCol") {
+		t.Fatalf("expected BuildDetachPlan(--tables=PrimaryItems --drop-columns) refusal naming CustomCol, got %v", err)
+	}
+	if err := migrate.UpdateDatabaseDDL(ctx, project, instance, dbID, []string{
+		"DROP CHANGE STREAM CustomGuard",
+		"DROP CHANGE STREAM CustomCol",
+	}); err != nil {
+		t.Fatalf("drop custom change streams: %v", err)
+	}
+	rep3, err = attach.Inspect(ctx, project, instance, dbID)
+	if err != nil {
+		t.Fatalf("Inspect(after dropping custom streams): %v", err)
+	}
+
 	detAll, err := attach.BuildDetachPlan(rep3, attach.DetachOptions{All: true, DropColumns: true}, countsEmpty)
 	if err != nil {
 		t.Fatalf("BuildDetachPlan(all): %v", err)
@@ -311,7 +356,7 @@ func TestM6_4_AttachInspectDetachLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inspect(final): %v", err)
 	}
-	if repFinal.Retcon.SchemaExists || repFinal.Retcon.StreamExists || repFinal.Retcon.GraphExists || len(repFinal.Retcon.ExistingQueues) != 0 {
+	if repFinal.Retcon.SchemaExists || repFinal.Retcon.GraphExists || len(repFinal.Retcon.ExistingQueues) != 0 || len(repFinal.Retcon.BlockingChangeStreams) != 0 {
 		t.Fatalf("expected all Retcon objects removed, got %+v", repFinal.Retcon)
 	}
 	if got := columnNames(t, ctx, client, "", "PrimaryItems"); !reflect.DeepEqual(got, []string{"ItemId", "Title"}) {

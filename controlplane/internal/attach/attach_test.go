@@ -77,9 +77,7 @@ func samplePlainReport() *InspectReport {
 				TrackingMode:   TrackingModeNone,
 			},
 		},
-		Retcon: RetconStatus{
-			StreamName: store.DefaultChangeStream,
-		},
+		Retcon: RetconStatus{},
 	}
 }
 
@@ -106,20 +104,20 @@ func TestBuildAttachPlan_FreshInlineSidecarIdempotentAndValidation(t *testing.T)
 		"ALTER TABLE `PrimaryItems` ADD COLUMN RetconStepId STRING(36) HIDDEN",
 		"ALTER TABLE `PrimaryItems` ADD COLUMN RetconCommitTs TIMESTAMP HIDDEN OPTIONS (allow_commit_timestamp = true)",
 		"ALTER TABLE `ext`.`SubItems` ADD COLUMN RetconStepId STRING(36) HIDDEN",
-		"CREATE CHANGE STREAM RetconChanges",
-		"ext.SubItems",
-		"PrimaryItems",
-		"retcon.Incidents",
-		"retcon.QuarantinedRows",
-		"retcon.ReviewItems",
+		"CREATE TABLE retcon.Incidents",
+		"CREATE TABLE retcon.QuarantinedRows",
+		"CREATE TABLE retcon.ReviewItems",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("fresh attach DDL missing %q\nfull DDL:\n%s", want, joined)
 		}
 	}
-	for _, forbidden := range []string{"retcon_ActionQueue", "retcon.Actions", "retcon.EscrowPolicies"} {
+	for _, forbidden := range []string{
+		"retcon_ActionQueue", "retcon.Actions", "retcon.EscrowPolicies",
+		"CHANGE STREAM", "RetconChanges", "retcon.DriftEvents", "retcon.DriftRules", "retcon.StreamPartitions",
+	} {
 		if strings.Contains(joined, forbidden) {
-			t.Errorf("fresh attach DDL unexpectedly contains legacy object %q\nfull DDL:\n%s", forbidden, joined)
+			t.Errorf("fresh attach DDL unexpectedly contains legacy/removed object %q\nfull DDL:\n%s", forbidden, joined)
 		}
 	}
 	wantUpserts := []TrackedTableUpsert{
@@ -152,7 +150,7 @@ func TestBuildAttachPlan_FreshInlineSidecarIdempotentAndValidation(t *testing.T)
 		t.Fatalf("missing non-hidden ADD COLUMN: %s", joinedNoHide)
 	}
 
-	// 3. Change stream retention capped at 7d when requesting 14d.
+	// 3. Requesting 14d retention upgrades DB version_retention_period without creating a change stream.
 	repCap := samplePlainReport()
 	planCap, err := BuildAttachPlan(repCap, AttachOptions{
 		DatabaseID: "app-db",
@@ -166,8 +164,8 @@ func TestBuildAttachPlan_FreshInlineSidecarIdempotentAndValidation(t *testing.T)
 	if !strings.Contains(joinedCap, "version_retention_period = '14d'") {
 		t.Fatalf("expected DB retention 14d in %s", joinedCap)
 	}
-	if !strings.Contains(joinedCap, "retention_period = '7d'") {
-		t.Fatalf("expected change stream retention capped at 7d in %s", joinedCap)
+	if strings.Contains(joinedCap, "CHANGE STREAM") {
+		t.Fatalf("attach must not emit CHANGE STREAM DDL in %s", joinedCap)
 	}
 
 	// 4. Sidecar mode emits zero ALTER TABLE and warns if RetconStepId already exists.
@@ -193,21 +191,23 @@ func TestBuildAttachPlan_FreshInlineSidecarIdempotentAndValidation(t *testing.T)
 		t.Fatalf("sidecar upserts = %+v, want SIDECAR", planSide.Upserts)
 	}
 
-	// 5. Partial / idempotent attach: only missing core object + ALTER CHANGE STREAM emitted;
-	//    when everything matches, IsNoop() is true.
+	// 5. Partial / idempotent attach: when everything matches, IsNoop() is true.
 	repFull := sampleAttachedReport()
+	repFull.Retcon.LegacyDriftTables = []string{"retcon.DriftEvents"}
+	repFull.Retcon.BlockingChangeStreams = []ChangeStreamDependency{{StreamName: "RetconChanges", Tables: []string{store.TableIncidents}}}
+	repFull.Retcon.TrackingColumnChangeStreams = []TrackingColumnStreamDependency{{Table: "PrimaryItems", Column: store.ColRetconStepID, StreamName: "ColStream"}}
 	planNoop, err := BuildAttachPlan(repFull, AttachOptions{
 		DatabaseID: "app-db",
 		Tables:     []string{"PrimaryItems"},
 	})
 	if err != nil {
-		t.Fatalf("BuildAttachPlan noop: %v", err)
+		t.Fatalf("BuildAttachPlan noop (must not block on legacy drift tables/streams): %v", err)
 	}
 	if !planNoop.IsNoop() {
 		t.Fatalf("expected noop plan, got DDL=%v upserts=%+v", planNoop.DDL, planNoop.Upserts)
 	}
 
-	// Adding a second table uses ALTER CHANGE STREAM SET FOR (not CREATE) and skips all existing core DDL.
+	// Adding a second table skips all existing core DDL and emits zero CHANGE STREAM statements.
 	planAdd, err := BuildAttachPlan(repFull, AttachOptions{
 		DatabaseID: "app-db",
 		Tables:     []string{"ext.SubItems"},
@@ -216,11 +216,11 @@ func TestBuildAttachPlan_FreshInlineSidecarIdempotentAndValidation(t *testing.T)
 		t.Fatalf("BuildAttachPlan additive: %v", err)
 	}
 	joinedAdd := strings.Join(planAdd.DDL, "\n")
-	if strings.Contains(joinedAdd, "CREATE SCHEMA") || strings.Contains(joinedAdd, "CREATE TABLE retcon.") || strings.Contains(joinedAdd, "CREATE CHANGE STREAM") {
-		t.Fatalf("additive attach unexpectedly recreated existing core objects:\n%s", joinedAdd)
+	if strings.Contains(joinedAdd, "CREATE SCHEMA") || strings.Contains(joinedAdd, "CREATE TABLE retcon.") || strings.Contains(joinedAdd, "CHANGE STREAM") {
+		t.Fatalf("additive attach unexpectedly recreated existing core objects or emitted CHANGE STREAM:\n%s", joinedAdd)
 	}
-	if !strings.Contains(joinedAdd, "ALTER CHANGE STREAM RetconChanges SET FOR") || !strings.Contains(joinedAdd, "ext.SubItems") || !strings.Contains(joinedAdd, "PrimaryItems") {
-		t.Fatalf("additive attach missing ALTER CHANGE STREAM with both tables:\n%s", joinedAdd)
+	if !strings.Contains(joinedAdd, "ALTER TABLE `ext`.`SubItems` ADD COLUMN RetconStepId") {
+		t.Fatalf("additive attach missing ADD COLUMN for ext.SubItems:\n%s", joinedAdd)
 	}
 
 	// 6. Error validations: POSTGRESQL, missing table, unsupported PK, retcon.*, mutually exclusive flags.
@@ -282,9 +282,9 @@ func sampleAttachedReport() *InspectReport {
 			ExistingTables: []string{
 				store.TableAgentSteps, store.TableRowWrites, store.TableStepInputs, store.TableStepScopes,
 				store.TableHandoffs, store.TableIncidents,
-				store.TableQuarantinedRows, store.TableReviewItems, store.TableDriftEvents, store.TableStreamPartitions,
+				store.TableQuarantinedRows, store.TableReviewItems,
 				store.TableTrackedTables, store.TableRowHeads,
-				store.TableTablePolicies, store.TableDriftRules, store.TableAlerts, store.TableGuardRules, store.TableGuardTriggers,
+				store.TableTablePolicies, store.TableAlerts, store.TableGuardRules, store.TableGuardTriggers,
 				store.TablePendingTurns, store.TableNamedQueries,
 			},
 			ExistingIndexes: []string{
@@ -295,9 +295,6 @@ func sampleAttachedReport() *InspectReport {
 			},
 			ExistingQueues: []string{store.QueueHandoff},
 			GraphExists:    true,
-			StreamName:     store.DefaultChangeStream,
-			StreamExists:   true,
-			WatchedTables:  []string{"PrimaryItems", store.TableIncidents, store.TableQuarantinedRows, store.TableReviewItems},
 		},
 	}
 }
@@ -305,7 +302,7 @@ func sampleAttachedReport() *InspectReport {
 func TestBuildDetachPlan_AndFormatting(t *testing.T) {
 	rep := sampleAttachedReport()
 
-	// 1. Per-table detach with DropColumns=true: ALTER CHANGE STREAM precedes DROP COLUMN.
+	// 1. Per-table detach with DropColumns=true: emits DROP COLUMN and zero CHANGE STREAM DDL.
 	planTbl, err := BuildDetachPlan(rep, DetachOptions{
 		Tables:      []string{"PrimaryItems"},
 		DropColumns: true,
@@ -319,20 +316,12 @@ func TestBuildDetachPlan_AndFormatting(t *testing.T) {
 	if !reflect.DeepEqual(planTbl.DeleteTrackedTables, []string{"PrimaryItems"}) {
 		t.Fatalf("DeleteTrackedTables = %v, want [PrimaryItems]", planTbl.DeleteTrackedTables)
 	}
-	idxStream, idxDrop := -1, -1
-	for i, s := range planTbl.DDL {
-		if strings.Contains(s, "ALTER CHANGE STREAM RetconChanges SET FOR") {
-			idxStream = i
-			if strings.Contains(s, "PrimaryItems") {
-				t.Fatalf("detached table still in ALTER CHANGE STREAM: %s", s)
-			}
-		}
-		if strings.Contains(s, "ALTER TABLE `PrimaryItems` DROP COLUMN") && idxDrop == -1 {
-			idxDrop = i
-		}
+	joinedTbl := strings.Join(planTbl.DDL, "\n")
+	if strings.Contains(joinedTbl, "CHANGE STREAM") {
+		t.Fatalf("per-table detach must not emit CHANGE STREAM DDL: %s", joinedTbl)
 	}
-	if idxStream == -1 || idxDrop == -1 || idxStream > idxDrop {
-		t.Fatalf("expected ALTER CHANGE STREAM (%d) before DROP COLUMN (%d) in %v", idxStream, idxDrop, planTbl.DDL)
+	if !strings.Contains(joinedTbl, "ALTER TABLE `PrimaryItems` DROP COLUMN RetconStepId") {
+		t.Fatalf("per-table detach missing DROP COLUMN: %s", joinedTbl)
 	}
 
 	// 2. Full detach refuses non-empty handoff queue unless Force=true.
@@ -346,8 +335,11 @@ func TestBuildDetachPlan_AndFormatting(t *testing.T) {
 	if !planForce.Full || len(planForce.DDL) == 0 {
 		t.Fatalf("unexpected full detach plan: %+v", planForce)
 	}
+	if strings.Contains(strings.Join(planForce.DDL, "\n"), "CHANGE STREAM") {
+		t.Fatalf("full detach must never emit DROP CHANGE STREAM: %v", planForce.DDL)
+	}
 
-	// Verify drop ordering: stream -> graph -> queues -> indexes -> interleaved children -> parents -> schema.
+	// Verify drop ordering: graph -> queues -> indexes -> interleaved children -> parents -> schema.
 	posOf := func(sub string) int {
 		for i, s := range planForce.DDL {
 			if strings.Contains(s, sub) {
@@ -356,7 +348,6 @@ func TestBuildDetachPlan_AndFormatting(t *testing.T) {
 		}
 		return -1
 	}
-	pStream := posOf("DROP CHANGE STREAM RetconChanges")
 	pGraph := posOf("DROP PROPERTY GRAPH retcon.RetconGraph")
 	pQueue := posOf("DROP QUEUE retcon_HandoffQueue")
 	pIdx := posOf("DROP INDEX retcon.HandoffsByStep")
@@ -364,16 +355,16 @@ func TestBuildDetachPlan_AndFormatting(t *testing.T) {
 	pParent := posOf("DROP TABLE retcon.AgentSteps")
 	pSchema := posOf("DROP SCHEMA retcon")
 	for name, p := range map[string]int{
-		"stream": pStream, "graph": pGraph, "queue": pQueue,
+		"graph": pGraph, "queue": pQueue,
 		"index": pIdx, "child": pChild, "parent": pParent, "schema": pSchema,
 	} {
 		if p == -1 {
 			t.Fatalf("missing DROP for %s in %v", name, planForce.DDL)
 		}
 	}
-	if !(pStream < pParent && pGraph < pParent && pIdx < pChild && pChild < pParent && pParent < pSchema) {
-		t.Fatalf("unexpected drop order: stream=%d graph=%d idx=%d child=%d parent=%d schema=%d",
-			pStream, pGraph, pIdx, pChild, pParent, pSchema)
+	if !(pGraph < pParent && pIdx < pChild && pChild < pParent && pParent < pSchema) {
+		t.Fatalf("unexpected drop order: graph=%d idx=%d child=%d parent=%d schema=%d",
+			pGraph, pIdx, pChild, pParent, pSchema)
 	}
 
 	// 3. Mutually exclusive / missing flags rejected.
@@ -384,14 +375,78 @@ func TestBuildDetachPlan_AndFormatting(t *testing.T) {
 		t.Fatal("expected error when both Tables and All are set")
 	}
 
-	// 4. Formatting smoke checks.
-	inspectOut := FormatInspectReport(rep)
-	if !strings.Contains(inspectOut, "app-db") || !strings.Contains(inspectOut, "PrimaryItems") || !strings.Contains(inspectOut, "ENTERPRISE") {
-		t.Fatalf("FormatInspectReport missing expected summary:\n%s", inspectOut)
+	// 4. Formatting smoke checks (including legacy drift tables and change-stream sections).
+	repFmt := sampleAttachedReport()
+	repFmt.Retcon.LegacyDriftTables = []string{"retcon.DriftEvents"}
+	repFmt.Retcon.BlockingChangeStreams = []ChangeStreamDependency{{StreamName: "CustomGuard", Tables: []string{store.TableIncidents}}}
+	repFmt.Retcon.TrackingColumnChangeStreams = []TrackingColumnStreamDependency{{Table: "PrimaryItems", Column: store.ColRetconStepID, StreamName: "CustomCol"}}
+	inspectOut := FormatInspectReport(repFmt)
+	for _, want := range []string{"app-db", "PrimaryItems", "ENTERPRISE", "Legacy drift tables:", "retcon.DriftEvents", "CustomGuard", "CustomCol"} {
+		if !strings.Contains(inspectOut, want) {
+			t.Fatalf("FormatInspectReport missing %q:\n%s", want, inspectOut)
+		}
+	}
+	if strings.Contains(inspectOut, "watched=") {
+		t.Fatalf("FormatInspectReport must omit legacy stream watched= summary:\n%s", inspectOut)
 	}
 	sqlOut := FormatPlanSQL([]string{"CREATE SCHEMA retcon"}, []string{"sample warning"})
 	if !strings.Contains(sqlOut, "sample warning") || !strings.Contains(sqlOut, "CREATE SCHEMA retcon;") {
 		t.Fatalf("FormatPlanSQL unexpected output:\n%s", sqlOut)
+	}
+}
+
+func TestBuildDetachPlan_ChangeStreamRefusals(t *testing.T) {
+	// 1. --all refuses when BlockingChangeStreams is non-empty, even with Force=true.
+	repBlock := sampleAttachedReport()
+	repBlock.Retcon.BlockingChangeStreams = []ChangeStreamDependency{
+		{StreamName: "CustomGuard", Tables: []string{store.TableIncidents, store.TableReviewItems}},
+	}
+	if _, err := BuildDetachPlan(repBlock, DetachOptions{All: true, Force: true}, QueueCounts{}); err == nil {
+		t.Fatal("expected detach --all --force to refuse blocking change stream")
+	} else if !strings.Contains(err.Error(), "CustomGuard") || !strings.Contains(err.Error(), store.TableIncidents) {
+		t.Fatalf("unexpected blocking stream error: %v", err)
+	}
+
+	// Per-table detach (without dropping a tracked column) is unaffected by retcon.* BlockingChangeStreams.
+	if _, err := BuildDetachPlan(repBlock, DetachOptions{Tables: []string{"PrimaryItems"}}, QueueCounts{}); err != nil {
+		t.Fatalf("per-table detach should not be blocked by retcon.* change stream: %v", err)
+	}
+
+	// 2. --drop-columns refuses when TrackingColumnChangeStreams covers a column being dropped (even with Force=true).
+	repCol := sampleAttachedReport()
+	repCol.Retcon.TrackingColumnChangeStreams = []TrackingColumnStreamDependency{
+		{Table: "PrimaryItems", Column: store.ColRetconStepID, StreamName: "CustomCol"},
+	}
+	for name, opts := range map[string]DetachOptions{
+		"tables": {Tables: []string{"PrimaryItems"}, DropColumns: true, Force: true},
+		"all":    {All: true, DropColumns: true, Force: true},
+	} {
+		if _, err := BuildDetachPlan(repCol, opts, QueueCounts{}); err == nil {
+			t.Errorf("%s: expected --drop-columns refusal for CustomCol", name)
+		} else if !strings.Contains(err.Error(), "CustomCol") || !strings.Contains(err.Error(), "PrimaryItems.RetconStepId") {
+			t.Errorf("%s: unexpected refusal error: %v", name, err)
+		}
+	}
+
+	// Does NOT refuse when DropColumns=false.
+	if _, err := BuildDetachPlan(repCol, DetachOptions{Tables: []string{"PrimaryItems"}, DropColumns: false}, QueueCounts{}); err != nil {
+		t.Fatalf("per-table detach without DropColumns should succeed: %v", err)
+	}
+	if _, err := BuildDetachPlan(repCol, DetachOptions{All: true, DropColumns: false}, QueueCounts{}); err != nil {
+		t.Fatalf("full detach without DropColumns should succeed: %v", err)
+	}
+
+	// Does NOT refuse when only a non-present column is listed in TrackingColumnChangeStreams.
+	repMissingCol := sampleAttachedReport()
+	repMissingCol.Tables[0].HasCommitTsCol = false
+	repMissingCol.Retcon.TrackingColumnChangeStreams = []TrackingColumnStreamDependency{
+		{Table: "PrimaryItems", Column: store.ColRetconCommitTs, StreamName: "CommitOnlyStream"},
+	}
+	if _, err := BuildDetachPlan(repMissingCol, DetachOptions{Tables: []string{"PrimaryItems"}, DropColumns: true}, QueueCounts{}); err != nil {
+		t.Fatalf("detach --drop-columns should not refuse stream tracking absent column: %v", err)
+	}
+	if _, err := BuildDetachPlan(repMissingCol, DetachOptions{All: true, DropColumns: true}, QueueCounts{}); err != nil {
+		t.Fatalf("full detach --drop-columns should not refuse stream tracking absent column: %v", err)
 	}
 }
 
@@ -412,6 +467,9 @@ func reportFromCoreStatements(t *testing.T, stmts []string) *InspectReport {
 			rep.Retcon.SchemaExists = true
 		case "TABLE":
 			rep.Retcon.ExistingTables = append(rep.Retcon.ExistingTables, name)
+			if legacyDriftTables[name] {
+				rep.Retcon.LegacyDriftTables = append(rep.Retcon.LegacyDriftTables, name)
+			}
 			if name == legacyTableActions || name == legacyTableEscrowPolicies {
 				leg := rep.Retcon.ensureLegacyActionObjects()
 				leg.Tables = append(leg.Tables, name)
@@ -483,8 +541,8 @@ func TestParseCreateTableColumns_AllEmbeddedCoreTables(t *testing.T) {
 			}
 		}
 	}
-	if tableCount != 19 {
-		t.Fatalf("expected 19 core tables in embedded schema, got %d", tableCount)
+	if tableCount != 16 {
+		t.Fatalf("expected 16 core tables in embedded schema, got %d", tableCount)
 	}
 }
 
@@ -504,17 +562,15 @@ func TestBuildUpgradePlan_M6ToM7AndIdempotent(t *testing.T) {
 		t.Fatal("M6->M7 upgrade plan should not be a noop")
 	}
 
-	// Expect exactly 1 nullable ADD COLUMN (DriftEvents.TransactionTag) + 7 CREATE TABLE = 8 statements.
-	// Legacy action tables (retcon.Actions, retcon.EscrowPolicies) are left untouched with a warning (D35).
-	if len(plan.DDL) != 8 {
-		t.Fatalf("expected 8 DDL statements (1 ADD COLUMN + 7 CREATE TABLE), got %d:\n%s",
+	// Expect exactly 6 additive CREATE TABLE statements and 0 ADD COLUMN statements
+	// (DriftEvents and DriftRules are omitted from target schema; legacy action and drift tables stay untouched).
+	if len(plan.DDL) != 6 {
+		t.Fatalf("expected 6 DDL statements (0 ADD COLUMN + 6 CREATE TABLE), got %d:\n%s",
 			len(plan.DDL), strings.Join(plan.DDL, "\n"))
 	}
 	joined := strings.Join(plan.DDL, "\n")
 	for _, want := range []string{
-		"ALTER TABLE retcon.DriftEvents ADD COLUMN TransactionTag STRING(64)",
 		"CREATE TABLE retcon.TablePolicies",
-		"CREATE TABLE retcon.DriftRules",
 		"CREATE TABLE retcon.Alerts",
 		"CREATE TABLE retcon.GuardRules",
 		"CREATE TABLE retcon.GuardTriggers",
@@ -525,20 +581,25 @@ func TestBuildUpgradePlan_M6ToM7AndIdempotent(t *testing.T) {
 			t.Errorf("M6 upgrade plan missing %q\nfull DDL:\n%s", want, joined)
 		}
 	}
-	for _, forbidden := range []string{"retcon.Actions", "retcon.EscrowPolicies", "DROP "} {
+	for _, forbidden := range []string{"retcon.Actions", "retcon.EscrowPolicies", "retcon.DriftRules", "retcon.DriftEvents", "DROP ", "ADD COLUMN"} {
 		if strings.Contains(joined, forbidden) {
 			t.Errorf("M6 upgrade plan unexpectedly contains %q\nfull DDL:\n%s", forbidden, joined)
 		}
 	}
-	hasLegacyWarn := false
+	hasLegacyActionWarn, hasLegacyDriftWarn := false, false
 	for _, w := range plan.Warnings {
 		if w == legacyActionUpgradeWarning {
-			hasLegacyWarn = true
-			break
+			hasLegacyActionWarn = true
+		}
+		if w == legacyDriftUpgradeWarning {
+			hasLegacyDriftWarn = true
 		}
 	}
-	if !hasLegacyWarn {
+	if !hasLegacyActionWarn {
 		t.Fatalf("expected legacy action warning in upgrade plan, got %v", plan.Warnings)
+	}
+	if !hasLegacyDriftWarn {
+		t.Fatalf("expected legacy drift warning in upgrade plan, got %v", plan.Warnings)
 	}
 
 	// BuildAttachPlan on the same M6 report must refuse while legacy action objects exist.
@@ -595,16 +656,22 @@ func TestBuildUpgradePlan_RefusesNonAdditiveChanges(t *testing.T) {
 	// 4. NOT NULL ADD COLUMN refused.
 	rNotNull := baseM7()
 	nonNullTarget := []string{
-		`CREATE TABLE retcon.DriftEvents (
-			TableName STRING(260) NOT NULL,
-			RowKey STRING(1024) NOT NULL,
-			CommitTs TIMESTAMP NOT NULL,
-			ModType STRING(8) NOT NULL,
-			ServerTransactionId STRING(MAX),
-			DetectedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
+		`CREATE TABLE retcon.Alerts (
+			AlertId STRING(64) NOT NULL,
+			Kind STRING(40) NOT NULL,
+			Severity STRING(8) NOT NULL,
+			TableName STRING(260),
+			RowKey STRING(1024),
+			CommitTs TIMESTAMP,
+			IncidentId STRING(36),
+			StepId STRING(36),
 			TransactionTag STRING(64),
+			Source STRING(128),
+			Detail JSON,
+			NotifiedAt TIMESTAMP,
+			CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
 			RequiredNewCol STRING(32) NOT NULL
-		) PRIMARY KEY (TableName, RowKey, CommitTs)`,
+		) PRIMARY KEY (AlertId)`,
 	}
 	if _, err := buildUpgradePlanFromStatements(rNotNull, nonNullTarget); err == nil || !strings.Contains(err.Error(), "RequiredNewCol") || !strings.Contains(err.Error(), "NOT NULL") {
 		t.Fatalf("expected NOT NULL ADD COLUMN refusal naming RequiredNewCol, got %v", err)
@@ -612,18 +679,18 @@ func TestBuildUpgradePlan_RefusesNonAdditiveChanges(t *testing.T) {
 
 	// 5. Dropped column (DROP COLUMN) refused.
 	rDrop := baseM7()
-	rDrop.Retcon.ExistingColumns[store.TableDriftEvents] = append(rDrop.Retcon.ExistingColumns[store.TableDriftEvents], "LegacyRemovedCol")
+	rDrop.Retcon.ExistingColumns[store.TableAlerts] = append(rDrop.Retcon.ExistingColumns[store.TableAlerts], "LegacyRemovedCol")
 	if _, err := BuildUpgradePlan(rDrop, UpgradeOptions{DatabaseID: "app-db"}); err == nil || !strings.Contains(err.Error(), "LegacyRemovedCol") {
 		t.Fatalf("expected DROP COLUMN refusal naming LegacyRemovedCol, got %v", err)
 	}
 
 	// 6. Column type/nullability mismatch (ALTER COLUMN) refused.
 	rType := baseM7()
-	def := rType.Retcon.ExistingColumnDefs[store.TableDriftEvents]["TransactionTag"]
+	def := rType.Retcon.ExistingColumnDefs[store.TableAlerts]["Source"]
 	def.SpannerType = "STRING(32)"
-	rType.Retcon.ExistingColumnDefs[store.TableDriftEvents]["TransactionTag"] = def
-	if _, err := BuildUpgradePlan(rType, UpgradeOptions{DatabaseID: "app-db"}); err == nil || !strings.Contains(err.Error(), "TransactionTag") {
-		t.Fatalf("expected type mismatch refusal naming TransactionTag, got %v", err)
+	rType.Retcon.ExistingColumnDefs[store.TableAlerts]["Source"] = def
+	if _, err := BuildUpgradePlan(rType, UpgradeOptions{DatabaseID: "app-db"}); err == nil || !strings.Contains(err.Error(), "Source") {
+		t.Fatalf("expected type mismatch refusal naming Source, got %v", err)
 	}
 
 	// 7. PostgreSQL dialect refused.

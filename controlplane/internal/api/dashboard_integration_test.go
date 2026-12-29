@@ -51,7 +51,7 @@ func snapshotTableCounts(t *testing.T, client *spanner.Client) map[string]int64 
 	tables := []string{
 		store.TableAgentSteps, store.TableRowWrites, store.TableStepInputs, store.TableStepScopes,
 		store.TableHandoffs, store.TableIncidents, store.TableQuarantinedRows,
-		store.TableReviewItems, store.TableDriftEvents, store.TableStreamPartitions,
+		store.TableReviewItems,
 		store.TableTrackedTables, store.TableRowHeads,
 	}
 	ro := client.ReadOnlyTransaction().WithTimestampBound(spanner.StrongRead())

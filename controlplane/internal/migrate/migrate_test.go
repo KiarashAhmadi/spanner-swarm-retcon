@@ -53,20 +53,21 @@ func TestLoadDefaultMigrations(t *testing.T) {
 		hasTracked       bool
 		hasRowHeads      bool
 		hasTablePolicies bool
-		hasDriftRules    bool
 		hasAlerts        bool
 		hasGuardRules    bool
 		hasGuardTriggers bool
 		hasPendingTurns  bool
 		hasNamedQueries  bool
-		hasChangeStream  bool
 		hasHandoffQueue  bool
 	)
 	for _, s := range stmts {
 		if strings.Contains(s, "${DATABASE}") {
 			t.Fatalf("statement still contains ${DATABASE}: %q", s)
 		}
-		for _, retired := range []string{"retcon_ActionQueue", "retcon.Actions", "retcon.EscrowPolicies"} {
+		for _, retired := range []string{
+			"retcon_ActionQueue", "retcon.Actions", "retcon.EscrowPolicies",
+			"RetconChanges", "retcon.DriftEvents", "retcon.DriftRules", "retcon.StreamPartitions",
+		} {
 			if strings.Contains(s, retired) {
 				t.Fatalf("core schema/migrations must not reference retired %s: %q", retired, s)
 			}
@@ -90,8 +91,6 @@ func TestLoadDefaultMigrations(t *testing.T) {
 			hasRowHeads = true
 		case strings.Contains(s, "CREATE TABLE retcon.TablePolicies"):
 			hasTablePolicies = true
-		case strings.Contains(s, "CREATE TABLE retcon.DriftRules"):
-			hasDriftRules = true
 		case strings.Contains(s, "CREATE TABLE retcon.Alerts"):
 			hasAlerts = true
 		case strings.Contains(s, "CREATE TABLE retcon.GuardRules"):
@@ -102,26 +101,18 @@ func TestLoadDefaultMigrations(t *testing.T) {
 			hasPendingTurns = true
 		case strings.Contains(s, "CREATE TABLE retcon.NamedQueries"):
 			hasNamedQueries = true
-		case strings.Contains(s, "CREATE CHANGE STREAM RetconChanges"):
-			if strings.Contains(s, "PendingTurns") {
-				t.Fatalf("RetconChanges must not watch retcon.PendingTurns: %q", s)
-			}
-			if strings.Contains(s, "NamedQueries") {
-				t.Fatalf("RetconChanges must not watch retcon.NamedQueries: %q", s)
-			}
-			hasChangeStream = true
 		case strings.Contains(s, "CREATE QUEUE retcon_HandoffQueue"):
 			hasHandoffQueue = true
 		}
 	}
 
 	if !hasAlter || !hasSchema || !hasRetconGraph || !hasTracked || !hasRowHeads ||
-		!hasTablePolicies || !hasDriftRules || !hasAlerts || !hasGuardRules || !hasGuardTriggers ||
-		!hasPendingTurns || !hasNamedQueries || !hasChangeStream || !hasHandoffQueue {
-		t.Fatalf("missing expected core DDL objects: alter=%v schema=%v retconGraph=%v tracked=%v rowHeads=%v policies=%v driftRules=%v alerts=%v guardRules=%v guardTriggers=%v pendingTurns=%v namedQueries=%v changeStream=%v handoffQ=%v",
+		!hasTablePolicies || !hasAlerts || !hasGuardRules || !hasGuardTriggers ||
+		!hasPendingTurns || !hasNamedQueries || !hasHandoffQueue {
+		t.Fatalf("missing expected core DDL objects: alter=%v schema=%v retconGraph=%v tracked=%v rowHeads=%v policies=%v alerts=%v guardRules=%v guardTriggers=%v pendingTurns=%v namedQueries=%v handoffQ=%v",
 			hasAlter, hasSchema, hasRetconGraph, hasTracked, hasRowHeads,
-			hasTablePolicies, hasDriftRules, hasAlerts, hasGuardRules, hasGuardTriggers,
-			hasPendingTurns, hasNamedQueries, hasChangeStream, hasHandoffQueue)
+			hasTablePolicies, hasAlerts, hasGuardRules, hasGuardTriggers,
+			hasPendingTurns, hasNamedQueries, hasHandoffQueue)
 	}
 }
 

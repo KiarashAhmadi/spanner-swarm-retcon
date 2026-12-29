@@ -121,7 +121,7 @@ func runApply(args []string, getenv func(string) string, stdout, stderr io.Write
 		if i > 0 {
 			fmt.Fprintln(stdout)
 		}
-		report, err := attach.InspectWithStream(ctx, db.Project, db.Instance, db.Database, db.Stream)
+		report, err := attach.Inspect(ctx, db.Project, db.Instance, db.Database)
 		if err != nil {
 			fmt.Fprintf(stderr, "retcon apply (%s): %v\n", db.ID, err)
 			return 1

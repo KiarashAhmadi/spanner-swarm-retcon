@@ -27,12 +27,9 @@ TABLE_HANDOFFS = f"{SCHEMA_RETCON}.Handoffs"
 TABLE_INCIDENTS = f"{SCHEMA_RETCON}.Incidents"
 TABLE_QUARANTINED_ROWS = f"{SCHEMA_RETCON}.QuarantinedRows"
 TABLE_REVIEW_ITEMS = f"{SCHEMA_RETCON}.ReviewItems"
-TABLE_DRIFT_EVENTS = f"{SCHEMA_RETCON}.DriftEvents"
-TABLE_STREAM_PARTITIONS = f"{SCHEMA_RETCON}.StreamPartitions"
 TABLE_TRACKED_TABLES = f"{SCHEMA_RETCON}.TrackedTables"
 TABLE_ROW_HEADS = f"{SCHEMA_RETCON}.RowHeads"
 TABLE_TABLE_POLICIES = f"{SCHEMA_RETCON}.TablePolicies"
-TABLE_DRIFT_RULES = f"{SCHEMA_RETCON}.DriftRules"
 TABLE_ALERTS = f"{SCHEMA_RETCON}.Alerts"
 TABLE_GUARD_RULES = f"{SCHEMA_RETCON}.GuardRules"
 TABLE_GUARD_TRIGGERS = f"{SCHEMA_RETCON}.GuardTriggers"
@@ -73,10 +70,6 @@ GRAPH_RETCON = f"{SCHEMA_RETCON}.RetconGraph"
 # Core queue and TVF (top-level non-interleaved; Spanner does not support queues in named schemas)
 QUEUE_HANDOFF = "retcon_HandoffQueue"
 TVF_RECEIVE_HANDOFF_QUEUE = f"RECEIVE_{QUEUE_HANDOFF}"
-
-# Core change stream and TVF (top-level; Spanner does not support change streams in named schemas)
-DEFAULT_CHANGE_STREAM = "RetconChanges"
-TVF_READ_CHANGE_STREAM = f"READ_{DEFAULT_CHANGE_STREAM}"
 
 # Step kinds (retcon.AgentSteps.Kind)
 KIND_AGENT = "AGENT"

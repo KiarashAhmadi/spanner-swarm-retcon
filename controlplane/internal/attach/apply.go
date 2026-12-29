@@ -95,8 +95,8 @@ func ApplyAttach(ctx context.Context, project, instanceID, databaseID string, pl
 }
 
 // ApplyDetach executes a DetachPlan against the target Spanner database.
-// For per-table detach, any ALTER CHANGE STREAM batch runs first, then rows are
-// deleted from retcon.TrackedTables, then any DROP COLUMN batch runs.
+// For per-table detach, rows are deleted from retcon.TrackedTables before any
+// DROP COLUMN batch runs.
 func ApplyDetach(ctx context.Context, project, instanceID, databaseID string, plan *DetachPlan) error {
 	if plan == nil || plan.IsNoop() {
 		return nil

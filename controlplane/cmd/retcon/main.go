@@ -17,7 +17,6 @@ import (
 	"cloud.google.com/go/spanner"
 
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/attach"
-	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
 const commandTimeout = 15 * time.Minute
@@ -74,7 +73,6 @@ type cliConfig struct {
 	project    string
 	instance   string
 	database   string
-	streamName string
 	jsonOutput bool
 	apply      bool
 	dryRun     bool
@@ -135,7 +133,6 @@ func parseArgs(args []string, getenv func(string) string) (*cliConfig, error) {
 	project := fs.String("project", strings.TrimSpace(getenv("RETCON_SPANNER_PROJECT")), "GCP project ID")
 	instanceID := fs.String("instance", strings.TrimSpace(getenv("RETCON_SPANNER_INSTANCE")), "Spanner instance ID")
 	databaseID := fs.String("database", strings.TrimSpace(getenv("RETCON_DATABASE")), "Spanner database ID")
-	streamName := fs.String("stream", store.DefaultChangeStream, "Spanner change stream name")
 
 	var (
 		jsonOut       *bool
@@ -173,6 +170,15 @@ func parseArgs(args []string, getenv func(string) string) (*cliConfig, error) {
 		applyFlag = fs.Bool("apply", false, "apply planned DDL and metadata changes")
 	}
 
+	for _, a := range args[1:] {
+		if a == "--" {
+			break
+		}
+		if a == "-stream" || a == "--stream" || strings.HasPrefix(a, "-stream=") || strings.HasPrefix(a, "--stream=") {
+			return nil, errors.New(`--stream is no longer supported; the drift detector and Change Stream requirement were removed in M12 (D36); remove --stream — see infra/README.md, "Removing the drift detector (M12 cutover runbook)"`)
+		}
+	}
+
 	if err := fs.Parse(args[1:]); err != nil {
 		return nil, err
 	}
@@ -190,11 +196,10 @@ func parseArgs(args []string, getenv func(string) string) (*cliConfig, error) {
 	})
 
 	cfg := &cliConfig{
-		subcmd:     subcmd,
-		project:    strings.TrimSpace(*project),
-		instance:   strings.TrimSpace(*instanceID),
-		database:   strings.TrimSpace(*databaseID),
-		streamName: strings.TrimSpace(*streamName),
+		subcmd:   subcmd,
+		project:  strings.TrimSpace(*project),
+		instance: strings.TrimSpace(*instanceID),
+		database: strings.TrimSpace(*databaseID),
 	}
 
 	var missing []string
@@ -242,7 +247,6 @@ func parseArgs(args []string, getenv func(string) string) (*cliConfig, error) {
 			Mode:          *mode,
 			HiddenColumns: *hiddenCols,
 			Retention:     *retention,
-			StreamName:    cfg.streamName,
 		}
 	case "detach":
 		if *detachAll && len(tablesFlag) > 0 {
@@ -256,7 +260,6 @@ func parseArgs(args []string, getenv func(string) string) (*cliConfig, error) {
 			All:         *detachAll,
 			DropColumns: *dropColumns,
 			Force:       *force,
-			StreamName:  cfg.streamName,
 		}
 	}
 
@@ -286,7 +289,7 @@ func runCoreSubcommand(subcmd string, args []string, getenv func(string) string,
 	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
 	defer cancel()
 
-	report, err := attach.InspectWithStream(ctx, cfg.project, cfg.instance, cfg.database, cfg.streamName)
+	report, err := attach.Inspect(ctx, cfg.project, cfg.instance, cfg.database)
 	if err != nil {
 		fmt.Fprintf(stderr, "retcon: %v\n", err)
 		return 1

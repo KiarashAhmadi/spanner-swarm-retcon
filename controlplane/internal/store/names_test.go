@@ -93,15 +93,12 @@ func TestRetconSchemaConstants(t *testing.T) {
 	if QueueHandoff != "retcon_HandoffQueue" {
 		t.Fatalf("QueueHandoff = %q, want retcon_HandoffQueue", QueueHandoff)
 	}
-	if DefaultChangeStream != "RetconChanges" {
-		t.Fatalf("DefaultChangeStream = %q, want RetconChanges", DefaultChangeStream)
-	}
 	tables := []string{
 		TableAgentSteps, TableRowWrites, TableStepInputs, TableStepScopes,
 		TableHandoffs, TableIncidents,
-		TableQuarantinedRows, TableReviewItems, TableDriftEvents, TableStreamPartitions,
+		TableQuarantinedRows, TableReviewItems,
 		TableTrackedTables, TableRowHeads,
-		TableTablePolicies, TableDriftRules, TableAlerts, TableGuardRules, TableGuardTriggers,
+		TableTablePolicies, TableAlerts, TableGuardRules, TableGuardTriggers,
 		TablePendingTurns, TableNamedQueries,
 	}
 	for _, tbl := range tables {

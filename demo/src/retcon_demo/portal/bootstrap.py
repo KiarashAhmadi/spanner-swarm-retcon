@@ -245,8 +245,7 @@ def run_bootstrap(args: argparse.Namespace) -> int:
             portal_stmts = split_ddl_statements(
                 portal_path.read_text(encoding="utf-8"), args.database
             )
-            # Apply core + swarm + portal DDL together in one CreateDatabase call; fall back
-            # to create(core + swarm) + update_ddl(portal) if Spanner rejects chained DDL.
+            # Apply core + swarm + portal DDL together in one CreateDatabase call.
             all_stmts = [*core_stmts, *swarm_stmts, *portal_stmts]
             create_db = instance.database(args.database, ddl_statements=all_stmts)
             try:
@@ -259,19 +258,7 @@ def run_bootstrap(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            except gcp_exceptions.InvalidArgument as exc:
-                # Fallback if Spanner rejects chained ALTER CHANGE STREAM in one CreateDatabase.
-                msg_lower = str(exc).lower()
-                if "retconchanges" not in msg_lower and "change stream" not in msg_lower:
-                    raise
-                base_db = instance.database(
-                    args.database, ddl_statements=[*core_stmts, *swarm_stmts]
-                )
-                base_db.create().result(timeout=DDL_TIMEOUT_SECONDS)
-                database = instance.database(args.database)
-                database.update_ddl(portal_stmts).result(timeout=DDL_TIMEOUT_SECONDS)
-            else:
-                database = instance.database(args.database)
+            database = instance.database(args.database)
 
             _set_meta(
                 database,

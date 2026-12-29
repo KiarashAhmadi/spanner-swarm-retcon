@@ -153,6 +153,9 @@ func rejectObsoleteFields(doc *yaml.Node) error {
 		if _, ok := mappingValue(dbNode, "drift"); ok {
 			return fmt.Errorf("retcon.yaml: databases[%d].drift is no longer supported; the drift detector was removed in M12 (D36); remove the drift block — see infra/README.md, \"Removing the drift detector (M12 cutover runbook)\"", i)
 		}
+		if _, ok := mappingValue(dbNode, "stream"); ok {
+			return fmt.Errorf("retcon.yaml: databases[%d].stream is no longer supported; the drift detector and Change Stream requirement were removed in M12 (D36); remove the stream field — see infra/README.md, \"Removing the drift detector (M12 cutover runbook)\"", i)
+		}
 		rawTables, ok := mappingValue(dbNode, "tables")
 		if !ok {
 			continue
@@ -347,7 +350,6 @@ func (db *DatabaseConfig) normalizeAndValidate() error {
 	db.Instance = strings.TrimSpace(db.Instance)
 	db.Database = strings.TrimSpace(db.Database)
 	db.ServiceAccount = strings.TrimSpace(db.ServiceAccount)
-	db.Stream = strings.TrimSpace(db.Stream)
 	db.Retention = strings.TrimSpace(db.Retention)
 	db.HiddenColumns = strings.TrimSpace(db.HiddenColumns)
 
@@ -368,13 +370,6 @@ func (db *DatabaseConfig) normalizeAndValidate() error {
 	}
 	if !validSpannerDB.MatchString(db.Database) {
 		return fmt.Errorf("invalid Spanner database name %q (must be 2-30 lowercase alphanumeric/underscore/hyphen characters starting with a letter)", db.Database)
-	}
-
-	if db.Stream == "" {
-		db.Stream = store.DefaultChangeStream
-	}
-	if !validSQLIdent.MatchString(db.Stream) {
-		return fmt.Errorf("invalid stream name %q (must be a top-level identifier)", db.Stream)
 	}
 
 	if db.Retention == "" {

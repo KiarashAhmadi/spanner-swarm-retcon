@@ -1,11 +1,10 @@
 -- 0001_retcon_core.sql
--- Core Retcon lineage, quarantine, review, drift, queue, property graph,
--- and change stream schema.
+-- Core Retcon lineage, quarantine, review, queue, and property graph schema.
 --
 -- Core tables, indexes, and the property graph live inside the `retcon` named schema.
--- The queue (`retcon_HandoffQueue`) and the change stream (`RetconChanges`) remain at
--- top level because Cloud Spanner does not currently support queues or change streams
--- inside named schemas, nor cross-schema interleaving (see docs/spanner-notes.md and D18).
+-- The queue (`retcon_HandoffQueue`) remains at top level because Cloud Spanner does
+-- not currently support queues inside named schemas, nor cross-schema interleaving
+-- (see docs/spanner-notes.md and D18).
 
 ALTER DATABASE `${DATABASE}` SET OPTIONS (version_retention_period = '7d');
 
@@ -118,25 +117,6 @@ CREATE TABLE retcon.ReviewItems (
   ResolvedAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (IncidentId, TableName, RowKey);
 
-CREATE TABLE retcon.DriftEvents (
-  TableName STRING(260) NOT NULL,
-  RowKey STRING(1024) NOT NULL,
-  CommitTs TIMESTAMP NOT NULL,
-  ModType STRING(8) NOT NULL,
-  ServerTransactionId STRING(MAX),
-  DetectedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
-  TransactionTag STRING(64)
-) PRIMARY KEY (TableName, RowKey, CommitTs);
-
-CREATE TABLE retcon.StreamPartitions (
-  StreamName STRING(128) NOT NULL,
-  PartitionToken STRING(MAX) NOT NULL,
-  ParentTokens ARRAY<STRING(MAX)>,
-  StartTs TIMESTAMP NOT NULL,
-  Watermark TIMESTAMP NOT NULL,
-  State STRING(16) NOT NULL            -- CREATED | RUNNING | FINISHED
-) PRIMARY KEY (StreamName, PartitionToken);
-
 CREATE TABLE retcon.TrackedTables (
   TableName STRING(260) NOT NULL,
   TrackingMode STRING(16) NOT NULL,    -- INLINE | SIDECAR
@@ -161,16 +141,9 @@ CREATE TABLE retcon.TablePolicies (
     ('MVCC_RESTORE','APPEND_REVERSAL','DELTA_RECONCILE','REVIEW_ALWAYS','READ_ONLY_TRACKED'))
 ) PRIMARY KEY (TableName);
 
-CREATE TABLE retcon.DriftRules (
-  TableName STRING(260) NOT NULL,      -- canonical name or '*'
-  TransactionTag STRING(64) NOT NULL,  -- exact tag, or prefix ending in '*'
-  Disposition STRING(16) NOT NULL,     -- TRUSTED | DRIFT
-  UpdatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
-) PRIMARY KEY (TableName, TransactionTag);
-
 CREATE TABLE retcon.Alerts (
   AlertId STRING(64) NOT NULL,         -- deterministic hash, so re-detection is idempotent
-  Kind STRING(40) NOT NULL,            -- QUARANTINED_ROW_MUTATED_EXTERNALLY | GUARD_BREACH
+  Kind STRING(40) NOT NULL,            -- GUARD_BREACH (plus legacy QUARANTINED_ROW_MUTATED_EXTERNALLY)
   Severity STRING(8) NOT NULL,
   TableName STRING(260),
   RowKey STRING(1024),
@@ -259,14 +232,4 @@ CREATE PROPERTY GRAPH retcon.RetconGraph
       SOURCE KEY (StepId) REFERENCES AgentSteps (StepId)
       DESTINATION KEY (HandoffId) REFERENCES Handoffs (HandoffId)
       LABEL SentHandoff NO PROPERTIES
-  );
-
--- Top-level change stream (Spanner disallows change streams in named schemas).
--- Watches core recovery tables by default; attach/fixture DDL expands this list with
--- opted-in business tables. Never watch retcon.StreamPartitions or retcon.DriftEvents.
-CREATE CHANGE STREAM RetconChanges
-  FOR retcon.Incidents, retcon.ReviewItems, retcon.QuarantinedRows
-  OPTIONS (
-    retention_period = '7d',
-    value_capture_type = 'NEW_ROW_AND_OLD_VALUES'
   );

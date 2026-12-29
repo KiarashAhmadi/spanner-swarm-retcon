@@ -19,16 +19,28 @@ func FormatInspectReport(report *InspectReport) string {
 	fmt.Fprintf(&b, "Retention: %s\n", report.VersionRetention)
 
 	b.WriteString("\nRetcon status:\n")
-	fmt.Fprintf(&b, "  schema=%t tables=%d indexes=%d queues=%d graph=%t stream=%s(%t) watched=%d\n",
+	fmt.Fprintf(&b, "  schema=%t tables=%d indexes=%d queues=%d graph=%t\n",
 		report.Retcon.SchemaExists,
 		len(report.Retcon.ExistingTables),
 		len(report.Retcon.ExistingIndexes),
 		len(report.Retcon.ExistingQueues),
 		report.Retcon.GraphExists,
-		report.Retcon.StreamName,
-		report.Retcon.StreamExists,
-		len(report.Retcon.WatchedTables),
 	)
+	if len(report.Retcon.LegacyDriftTables) > 0 {
+		fmt.Fprintf(&b, "  Legacy drift tables: %s\n", strings.Join(report.Retcon.LegacyDriftTables, ", "))
+	}
+	if len(report.Retcon.BlockingChangeStreams) > 0 {
+		b.WriteString("  Change streams watching retcon.* (block detach --all):\n")
+		for _, cs := range report.Retcon.BlockingChangeStreams {
+			fmt.Fprintf(&b, "    - %s: %s\n", cs.StreamName, strings.Join(cs.Tables, ", "))
+		}
+	}
+	if len(report.Retcon.TrackingColumnChangeStreams) > 0 {
+		b.WriteString("  Change streams tracking Retcon columns (block detach --drop-columns):\n")
+		for _, dep := range report.Retcon.TrackingColumnChangeStreams {
+			fmt.Fprintf(&b, "    - %s: %s.%s\n", dep.StreamName, dep.Table, dep.Column)
+		}
+	}
 	if len(report.Retcon.IsolatedSameNameTables) > 0 {
 		fmt.Fprintf(&b, "  isolated same-name default-schema tables: %s\n", strings.Join(report.Retcon.IsolatedSameNameTables, ", "))
 	}

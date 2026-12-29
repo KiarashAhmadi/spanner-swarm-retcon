@@ -77,8 +77,8 @@ databases:
 	if db.Project != "test-project" || db.Instance != "test-instance" || db.ServiceAccount != "" {
 		t.Fatalf("unexpected interpolated fields: %+v", db)
 	}
-	if db.Stream != store.DefaultChangeStream || db.Retention != attach.DefaultAttachRetention || db.HiddenColumns != "auto" {
-		t.Fatalf("unexpected defaults: stream=%q retention=%q hidden=%q", db.Stream, db.Retention, db.HiddenColumns)
+	if db.Retention != attach.DefaultAttachRetention || db.HiddenColumns != "auto" {
+		t.Fatalf("unexpected defaults: retention=%q hidden=%q", db.Retention, db.HiddenColumns)
 	}
 	if db.Tables[1].Tracking != store.TrackingModeInline || db.Tables[1].Policy != PolicyDeltaReconcile || !db.Tables[1].CleanView {
 		t.Fatalf("unexpected table[1]: %+v", db.Tables[1])
@@ -371,6 +371,16 @@ func TestParse_RejectsObsoleteDriftFieldWithMigrationGuidance(t *testing.T) {
 			yaml: "apiVersion: retcon.dev/v1\ndatabases:\n  - {id: a, project: p, instance: i, database: db1}\n  - {id: b, project: p, instance: i, database: db2, drift: null}\n",
 			want: `retcon.yaml: databases[1].drift is no longer supported; the drift detector was removed in M12 (D36); remove the drift block — see infra/README.md, "Removing the drift detector (M12 cutover runbook)"`,
 		},
+		{
+			name: "databases[0].stream",
+			yaml: "apiVersion: retcon.dev/v1\ndatabases:\n  - {id: a, project: p, instance: i, database: db1, stream: RetconChanges}\n",
+			want: `retcon.yaml: databases[0].stream is no longer supported; the drift detector and Change Stream requirement were removed in M12 (D36); remove the stream field — see infra/README.md, "Removing the drift detector (M12 cutover runbook)"`,
+		},
+		{
+			name: "databases[1].stream custom",
+			yaml: "apiVersion: retcon.dev/v1\ndatabases:\n  - {id: a, project: p, instance: i, database: db1}\n  - {id: b, project: p, instance: i, database: db2, stream: CustomStream}\n",
+			want: `retcon.yaml: databases[1].stream is no longer supported; the drift detector and Change Stream requirement were removed in M12 (D36); remove the stream field — see infra/README.md, "Removing the drift detector (M12 cutover runbook)"`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -573,7 +583,7 @@ databases:
 				TrackingMode: attach.TrackingModeNone,
 			},
 		},
-		Retcon: attach.RetconStatus{StreamName: store.DefaultChangeStream},
+		Retcon: attach.RetconStatus{},
 	}
 
 	initSnap := &DatabaseSnapshot{
@@ -596,7 +606,7 @@ databases:
 	}
 
 	// Verify Accounts gets HIDDEN tracking columns, ledger.LedgerEntries does NOT (SIDECAR),
-	// single CREATE CHANGE STREAM covers both tables, and Accounts_Clean view is planned.
+	// zero CHANGE STREAM statements are emitted, and Accounts_Clean view is planned.
 	joined := strings.Join(plan.DDL, "\n")
 	if !strings.Contains(joined, "ALTER TABLE `Accounts` ADD COLUMN RetconStepId STRING(36) HIDDEN") {
 		t.Errorf("missing inline column DDL for Accounts:\n%s", joined)
@@ -604,11 +614,8 @@ databases:
 	if strings.Contains(joined, "ALTER TABLE `ledger`.`LedgerEntries` ADD COLUMN") {
 		t.Errorf("SIDECAR table must not receive ALTER TABLE ADD COLUMN:\n%s", joined)
 	}
-	if strings.Count(joined, "CREATE CHANGE STREAM ") != 1 {
-		t.Errorf("expected exactly 1 CREATE CHANGE STREAM statement, got:\n%s", joined)
-	}
-	if !strings.Contains(joined, "Accounts") || !strings.Contains(joined, "ledger.LedgerEntries") {
-		t.Errorf("change stream must watch both inline and sidecar tables:\n%s", joined)
+	if strings.Contains(joined, "CHANGE STREAM") {
+		t.Errorf("BuildApplyPlan must not emit CHANGE STREAM DDL, got:\n%s", joined)
 	}
 	if !strings.Contains(joined, "CREATE OR REPLACE VIEW `Accounts_Clean` SQL SECURITY INVOKER AS SELECT t.`AccountId`, t.`HolderName`, t.`Balance` FROM `Accounts`") {
 		t.Errorf("missing Accounts_Clean view DDL:\n%s", joined)
@@ -652,17 +659,11 @@ databases:
 			SchemaExists: true,
 			ExistingTables: []string{
 				store.TableAgentSteps, store.TableAlerts,
-				store.TableDriftEvents, store.TableDriftRules,
 				store.TableGuardRules, store.TableGuardTriggers,
 				store.TableHandoffs, store.TableIncidents, store.TableNamedQueries, store.TablePendingTurns,
 				store.TableQuarantinedRows, store.TableReviewItems, store.TableRowHeads,
 				store.TableRowWrites, store.TableStepInputs, store.TableStepScopes,
-				store.TableStreamPartitions, store.TableTablePolicies, store.TableTrackedTables,
-			},
-			ExistingColumns: map[string][]string{
-				store.TableDriftEvents: {
-					"TableName", "RowKey", "CommitTs", "ModType", "ServerTransactionId", "TransactionTag", "DetectedAt",
-				},
+				store.TableTablePolicies, store.TableTrackedTables,
 			},
 			ExistingIndexes: []string{
 				store.IndexAgentStepsByConversation, store.IndexAgentStepsByIncident,
@@ -673,12 +674,6 @@ databases:
 			},
 			ExistingQueues: []string{store.QueueHandoff},
 			GraphExists:    true,
-			StreamName:     store.DefaultChangeStream,
-			StreamExists:   true,
-			WatchedTables: []string{
-				"Accounts", "ledger.LedgerEntries",
-				store.TableIncidents, store.TableQuarantinedRows, store.TableReviewItems,
-			},
 		},
 	}
 	desiredMeta, err := DesiredMetadata(db)
@@ -724,7 +719,6 @@ databases:
 		Dialect:  attach.DialectGoogleSQL,
 		Retcon: attach.RetconStatus{
 			SchemaExists: true,
-			StreamName:   store.DefaultChangeStream,
 			LegacyActionObjects: &attach.LegacyActionObjects{
 				Tables: []string{"retcon.Actions", "retcon.EscrowPolicies"},
 				Queues: []string{"retcon_ActionQueue"},

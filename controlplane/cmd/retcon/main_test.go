@@ -197,3 +197,36 @@ func TestRetireActionsArgsAndDispatch(t *testing.T) {
 		t.Fatalf("run(retire-actions) bad ack-file = %d, want 1 (stderr=%q)", code, stderr.String())
 	}
 }
+
+func TestParseArgs_RejectsObsoleteStreamFlag(t *testing.T) {
+	baseEnv := envMap(map[string]string{
+		"RETCON_SPANNER_PROJECT":  "proj-env",
+		"RETCON_SPANNER_INSTANCE": "inst-env",
+		"RETCON_DATABASE":         "db-env",
+	})
+	want := `--stream is no longer supported; the drift detector and Change Stream requirement were removed in M12 (D36); remove --stream — see infra/README.md, "Removing the drift detector (M12 cutover runbook)"`
+
+	for _, args := range [][]string{
+		{"inspect", "--stream=RetconChanges"},
+		{"inspect", "-stream", "Foo"},
+		{"attach", "--all-tables", "--stream=RetconChanges"},
+		{"attach", "--all-tables", "-stream=Foo"},
+		{"detach", "--all", "--stream", "RetconChanges"},
+		{"detach", "--all", "-stream", "Foo"},
+	} {
+		_, err := parseArgs(args, baseEnv)
+		if err == nil {
+			t.Errorf("parseArgs(%v) succeeded, want error %q", args, want)
+			continue
+		}
+		if err.Error() != want {
+			t.Errorf("parseArgs(%v) err = %q, want %q", args, err.Error(), want)
+		}
+	}
+
+	// Stopping at "--" prevents treating a positional argument after "--" as the removed flag.
+	_, err := parseArgs([]string{"inspect", "--", "--stream=RetconChanges"}, baseEnv)
+	if err == nil || strings.Contains(err.Error(), "M12 (D36)") {
+		t.Fatalf("expected positional argument error after '--', got %v", err)
+	}
+}

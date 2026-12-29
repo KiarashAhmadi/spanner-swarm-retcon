@@ -1,6 +1,6 @@
 -- support_swarm.sql
--- E-commerce support swarm demo business tables, indexes, property graph, and
--- RetconChanges watch-list update (applied alongside schema/migrations/0001_retcon_core.sql).
+-- E-commerce support swarm demo business tables, indexes, and property graph
+-- (applied alongside schema/migrations/0001_retcon_core.sql).
 
 CREATE TABLE Customers (
   CustomerId STRING(64) NOT NULL,
@@ -85,8 +85,3 @@ CREATE PROPERTY GRAPH SupportGraph
       LABEL LinkedTo
       PROPERTIES (Relation, RetconStepId, RetconCommitTs)
   );
-
--- Watch all demo business tables and recovery tables; never watch retcon.StreamPartitions or retcon.DriftEvents.
-ALTER CHANGE STREAM RetconChanges
-  SET FOR Customers, CustomerLinks, Tickets, Orders, Refunds, AgentMemory,
-          retcon.Incidents, retcon.ReviewItems, retcon.QuarantinedRows;

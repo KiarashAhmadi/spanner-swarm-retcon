@@ -271,7 +271,7 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
             )
             assert "CREATE SCHEMA retcon" in dry_run.stdout
             assert "ADD COLUMN RetconStepId STRING(36) HIDDEN" in dry_run.stdout
-            assert "CREATE CHANGE STREAM RetconChanges" in dry_run.stdout
+            assert "CHANGE STREAM" not in dry_run.stdout
 
             # Apply inline attach with HIDDEN tracking columns.
             _run_cmd(
@@ -298,6 +298,15 @@ def test_m6_6_i1_to_i12_brownfield_attach_and_recovery(tmp_path: Path) -> None:
                 ],
                 cwd=controlplane_dir,
                 env=base_env,
+            )
+
+            # Verify no change streams were created by attach.
+            assert (
+                _query_all(
+                    database,
+                    "SELECT CHANGE_STREAM_NAME FROM INFORMATION_SCHEMA.CHANGE_STREAMS",
+                )
+                == []
             )
 
             # Verify pre-existing rows intact and SELECT * omits HIDDEN columns.

@@ -3,7 +3,6 @@ package config
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 
@@ -14,12 +13,6 @@ import (
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/migrate"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
-
-var coreRecoveryTables = []string{
-	store.TableIncidents,
-	store.TableQuarantinedRows,
-	store.TableReviewItems,
-}
 
 // ApplyPlan captures the complete DDL and metadata changes required to
 // reconcile one Spanner database against its DatabaseConfig entry.
@@ -111,9 +104,6 @@ func BuildApplyPlan(
 	seenDDL := make(map[string]bool)
 	appendUniqueDDL := func(stmts []string) {
 		for _, s := range stmts {
-			if isChangeStreamStmt(s) {
-				continue
-			}
 			if !seenDDL[s] {
 				seenDDL[s] = true
 				baseDDL = append(baseDDL, s)
@@ -148,7 +138,6 @@ func BuildApplyPlan(
 			Mode:          "inline",
 			HiddenColumns: db.HiddenColumns,
 			Retention:     db.Retention,
-			StreamName:    db.Stream,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("config apply (%s): %w", db.ID, err)
@@ -163,7 +152,6 @@ func BuildApplyPlan(
 			Mode:          "sidecar",
 			HiddenColumns: db.HiddenColumns,
 			Retention:     db.Retention,
-			StreamName:    db.Stream,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("config apply (%s): %w", db.ID, err)
@@ -172,56 +160,12 @@ func BuildApplyPlan(
 		appendUniqueWarnings(ap.Warnings)
 	}
 
-	// 2. Unified change stream DDL across inline + sidecar + existing tracked tables
-	// (respecting --prune removals).
-	if len(db.Tables) > 0 || (prune && len(metaDiff.TrackedDeletes) > 0) {
-		prunedSet := make(map[string]bool, len(metaDiff.TrackedDeletes))
-		for _, name := range metaDiff.TrackedDeletes {
-			prunedSet[name] = true
-		}
-		watchSet := make(map[string]bool)
-		for _, ct := range coreRecoveryTables {
-			watchSet[ct] = true
-		}
-		for _, tr := range report.Tables {
-			if tr.TrackingMode != attach.TrackingModeNone && tr.TrackingMode != "" && !prunedSet[tr.Name] {
-				watchSet[tr.Name] = true
-			}
-		}
-		for _, t := range db.Tables {
-			watchSet[t.Name] = true
-		}
-		wantWatched := sortedBoolKeys(watchSet)
-
-		curWatched := slices.Clone(report.Retcon.WatchedTables)
-		sort.Strings(curWatched)
-
-		streamRetention := db.Retention
-		if reqRet, err := attach.ParseRetentionDuration(db.Retention); err == nil && reqRet > attach.MaxChangeStreamRetention {
-			streamRetention = "7d"
-		}
-
-		if !report.Retcon.StreamExists {
-			if len(db.Tables) > 0 {
-				baseDDL = append(baseDDL, fmt.Sprintf(
-					"CREATE CHANGE STREAM %s FOR %s OPTIONS (retention_period = '%s', value_capture_type = 'NEW_ROW_AND_OLD_VALUES')",
-					db.Stream, strings.Join(wantWatched, ", "), streamRetention,
-				))
-			}
-		} else if !slices.Equal(curWatched, wantWatched) {
-			baseDDL = append(baseDDL, fmt.Sprintf(
-				"ALTER CHANGE STREAM %s SET FOR %s",
-				db.Stream, strings.Join(wantWatched, ", "),
-			))
-		}
-	}
-
 	if len(baseDDL) > 0 {
 		plan.DDLBatches = append(plan.DDLBatches, baseDDL)
 		plan.DDL = append(plan.DDL, baseDDL...)
 	}
 
-	// 3. Optional <Table>_Clean views (in a separate DDL batch after core tables exist).
+	// 2. Optional <Table>_Clean views (in a separate DDL batch after core tables exist).
 	var viewDDL []string
 	sort.Strings(cleanViewTbls)
 	for _, tblName := range cleanViewTbls {
@@ -319,20 +263,6 @@ func buildCleanViewSQL(tr attach.TableReport, columns []string) (viewName, selec
 
 func normalizeSQLWhitespace(s string) string {
 	return strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(s), ";")), " ")
-}
-
-func isChangeStreamStmt(stmt string) bool {
-	u := strings.ToUpper(strings.TrimSpace(stmt))
-	return strings.HasPrefix(u, "CREATE CHANGE STREAM ") || strings.HasPrefix(u, "ALTER CHANGE STREAM ")
-}
-
-func sortedBoolKeys(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }
 
 // ReadDatabaseState reads current metadata table rows, existing view

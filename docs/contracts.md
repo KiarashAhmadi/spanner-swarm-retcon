@@ -2,7 +2,7 @@
 
 Binding shared contract across the Go control plane (`controlplane/`), operator dashboard (`dashboard/`), Python agent SDK (`sdk/`), schema (`schema/`), demo (`demo/`), and end-to-end tests (`e2e/`). Do not deviate without agreement across all affected components.
 
-> **Planned scope change (M12, [D36, D37](decisions.md)):** M12.2–M12.3 removed drift reporting on `GET /v1/overview`, dashboard drift/partition panels, `databases[].drift` reconciliation, the `retcon-detector` worker (`cmd/detector`, `internal/drift`), detector webhooks, and quarantine Pub/Sub notifications/resources. M12.4–M12.5 remain: `databases[].stream`, the CLI `--stream` flag, the `RetconChanges` Change Stream, and the three drift tables are removed from fresh installs in M12.4, followed by final verification and documentation refresh in M12.5. Sections below remain binding for current code until their corresponding sub-task removes them. During transition, see [infra/README.md — Removing the drift detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook) for compatibility, subscriber checks, and rollback rules.
+> **Planned scope change (M12, [D36, D37](decisions.md)):** M12.2–M12.4 removed drift reporting on `GET /v1/overview`, dashboard drift/partition panels, `databases[].drift` and `databases[].stream` manifest settings, the CLI `--stream` flag, the `retcon-detector` worker (`cmd/detector`, `internal/drift`), detector webhooks, quarantine Pub/Sub notifications/resources, and the `RetconChanges` Change Stream and three drift tables from fresh installs. M12.5 remains (final end-to-end proof without the detector and documentation/diagram refresh). During transition, see [infra/README.md — Removing the drift detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook) for compatibility, subscriber checks, and rollback rules.
 
 ## 1. Row Key Encoding
 
@@ -23,13 +23,13 @@ Binding shared contract across the Go control plane (`controlplane/`), operator 
 | `BYTES` | Standard padded RFC 4648 base64 (`""` for empty bytes, `"3q2+7w=="`) | `[]byte` (raw) | `bytes` (base64-encoded) |
 
 - **Go vs. Python `BYTES` convention (no double-encoding):**
-  - **Go:** `[]byte` holds raw bytes (base64-encoded on `RowKey` encode, raw `[]byte` returned by `ParseRowKeyTyped`). When `RowKeyTyped` receives a `string` for `baseType == "BYTES"` (e.g. from Change Stream `mods[].keys` or `GenericColumnValue`), it validates standard padded base64 and emits it directly without double-encoding.
+  - **Go:** `[]byte` holds raw bytes (base64-encoded on `RowKey` encode, raw `[]byte` returned by `ParseRowKeyTyped`). When `RowKeyTyped` receives a `string` for `baseType == "BYTES"` (e.g. from `GenericColumnValue`), it validates standard padded base64 and emits it directly without double-encoding.
   - **Python:** `google-cloud-spanner` accepts and returns **base64-encoded** `bytes` (e.g. `b"3q2+7w=="`, `b""`). The `retcon` Python SDK follows that exact convention: `BYTES` values are validated base64-encoded `bytes` (or ASCII `str`), validated with `base64.b64decode(v, validate=True)` and canonicalized to `base64.b64encode(raw).decode("ascii")` without double-encoding. `KeySet`, mutations, and query params pass canonical base64 `bytes`.
 - Shared golden test vectors live in `schema/rowkey_vectors.json` (7 untyped legacy vectors without `"types"` plus typed vectors with `"types"` covering all 7 PK types, normalization edge cases, and a 7-column composite key) and are tested for both encoding and decoding by Go and Python.
 
 ## 2. Business Tables & Multi-Schema Discovery
 
-- A **canonical business table name** is `name` when `TABLE_SCHEMA = ''` (default schema) and `schema.name` for customer named schemas (e.g. `Entities`, `app.Assets`), matching `data_change_record.table_name` emitted by Cloud Spanner change streams.
+- A **canonical business table name** is `name` when `TABLE_SCHEMA = ''` (default schema) and `schema.name` for customer named schemas (e.g. `Entities`, `app.Assets`).
 - When quoting a table name in SQL, quote each `.`-separated segment individually: `` `Entities` `` or `` `app`.`Assets` ``.
 - Both Go and Python discover business tables, primary keys, and columns dynamically from `INFORMATION_SCHEMA` (`t.TABLE_TYPE = 'BASE TABLE'` and `TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', 'retcon')`), taking the union of:
   1. All tables registered in `retcon.TrackedTables` (using their declared `TrackingMode`: `INLINE` or `SIDECAR`).
@@ -47,10 +47,10 @@ Binding shared contract across the Go control plane (`controlplane/`), operator 
 
 - Core Retcon migrations live in `schema/migrations/*.sql`, applied in lexical order. `schema/migrations/` contains **only** domain-agnostic Retcon metadata DDL (D18); workload/demo schemas live outside `schema/`.
 - Statements are `;`-separated with `--` line comments; `${DATABASE}` is replaced by the migration loader with the target database ID.
-- Migrations are applied together in a single create-database call (optionally with extra workload DDL files via `migrate.CreateDatabaseWithExtraDDL` / `withdb --extra-ddl`) so tables, indexes, queues, property graphs, and change streams are created in one operation.
+- Migrations are applied together in a single create-database call (optionally with extra workload DDL files via `migrate.CreateDatabaseWithExtraDDL` / `withdb --extra-ddl`) so tables, indexes, queues, and property graphs are created in one operation.
 - **Namespace & fallback policy (D18, verified in `docs/spanner-notes.md`):**
   - Core tables, indexes, and the property graph live inside the `retcon` named schema (`CREATE SCHEMA retcon`). A customer's default-schema table named `Incidents` coexists cleanly with `retcon.Incidents`.
-  - The queue (`retcon_HandoffQueue`, non-interleaved) and the change stream (`RetconChanges`) remain at top level because Cloud Spanner does not currently support queues or change streams inside named schemas, nor cross-schema interleaving.
+  - The queue (`retcon_HandoffQueue`, non-interleaved) remains at top level because Cloud Spanner does not currently support queues inside named schemas, nor cross-schema interleaving.
   - `TableName` columns are `STRING(260) NOT NULL` to fit `schema.table` (`128 + 1 + 128`).
   - `FORCE_INDEX` hints for named-schema indexes **must** wrap the entire qualified name in a single pair of backticks: ``@{FORCE_INDEX=`retcon.RowWritesByRow`}`` (keep `<col> IS NOT NULL` predicates on `NULL_FILTERED` indexes).
 
@@ -160,24 +160,6 @@ CREATE TABLE retcon.ReviewItems (
   ResolvedAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (IncidentId, TableName, RowKey);
 
-CREATE TABLE retcon.DriftEvents (
-  TableName STRING(260) NOT NULL,
-  RowKey STRING(1024) NOT NULL,
-  CommitTs TIMESTAMP NOT NULL,
-  ModType STRING(8) NOT NULL,
-  ServerTransactionId STRING(MAX),
-  DetectedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
-  TransactionTag STRING(64)
-) PRIMARY KEY (TableName, RowKey, CommitTs);
-CREATE TABLE retcon.StreamPartitions (
-  StreamName STRING(128) NOT NULL,
-  PartitionToken STRING(MAX) NOT NULL,
-  ParentTokens ARRAY<STRING(MAX)>,
-  StartTs TIMESTAMP NOT NULL,
-  Watermark TIMESTAMP NOT NULL,
-  State STRING(16) NOT NULL            -- CREATED | RUNNING | FINISHED
-) PRIMARY KEY (StreamName, PartitionToken);
-
 CREATE TABLE retcon.TrackedTables (
   TableName STRING(260) NOT NULL,
   TrackingMode STRING(16) NOT NULL,    -- INLINE | SIDECAR
@@ -202,16 +184,9 @@ CREATE TABLE retcon.TablePolicies (
     ('MVCC_RESTORE','APPEND_REVERSAL','DELTA_RECONCILE','REVIEW_ALWAYS','READ_ONLY_TRACKED'))
 ) PRIMARY KEY (TableName);
 
-CREATE TABLE retcon.DriftRules (
-  TableName STRING(260) NOT NULL,      -- canonical name or '*'
-  TransactionTag STRING(64) NOT NULL,  -- exact tag, or prefix ending in '*'
-  Disposition STRING(16) NOT NULL,     -- TRUSTED | DRIFT
-  UpdatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
-) PRIMARY KEY (TableName, TransactionTag);
-
 CREATE TABLE retcon.Alerts (
   AlertId STRING(64) NOT NULL,         -- deterministic hash, so re-detection is idempotent
-  Kind STRING(40) NOT NULL,            -- QUARANTINED_ROW_MUTATED_EXTERNALLY | GUARD_BREACH
+  Kind STRING(40) NOT NULL,            -- GUARD_BREACH (plus legacy QUARANTINED_ROW_MUTATED_EXTERNALLY)
   Severity STRING(8) NOT NULL,
   TableName STRING(260),
   RowKey STRING(1024),
@@ -299,20 +274,12 @@ CREATE PROPERTY GRAPH retcon.RetconGraph
       DESTINATION KEY (HandoffId) REFERENCES Handoffs (HandoffId)
       LABEL SentHandoff NO PROPERTIES
   );
-
--- Top-level change stream; workload attach/fixture DDL extends it with tracked business tables.
-CREATE CHANGE STREAM RetconChanges
-  FOR retcon.Incidents, retcon.ReviewItems, retcon.QuarantinedRows
-  OPTIONS (
-    retention_period = '7d',
-    value_capture_type = 'NEW_ROW_AND_OLD_VALUES'
-  );
 ```
 
 ### Demo & Test Fixture Schemas (Outside `schema/`)
 
-- **`demo/schema/support_swarm.sql`**: E-commerce demo business tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory` with `ARRAY<FLOAT32>(vector_length=>768)` exact KNN via `COSINE_DISTANCE`), `CustomerId` indexes, `SupportGraph`, and `ALTER CHANGE STREAM RetconChanges SET FOR Customers, CustomerLinks, Tickets, Orders, Refunds, AgentMemory, retcon.Incidents, retcon.ReviewItems, retcon.QuarantinedRows;`. Never watch `retcon.StreamPartitions` or `retcon.DriftEvents` (prevents a self-feeding loop).
-- **`controlplane/internal/testdb/testdata/generic_fixture.sql`**: Neutral domain-agnostic fixture used by non-demo Go, Python SDK, and core E2E integration tests (`Entities`, `EntityLinks`, `Records`, `Embeddings`, `EntityGraph`, customer named schema `app.Assets`, untracked default-schema `Actions`, untracked `UntrackedNotes`, and `ALTER CHANGE STREAM RetconChanges SET FOR ...`).
+- **`demo/schema/support_swarm.sql`**: E-commerce demo business tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory` with `ARRAY<FLOAT32>(vector_length=>768)` exact KNN via `COSINE_DISTANCE`), `CustomerId` indexes, and `SupportGraph`.
+- **`controlplane/internal/testdb/testdata/generic_fixture.sql`**: Neutral domain-agnostic fixture used by non-demo Go, Python SDK, and core E2E integration tests (`Entities`, `EntityLinks`, `Records`, `Embeddings`, `EntityGraph`, customer named schema `app.Assets`, untracked default-schema `Actions`, and untracked `UntrackedNotes`).
 
 ## 4. Contamination Semantics
 
@@ -407,16 +374,16 @@ For a `RESOLVED` incident:
 
 ## 10. Drift Detection & Legacy Coexistence (M4.1, M7.2)
 
-- **Removed in M12.3 (D36):** `retcon-detector` (`cmd/detector`, `internal/drift`), external-write classification, `retcon.DriftEvents` writes, new `QUARANTINED_ROW_MUTATED_EXTERNALLY` alert generation, detector webhooks (`-alert-webhook`), and quarantine Pub/Sub notifications (`-notify-topic`) were removed. Direct writes outside Retcon are not monitored asynchronously; direct edits to quarantined rows remain protected during resolution by MVCC diffing (I7), and `retcon.Alerts` retains Guard (`GUARD_BREACH`) and historical pre-M12 `QUARANTINED_ROW_MUTATED_EXTERNALLY` alerts. The drift tables (`retcon.DriftEvents`, `retcon.DriftRules`, `retcon.StreamPartitions`) and `RetconChanges` Change Stream remain in `0001_retcon_core.sql` until M12.4 omits them from fresh installs (see [infra/README.md — Removing the drift detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook)).
+- **Removed in M12.3 (D36):** `retcon-detector` (`cmd/detector`, `internal/drift`), external-write classification, `retcon.DriftEvents` writes, new `QUARANTINED_ROW_MUTATED_EXTERNALLY` alert generation, detector webhooks (`-alert-webhook`), and quarantine Pub/Sub notifications (`-notify-topic`) were removed. Direct writes outside Retcon are not monitored asynchronously; direct edits to quarantined rows remain protected during resolution by MVCC diffing (I7), and `retcon.Alerts` retains Guard (`GUARD_BREACH`) and historical pre-M12 `QUARANTINED_ROW_MUTATED_EXTERNALLY` alerts. `RetconChanges`, `retcon.DriftEvents`, `retcon.DriftRules`, and `retcon.StreamPartitions` were removed from fresh installs in M12.4 per D37; existing databases keep them untouched during additive `retcon upgrade` (see [infra/README.md — Removing the drift detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook)).
 - **Clean views (retained):** `retcon views --tables=... | --all-tracked [--dry-run | --apply]` generates `<Table>_Clean` (`CREATE OR REPLACE VIEW ... SQL SECURITY INVOKER`, explicit non-hidden business columns) filtering out rows with an open `retcon.QuarantinedRows` entry across all 7 supported PK types.
 
 ## 11. Go Packages & Coordinator HTTP API
 
 Packages under `controlplane/`:
-- `internal/store`: centralized core object names & canonical table-name helpers (`names.go`: `SchemaRetcon`, `Table*`, `Index*`, `GraphRetcon`, `QueueHandoff`, `DefaultChangeStream`, `CanonicalTableName`, `SplitTableName`, `IsValidTableName`, `QuoteTableName`, `IsRetconTable`), status/kind/tracking-mode constants, `RowKey`, `ParseRowKey`, `LoadCatalog(ctx, client) (map[string]Table, error)`, `RetconStep(stepID, runID string, writes []Write) []*spanner.Mutation`.
+- `internal/store`: centralized core object names & canonical table-name helpers (`names.go`: `SchemaRetcon`, `Table*`, `Index*`, `GraphRetcon`, `QueueHandoff`, `CanonicalTableName`, `SplitTableName`, `IsValidTableName`, `QuoteTableName`, `IsRetconTable`), status/kind/tracking-mode constants, `RowKey`, `ParseRowKey`, `LoadCatalog(ctx, client) (map[string]Table, error)`, `RetconStep(stepID, runID string, writes []Write) []*spanner.Mutation`.
 - `internal/migrate` & `cmd/migrate`: embeds a byte-for-byte copy of `schema/migrations/0001_retcon_core.sql` (`core_schema.sql` / `CoreSchemaSQL`, verified by `TestEmbeddedCoreSchemaMatchesMigration`) so container builds (`controlplane/Dockerfile`, whose build context is `controlplane/`) stay self-contained; exports `EmbeddedCoreStatements`, `LoadDDLPaths`, `CreateDatabaseWithExtraDDL`, `CreateDatabaseRaw`, and `UpdateDatabaseDDL`.
-- `internal/attach` & `cmd/retcon`: onboarding, upgrade, clean-view, and declarative configuration CLI (`inspect [--json]`, `attach --tables=... | --all-tables [--mode=inline|sidecar] [--hidden-columns=auto|true|false] [--retention=7d] [--stream=RetconChanges] [--dry-run | --apply]`, `detach [--tables=... | --all] [--drop-columns] [--force] [--dry-run | --apply]`, `upgrade [--dry-run | --apply]`, `retire-actions [--ack-file=<path>] [--dry-run | --apply]`, `views --tables=... | --all-tracked [--dry-run | --apply]`, `apply -f <retcon.yaml> [--database=<id>] [--dry-run | --apply] [--prune]`, `registry -f <retcon.yaml>`). `attach`, `detach`, `upgrade`, `retire-actions`, `views`, and `apply` default to `--dry-run`; `--apply` executes DDL via `UpdateDatabaseDdl` and transactional metadata updates without recreating the database or touching customer rows. `upgrade` diffs the embedded declarative core schema against `INFORMATION_SCHEMA` and only emits additive `CREATE TABLE`, `CREATE INDEX`, and nullable `ALTER TABLE ... ADD COLUMN` statements (refusing any other schema difference, D20). Packaged at `/usr/local/bin/retcon` alongside `coordinator` and `guard`.
-- `internal/config`: strict declarative `retcon.yaml` (`apiVersion: retcon.dev/v1`) parser (env placeholder interpolation `${VAR}` / `${VAR:-default}` inside string scalar values, unknown-key and duplicate-key rejection, rejection of obsolete `databases[].drift` with migration guidance pointing to the M12 cutover runbook, and full schema validation), `RETCON_REGISTRY` JSON exporter (`[{"id","project","instance","database","service_account"}]`), and idempotent planner/applier reconciling DDL (attach/upgrade + optional `<Table>_Clean` views) and metadata rows across the four tables `retcon.TrackedTables`, `retcon.TablePolicies`, `retcon.GuardRules`, and `retcon.NamedQueries` (leaving absent rows untouched unless `--prune`, preserving `GuardRules.LastRunAt`, and leaving any legacy `retcon.DriftRules` rows unread and unpruned). Example manifest: `infra/retcon.example.yaml`.
+- `internal/attach` & `cmd/retcon`: onboarding, upgrade, clean-view, and declarative configuration CLI (`inspect [--json]`, `attach --tables=... | --all-tables [--mode=inline|sidecar] [--hidden-columns=auto|true|false] [--retention=7d] [--dry-run | --apply]`, `detach [--tables=... | --all] [--drop-columns] [--force] [--dry-run | --apply]`, `upgrade [--dry-run | --apply]`, `retire-actions [--ack-file=<path>] [--dry-run | --apply]`, `views --tables=... | --all-tracked [--dry-run | --apply]`, `apply -f <retcon.yaml> [--database=<id>] [--dry-run | --apply] [--prune]`, `registry -f <retcon.yaml>`). `attach`, `detach`, `upgrade`, `retire-actions`, `views`, and `apply` default to `--dry-run`; `--apply` executes DDL via `UpdateDatabaseDdl` and transactional metadata updates without recreating the database or touching customer rows. Passing `--stream` to `inspect`, `attach`, or `detach` is rejected with migration guidance pointing to the M12 cutover runbook. `upgrade` diffs the embedded declarative core schema against `INFORMATION_SCHEMA` and only emits additive `CREATE TABLE`, `CREATE INDEX`, and nullable `ALTER TABLE ... ADD COLUMN` statements (refusing any other schema difference, D20), leaving legacy drift tables and change streams untouched with an informational warning. `detach --all` refuses and reports every change stream watching any `retcon.*` table (and `--drop-columns` refuses when a stream explicitly tracks `RetconStepId` or `RetconCommitTs`) rather than silently dropping a stream (D37). Packaged at `/usr/local/bin/retcon` alongside `coordinator` and `guard`.
+- `internal/config`: strict declarative `retcon.yaml` (`apiVersion: retcon.dev/v1`) parser (env placeholder interpolation `${VAR}` / `${VAR:-default}` inside string scalar values, unknown-key and duplicate-key rejection, rejection of obsolete `databases[].drift` and `databases[].stream` with migration guidance pointing to the M12 cutover runbook, and full schema validation), `RETCON_REGISTRY` JSON exporter (`[{"id","project","instance","database","service_account"}]`), and idempotent planner/applier reconciling DDL (attach/upgrade + optional `<Table>_Clean` views) and metadata rows across the four tables `retcon.TrackedTables`, `retcon.TablePolicies`, `retcon.GuardRules`, and `retcon.NamedQueries` (leaving absent rows untouched unless `--prune`, preserving `GuardRules.LastRunAt`, and leaving any legacy `retcon.DriftRules` rows unread and unpruned). Example manifest: `infra/retcon.example.yaml`.
 - `internal/testdb`: `Client(t)`, `Commit(t, StepSpec)` fixture matching SDK writes, neutral fixture `testdata/generic_fixture.sql`, and `cmd` `internal/testdb/withdb` (supporting repeatable `--extra-ddl <path>`).
 - `internal/lineage`: `BlastRadius(ctx, txn *spanner.ReadOnlyTransaction, stepID, incidentID string) (*Cone, error)` returning `Cone` (`Steps`, `Rows` with contaminated commit times, `Handoffs`).
 - `internal/registry`: multi-database configuration loader (`RETCON_REGISTRY` inline JSON array `[{"id","project","instance","database","service_account"}]` or `RETCON_REGISTRY_FILE`, falling back to `RETCON_SPANNER_PROJECT` / `RETCON_SPANNER_INSTANCE` / `RETCON_DATABASE` with `id = RETCON_DATABASE`) and isolated per-database Spanner client opener with optional IAM service account impersonation (`spanner.Scope`).
@@ -539,7 +506,7 @@ Python MCP server package (`mcp/`, depending on `retcon-sdk` and the official `m
 
 ## 15. Cloud Support Portal Contract (M10, D33)
 
-The isolated Cloud Support Portal layers `demo/schema/support_portal.sql` strictly after `schema/migrations/0001_retcon_core.sql` and `demo/schema/support_swarm.sql` (adding `OrderItems`, `ShipmentEvents`, `CaseMessages`, `WorkReceipts`, `RetconChanges` updates, and untracked `portal.*` operational tables excluded from lineage and `RetconChanges`). Core `schema/` is unchanged.
+The isolated Cloud Support Portal layers `demo/schema/support_portal.sql` strictly after `schema/migrations/0001_retcon_core.sql` and `demo/schema/support_swarm.sql` (adding `OrderItems`, `ShipmentEvents`, `CaseMessages`, `WorkReceipts`, and untracked `portal.*` operational tables excluded from lineage). Core `schema/` is unchanged.
 
 - **Declarative Retcon manifest (`infra/support-portal.example.yaml`):** Tracks all 10 business tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory`, `OrderItems`, `ShipmentEvents`, `CaseMessages`, `WorkReceipts`) with `tracking: inline`, `policy: MVCC_RESTORE`, and `clean_view: true`; configures `refund-velocity` guard in `preview` mode; and registers named query `customer_links` (`max_rows: 200`, exposed by `retcon-mcp` as `run_customer_links`).
 - **Support proxy mode (`dashboard/support.go`, `RETCON_APP_MODE=support`):** Default `RETCON_APP_MODE=operator` is unchanged. In `support` mode, the proxy requires `RETCON_CONTROLLER_URL`, verifies IAP JWTs (unless `RETCON_IAP_DISABLED=true` in local dev), serves `GET /health` and `GET /api/me` (`{email, role, auth_mode, dashboard_url, database_id}`), resolves `role` (`supervisor` if in `RETCON_SUPERVISOR_USERS`, else `staff`), strips client-supplied `X-Retcon-Portal-*` headers, stamps `X-Retcon-Portal-User` and `X-Retcon-Portal-Role`, and forwards allowlisted `/api/desk/*` routes (plus `Idempotency-Key`) to the controller using an OIDC ID token.

@@ -18,25 +18,22 @@ const (
 	TrackingModeSidecar = "SIDECAR"
 
 	// Core Retcon control-plane tables.
-	TableAgentSteps       = "retcon.AgentSteps"
-	TableRowWrites        = "retcon.RowWrites"
-	TableStepInputs       = "retcon.StepInputs"
-	TableStepScopes       = "retcon.StepScopes"
-	TableHandoffs         = "retcon.Handoffs"
-	TableIncidents        = "retcon.Incidents"
-	TableQuarantinedRows  = "retcon.QuarantinedRows"
-	TableReviewItems      = "retcon.ReviewItems"
-	TableDriftEvents      = "retcon.DriftEvents"
-	TableStreamPartitions = "retcon.StreamPartitions"
-	TableTrackedTables    = "retcon.TrackedTables"
-	TableRowHeads         = "retcon.RowHeads"
-	TableTablePolicies    = "retcon.TablePolicies"
-	TableDriftRules       = "retcon.DriftRules"
-	TableAlerts           = "retcon.Alerts"
-	TableGuardRules       = "retcon.GuardRules"
-	TableGuardTriggers    = "retcon.GuardTriggers"
-	TablePendingTurns     = "retcon.PendingTurns"
-	TableNamedQueries     = "retcon.NamedQueries"
+	TableAgentSteps      = "retcon.AgentSteps"
+	TableRowWrites       = "retcon.RowWrites"
+	TableStepInputs      = "retcon.StepInputs"
+	TableStepScopes      = "retcon.StepScopes"
+	TableHandoffs        = "retcon.Handoffs"
+	TableIncidents       = "retcon.Incidents"
+	TableQuarantinedRows = "retcon.QuarantinedRows"
+	TableReviewItems     = "retcon.ReviewItems"
+	TableTrackedTables   = "retcon.TrackedTables"
+	TableRowHeads        = "retcon.RowHeads"
+	TableTablePolicies   = "retcon.TablePolicies"
+	TableAlerts          = "retcon.Alerts"
+	TableGuardRules      = "retcon.GuardRules"
+	TableGuardTriggers   = "retcon.GuardTriggers"
+	TablePendingTurns    = "retcon.PendingTurns"
+	TableNamedQueries    = "retcon.NamedQueries"
 
 	// Core Retcon secondary indexes.
 	IndexAgentStepsByConversation  = "retcon.AgentStepsByConversation"
@@ -55,9 +52,6 @@ const (
 
 	// Spanner queue (top-level non-interleaved fallback; Spanner rejects queues in named schemas).
 	QueueHandoff = "retcon_HandoffQueue"
-
-	// Default Spanner change stream (top-level fallback; Spanner rejects change streams in named schemas).
-	DefaultChangeStream = "RetconChanges"
 )
 
 var validSQLIdentRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

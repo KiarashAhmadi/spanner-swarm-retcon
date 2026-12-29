@@ -205,9 +205,3 @@ CREATE TABLE SidecarItems (
   Tag STRING(64),
   Value INT64
 ) PRIMARY KEY (ItemId);
-
-ALTER CHANGE STREAM RetconChanges
-  SET FOR Entities, EntityLinks, Records, Embeddings, app.Assets, TypedItems, BinaryKeys,
-          AParents, ZChildrenNoAction, ZChildrenCascade, ATargets, ZFkRefs, ZFkRefsCascade,
-          TreeNodes, app.ScopedParents, app.ScopedChildren, SidecarItems,
-          retcon.Incidents, retcon.ReviewItems, retcon.QuarantinedRows;

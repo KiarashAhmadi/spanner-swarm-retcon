@@ -15,6 +15,7 @@ import (
 	"cloud.google.com/go/spanner"
 
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/attach"
+	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/config"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/migrate"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
@@ -111,6 +112,33 @@ func snapshotRetconSchema(t *testing.T, ctx context.Context, client *spanner.Cli
 	return tables, cols, idxs, queues
 }
 
+func filterOutSchemaTables(
+	tables []string,
+	cols []schemaColumnSnapshot,
+	idxs []schemaIndexSnapshot,
+	exclude map[string]bool,
+) ([]string, []schemaColumnSnapshot, []schemaIndexSnapshot) {
+	var ft []string
+	for _, tbl := range tables {
+		if !exclude[tbl] {
+			ft = append(ft, tbl)
+		}
+	}
+	var fc []schemaColumnSnapshot
+	for _, c := range cols {
+		if !exclude[c.Table] {
+			fc = append(fc, c)
+		}
+	}
+	var fi []schemaIndexSnapshot
+	for _, idx := range idxs {
+		if !exclude[idx.Table] {
+			fi = append(fi, idx)
+		}
+	}
+	return ft, fc, fi
+}
+
 // TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase verifies D20 / I6 / I8:
 // upgrading a populated M6 Retcon database in place emits only additive DDL,
 // preserves existing rows across tables in the change stream and property graph,
@@ -170,7 +198,7 @@ func TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase(t *testing.T) {
 		spanner.Insert("retcon.Actions",
 			[]string{"ActionId", "StepId", "ActionType", "Payload", "Status", "HoldUntil", "CreatedAt"},
 			[]any{"a-upg-1", "s-upg-1", "refund.issue", spanner.NullJSON{Value: map[string]any{"amount": 25}, Valid: true}, "PENDING", now.Add(time.Hour), spanner.CommitTimestamp}),
-		spanner.Insert(store.TableDriftEvents,
+		spanner.Insert("retcon.DriftEvents",
 			[]string{"TableName", "RowKey", "CommitTs", "ModType", "ServerTransactionId", "DetectedAt"},
 			[]any{"SampleTable", `["k1"]`, now, "UPDATE", "tx-upg-1", spanner.CommitTimestamp}),
 	}); err != nil {
@@ -189,10 +217,10 @@ func TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildUpgradePlan(m6): %v", err)
 	}
-	// M6 -> current additive upgrade adds 1 column (DriftEvents.TransactionTag) + 7 tables = 8 statements,
-	// leaving legacy retcon.Actions and retcon.EscrowPolicies untouched with a warning (D35).
-	if plan.IsNoop() || len(plan.DDL) != 8 {
-		t.Fatalf("expected 8 additive upgrade statements, got %d:\n%s", len(plan.DDL), strings.Join(plan.DDL, "\n"))
+	// M6 -> current additive upgrade adds 6 tables (0 ADD COLUMN), leaving legacy
+	// retcon.Actions, retcon.EscrowPolicies, DriftEvents, and StreamPartitions untouched with warnings (D35, D37).
+	if plan.IsNoop() || len(plan.DDL) != 6 {
+		t.Fatalf("expected 6 additive upgrade statements, got %d:\n%s", len(plan.DDL), strings.Join(plan.DDL, "\n"))
 	}
 	hasLegacyWarn := false
 	for _, w := range plan.Warnings {
@@ -204,16 +232,10 @@ func TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase(t *testing.T) {
 	if !hasLegacyWarn {
 		t.Fatalf("expected legacy action warning in upgrade plan, got %v", plan.Warnings)
 	}
-	joinedDDL := strings.Join(plan.DDL, "\n")
-	if !strings.Contains(joinedDDL, "ALTER TABLE retcon.DriftEvents ADD COLUMN TransactionTag STRING(64)") {
-		t.Fatalf("upgrade plan missing nullable ADD COLUMN TransactionTag:\n%s", joinedDDL)
-	}
 	for _, stmt := range plan.DDL {
 		up := strings.ToUpper(strings.TrimSpace(stmt))
-		if !strings.HasPrefix(up, "CREATE TABLE ") && !strings.HasPrefix(up, "CREATE INDEX ") &&
-			!strings.HasPrefix(up, "CREATE UNIQUE ") && !strings.HasPrefix(up, "CREATE NULL_FILTERED ") &&
-			!(strings.HasPrefix(up, "ALTER TABLE ") && strings.Contains(up, " ADD COLUMN ")) {
-			t.Fatalf("non-additive statement emitted by BuildUpgradePlan: %q", stmt)
+		if !strings.HasPrefix(up, "CREATE TABLE ") {
+			t.Fatalf("expected only CREATE TABLE statements in M6 upgrade, got: %q", stmt)
 		}
 	}
 	if err := attach.ApplyUpgrade(ctx, project, instance, m6DB, plan); err != nil {
@@ -296,11 +318,19 @@ func TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase(t *testing.T) {
 	if _, err := m6Client.Single().ReadRow(ctx, store.TableAgentSteps, spanner.Key{"s-upg-1"}, []string{"Status"}); err != nil {
 		t.Fatalf("AgentSteps row lost after retire-actions: %v", err)
 	}
-	if _, err := m6Client.Single().ReadRow(ctx, store.TableDriftEvents, spanner.Key{"SampleTable", `["k1"]`, now}, []string{"ModType"}); err != nil {
+	if _, err := m6Client.Single().ReadRow(ctx, "retcon.DriftEvents", spanner.Key{"SampleTable", `["k1"]`, now}, []string{"ModType"}); err != nil {
 		t.Fatalf("DriftEvents row lost after retire-actions: %v", err)
+	}
+	if streams := listChangeStreams(t, ctx, m6Client); !reflect.DeepEqual(streams, []string{"RetconChanges"}) {
+		t.Fatalf("expected RetconChanges to survive upgrade and retire-actions, got %v", streams)
 	}
 
 	upgTables, upgCols, upgIdxs, upgQueues := snapshotRetconSchema(t, ctx, m6Client)
+	// Legacy M6 drift tables (DriftEvents, StreamPartitions) survive untouched (D37).
+	upgTables, upgCols, upgIdxs = filterOutSchemaTables(upgTables, upgCols, upgIdxs, map[string]bool{
+		"DriftEvents":      true,
+		"StreamPartitions": true,
+	})
 	m6Client.Close()
 	dropM6()
 
@@ -337,5 +367,227 @@ func TestM7_I6_I8_UpgradeFromM6Schema_MatchesFreshDatabase(t *testing.T) {
 	}
 	if !reflect.DeepEqual(upgQueues, freshQueues) {
 		t.Fatalf("retcon queues mismatch:\nupgraded: %v\nfresh:    %v", upgQueues, freshQueues)
+	}
+}
+
+// TestM12_4_I6_I8_I12_UpgradeFromM11LegacyFixture_RepeatApplyAndSafeDetach verifies
+// D36 / D37 / I6 / I8 / I12 on a populated pre-M12.4 database:
+//   - upgrade is a no-op with informational warning and preserves all legacy drift rows & RetconChanges,
+//   - config apply attaches inline + sidecar tables without touching RetconChanges or legacy drift tables,
+//   - repeat config apply is a no-op,
+//   - detach --all refuses and names RetconChanges, and succeeds once the stream is explicitly dropped.
+func TestM12_4_I6_I8_I12_UpgradeFromM11LegacyFixture_RepeatApplyAndSafeDetach(t *testing.T) {
+	project := strings.TrimSpace(os.Getenv("RETCON_SPANNER_PROJECT"))
+	instance := strings.TrimSpace(os.Getenv("RETCON_SPANNER_INSTANCE"))
+	if project == "" || instance == "" {
+		t.Fatal("RETCON_SPANNER_PROJECT and RETCON_SPANNER_INSTANCE must be set for integration tests")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+	defer cancel()
+
+	m11Bytes, err := os.ReadFile(filepath.Join("testdata", "core_schema_m11.sql"))
+	if err != nil {
+		t.Fatalf("read testdata/core_schema_m11.sql: %v", err)
+	}
+
+	dbID := randomAttachDBID(t)
+	t.Cleanup(func() {
+		dropCtx, dropCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer dropCancel()
+		if err := migrate.DropDatabase(dropCtx, project, instance, dbID); err != nil {
+			t.Logf("warning: drop database %s: %v", dbID, err)
+		}
+	})
+
+	stmts := append(migrate.SplitStatements(string(m11Bytes), dbID),
+		`CREATE TABLE Items (
+			ItemId STRING(64) NOT NULL,
+			Val STRING(128)
+		) PRIMARY KEY (ItemId)`,
+		`CREATE TABLE Notes (
+			NoteId STRING(64) NOT NULL,
+			Body STRING(128)
+		) PRIMARY KEY (NoteId)`,
+	)
+	if err := migrate.CreateDatabaseRaw(ctx, project, instance, dbID, stmts); err != nil {
+		t.Fatalf("CreateDatabaseRaw(m11 %s): %v", dbID, err)
+	}
+
+	dbPath := fmt.Sprintf("projects/%s/instances/%s/databases/%s", project, instance, dbID)
+	client, err := spanner.NewClient(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("spanner.NewClient: %v", err)
+	}
+	defer client.Close()
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := client.Apply(ctx, []*spanner.Mutation{
+		spanner.Insert(store.TableAgentSteps,
+			[]string{"StepId", "AgentId", "RunId", "TurnSeq", "Kind", "CommitTs", "Status"},
+			[]any{"s-m11-1", "agent-m11", "run-m11", int64(1), store.StepKindAgent, spanner.CommitTimestamp, store.StepStatusClean}),
+		spanner.Insert("retcon.DriftEvents",
+			[]string{"TableName", "RowKey", "CommitTs", "ModType", "ServerTransactionId", "DetectedAt", "TransactionTag"},
+			[]any{"Items", `["i1"]`, now, "UPDATE", "tx-m11", spanner.CommitTimestamp, "legacy-tag"}),
+		spanner.Insert("retcon.DriftRules",
+			[]string{"TableName", "TransactionTag", "Disposition", "UpdatedAt"},
+			[]any{"*", "legacy-tag", "TRUSTED", spanner.CommitTimestamp}),
+		spanner.Insert("retcon.StreamPartitions",
+			[]string{"StreamName", "PartitionToken", "StartTs", "Watermark", "State"},
+			[]any{"RetconChanges", "tok-1", now.Add(-time.Minute), now, "RUNNING"}),
+		spanner.Insert(store.TableAlerts,
+			[]string{"AlertId", "Kind", "Severity", "StepId", "Source", "CreatedAt"},
+			[]any{"alert-guard-1", store.AlertKindGuardBreach, store.AlertSeverityHigh, "s-m11-1", "guard-1", spanner.CommitTimestamp}),
+		spanner.Insert(store.TableAlerts,
+			[]string{"AlertId", "Kind", "Severity", "TableName", "RowKey", "Source", "CreatedAt"},
+			[]any{"alert-legacy-1", store.AlertKindQuarantinedRowMutated, store.AlertSeverityHigh, "Items", `["i1"]`, "detector", spanner.CommitTimestamp}),
+		spanner.Insert("Items", []string{"ItemId", "Val"}, []any{"i1", "keep-item"}),
+		spanner.Insert("Notes", []string{"NoteId", "Body"}, []any{"n1", "keep-note"}),
+	}); err != nil {
+		t.Fatalf("seed M11 legacy database: %v", err)
+	}
+
+	verifySeededRows := func(stage string) {
+		t.Helper()
+		checks := []struct {
+			table string
+			key   spanner.Key
+			col   string
+		}{
+			{store.TableAgentSteps, spanner.Key{"s-m11-1"}, "Status"},
+			{"retcon.DriftEvents", spanner.Key{"Items", `["i1"]`, now}, "ModType"},
+			{"retcon.DriftRules", spanner.Key{"*", "legacy-tag"}, "Disposition"},
+			{"retcon.StreamPartitions", spanner.Key{"RetconChanges", "tok-1"}, "State"},
+			{store.TableAlerts, spanner.Key{"alert-guard-1"}, "Kind"},
+			{store.TableAlerts, spanner.Key{"alert-legacy-1"}, "Kind"},
+			{"Items", spanner.Key{"i1"}, "Val"},
+			{"Notes", spanner.Key{"n1"}, "Body"},
+		}
+		for _, c := range checks {
+			if _, err := client.Single().WithTimestampBound(spanner.StrongRead()).ReadRow(ctx, c.table, c.key, []string{c.col}); err != nil {
+				t.Fatalf("%s: expected row in %s (%v) to survive: %v", stage, c.table, c.key, err)
+			}
+		}
+	}
+
+	// 1. Inspect reports 3 legacy drift tables and RetconChanges as blocking.
+	rep0, err := attach.Inspect(ctx, project, instance, dbID)
+	if err != nil {
+		t.Fatalf("Inspect(m11): %v", err)
+	}
+	wantDriftTables := []string{"retcon.DriftEvents", "retcon.DriftRules", "retcon.StreamPartitions"}
+	if !reflect.DeepEqual(rep0.Retcon.LegacyDriftTables, wantDriftTables) {
+		t.Fatalf("LegacyDriftTables = %v, want %v", rep0.Retcon.LegacyDriftTables, wantDriftTables)
+	}
+	if len(rep0.Retcon.BlockingChangeStreams) != 1 || rep0.Retcon.BlockingChangeStreams[0].StreamName != "RetconChanges" {
+		t.Fatalf("BlockingChangeStreams = %+v, want [RetconChanges]", rep0.Retcon.BlockingChangeStreams)
+	}
+
+	// 2. BuildUpgradePlan is a no-op with informational warning; rows and RetconChanges survive.
+	upPlan, err := attach.BuildUpgradePlan(rep0, attach.UpgradeOptions{DatabaseID: dbID})
+	if err != nil {
+		t.Fatalf("BuildUpgradePlan(m11): %v", err)
+	}
+	if !upPlan.IsNoop() {
+		t.Fatalf("expected M11 upgrade plan to be no-op, got DDL=%v", upPlan.DDL)
+	}
+	if len(upPlan.Warnings) == 0 || !strings.Contains(strings.Join(upPlan.Warnings, "\n"), "legacy drift tables or change streams watching retcon.*") {
+		t.Fatalf("expected informational legacy drift warning, got %v", upPlan.Warnings)
+	}
+	verifySeededRows("after upgrade plan")
+
+	watchedBefore := watchedRetconCoreTables(t, ctx, client, "RetconChanges")
+
+	// 3. config.BuildApplyPlan + ApplyDatabasePlan attaches Items inline and Notes sidecar
+	//    without altering RetconChanges or touching legacy drift tables, and repeat apply is a no-op.
+	manifestYAML := fmt.Sprintf(`apiVersion: retcon.dev/v1
+databases:
+  - id: m11-legacy
+    project: %s
+    instance: %s
+    database: %s
+    tables:
+      - {name: Items, tracking: inline, policy: MVCC_RESTORE}
+      - {name: Notes, tracking: sidecar, policy: MVCC_RESTORE}
+`, project, instance, dbID)
+	cfg, err := config.Parse([]byte(manifestYAML), func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	dbCfg := &cfg.Databases[0]
+
+	snap0, err := config.ReadDatabaseState(ctx, client, rep0)
+	if err != nil {
+		t.Fatalf("config.ReadDatabaseState: %v", err)
+	}
+	applyPlan, err := config.BuildApplyPlan(rep0, snap0, dbCfg, true)
+	if err != nil {
+		t.Fatalf("config.BuildApplyPlan: %v", err)
+	}
+	if applyPlan.IsNoop() {
+		t.Fatal("expected non-empty apply plan for Items + Notes")
+	}
+	if strings.Contains(strings.Join(applyPlan.DDL, "\n"), "CHANGE STREAM") {
+		t.Fatalf("apply plan must not touch change streams: %v", applyPlan.DDL)
+	}
+	if err := config.ApplyDatabasePlan(ctx, applyPlan); err != nil {
+		t.Fatalf("config.ApplyDatabasePlan: %v", err)
+	}
+	verifySeededRows("after config apply")
+	if watchedAfter := watchedRetconCoreTables(t, ctx, client, "RetconChanges"); !reflect.DeepEqual(watchedAfter, watchedBefore) {
+		t.Fatalf("RetconChanges watched tables changed: before=%v after=%v", watchedBefore, watchedAfter)
+	}
+
+	// Repeat apply plan is a no-op (I12).
+	rep1, err := attach.Inspect(ctx, project, instance, dbID)
+	if err != nil {
+		t.Fatalf("Inspect(after apply): %v", err)
+	}
+	snap1, err := config.ReadDatabaseState(ctx, client, rep1)
+	if err != nil {
+		t.Fatalf("config.ReadDatabaseState(repeat): %v", err)
+	}
+	repeatPlan, err := config.BuildApplyPlan(rep1, snap1, dbCfg, true)
+	if err != nil {
+		t.Fatalf("config.BuildApplyPlan(repeat): %v", err)
+	}
+	if !repeatPlan.IsNoop() {
+		t.Fatalf("expected repeat apply plan to be no-op, got:\n%s", config.FormatApplyPlan(repeatPlan))
+	}
+
+	// 4. BuildDetachPlan(--all) refuses and names RetconChanges (even with Force=true).
+	if _, err := attach.BuildDetachPlan(rep1, attach.DetachOptions{All: true, Force: true}, attach.QueueCounts{}); err == nil || !strings.Contains(err.Error(), "RetconChanges") {
+		t.Fatalf("expected detach --all refusal naming RetconChanges, got %v", err)
+	}
+
+	// 5. Explicitly drop RetconChanges, re-inspect, and detach --all; customer rows survive (I6).
+	if err := migrate.UpdateDatabaseDDL(ctx, project, instance, dbID, []string{"DROP CHANGE STREAM RetconChanges"}); err != nil {
+		t.Fatalf("DROP CHANGE STREAM RetconChanges: %v", err)
+	}
+	rep2, err := attach.Inspect(ctx, project, instance, dbID)
+	if err != nil {
+		t.Fatalf("Inspect(after drop stream): %v", err)
+	}
+	detPlan, err := attach.BuildDetachPlan(rep2, attach.DetachOptions{All: true}, attach.QueueCounts{})
+	if err != nil {
+		t.Fatalf("BuildDetachPlan(all): %v", err)
+	}
+	if err := attach.ApplyDetach(ctx, project, instance, dbID, detPlan); err != nil {
+		t.Fatalf("ApplyDetach(all): %v", err)
+	}
+
+	repFinal, err := attach.Inspect(ctx, project, instance, dbID)
+	if err != nil {
+		t.Fatalf("Inspect(final): %v", err)
+	}
+	if repFinal.Retcon.SchemaExists || repFinal.Retcon.GraphExists || len(repFinal.Retcon.ExistingQueues) != 0 {
+		t.Fatalf("expected Retcon objects removed, got %+v", repFinal.Retcon)
+	}
+	var gotItem, gotNote string
+	if row, err := client.Single().WithTimestampBound(spanner.StrongRead()).ReadRow(ctx, "Items", spanner.Key{"i1"}, []string{"Val"}); err != nil || row.Columns(&gotItem) != nil || gotItem != "keep-item" {
+		t.Fatalf("Items row altered after detach: val=%q err=%v", gotItem, err)
+	}
+	if row, err := client.Single().WithTimestampBound(spanner.StrongRead()).ReadRow(ctx, "Notes", spanner.Key{"n1"}, []string{"Body"}); err != nil || row.Columns(&gotNote) != nil || gotNote != "keep-note" {
+		t.Fatalf("Notes row altered after detach: body=%q err=%v", gotNote, err)
 	}
 }

@@ -46,7 +46,6 @@ type DatabaseConfig struct {
 	Instance       string        `yaml:"instance"`
 	Database       string        `yaml:"database"`
 	ServiceAccount string        `yaml:"service_account,omitempty"`
-	Stream         string        `yaml:"stream,omitempty"`
 	Retention      string        `yaml:"retention,omitempty"`
 	HiddenColumns  string        `yaml:"hidden_columns,omitempty"`
 	Tables         []TableConfig `yaml:"tables,omitempty"`

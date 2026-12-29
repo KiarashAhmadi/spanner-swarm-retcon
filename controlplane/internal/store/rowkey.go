@@ -61,8 +61,8 @@ func RowKey(parts ...any) (string, error) {
 // base types (e.g. "STRING", "INT64", "BOOL", "UUID", "DATE", "TIMESTAMP", "BYTES").
 // It accepts native Go types, spanner.Null*, spanner.GenericColumnValue, and
 // canonical/wire string or json.Number representations. For BYTES, raw []byte
-// is base64-encoded while string inputs (e.g. from change stream mods[].keys or
-// GenericColumnValue) are validated as standard padded base64 without double-encoding.
+// is base64-encoded while string inputs (e.g. from GenericColumnValue) are
+// validated as standard padded base64 without double-encoding.
 func RowKeyTyped(parts []any, pkTypes []string) (string, error) {
 	if len(parts) == 0 {
 		return "", fmt.Errorf("rowkey: at least one primary-key part is required")

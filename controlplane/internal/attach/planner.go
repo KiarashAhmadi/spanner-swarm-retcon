@@ -17,17 +17,10 @@ const (
 	// DefaultAttachRetention is the default version_retention_period requested by attach.
 	DefaultAttachRetention = "7d"
 
-	// MaxChangeStreamRetention is Cloud Spanner's maximum retention_period for change streams.
-	MaxChangeStreamRetention = 7 * 24 * time.Hour
+	legacyDriftUpgradeWarning = "legacy drift tables or change streams watching retcon.* detected; retcon upgrade stays additive and leaves them untouched — drop them explicitly via SQL after verifying ownership (D37; see infra/README.md, \"Removing the drift detector (M12 cutover runbook)\")"
 )
 
 var (
-	coreRecoveryTables = []string{
-		store.TableIncidents,
-		store.TableQuarantinedRows,
-		store.TableReviewItems,
-	}
-
 	interleavedCoreTables = map[string]bool{
 		store.TableRowWrites:  true,
 		store.TableStepScopes: true,
@@ -52,7 +45,6 @@ type AttachOptions struct {
 	Mode          string // "inline" | "sidecar" (default "inline")
 	HiddenColumns string // "auto" | "true" | "false" (default "auto" -> HIDDEN)
 	Retention     string // default "7d"
-	StreamName    string // default "RetconChanges"
 }
 
 // TrackedTableUpsert describes one row to upsert into retcon.TrackedTables.
@@ -80,7 +72,6 @@ type DetachOptions struct {
 	All         bool
 	DropColumns bool
 	Force       bool
-	StreamName  string // default "RetconChanges"
 }
 
 // QueueCounts holds current row counts in Retcon's Spanner handoff queue.
@@ -199,18 +190,6 @@ func BuildAttachPlan(report *InspectReport, opts AttachOptions) (*AttachPlan, er
 	reqRetention, err := ParseRetentionDuration(retentionStr)
 	if err != nil {
 		return nil, fmt.Errorf("attach: %w", err)
-	}
-
-	streamName := strings.TrimSpace(opts.StreamName)
-	if streamName == "" {
-		if report.Retcon.StreamName != "" {
-			streamName = report.Retcon.StreamName
-		} else {
-			streamName = store.DefaultChangeStream
-		}
-	}
-	if !store.IsValidTableName(streamName) || strings.Contains(streamName, ".") {
-		return nil, fmt.Errorf("attach: invalid change stream name %q (must be a top-level identifier)", streamName)
 	}
 
 	if opts.AllTables && len(opts.Tables) > 0 {
@@ -340,9 +319,7 @@ func BuildAttachPlan(report *InspectReport, opts AttachOptions) (*AttachPlan, er
 	if useHidden {
 		hiddenClause = " HIDDEN"
 	}
-	targetSet := make(map[string]bool, len(targets))
 	for _, tr := range targets {
-		targetSet[tr.Name] = true
 		quoted, err := store.QuoteTableName(tr.Name)
 		if err != nil {
 			return nil, fmt.Errorf("attach: %w", err)
@@ -368,41 +345,6 @@ func BuildAttachPlan(report *InspectReport, opts AttachOptions) (*AttachPlan, er
 		}
 	}
 
-	// 4. Change stream watch set: (existing tracked ∪ newly attached) ∪ core recovery tables.
-	watchSet := make(map[string]bool)
-	for _, ct := range coreRecoveryTables {
-		watchSet[ct] = true
-	}
-	for _, tr := range report.Tables {
-		if tr.TrackingMode != TrackingModeNone && tr.TrackingMode != "" {
-			watchSet[tr.Name] = true
-		}
-	}
-	for name := range targetSet {
-		watchSet[name] = true
-	}
-	wantWatched := sortedStringKeys(watchSet)
-
-	streamRetention := retentionStr
-	if reqRetention > MaxChangeStreamRetention {
-		streamRetention = "7d"
-	}
-
-	curWatched := slices.Clone(report.Retcon.WatchedTables)
-	sort.Strings(curWatched)
-
-	if !report.Retcon.StreamExists {
-		plan.DDL = append(plan.DDL, fmt.Sprintf(
-			"CREATE CHANGE STREAM %s FOR %s OPTIONS (retention_period = '%s', value_capture_type = 'NEW_ROW_AND_OLD_VALUES')",
-			streamName, strings.Join(wantWatched, ", "), streamRetention,
-		))
-	} else if !slices.Equal(curWatched, wantWatched) {
-		plan.DDL = append(plan.DDL, fmt.Sprintf(
-			"ALTER CHANGE STREAM %s SET FOR %s",
-			streamName, strings.Join(wantWatched, ", "),
-		))
-	}
-
 	if len(plan.DDL) > 0 {
 		plan.DDLBatches = [][]string{slices.Clone(plan.DDL)}
 	}
@@ -425,18 +367,6 @@ func BuildDetachPlan(report *InspectReport, opts DetachOptions, queueCounts Queu
 		return nil, fmt.Errorf("detach: specify --tables or --all")
 	}
 
-	streamName := strings.TrimSpace(opts.StreamName)
-	if streamName == "" {
-		if report.Retcon.StreamName != "" {
-			streamName = report.Retcon.StreamName
-		} else {
-			streamName = store.DefaultChangeStream
-		}
-	}
-	if !store.IsValidTableName(streamName) || strings.Contains(streamName, ".") {
-		return nil, fmt.Errorf("detach: invalid change stream name %q", streamName)
-	}
-
 	plan := &DetachPlan{
 		DDL:                 []string{},
 		DeleteTrackedTables: []string{},
@@ -452,6 +382,27 @@ func BuildDetachPlan(report *InspectReport, opts DetachOptions, queueCounts Queu
 	}
 
 	if opts.All {
+		if len(report.Retcon.BlockingChangeStreams) > 0 {
+			deps := make([]string, 0, len(report.Retcon.BlockingChangeStreams))
+			for _, cs := range report.Retcon.BlockingChangeStreams {
+				deps = append(deps, fmt.Sprintf("%s (%s)", cs.StreamName, strings.Join(cs.Tables, ", ")))
+			}
+			return nil, fmt.Errorf(
+				"detach: refusing full detach because change stream(s) watch retcon.* tables: %s; inspect subscribers and alter or drop each stream explicitly — see infra/README.md, \"Removing the drift detector (M12 cutover runbook)\"",
+				strings.Join(deps, ", "),
+			)
+		}
+		var inlineTargets []TableReport
+		if opts.DropColumns {
+			for _, tr := range report.Tables {
+				if tr.TrackingMode == store.TrackingModeInline {
+					inlineTargets = append(inlineTargets, tr)
+				}
+			}
+			if err := checkTrackingColumnStreams(inlineTargets, report.Retcon.TrackingColumnChangeStreams); err != nil {
+				return nil, err
+			}
+		}
 		if !opts.Force && queueCounts.HandoffQueue > 0 {
 			return nil, fmt.Errorf(
 				"detach: refusing full detach with pending queue messages (%s=%d); drain queues or pass --force",
@@ -459,11 +410,8 @@ func BuildDetachPlan(report *InspectReport, opts DetachOptions, queueCounts Queu
 			)
 		}
 
-		// Batch 1: change stream, property graph, queues.
+		// Batch 1: property graph, queues.
 		var batch1 []string
-		if report.Retcon.StreamExists {
-			batch1 = append(batch1, fmt.Sprintf("DROP CHANGE STREAM %s", streamName))
-		}
 		if report.Retcon.GraphExists {
 			batch1 = append(batch1, fmt.Sprintf("DROP PROPERTY GRAPH %s", store.GraphRetcon))
 		}
@@ -507,10 +455,7 @@ func BuildDetachPlan(report *InspectReport, opts DetachOptions, queueCounts Queu
 		// Batch 4 (optional): drop inline tracking columns from previously tracked inline tables.
 		if opts.DropColumns {
 			var dropCols []string
-			for _, tr := range report.Tables {
-				if tr.TrackingMode != store.TrackingModeInline {
-					continue
-				}
+			for _, tr := range inlineTargets {
 				stmts, err := dropTrackingColumnStatements(tr)
 				if err != nil {
 					return nil, fmt.Errorf("detach: %w", err)
@@ -549,22 +494,9 @@ func BuildDetachPlan(report *InspectReport, opts DetachOptions, queueCounts Queu
 	}
 	sort.Slice(targets, func(i, j int) bool { return targets[i].Name < targets[j].Name })
 
-	// Batch 1: update change stream watch set to remove detached tables.
-	if report.Retcon.StreamExists {
-		watchSet := make(map[string]bool)
-		for _, ct := range coreRecoveryTables {
-			watchSet[ct] = true
-		}
-		for _, tr := range report.Tables {
-			if tr.TrackingMode != TrackingModeNone && tr.TrackingMode != "" && !detachSet[tr.Name] {
-				watchSet[tr.Name] = true
-			}
-		}
-		wantWatched := sortedStringKeys(watchSet)
-		curWatched := slices.Clone(report.Retcon.WatchedTables)
-		sort.Strings(curWatched)
-		if !slices.Equal(curWatched, wantWatched) {
-			addBatch([]string{fmt.Sprintf("ALTER CHANGE STREAM %s SET FOR %s", streamName, strings.Join(wantWatched, ", "))})
+	if opts.DropColumns {
+		if err := checkTrackingColumnStreams(targets, report.Retcon.TrackingColumnChangeStreams); err != nil {
+			return nil, err
 		}
 	}
 
@@ -574,7 +506,7 @@ func BuildDetachPlan(report *InspectReport, opts DetachOptions, queueCounts Queu
 		}
 	}
 
-	// Batch 2 (optional): drop tracking columns AFTER change stream update.
+	// Optional: drop tracking columns after removing retcon.TrackedTables rows.
 	if opts.DropColumns {
 		var dropCols []string
 		for _, tr := range targets {
@@ -626,6 +558,9 @@ func buildUpgradePlanFromStatements(report *InspectReport, stmts []string) (*Upg
 	}
 	if report.Retcon.HasLegacyActionObjects() {
 		plan.Warnings = append(plan.Warnings, legacyActionUpgradeWarning)
+	}
+	if len(report.Retcon.LegacyDriftTables) > 0 || len(report.Retcon.BlockingChangeStreams) > 0 {
+		plan.Warnings = append(plan.Warnings, legacyDriftUpgradeWarning)
 	}
 
 	for _, stmt := range stmts {
@@ -1052,6 +987,40 @@ func summarizeStmt(stmt string) string {
 		return s[:80] + "..."
 	}
 	return s
+}
+
+func checkTrackingColumnStreams(targets []TableReport, deps []TrackingColumnStreamDependency) error {
+	if len(deps) == 0 || len(targets) == 0 {
+		return nil
+	}
+	dropping := make(map[string]map[string]bool, len(targets))
+	for _, tr := range targets {
+		if !tr.HasStepIDCol && !tr.HasCommitTsCol {
+			continue
+		}
+		cols := make(map[string]bool, 2)
+		if tr.HasStepIDCol {
+			cols[store.ColRetconStepID] = true
+		}
+		if tr.HasCommitTsCol {
+			cols[store.ColRetconCommitTs] = true
+		}
+		dropping[tr.Name] = cols
+	}
+	var blockers []string
+	for _, d := range deps {
+		if cols := dropping[d.Table]; cols != nil && cols[d.Column] {
+			blockers = append(blockers, fmt.Sprintf("%s (%s.%s)", d.StreamName, d.Table, d.Column))
+		}
+	}
+	if len(blockers) == 0 {
+		return nil
+	}
+	sort.Strings(blockers)
+	return fmt.Errorf(
+		"detach: refusing --drop-columns because change stream(s) explicitly track column(s) being dropped: %s; inspect subscribers and alter or drop each stream explicitly — see infra/README.md, \"Removing the drift detector (M12 cutover runbook)\"",
+		strings.Join(blockers, ", "),
+	)
 }
 
 func dropTrackingColumnStatements(tr TableReport) ([]string, error) {

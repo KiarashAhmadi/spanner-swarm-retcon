@@ -225,8 +225,11 @@ databases:
 			t.Errorf("dry-run 1 output missing %q:\n%s", want, dry1)
 		}
 	}
-	if strings.Contains(dry1, "] retcon.DriftRules") {
-		t.Errorf("dry-run 1 metadata diff must not reconcile retcon.DriftRules:\n%s", dry1)
+	if strings.Contains(dry1, "retcon.DriftRules") {
+		t.Errorf("dry-run 1 output must not reference retcon.DriftRules:\n%s", dry1)
+	}
+	if strings.Contains(dry1, "CHANGE STREAM") {
+		t.Errorf("dry-run 1 output must not emit CHANGE STREAM DDL:\n%s", dry1)
 	}
 	repAfterDry1, err := attach.Inspect(ctx, project, instance, dbID)
 	if err != nil {
@@ -261,6 +264,18 @@ databases:
 		t.Fatalf("Accounts_Clean returned %q (err=%v), want Alice", holder, err)
 	}
 
+	// Verify fresh apply creates zero change streams.
+	csIter := client.Single().Query(ctx, spanner.Statement{SQL: `SELECT COUNT(*) FROM INFORMATION_SCHEMA.CHANGE_STREAMS`})
+	csRow, err := csIter.Next()
+	csIter.Stop()
+	if err != nil {
+		t.Fatalf("count INFORMATION_SCHEMA.CHANGE_STREAMS: %v", err)
+	}
+	var csCount int64
+	if err := csRow.Columns(&csCount); err != nil || csCount != 0 {
+		t.Fatalf("INFORMATION_SCHEMA.CHANGE_STREAMS count = %d (err=%v), want 0", csCount, err)
+	}
+
 	// 4. Second --dry-run after --apply MUST print no changes (I12).
 	stdout.Reset()
 	stderr.Reset()
@@ -277,19 +292,13 @@ databases:
 		}
 	}
 
-	// 5. Seed GuardRules.LastRunAt, a legacy DriftRules row, and an unmanaged NamedQueries row (I6),
+	// 5. Seed GuardRules.LastRunAt and an unmanaged NamedQueries row (I6),
 	// then update manifest to change guard interval and named query max_rows.
 	lastRunTs := time.Now().UTC().Truncate(time.Microsecond)
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
 		spanner.UpdateMap("retcon.GuardRules", map[string]any{
 			"RuleName":  "neg-balance",
 			"LastRunAt": lastRunTs,
-		}),
-		spanner.InsertOrUpdateMap("retcon.DriftRules", map[string]any{
-			"TableName":      "*",
-			"TransactionTag": "manual-tag",
-			"Disposition":    "TRUSTED",
-			"UpdatedAt":      spanner.CommitTimestamp,
 		}),
 		spanner.InsertMap(store.TableNamedQueries, map[string]any{
 			"QueryName":   "manual_query",
@@ -310,16 +319,13 @@ databases:
 		t.Fatalf("WriteFile v2: %v", err)
 	}
 
-	// Dry-run v2: must show guard and named query changes and NOT delete manual-tag (I6).
+	// Dry-run v2: must show guard and named query changes and NOT delete manual_query (I6).
 	stdout.Reset()
 	stderr.Reset()
 	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--dry-run"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply dry-run v2 exit=%d stderr=%q", code, stderr.String())
 	}
 	dryV2 := stdout.String()
-	if strings.Contains(dryV2, "manual-tag") {
-		t.Errorf("I6: dry-run without --prune must not remove unmanaged manual-tag:\n%s", dryV2)
-	}
 	if strings.Contains(dryV2, "manual_query") {
 		t.Errorf("I6: dry-run without --prune must not remove unmanaged manual_query:\n%s", dryV2)
 	}
@@ -327,7 +333,7 @@ databases:
 		t.Errorf("expected NamedQueries account_entries update in dry-run v2:\n%s", dryV2)
 	}
 
-	// Apply v2: preserves LastRunAt and manual-tag.
+	// Apply v2: preserves LastRunAt and manual_query.
 	stdout.Reset()
 	stderr.Reset()
 	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--apply"}, env, &stdout, &stderr); code != 0 {
@@ -342,10 +348,7 @@ databases:
 		t.Fatalf("GuardRules.LastRunAt = %+v, want %v (must not be clobbered)", gotLastRun, lastRunTs)
 	}
 
-	// Verify manual-tag and manual_query still exist without --prune (I6), and account_entries updated.
-	if _, err := client.Single().ReadRow(ctx, store.TableDriftRules, spanner.Key{"*", "manual-tag"}, []string{"Disposition"}); err != nil {
-		t.Fatalf("I6: unmanaged DriftRules row manual-tag should remain without --prune: %v", err)
-	}
+	// Verify manual_query still exists without --prune (I6), and account_entries updated.
 	if _, err := client.Single().ReadRow(ctx, store.TableNamedQueries, spanner.Key{"manual_query"}, []string{"MaxRows"}); err != nil {
 		t.Fatalf("I6: unmanaged NamedQueries row manual_query should remain without --prune: %v", err)
 	}
@@ -366,15 +369,11 @@ databases:
 		t.Fatalf("expected no changes after v2 apply, got:\n%s", stdout.String())
 	}
 
-	// 6. --prune removes unmanaged manual_query while leaving the legacy DriftRules row untouched,
-	// and subsequent --dry-run --prune prints no changes.
+	// 6. --prune removes unmanaged manual_query, and subsequent --dry-run --prune prints no changes.
 	stdout.Reset()
 	stderr.Reset()
 	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--dry-run", "--prune"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply dry-run --prune exit=%d stderr=%q", code, stderr.String())
-	}
-	if strings.Contains(stdout.String(), "retcon.DriftRules") || strings.Contains(stdout.String(), "manual-tag") {
-		t.Fatalf("legacy DriftRules row must not be read or pruned with --prune:\n%s", stdout.String())
 	}
 	if !strings.Contains(stdout.String(), "- [remove] retcon.NamedQueries manual_query") {
 		t.Fatalf("expected manual_query removal with --prune:\n%s", stdout.String())
@@ -384,14 +383,6 @@ databases:
 	stderr.Reset()
 	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--apply", "--prune"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply --prune exit=%d stderr=%q", code, stderr.String())
-	}
-
-	// Verify legacy DriftRules row survived --apply --prune untouched.
-	var gotDisp string
-	if row, err := client.Single().ReadRow(ctx, store.TableDriftRules, spanner.Key{"*", "manual-tag"}, []string{"Disposition"}); err != nil {
-		t.Fatalf("legacy DriftRules row manual-tag must remain untouched after --prune: %v", err)
-	} else if err := row.Columns(&gotDisp); err != nil || gotDisp != "TRUSTED" {
-		t.Fatalf("legacy DriftRules disposition = %q (err=%v), want TRUSTED", gotDisp, err)
 	}
 
 	stdout.Reset()

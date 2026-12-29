@@ -183,6 +183,15 @@ Checked on the real `200` PU Cloud Spanner Enterprise instance on `2026-12-29`:
 - **Single-batch retirement DDL:** `ALTER CHANGE STREAM RetconChanges SET FOR ...` (dropping `retcon.Actions`), `CREATE OR REPLACE PROPERTY GRAPH retcon.RetconGraph ...` (in named schema `retcon`, omitting the `Action` node and `QueuedAction` edge), `DROP QUEUE retcon_ActionQueue`, `DROP INDEX retcon.ActionsByStep`, `DROP INDEX retcon.ActionsByStatus`, `DROP TABLE retcon.Actions`, and `DROP TABLE retcon.EscrowPolicies` all succeed together in a single `UpdateDatabaseDdl` batch.
 - **Property graph metadata in `INFORMATION_SCHEMA`:** `INFORMATION_SCHEMA.PROPERTY_GRAPHS` exposes `PROPERTY_GRAPH_METADATA_JSON` (`JSON`) containing `nodeTables[].{baseTableName, labelNames}` and `edgeTables[].{baseTableName, labelNames}` (with `baseTableName` formatted as `"retcon.Actions"`).
 
+### M12.4 (Change Stream Drop Dependencies & Drift-Free Schema)
+
+Checked on the real `200` PU Cloud Spanner Enterprise instance on `2026-12-29` using a throwaway database (dropped afterwards):
+
+- **`FOR ALL` change streams:** Do not appear in `INFORMATION_SCHEMA.CHANGE_STREAM_TABLES` or `INFORMATION_SCHEMA.CHANGE_STREAM_COLUMNS`; `DROP TABLE retcon.<T>` succeeds while a `FOR ALL` stream exists.
+- **Explicit table-level watch (`FOR <Table>`):** Appears in `INFORMATION_SCHEMA.CHANGE_STREAM_TABLES` only (not `INFORMATION_SCHEMA.CHANGE_STREAM_COLUMNS`). `DROP TABLE retcon.<T>` fails (`Cannot drop table ... Table ... is tracked by 1 Change Stream`), whereas `ALTER TABLE <T> DROP COLUMN RetconStepId` (including `HIDDEN` columns) succeeds without altering the stream.
+- **Explicit column-level watch (`FOR <Table>(<Col>)`):** Appears in both `INFORMATION_SCHEMA.CHANGE_STREAM_TABLES` and `INFORMATION_SCHEMA.CHANGE_STREAM_COLUMNS`. `ALTER TABLE <T> DROP COLUMN RetconStepId` fails (`Cannot drop column ... Column ... is tracked by 1 Change Stream`).
+- Therefore, `retcon detach --all` checks `INFORMATION_SCHEMA.CHANGE_STREAM_TABLES WHERE TABLE_SCHEMA = 'retcon'`, and `retcon detach --drop-columns` checks `INFORMATION_SCHEMA.CHANGE_STREAM_COLUMNS` for the exact tracking columns (`RetconStepId`, `RetconCommitTs`) being dropped.
+
 ## From the public docs
 
 - Queues, Spanner Graph, and vector indexes all need Enterprise or Enterprise Plus edition.

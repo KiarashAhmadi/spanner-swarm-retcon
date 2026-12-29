@@ -217,7 +217,7 @@ func TestM11_5_I1_I4_I6_I8_I12_RetireActionsLifecycleAndRecovery(t *testing.T) {
 		!reflect.DeepEqual(leg.Indexes, []string{"retcon.ActionsByStatus", "retcon.ActionsByStep"}) ||
 		!reflect.DeepEqual(leg.Queues, []string{"retcon_ActionQueue"}) ||
 		!leg.GraphHasAction ||
-		!reflect.DeepEqual(leg.ChangeStreams, []string{store.DefaultChangeStream}) {
+		!reflect.DeepEqual(leg.ChangeStreams, []string{"RetconChanges"}) {
 		t.Fatalf("unexpected LegacyActionObjects: %+v", leg)
 	}
 
@@ -348,6 +348,12 @@ func TestM11_5_I1_I4_I6_I8_I12_RetireActionsLifecycleAndRecovery(t *testing.T) {
 	defer freshClient.Close()
 
 	legTables, legCols, legIdxs, legQueues := snapshotRetconSchema(t, ctx, client)
+	// M10 legacy drift tables are intentionally preserved untouched by retire-actions (D37).
+	legTables, legCols, legIdxs = filterOutSchemaTables(legTables, legCols, legIdxs, map[string]bool{
+		"DriftEvents":      true,
+		"DriftRules":       true,
+		"StreamPartitions": true,
+	})
 	freshTables, freshCols, freshIdxs, freshQueues := snapshotRetconSchema(t, ctx, freshClient)
 	if !reflect.DeepEqual(legTables, freshTables) {
 		t.Fatalf("retcon tables mismatch:\nretired: %v\nfresh:   %v", legTables, freshTables)
@@ -361,10 +367,13 @@ func TestM11_5_I1_I4_I6_I8_I12_RetireActionsLifecycleAndRecovery(t *testing.T) {
 	if !reflect.DeepEqual(legQueues, freshQueues) {
 		t.Fatalf("retcon queues mismatch:\nretired: %v\nfresh:   %v", legQueues, freshQueues)
 	}
-	legWatched := watchedRetconCoreTables(t, ctx, client, store.DefaultChangeStream)
-	freshWatched := watchedRetconCoreTables(t, ctx, freshClient, store.DefaultChangeStream)
-	if !reflect.DeepEqual(legWatched, freshWatched) {
-		t.Fatalf("RetconChanges watched core tables mismatch:\nretired: %v\nfresh:   %v", legWatched, freshWatched)
+	legWatched := watchedRetconCoreTables(t, ctx, client, "RetconChanges")
+	wantLegWatched := []string{store.TableIncidents, store.TableQuarantinedRows, store.TableReviewItems}
+	if !reflect.DeepEqual(legWatched, wantLegWatched) {
+		t.Fatalf("RetconChanges watched core tables mismatch:\nretired: %v\nwant:    %v", legWatched, wantLegWatched)
+	}
+	if freshStreams := listChangeStreams(t, ctx, freshClient); len(freshStreams) != 0 {
+		t.Fatalf("expected fresh database to have 0 change streams, got %v", freshStreams)
 	}
 
 	// 9. Second ApplyRetireActions is an idempotent no-op.

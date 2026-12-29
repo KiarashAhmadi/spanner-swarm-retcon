@@ -56,6 +56,15 @@ var legacyCoreRawNames = map[string]bool{
 	"RowHeads":         true,
 }
 
+// legacyDriftTables are pre-M12.4 drift-detector tables in the retcon schema
+// omitted from fresh installs (D37). They are preserved during additive upgrades
+// and reported by Inspect for informational visibility.
+var legacyDriftTables = map[string]bool{
+	"retcon.DriftEvents":      true,
+	"retcon.DriftRules":       true,
+	"retcon.StreamPartitions": true,
+}
+
 // isolatedSameNameCoreRawNames are core table raw names that commonly appear in
 // customer schemas and coexist cleanly with retcon.<Name>.
 var isolatedSameNameCoreRawNames = map[string]bool{}
@@ -131,21 +140,37 @@ func (l *LegacyActionObjects) Summary() string {
 	return strings.Join(parts, "; ")
 }
 
+// ChangeStreamDependency describes a Cloud Spanner change stream explicitly
+// watching one or more retcon.* tables (which blocks retcon detach --all).
+type ChangeStreamDependency struct {
+	StreamName string   `json:"stream_name"`
+	Tables     []string `json:"tables"`
+}
+
+// TrackingColumnStreamDependency describes a Cloud Spanner change stream
+// explicitly tracking a Retcon tracking column on a customer table (which
+// blocks retcon detach --drop-columns for that column).
+type TrackingColumnStreamDependency struct {
+	Table      string `json:"table"`
+	Column     string `json:"column"`
+	StreamName string `json:"stream_name"`
+}
+
 // RetconStatus summarizes the current state of Retcon objects in a database.
 type RetconStatus struct {
-	SchemaExists           bool                                 `json:"schema_exists"`
-	ExistingTables         []string                             `json:"existing_tables"`
-	ExistingColumns        map[string][]string                  `json:"existing_columns,omitempty"`
-	ExistingColumnDefs     map[string]map[string]CoreColumnInfo `json:"existing_column_defs,omitempty"`
-	ExistingIndexes        []string                             `json:"existing_indexes"`
-	ExistingQueues         []string                             `json:"existing_queues"`
-	GraphExists            bool                                 `json:"graph_exists"`
-	StreamName             string                               `json:"stream_name"`
-	StreamExists           bool                                 `json:"stream_exists"`
-	WatchedTables          []string                             `json:"watched_tables"`
-	LegacyCollisions       []string                             `json:"legacy_collisions,omitempty"`
-	IsolatedSameNameTables []string                             `json:"isolated_same_name_tables,omitempty"`
-	LegacyActionObjects    *LegacyActionObjects                 `json:"legacy_action_objects,omitempty"`
+	SchemaExists                bool                                 `json:"schema_exists"`
+	ExistingTables              []string                             `json:"existing_tables"`
+	ExistingColumns             map[string][]string                  `json:"existing_columns,omitempty"`
+	ExistingColumnDefs          map[string]map[string]CoreColumnInfo `json:"existing_column_defs,omitempty"`
+	ExistingIndexes             []string                             `json:"existing_indexes"`
+	ExistingQueues              []string                             `json:"existing_queues"`
+	GraphExists                 bool                                 `json:"graph_exists"`
+	LegacyDriftTables           []string                             `json:"legacy_drift_tables,omitempty"`
+	BlockingChangeStreams       []ChangeStreamDependency             `json:"blocking_change_streams,omitempty"`
+	TrackingColumnChangeStreams []TrackingColumnStreamDependency     `json:"tracking_column_change_streams,omitempty"`
+	LegacyCollisions            []string                             `json:"legacy_collisions,omitempty"`
+	IsolatedSameNameTables      []string                             `json:"isolated_same_name_tables,omitempty"`
+	LegacyActionObjects         *LegacyActionObjects                 `json:"legacy_action_objects,omitempty"`
 }
 
 // HasLegacyActionObjects reports whether the database still contains any
@@ -191,20 +216,10 @@ func (r *InspectReport) TableByName(name string) (TableReport, bool) {
 	return TableReport{}, false
 }
 
-// Inspect inspects an existing Cloud Spanner database without modifying it,
-// using the default change stream name (store.DefaultChangeStream).
+// Inspect inspects an existing Cloud Spanner database without modifying it.
 func Inspect(ctx context.Context, project, instanceID, databaseID string) (*InspectReport, error) {
-	return InspectWithStream(ctx, project, instanceID, databaseID, store.DefaultChangeStream)
-}
-
-// InspectWithStream inspects an existing Cloud Spanner database without modifying it,
-// checking streamName for existing change-stream watch configuration.
-func InspectWithStream(ctx context.Context, project, instanceID, databaseID, streamName string) (*InspectReport, error) {
 	if project == "" || instanceID == "" || databaseID == "" {
 		return nil, fmt.Errorf("inspect: project, instance, and database are all required")
-	}
-	if streamName == "" {
-		streamName = store.DefaultChangeStream
 	}
 
 	report := &InspectReport{
@@ -221,8 +236,6 @@ func InspectWithStream(ctx context.Context, project, instanceID, databaseID, str
 			ExistingColumnDefs: map[string]map[string]CoreColumnInfo{},
 			ExistingIndexes:    []string{},
 			ExistingQueues:     []string{},
-			StreamName:         streamName,
-			WatchedTables:      []string{},
 		},
 	}
 
@@ -421,6 +434,9 @@ func inspectTablesAndColumns(ctx context.Context, ro *spanner.ReadOnlyTransactio
 
 		if schema == store.SchemaRetcon {
 			report.Retcon.ExistingTables = append(report.Retcon.ExistingTables, canonical)
+			if legacyDriftTables[canonical] {
+				report.Retcon.LegacyDriftTables = append(report.Retcon.LegacyDriftTables, canonical)
+			}
 			if canonical == legacyTableActions || canonical == legacyTableEscrowPolicies {
 				legacy := report.Retcon.ensureLegacyActionObjects()
 				legacy.Tables = append(legacy.Tables, canonical)
@@ -458,6 +474,7 @@ func inspectTablesAndColumns(ctx context.Context, ro *spanner.ReadOnlyTransactio
 
 	sort.Strings(report.Retcon.ExistingTables)
 	sort.Strings(report.Retcon.ExistingQueues)
+	sort.Strings(report.Retcon.LegacyDriftTables)
 	sort.Strings(report.Retcon.LegacyCollisions)
 	sort.Strings(report.Retcon.IsolatedSameNameTables)
 	if report.Retcon.LegacyActionObjects != nil {
@@ -810,69 +827,108 @@ func inspectPropertyGraphs(ctx context.Context, ro *spanner.ReadOnlyTransaction,
 }
 
 func inspectChangeStreams(ctx context.Context, ro *spanner.ReadOnlyTransaction, report *InspectReport) error {
-	streamIter := ro.Query(ctx, spanner.Statement{
-		SQL:    `SELECT CHANGE_STREAM_NAME FROM INFORMATION_SCHEMA.CHANGE_STREAMS WHERE CHANGE_STREAM_NAME = @stream`,
-		Params: map[string]any{"stream": report.Retcon.StreamName},
+	// Discover ALL change streams explicitly watching any retcon.* table regardless of stream name.
+	// Note: FOR ALL streams do not appear in CHANGE_STREAM_TABLES and do not block DROP TABLE.
+	retconIter := ro.Query(ctx, spanner.Statement{
+		SQL: `SELECT CHANGE_STREAM_NAME, TABLE_SCHEMA, TABLE_NAME
+		      FROM INFORMATION_SCHEMA.CHANGE_STREAM_TABLES
+		      WHERE TABLE_SCHEMA = 'retcon'
+		      ORDER BY CHANGE_STREAM_NAME, TABLE_NAME`,
 	})
-	_, err := streamIter.Next()
-	streamIter.Stop()
-	if err != nil && err != iterator.Done {
-		return fmt.Errorf("inspect change streams: %w", err)
-	}
-	if err == nil {
-		report.Retcon.StreamExists = true
-		wtIter := ro.Query(ctx, spanner.Statement{
-			SQL: `SELECT TABLE_SCHEMA, TABLE_NAME
-			      FROM INFORMATION_SCHEMA.CHANGE_STREAM_TABLES
-			      WHERE CHANGE_STREAM_NAME = @stream
-			      ORDER BY TABLE_SCHEMA, TABLE_NAME`,
-			Params: map[string]any{"stream": report.Retcon.StreamName},
-		})
-		for {
-			row, wErr := wtIter.Next()
-			if wErr == iterator.Done {
-				break
-			}
-			if wErr != nil {
-				wtIter.Stop()
-				return fmt.Errorf("inspect change stream tables: %w", wErr)
-			}
-			var schema, name string
-			if cErr := row.Columns(&schema, &name); cErr != nil {
-				wtIter.Stop()
-				return fmt.Errorf("scan change stream table: %w", cErr)
-			}
-			report.Retcon.WatchedTables = append(report.Retcon.WatchedTables, store.CanonicalTableName(schema, name))
+	byStream := make(map[string]map[string]bool)
+	seenActionStream := make(map[string]bool)
+	for {
+		row, err := retconIter.Next()
+		if err == iterator.Done {
+			break
 		}
-		wtIter.Stop()
-		sort.Strings(report.Retcon.WatchedTables)
+		if err != nil {
+			retconIter.Stop()
+			return fmt.Errorf("inspect change stream tables: %w", err)
+		}
+		var streamName, schema, tableName string
+		if cErr := row.Columns(&streamName, &schema, &tableName); cErr != nil {
+			retconIter.Stop()
+			return fmt.Errorf("scan change stream table: %w", cErr)
+		}
+		canonical := store.CanonicalTableName(schema, tableName)
+		if byStream[streamName] == nil {
+			byStream[streamName] = make(map[string]bool)
+		}
+		byStream[streamName][canonical] = true
+		if canonical == legacyTableActions && !seenActionStream[streamName] {
+			seenActionStream[streamName] = true
+			report.Retcon.ensureLegacyActionObjects().ChangeStreams = append(report.Retcon.ensureLegacyActionObjects().ChangeStreams, streamName)
+		}
+	}
+	retconIter.Stop()
+
+	if len(byStream) > 0 {
+		streamNames := make([]string, 0, len(byStream))
+		for s := range byStream {
+			streamNames = append(streamNames, s)
+		}
+		sort.Strings(streamNames)
+		for _, s := range streamNames {
+			tables := make([]string, 0, len(byStream[s]))
+			for tbl := range byStream[s] {
+				tables = append(tables, tbl)
+			}
+			sort.Strings(tables)
+			report.Retcon.BlockingChangeStreams = append(report.Retcon.BlockingChangeStreams, ChangeStreamDependency{
+				StreamName: s,
+				Tables:     tables,
+			})
+		}
+	}
+	if report.Retcon.LegacyActionObjects != nil {
+		sort.Strings(report.Retcon.LegacyActionObjects.ChangeStreams)
 	}
 
-	// Discover ALL change streams watching retcon.Actions regardless of stream name.
-	actIter := ro.Query(ctx, spanner.Statement{
-		SQL: `SELECT DISTINCT CHANGE_STREAM_NAME
-		      FROM INFORMATION_SCHEMA.CHANGE_STREAM_TABLES
-		      WHERE TABLE_SCHEMA = 'retcon' AND TABLE_NAME = 'Actions'
-		      ORDER BY CHANGE_STREAM_NAME`,
+	// Discover change streams explicitly tracking Retcon tracking columns on customer tables.
+	// Whole-table FOR <Table> streams do not appear here and do not block DROP COLUMN.
+	colIter := ro.Query(ctx, spanner.Statement{
+		SQL: `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, CHANGE_STREAM_NAME
+		      FROM INFORMATION_SCHEMA.CHANGE_STREAM_COLUMNS
+		      WHERE TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA', 'SPANNER_SYS', 'retcon')
+		        AND COLUMN_NAME IN ('RetconStepId', 'RetconCommitTs')
+		      ORDER BY TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, CHANGE_STREAM_NAME`,
 	})
-	defer actIter.Stop()
+	defer colIter.Stop()
+	seenColDep := make(map[TrackingColumnStreamDependency]bool)
 	for {
-		row, aErr := actIter.Next()
-		if aErr == iterator.Done {
-			if report.Retcon.LegacyActionObjects != nil {
-				sort.Strings(report.Retcon.LegacyActionObjects.ChangeStreams)
-			}
-			return nil
+		row, err := colIter.Next()
+		if err == iterator.Done {
+			break
 		}
-		if aErr != nil {
-			return fmt.Errorf("inspect change streams watching %s: %w", legacyTableActions, aErr)
+		if err != nil {
+			return fmt.Errorf("inspect change stream columns: %w", err)
 		}
-		var streamName string
-		if cErr := row.Columns(&streamName); cErr != nil {
-			return fmt.Errorf("scan legacy change stream name: %w", cErr)
+		var schema, tableName, colName, streamName string
+		if cErr := row.Columns(&schema, &tableName, &colName, &streamName); cErr != nil {
+			return fmt.Errorf("scan change stream column: %w", cErr)
 		}
-		report.Retcon.ensureLegacyActionObjects().ChangeStreams = append(report.Retcon.ensureLegacyActionObjects().ChangeStreams, streamName)
+		dep := TrackingColumnStreamDependency{
+			Table:      store.CanonicalTableName(schema, tableName),
+			Column:     colName,
+			StreamName: streamName,
+		}
+		if !seenColDep[dep] {
+			seenColDep[dep] = true
+			report.Retcon.TrackingColumnChangeStreams = append(report.Retcon.TrackingColumnChangeStreams, dep)
+		}
 	}
+	sort.Slice(report.Retcon.TrackingColumnChangeStreams, func(i, j int) bool {
+		a, b := report.Retcon.TrackingColumnChangeStreams[i], report.Retcon.TrackingColumnChangeStreams[j]
+		if a.Table != b.Table {
+			return a.Table < b.Table
+		}
+		if a.Column != b.Column {
+			return a.Column < b.Column
+		}
+		return a.StreamName < b.StreamName
+	})
+	return nil
 }
 
 func normalizeSpannerBaseType(spannerType string) string {

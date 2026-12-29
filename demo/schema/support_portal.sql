@@ -3,9 +3,9 @@
 -- schema/migrations/0001_retcon_core.sql and demo/schema/support_swarm.sql.
 --
 -- Does NOT alter Customers or remove existing columns/indexes.
--- Adds tracked business tables in the default schema (included in RetconChanges)
--- and untracked operational tables in the `portal` named schema (excluded from
--- RetconChanges and retcon.TrackedTables, with no RetconStepId/RetconCommitTs).
+-- Adds tracked business tables in the default schema and untracked operational
+-- tables in the `portal` named schema (excluded from retcon.TrackedTables, with
+-- no RetconStepId/RetconCommitTs).
 
 -- ---------------------------------------------------------------------------
 -- 1. Additive columns on existing tracked business tables
@@ -92,17 +92,7 @@ CREATE INDEX TicketsByOrder ON Tickets(OrderId);
 CREATE INDEX TicketsByRunTag ON Tickets(RunTag);
 
 -- ---------------------------------------------------------------------------
--- 4. Expand RetconChanges to watch all 10 business tables + recovery tables
---    Never watch retcon.StreamPartitions, retcon.DriftEvents, or portal.*.
--- ---------------------------------------------------------------------------
-
-ALTER CHANGE STREAM RetconChanges
-  SET FOR Customers, CustomerLinks, Tickets, Orders, Refunds, AgentMemory,
-          OrderItems, ShipmentEvents, CaseMessages, WorkReceipts,
-          retcon.Incidents, retcon.ReviewItems, retcon.QuarantinedRows;
-
--- ---------------------------------------------------------------------------
--- 5. Untracked operational schema `portal` (controller-owned state)
+-- 4. Untracked operational schema `portal` (controller-owned state)
 -- ---------------------------------------------------------------------------
 
 CREATE SCHEMA portal;

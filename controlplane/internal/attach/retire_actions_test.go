@@ -13,17 +13,18 @@ import (
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
+const legacyDefaultChangeStream = "RetconChanges"
+
 func sampleLegacyReport() *InspectReport {
 	rep := sampleAttachedReport()
 	rep.Retcon.ExistingTables = append(rep.Retcon.ExistingTables, legacyTableActions, legacyTableEscrowPolicies)
 	rep.Retcon.ExistingIndexes = append(rep.Retcon.ExistingIndexes, legacyIndexActionsByStatus, legacyIndexActionsByStep)
-	rep.Retcon.WatchedTables = append(rep.Retcon.WatchedTables, legacyTableActions)
 	rep.Retcon.LegacyActionObjects = &LegacyActionObjects{
 		Tables:         []string{legacyTableActions, legacyTableEscrowPolicies},
 		Indexes:        []string{legacyIndexActionsByStatus, legacyIndexActionsByStep},
 		Queues:         []string{legacyQueueAction},
 		GraphHasAction: true,
-		ChangeStreams:  []string{"CustomStream", store.DefaultChangeStream},
+		ChangeStreams:  []string{"CustomStream", legacyDefaultChangeStream},
 	}
 	return rep
 }
@@ -169,7 +170,7 @@ func TestBuildRetireActionsPlan_NoopBlockersAckAndDDLOrder(t *testing.T) {
 		EscrowPoliciesCount: 2,
 		ActionQueueCount:    2,
 		StreamWatchedTables: map[string][]string{
-			store.DefaultChangeStream: {"PrimaryItems", legacyTableActions, store.TableIncidents, store.TableQuarantinedRows, store.TableReviewItems},
+			legacyDefaultChangeStream: {"PrimaryItems", legacyTableActions, store.TableIncidents, store.TableQuarantinedRows, store.TableReviewItems},
 			"CustomStream":            {legacyTableActions},
 		},
 		PendingActionIDs:             []string{"a-pend"},

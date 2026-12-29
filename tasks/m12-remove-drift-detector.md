@@ -24,7 +24,7 @@ Retcon recovers **tracked agent work**, not arbitrary database activity. The SDK
   - **Scope:** Remove `cmd/detector`, `internal/drift`, dedicated dependencies, build targets, worker pools, IAM grants, notification settings, outputs, and lifecycle scripts. Update examples, demo acceptance checks, and deployed smoke tests. Preserve shared infrastructure and application-owned topics. Replace detector startup and drift assertions with checks of tracked recovery rather than skipping coverage.
   - **Done when:** Builds, Terraform plans, and test harnesses require no detector binary, worker, webhook, or quarantine topic. Guard triggers still open incidents and emit their own alerts.
 
-- [ ] **M12.4 Remove the Change Stream requirement and drift schema**
+- [x] **M12.4 Remove the Change Stream requirement and drift schema**
   - **Needs:** M12.3
   - **Files:** `schema/`, `controlplane/`, `sdk/`, `mcp/`, `demo/`, `e2e/`, `docs/contracts.md`, `docs/spanner-notes.md`
   - **Scope:** Omit `RetconChanges`, `retcon.DriftEvents`, `retcon.DriftRules`, and `retcon.StreamPartitions` from fresh installs. Synchronize embedded DDL, Go and Python contracts, fixtures, demo and portal bootstrap in one commit (D4). Retire stream options and watch-list management from onboarding. Preserve `retcon.Alerts`, `retcon.RetconGraph`, and database `version_retention_period`. Keep `retcon upgrade` additive; report legacy dependencies that block detach rather than silently dropping a stream.
