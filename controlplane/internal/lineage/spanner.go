@@ -50,9 +50,6 @@ const (
 	sqlLineageHandoffsByStep = `SELECT HandoffId, StepId, ToAgent, Status, ConsumedByStepId, ReplayOf, IncidentId, CreatedAt
 		      FROM retcon.Handoffs@{FORCE_INDEX=` + "`retcon.HandoffsByStep`" + `}
 		      WHERE StepId IN UNNEST(@stepIDs)`
-	sqlLineageActionsByStep = `SELECT ActionId, StepId, ActionType, Status, HoldUntil, SendingAt, SentAt, IncidentId, CreatedAt
-		      FROM retcon.Actions@{FORCE_INDEX=` + "`retcon.ActionsByStep`" + `}
-		      WHERE StepId IN UNNEST(@stepIDs)`
 	sqlRowCarryBatched = `WITH targets AS (
 		        SELECT t AS TableName, k AS RowKey, m AS MinTs, hu AS HasUpper, u AS UpperBound
 		        FROM UNNEST(@tables) AS t WITH OFFSET pos
@@ -74,15 +71,11 @@ const (
 )
 
 // QueryStatementsForPlanCheck returns the exact SQL statements executed by
-// lineage on Actions, Handoffs, QuarantinedRows, and StepInputs so integration
+// lineage on Handoffs, QuarantinedRows, and StepInputs so integration
 // tests can inspect their real Spanner query plans.
 func QueryStatementsForPlanCheck() map[string]spanner.Statement {
 	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 	return map[string]spanner.Statement{
-		"LineageActionsByStep": {
-			SQL:    sqlLineageActionsByStep,
-			Params: map[string]any{"stepIDs": []string{"step-1", "step-2"}},
-		},
 		"LineageHandoffsByStep": {
 			SQL:    sqlLineageHandoffsByStep,
 			Params: map[string]any{"stepIDs": []string{"step-1", "step-2"}},
@@ -219,52 +212,6 @@ func (r *spannerGraphReader) QueryHandoffs(ctx context.Context, stepIDs []string
 		}
 		h.CreatedAt = h.CreatedAt.UTC()
 		out = append(out, h)
-	}
-}
-
-func (r *spannerGraphReader) QueryActions(ctx context.Context, stepIDs []string) ([]Action, error) {
-	stmt := spanner.Statement{
-		SQL: sqlLineageActionsByStep,
-		Params: map[string]any{
-			"stepIDs": stepIDs,
-		},
-	}
-	iter := r.txn.Query(ctx, stmt)
-	defer iter.Stop()
-
-	var out []Action
-	for {
-		row, err := iter.Next()
-		if err == iterator.Done {
-			return out, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		var (
-			a          Action
-			sendingAt  spanner.NullTime
-			sentAt     spanner.NullTime
-			incidentID spanner.NullString
-		)
-		if err := row.Columns(
-			&a.ActionID, &a.StepID, &a.ActionType, &a.Status,
-			&a.HoldUntil, &sendingAt, &sentAt, &incidentID, &a.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		a.HoldUntil = a.HoldUntil.UTC()
-		if sendingAt.Valid {
-			a.SendingAt = sendingAt.Time.UTC()
-		}
-		if sentAt.Valid {
-			a.SentAt = sentAt.Time.UTC()
-		}
-		if incidentID.Valid {
-			a.IncidentID = incidentID.StringVal
-		}
-		a.CreatedAt = a.CreatedAt.UTC()
-		out = append(out, a)
 	}
 }
 

@@ -9,8 +9,8 @@ set -euo pipefail
 #   2. Build and push all 5 digest-pinned images (controlplane, dashboard, mcp, portal-backend, portal-web)
 #   3. Create/verify the isolated Spanner database via retcon-portal-bootstrap (fails closed on foreign DBs)
 #   4. Apply infra/terraform/live/support-portal (GCS backend prefix: retcon/support-portal)
-#   5. Render infra/support-portal.example.yaml with PORTAL_SINK_URL and run `retcon apply --apply`
-#   6. Refresh portal-mcp (so new named queries/escrow routes load) and seed catalog data
+#   5. Apply infra/support-portal.example.yaml via `retcon apply --apply`
+#   6. Refresh portal-mcp (so new named queries load) and seed catalog data
 #   7. Enable intake (and resume Cloud Tasks queue) once seeding succeeds, then print URLs
 
 usage() {
@@ -20,8 +20,9 @@ Usage: ./infra/portal-deploy.sh [OPTIONS]
 Options:
   --skip-build      Skip building container images (uses RETCON_*_IMAGE env vars, or existing TF outputs in --plan-only).
   --skip-bootstrap  Skip DB creation/verification and seeding (steps 3 and 6 seed).
-  --plan-only       Run terraform plan on live/support-portal without applying or building images.
-  --enable-intake   Ensure intake_enabled=true after apply (default: enabled after bootstrap/seed succeeds).
+  --plan-only        Run terraform plan on live/support-portal without applying or building images.
+  --allow-deletions  Allow terraform apply to destroy or replace existing resources.
+  --enable-intake    Ensure intake_enabled=true after apply (default: enabled after bootstrap/seed succeeds).
   -h, --help        Show this help message.
 
 Environment:
@@ -38,8 +39,9 @@ Environment:
   PORTAL_SUPERVISOR_EMAILS   Comma-separated supervisor emails for portal-web (default: RETCON_INVOKER_EMAIL)
   PORTAL_OPERATOR_USERS      Comma-separated IAP principals for portal-dashboard (default: PORTAL_STAFF_USERS)
   PORTAL_ENABLE_IAP          Enable Cloud Run native IAP (default: true)
-  PORTAL_WORKER_INSTANCES    Retcon detector/dispatcher worker pool instances (default: 1)
+  PORTAL_WORKER_INSTANCES    Retcon detector worker pool instances (default: 1)
   PORTAL_SCHEDULES_PAUSED    Pause Cloud Scheduler jobs (default: false)
+  RETCON_ALLOW_DELETIONS     Allow terraform apply to destroy or replace resources (default: false)
   RETCON_CONTROLPLANE_IMAGE  Required with --skip-build (unless --plan-only with existing state)
   RETCON_DASHBOARD_IMAGE     Required with --skip-build (unless --plan-only with existing state)
   RETCON_MCP_IMAGE           Required with --skip-build (unless --plan-only with existing state)
@@ -54,6 +56,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SKIP_BUILD=false
 SKIP_BOOTSTRAP=false
 PLAN_ONLY=false
+ALLOW_DELETIONS="${RETCON_ALLOW_DELETIONS:-false}"
 ENABLE_INTAKE_FLAG=false
 
 while [[ $# -gt 0 ]]; do
@@ -68,6 +71,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --plan-only)
       PLAN_ONLY=true
+      shift
+      ;;
+    --allow-deletions)
+      ALLOW_DELETIONS=true
       shift
       ;;
     --enable-intake)
@@ -162,6 +169,35 @@ init_portal() {
   terraform -chdir="${PORTAL_DIR}" init -reconfigure -input=false \
     -backend-config="bucket=${TFSTATE_BUCKET}" \
     -backend-config="prefix=retcon/support-portal"
+}
+
+apply_portal() {
+  local plan_file
+  plan_file="$(mktemp "${TMP_DIR}/portal.tfplan.XXXXXX")"
+  terraform -chdir="${PORTAL_DIR}" plan -out="${plan_file}" -input=false
+  local deletions
+  deletions="$(terraform -chdir="${PORTAL_DIR}" show -json "${plan_file}" | python3 - <<'PY'
+import json, sys
+plan = json.load(sys.stdin)
+for rc in plan.get("resource_changes") or []:
+    actions = (rc.get("change") or {}).get("actions") or []
+    if "delete" in actions:
+        addr = rc.get("address") or ""
+        if addr:
+            print(addr)
+PY
+)"
+  if [[ -n "${deletions}" && "${ALLOW_DELETIONS}" != true ]]; then
+    echo "Error: Terraform plan for infra/terraform/live/support-portal includes resource deletion(s):" >&2
+    while IFS= read -r addr; do
+      [[ -n "${addr}" ]] && echo "  - ${addr}" >&2
+    done <<< "${deletions}"
+    echo "Review the plan above and re-run with --allow-deletions (or RETCON_ALLOW_DELETIONS=true) to proceed." >&2
+    rm -f "${plan_file}"
+    exit 1
+  fi
+  terraform -chdir="${PORTAL_DIR}" apply -auto-approve -input=false "${plan_file}"
+  rm -f "${plan_file}"
 }
 
 export TF_VAR_project_id="${PROJECT}"
@@ -321,32 +357,17 @@ fi
 export TF_VAR_intake_enabled="${INITIAL_INTAKE}"
 
 init_portal
-terraform -chdir="${PORTAL_DIR}" apply -auto-approve -input=false
+apply_portal
 
-SINK_URL="$(terraform -chdir="${PORTAL_DIR}" output -raw sink_url)"
 QUEUE_NAME="$(terraform -chdir="${PORTAL_DIR}" output -raw queue_name)"
-if [[ -z "${SINK_URL}" ]]; then
-  echo "Error: Terraform output sink_url is empty." >&2
-  exit 1
-fi
 
-echo "[5/7] Rendering infra/support-portal.example.yaml and running 'retcon apply --apply'..."
-TMP_MANIFEST="${TMP_DIR}/support-portal.yaml"
-python3 - "${SCRIPT_DIR}/support-portal.example.yaml" "${TMP_MANIFEST}" "${SINK_URL}" <<'PY'
-import sys
-src, dst, sink_url = sys.argv[1:4]
-text = open(src, encoding="utf-8").read()
-text = text.replace("${PORTAL_SINK_URL}", sink_url)
-with open(dst, "w", encoding="utf-8") as fh:
-    fh.write(text)
-PY
+echo "[5/7] Applying infra/support-portal.example.yaml via 'retcon apply --apply'..."
 (
   cd "${REPO_ROOT}/controlplane"
   RETCON_SPANNER_PROJECT="${PROJECT}" \
   RETCON_SPANNER_INSTANCE="${INSTANCE}" \
   RETCON_PORTAL_DATABASE="${DATABASE}" \
-  PORTAL_SINK_URL="${SINK_URL}" \
-    go run ./cmd/retcon apply -f "${TMP_MANIFEST}" --apply
+    go run ./cmd/retcon apply -f "${SCRIPT_DIR}/support-portal.example.yaml" --apply
 )
 
 echo "[6/7] Refreshing '${NAME_PREFIX}-mcp' and seeding catalog data..."
@@ -375,7 +396,7 @@ fi
 
 if [[ "${FINAL_INTAKE}" == true && "${INITIAL_INTAKE}" != true ]]; then
   export TF_VAR_intake_enabled="true"
-  terraform -chdir="${PORTAL_DIR}" apply -auto-approve -input=false
+  apply_portal
 fi
 
 if [[ "${SCHEDULES_PAUSED}" != true ]]; then

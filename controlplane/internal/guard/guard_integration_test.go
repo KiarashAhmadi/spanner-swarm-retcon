@@ -95,7 +95,7 @@ func TestM7_4_I4_I6_I12_GuardRulesAndExternalTriggers_RealSpanner(t *testing.T) 
 
 	// -------------------------------------------------------------------------
 	// Scenario A: Breaching SQL rule in CONTAIN mode contains the cone once
-	// across repeated runs, cancels pending action (I4), leaves healthy step
+	// across repeated runs, cancels queued handoff (I4), leaves healthy step
 	// untouched (I6), and sends exactly one Slack alert.
 	// -------------------------------------------------------------------------
 	poisonRun := "guard-contain-" + suffix
@@ -116,19 +116,17 @@ func TestM7_4_I4_I6_I12_GuardRulesAndExternalTriggers_RealSpanner(t *testing.T) 
 			},
 		}},
 	})
-	actionID := uuid.NewString()
-	holdSec := int64(300)
+	handoffID := uuid.NewString()
 	s1 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID:    "guard-agent",
 		RunID:      poisonRun,
 		TurnSeq:    2,
 		PrevStepID: s0.StepID,
 		SnapshotTs: s0.CommitTs,
-		Actions: []testdb.ActionSpec{{
-			ActionID:    actionID,
-			ActionType:  "refund.issue",
-			Payload:     map[string]any{"amount": 500},
-			HoldSeconds: &holdSec,
+		Handoffs: []testdb.HandoffSpec{{
+			HandoffID: handoffID,
+			ToAgent:   "guard-downstream",
+			Payload:   map[string]any{"amount": 500},
 		}},
 	})
 	healthyStep := testdb.Commit(t, client, testdb.StepSpec{
@@ -220,8 +218,11 @@ func TestM7_4_I4_I6_I12_GuardRulesAndExternalTriggers_RealSpanner(t *testing.T) 
 	if got := readStepStatus(t, client, healthyStep.StepID); got != store.StepStatusClean {
 		t.Fatalf("healthyStep status = %q, want CLEAN (I6)", got)
 	}
-	if got := readActionStatus(t, client, actionID); got != store.ActionStatusCancelled {
-		t.Fatalf("action %s status = %q, want CANCELLED (I4)", actionID, got)
+	if got := readHandoffStatus(t, client, handoffID); got != store.HandoffStatusCancelled {
+		t.Fatalf("handoff %s status = %q, want CANCELLED (I4)", handoffID, got)
+	}
+	if cnt := countRows(t, client, "SELECT COUNT(*) FROM "+store.QueueHandoff+" WHERE HandoffId = @id", map[string]any{"id": handoffID}); cnt != 0 {
+		t.Fatalf("handoff %s still present in %s (count=%d), want 0 (I4)", handoffID, store.QueueHandoff, cnt)
 	}
 	if cnt := countRows(t, client, "SELECT COUNT(*) FROM retcon.Incidents WHERE FlaggedStepId = @s", map[string]any{"s": s0.StepID}); cnt != 1 {
 		t.Fatalf("incident count for s0 = %d, want 1", cnt)
@@ -392,20 +393,20 @@ func readStepStatus(t *testing.T, client *spanner.Client, stepID string) string 
 	return status
 }
 
-func readActionStatus(t *testing.T, client *spanner.Client, actionID string) string {
+func readHandoffStatus(t *testing.T, client *spanner.Client, handoffID string) string {
 	t.Helper()
 	row, err := client.Single().WithTimestampBound(spanner.StrongRead()).ReadRow(
 		context.Background(),
-		store.TableActions,
-		spanner.Key{actionID},
+		store.TableHandoffs,
+		spanner.Key{handoffID},
 		[]string{"Status"},
 	)
 	if err != nil {
-		t.Fatalf("read action %s status: %v", actionID, err)
+		t.Fatalf("read handoff %s status: %v", handoffID, err)
 	}
 	var status string
 	if err := row.Columns(&status); err != nil {
-		t.Fatalf("scan action %s status: %v", actionID, err)
+		t.Fatalf("scan handoff %s status: %v", handoffID, err)
 	}
 	return status
 }

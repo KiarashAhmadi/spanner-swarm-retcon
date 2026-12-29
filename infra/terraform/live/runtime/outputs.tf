@@ -18,10 +18,6 @@ output "detector_worker_pool_names" {
   value = module.retcon.detector_worker_pool_names
 }
 
-output "dispatcher_worker_pool_names" {
-  value = module.retcon.dispatcher_worker_pool_names
-}
-
 output "guard_job_names" {
   value = module.retcon.guard_job_names
 }
@@ -58,24 +54,8 @@ output "mcp_image" {
   value = var.mcp_image
 }
 
-output "smoke_sink_image" {
-  value = var.smoke_sink_image
-}
-
-output "smoke_sink_url" {
-  value = local.smoke_sink_enabled ? google_cloud_run_v2_service.smoke_sink[0].uri : null
-}
-
 output "smoke_subscriptions" {
   value = { for k, v in google_pubsub_subscription.smoke : k => v.name }
-}
-
-output "smoke_secret_name" {
-  value = var.smoke_fixtures ? google_secret_manager_secret.smoke_sink_token[0].secret_id : null
-}
-
-output "smoke_workflow_name" {
-  value = var.smoke_fixtures ? google_workflows_workflow.smoke_action_sink[0].name : null
 }
 
 output "smoke_agent_email" {

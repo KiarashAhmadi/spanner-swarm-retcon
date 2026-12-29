@@ -2,11 +2,9 @@ package config
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"regexp"
 	"sort"
@@ -47,24 +45,6 @@ var (
 		PolicyDeltaReconcile:  true,
 		PolicyReviewAlways:    true,
 		PolicyReadOnlyTracked: true,
-	}
-
-	validRiskTiers = map[string]bool{
-		store.RiskTierLow:    true,
-		store.RiskTierMedium: true,
-		store.RiskTierHigh:   true,
-	}
-
-	validHoldOps = map[string]bool{
-		">":      true,
-		">=":     true,
-		"<":      true,
-		"<=":     true,
-		"==":     true,
-		"!=":     true,
-		"in":     true,
-		"not_in": true,
-		"exists": true,
 	}
 )
 
@@ -117,6 +97,9 @@ func Parse(data []byte, getenv func(string) string) (*Config, error) {
 	if err := interpolateNodeValues(&doc, getenv); err != nil {
 		return nil, err
 	}
+	if err := rejectObsoleteFields(&doc); err != nil {
+		return nil, err
+	}
 
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
@@ -138,6 +121,88 @@ func Parse(data []byte, getenv func(string) string) (*Config, error) {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+func rejectObsoleteFields(doc *yaml.Node) error {
+	root := resolveAlias(doc)
+	if root != nil && root.Kind == yaml.DocumentNode {
+		if len(root.Content) == 0 {
+			return nil
+		}
+		root = resolveAlias(root.Content[0])
+	}
+	if root == nil || root.Kind != yaml.MappingNode {
+		return nil
+	}
+	rawDBs, ok := mappingValue(root, "databases")
+	if !ok {
+		return nil
+	}
+	dbs := resolveAlias(rawDBs)
+	if dbs == nil || dbs.Kind != yaml.SequenceNode {
+		return nil
+	}
+	for i, rawDB := range dbs.Content {
+		dbNode := resolveAlias(rawDB)
+		if dbNode == nil || dbNode.Kind != yaml.MappingNode {
+			continue
+		}
+		if _, ok := mappingValue(dbNode, "escrow"); ok {
+			return fmt.Errorf("retcon.yaml: databases[%d].escrow is no longer supported; external actions were removed in M11 (D34); remove the escrow block — see infra/README.md, \"Removing external actions (M11 cutover runbook)\"", i)
+		}
+		rawTables, ok := mappingValue(dbNode, "tables")
+		if !ok {
+			continue
+		}
+		tables := resolveAlias(rawTables)
+		if tables == nil || tables.Kind != yaml.SequenceNode {
+			continue
+		}
+		for j, rawTbl := range tables.Content {
+			tblNode := resolveAlias(rawTbl)
+			if tblNode == nil || tblNode.Kind != yaml.MappingNode {
+				continue
+			}
+			rawRev, ok := mappingValue(tblNode, "reversal")
+			if !ok {
+				continue
+			}
+			revNode := resolveAlias(rawRev)
+			if revNode == nil || revNode.Kind != yaml.MappingNode {
+				continue
+			}
+			if _, ok := mappingValue(revNode, "action_type"); ok {
+				return fmt.Errorf("retcon.yaml: databases[%d].tables[%d].reversal.action_type is no longer supported; external actions were removed in M11 (D34); migrate to mode: ROW or another recovery policy — see infra/README.md, \"Removing external actions (M11 cutover runbook)\"", i, j)
+			}
+			if rawMode, ok := mappingValue(revNode, "mode"); ok {
+				modeNode := resolveAlias(rawMode)
+				if modeNode != nil && modeNode.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(modeNode.Value), "ACTION") {
+					return fmt.Errorf("retcon.yaml: databases[%d].tables[%d].reversal.mode \"ACTION\" is no longer supported; external actions were removed in M11 (D34); migrate to mode: ROW or another recovery policy — see infra/README.md, \"Removing external actions (M11 cutover runbook)\"", i, j)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func resolveAlias(n *yaml.Node) *yaml.Node {
+	for n != nil && n.Kind == yaml.AliasNode {
+		n = n.Alias
+	}
+	return n
+}
+
+func mappingValue(m *yaml.Node, key string) (*yaml.Node, bool) {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil, false
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		k := m.Content[i]
+		if k.Kind == yaml.ScalarNode && k.Value == key {
+			return m.Content[i+1], true
+		}
+	}
+	return nil, false
 }
 
 func checkDuplicateKeys(n *yaml.Node) error {
@@ -344,25 +409,6 @@ func (db *DatabaseConfig) normalizeAndValidate() error {
 		tableTracking[tbl.Name] = tbl.Tracking
 	}
 
-	// Escrow
-	if db.Escrow != nil {
-		seenActions := make(map[string]bool, len(db.Escrow.Routes))
-		for i := range db.Escrow.Routes {
-			r := &db.Escrow.Routes[i]
-			if err := r.normalizeAndValidate(); err != nil {
-				label := r.ActionType
-				if label == "" {
-					label = fmt.Sprintf("#%d", i)
-				}
-				return fmt.Errorf("escrow.routes[%s]: %w", label, err)
-			}
-			if seenActions[r.ActionType] {
-				return fmt.Errorf("duplicate escrow action_type %q", r.ActionType)
-			}
-			seenActions[r.ActionType] = true
-		}
-	}
-
 	// Drift
 	if db.Drift != nil {
 		if err := db.Drift.normalizeAndValidate(); err != nil {
@@ -489,13 +535,9 @@ func (r *ReversalConfig) normalizeAndValidate() error {
 	r.Mode = strings.ToUpper(strings.TrimSpace(r.Mode))
 	r.ReferenceColumn = strings.TrimSpace(r.ReferenceColumn)
 	r.IncidentColumn = strings.TrimSpace(r.IncidentColumn)
-	r.ActionType = strings.TrimSpace(r.ActionType)
 
 	switch r.Mode {
 	case ReversalModeRow:
-		if r.ActionType != "" {
-			return errors.New("action_type is only allowed when mode is ACTION")
-		}
 		seen := make(map[string]bool, len(r.NegateColumns))
 		for i, col := range r.NegateColumns {
 			c := strings.TrimSpace(col)
@@ -533,205 +575,8 @@ func (r *ReversalConfig) normalizeAndValidate() error {
 			return errors.New("ROW reversal requires at least one of negate_columns, key_columns, or set_columns")
 		}
 
-	case ReversalModeAction:
-		if r.ActionType == "" || len(r.ActionType) > 64 {
-			return errors.New("action_type (1-64 chars) is required when mode is ACTION")
-		}
-		if len(r.NegateColumns) > 0 || len(r.KeyColumns) > 0 || len(r.SetColumns) > 0 || r.ReferenceColumn != "" || r.IncidentColumn != "" {
-			return errors.New("row reversal fields are not allowed when mode is ACTION")
-		}
-
 	default:
-		return fmt.Errorf("invalid mode %q (expected ROW or ACTION)", r.Mode)
-	}
-	return nil
-}
-
-func (r *EscrowRouteConfig) normalizeAndValidate() error {
-	r.ActionType = strings.TrimSpace(r.ActionType)
-	if r.ActionType == "" || len(r.ActionType) > 64 {
-		return errors.New("action_type must be 1-64 characters")
-	}
-
-	tier := strings.ToUpper(strings.TrimSpace(r.RiskTier))
-	if tier == "" {
-		tier = store.RiskTierMedium
-	}
-	if !validRiskTiers[tier] {
-		return fmt.Errorf("invalid risk_tier %q (expected LOW, MEDIUM, or HIGH)", r.RiskTier)
-	}
-	r.RiskTier = tier
-
-	if r.HoldSeconds == nil {
-		def := store.DefaultHoldSeconds
-		r.HoldSeconds = &def
-	} else if *r.HoldSeconds < 0 {
-		return fmt.Errorf("hold_seconds must be >= 0 (got %d)", *r.HoldSeconds)
-	}
-
-	if r.Sink != nil {
-		if err := r.Sink.normalizeAndValidate(); err != nil {
-			return fmt.Errorf("sink: %w", err)
-		}
-	}
-	if r.CompensationSink != nil {
-		if err := r.CompensationSink.normalizeAndValidate(); err != nil {
-			return fmt.Errorf("compensation_sink: %w", err)
-		}
-	}
-
-	for i := range r.HoldRules {
-		if err := r.HoldRules[i].normalizeAndValidate(); err != nil {
-			return fmt.Errorf("hold_rules[%d]: %w", i, err)
-		}
-	}
-	return nil
-}
-
-func (s *SinkConfig) normalizeAndValidate() error {
-	t := strings.ToUpper(strings.TrimSpace(s.Type))
-	if t == "WORKFLOWS" {
-		t = SinkTypeWorkflow
-	}
-	s.Type = t
-	s.Topic = strings.TrimSpace(s.Topic)
-	s.Project = strings.TrimSpace(s.Project)
-	s.URL = strings.TrimSpace(s.URL)
-	s.Auth = strings.ToLower(strings.TrimSpace(s.Auth))
-	s.Audience = strings.TrimSpace(s.Audience)
-	s.Secret = strings.TrimSpace(s.Secret)
-	s.Workflow = strings.TrimSpace(s.Workflow)
-	s.Location = strings.TrimSpace(s.Location)
-	s.Region = strings.TrimSpace(s.Region)
-
-	switch s.Type {
-	case SinkTypePubSub:
-		if s.Topic == "" {
-			return errors.New("pubsub sink requires topic")
-		}
-		if s.URL != "" || s.Auth != "" || s.Audience != "" || s.Secret != "" || len(s.Headers) > 0 || s.Workflow != "" || s.Location != "" || s.Region != "" {
-			return errors.New("pubsub sink only allows type, topic, and project")
-		}
-
-	case SinkTypeHTTP:
-		if s.URL == "" {
-			return errors.New("http sink requires url")
-		}
-		u, err := url.Parse(s.URL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("invalid http sink url %q", s.URL)
-		}
-		if s.Auth == "" {
-			s.Auth = HTTPAuthNone
-		}
-		switch s.Auth {
-		case HTTPAuthNone:
-			if s.Secret != "" || s.Audience != "" {
-				return errors.New("http sink with auth=none cannot set audience or secret")
-			}
-		case HTTPAuthOIDC:
-			if s.Secret != "" {
-				return errors.New("http sink with auth=oidc cannot set secret")
-			}
-		case HTTPAuthSecret:
-			if s.Secret == "" {
-				return errors.New("http sink with auth=secret requires secret")
-			}
-			if s.Audience != "" {
-				return errors.New("http sink with auth=secret cannot set audience")
-			}
-		default:
-			return fmt.Errorf("invalid http sink auth %q (expected none, oidc, or secret)", s.Auth)
-		}
-		if s.Topic != "" || s.Project != "" || s.Workflow != "" || s.Location != "" || s.Region != "" {
-			return errors.New("http sink only allows type, url, auth, audience, secret, and headers")
-		}
-
-	case SinkTypeWorkflow:
-		if s.Workflow == "" {
-			return errors.New("workflow sink requires workflow")
-		}
-		if s.Location != "" && s.Region != "" && s.Location != s.Region {
-			return errors.New("workflow sink cannot set conflicting location and region")
-		}
-		if s.Location == "" && s.Region != "" {
-			s.Location = s.Region
-		}
-		s.Region = ""
-		if s.Topic != "" || s.URL != "" || s.Auth != "" || s.Audience != "" || s.Secret != "" || len(s.Headers) > 0 {
-			return errors.New("workflow sink only allows type, workflow, project, and location/region")
-		}
-
-	case SinkTypeLog:
-		if s.Topic != "" || s.Project != "" || s.URL != "" || s.Auth != "" || s.Audience != "" || s.Secret != "" || len(s.Headers) > 0 || s.Workflow != "" || s.Location != "" || s.Region != "" {
-			return errors.New("log sink does not accept extra fields")
-		}
-
-	default:
-		return fmt.Errorf("invalid sink type %q (expected pubsub, http, workflow, or log)", s.Type)
-	}
-	return nil
-}
-
-// ToConfigMap builds the canonical SinkConfig JSON object stored in
-// retcon.EscrowPolicies.SinkConfig / CompensationSinkConfig.
-func (s *SinkConfig) ToConfigMap() map[string]any {
-	if s == nil {
-		return nil
-	}
-	m := make(map[string]any)
-	switch s.Type {
-	case SinkTypePubSub:
-		m["topic"] = s.Topic
-		if s.Project != "" {
-			m["project"] = s.Project
-		}
-	case SinkTypeHTTP:
-		m["url"] = s.URL
-		if s.Auth != "" && s.Auth != HTTPAuthNone {
-			m["auth"] = s.Auth
-		}
-		if s.Audience != "" {
-			m["audience"] = s.Audience
-		}
-		if s.Secret != "" {
-			m["secret"] = s.Secret
-		}
-		if len(s.Headers) > 0 {
-			m["headers"] = s.Headers
-		}
-	case SinkTypeWorkflow:
-		m["workflow"] = s.Workflow
-		if s.Project != "" {
-			m["project"] = s.Project
-		}
-		if s.Location != "" {
-			m["location"] = s.Location
-		}
-	case SinkTypeLog:
-		// empty object {}
-	}
-	return m
-}
-
-func (h *HoldRuleConfig) normalizeAndValidate() error {
-	h.Path = strings.TrimSpace(h.Path)
-	h.Op = strings.ToLower(strings.TrimSpace(h.Op))
-	if h.Path == "" {
-		return errors.New("path is required")
-	}
-	if !validHoldOps[h.Op] {
-		return fmt.Errorf("invalid op %q", h.Op)
-	}
-	if h.Op != "exists" && h.Value == nil {
-		return fmt.Errorf("value is required for op %q", h.Op)
-	}
-	if h.HoldSeconds < 0 {
-		return fmt.Errorf("hold_seconds must be >= 0 (got %d)", h.HoldSeconds)
-	}
-	// Ensure value is JSON-serializable.
-	if _, err := json.Marshal(h.Value); err != nil {
-		return fmt.Errorf("value is not JSON-serializable: %w", err)
+		return fmt.Errorf("invalid mode %q (expected ROW)", r.Mode)
 	}
 	return nil
 }

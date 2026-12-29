@@ -43,7 +43,7 @@ func (s *Service) newStrongSingle() (*spanner.ReadOnlyTransaction, error) {
 }
 
 // GetOverview returns a consistent strong-read snapshot of system-wide KPIs,
-// newest compensation-required actions, newest drift events, and stream partitions.
+// newest drift events, and stream partitions.
 func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 	ro, err := s.newStrongRO()
 	if err != nil {
@@ -59,13 +59,6 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 		store.IncidentPhaseReview:     0,
 		store.IncidentPhaseResolved:   0,
 	}
-	actionsByStatus := map[string]int64{
-		store.ActionStatusPending:              0,
-		store.ActionStatusSending:              0,
-		store.ActionStatusSent:                 0,
-		store.ActionStatusCancelled:            0,
-		store.ActionStatusCompensationRequired: 0,
-	}
 
 	var (
 		wg                    sync.WaitGroup
@@ -77,7 +70,6 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 		openAlerts            int64
 		totalSteps            int64
 		quarantinedSteps      int64
-		compActions           = []ActionSummary{}
 		recentDrift           = []DriftEvent{}
 		partitions            = []PartitionStatus{}
 	)
@@ -125,21 +117,6 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 		}
 		mu.Lock()
 		openReviews = n
-		mu.Unlock()
-		return nil
-	})
-
-	run(func() error {
-		counts, e := queryGroupCounts(ctx, ro, spanner.Statement{
-			SQL: "SELECT Status, COUNT(*) FROM retcon.Actions GROUP BY Status",
-		})
-		if e != nil {
-			return fmt.Errorf("overview actions_by_status: %w", e)
-		}
-		mu.Lock()
-		for k, v := range counts {
-			actionsByStatus[k] = v
-		}
 		mu.Unlock()
 		return nil
 	})
@@ -200,28 +177,6 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 		mu.Lock()
 		totalSteps = total
 		quarantinedSteps = q
-		mu.Unlock()
-		return nil
-	})
-
-	run(func() error {
-		stmt := spanner.Statement{
-			SQL: `SELECT ActionId, StepId, ActionType, Payload, Status, HoldUntil, SendingAt, SentAt, IncidentId, CreatedAt
-			      FROM retcon.Actions@{FORCE_INDEX=` + "`retcon.ActionsByStatus`" + `}
-			      WHERE Status = @status
-			      ORDER BY CreatedAt DESC, ActionId DESC
-			      LIMIT @limit`,
-			Params: map[string]any{
-				"status": store.ActionStatusCompensationRequired,
-				"limit":  int64(OverviewRecentLimit),
-			},
-		}
-		got, e := queryActions(ctx, ro, stmt)
-		if e != nil {
-			return fmt.Errorf("overview compensation_actions: %w", e)
-		}
-		mu.Lock()
-		compActions = got
 		mu.Unlock()
 		return nil
 	})
@@ -321,13 +276,11 @@ func (s *Service) GetOverview(ctx context.Context) (*Overview, error) {
 		AsOf:                  asOf,
 		IncidentsByPhase:      incidentsByPhase,
 		OpenReviews:           openReviews,
-		ActionsByStatus:       actionsByStatus,
 		ActiveQuarantinedRows: activeQuarantinedRows,
 		TotalDriftEvents:      totalDriftEvents,
 		OpenAlerts:            openAlerts,
 		TotalSteps:            totalSteps,
 		QuarantinedSteps:      quarantinedSteps,
-		CompensationActions:   compActions,
 		RecentDrift:           recentDrift,
 		Partitions:            partitions,
 	}, nil
@@ -553,7 +506,7 @@ func (s *Service) ListSteps(ctx context.Context, filter StepFilter) (*StepList, 
 }
 
 // GetStep returns full metadata, conversation links, inputs, scopes, writes,
-// outgoing handoffs, and queued actions for a single step (ErrStepNotFound if missing).
+// and outgoing handoffs for a single step (ErrStepNotFound if missing).
 func (s *Service) GetStep(ctx context.Context, stepID string) (*StepDetail, error) {
 	if stepID == "" {
 		return nil, fmt.Errorf("%w: step_id is required", ErrInvalidInput)
@@ -584,7 +537,6 @@ func (s *Service) GetStep(ctx context.Context, stepID string) (*StepDetail, erro
 		Scopes:      []StepScope{},
 		Writes:      []StepWrite{},
 		Handoffs:    []HandoffSummary{},
-		Actions:     []ActionSummary{},
 	}
 
 	var (
@@ -751,23 +703,6 @@ func (s *Service) GetStep(ctx context.Context, stepID string) (*StepDetail, erro
 		}
 		mu.Lock()
 		detail.Handoffs = got
-		mu.Unlock()
-		return nil
-	})
-
-	run(func() error {
-		got, e := queryActions(ctx, ro, spanner.Statement{
-			SQL: `SELECT ActionId, StepId, ActionType, Payload, Status, HoldUntil, SendingAt, SentAt, IncidentId, CreatedAt
-			      FROM retcon.Actions@{FORCE_INDEX=` + "`retcon.ActionsByStep`" + `}
-			      WHERE StepId = @stepID
-			      ORDER BY CreatedAt ASC, ActionId ASC`,
-			Params: map[string]any{"stepID": stepID},
-		})
-		if e != nil {
-			return fmt.Errorf("get step actions: %w", e)
-		}
-		mu.Lock()
-		detail.Actions = got
 		mu.Unlock()
 		return nil
 	})
@@ -1242,50 +1177,6 @@ func scanStepSummary(row *spanner.Row) (StepSummary, error) {
 		st.QuarantinedAt = &t
 	}
 	return st, nil
-}
-
-func queryActions(ctx context.Context, ro *spanner.ReadOnlyTransaction, stmt spanner.Statement) ([]ActionSummary, error) {
-	iter := ro.Query(ctx, stmt)
-	defer iter.Stop()
-
-	out := []ActionSummary{}
-	for {
-		row, err := iter.Next()
-		if err == iterator.Done {
-			return out, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		var (
-			a          ActionSummary
-			payload    spanner.NullJSON
-			sendingAt  spanner.NullTime
-			sentAt     spanner.NullTime
-			incidentID spanner.NullString
-		)
-		if err := row.Columns(
-			&a.ActionID, &a.StepID, &a.ActionType, &payload, &a.Status,
-			&a.HoldUntil, &sendingAt, &sentAt, &incidentID, &a.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		a.Payload = unwrapJSON(payload)
-		a.HoldUntil = a.HoldUntil.UTC()
-		if sendingAt.Valid {
-			t := sendingAt.Time.UTC()
-			a.SendingAt = &t
-		}
-		if sentAt.Valid {
-			t := sentAt.Time.UTC()
-			a.SentAt = &t
-		}
-		if incidentID.Valid {
-			a.IncidentID = incidentID.StringVal
-		}
-		a.CreatedAt = a.CreatedAt.UTC()
-		out = append(out, a)
-	}
 }
 
 func queryHandoffs(ctx context.Context, ro *spanner.ReadOnlyTransaction, stmt spanner.Statement) ([]HandoffSummary, error) {
@@ -1765,15 +1656,6 @@ func (r *spannerLineageReader) QueryHandoffsBySteps(ctx context.Context, stepIDs
 	return queryHandoffs(ctx, r.txn, spanner.Statement{
 		SQL: `SELECT HandoffId, StepId, ToAgent, Payload, Status, ConsumedByStepId, ReplayOf, IncidentId, CreatedAt
 		      FROM retcon.Handoffs@{FORCE_INDEX=` + "`retcon.HandoffsByStep`" + `}
-		      WHERE StepId IN UNNEST(@stepIDs)`,
-		Params: map[string]any{"stepIDs": stepIDs},
-	})
-}
-
-func (r *spannerLineageReader) QueryActionsBySteps(ctx context.Context, stepIDs []string) ([]ActionSummary, error) {
-	return queryActions(ctx, r.txn, spanner.Statement{
-		SQL: `SELECT ActionId, StepId, ActionType, Payload, Status, HoldUntil, SendingAt, SentAt, IncidentId, CreatedAt
-		      FROM retcon.Actions@{FORCE_INDEX=` + "`retcon.ActionsByStep`" + `}
 		      WHERE StepId IN UNNEST(@stepIDs)`,
 		Params: map[string]any{"stepIDs": stepIDs},
 	})

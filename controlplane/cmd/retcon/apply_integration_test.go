@@ -34,7 +34,7 @@ func randomConfigDBID(t *testing.T) string {
 	return "rt_cfg_" + hex.EncodeToString(b[:])
 }
 
-func TestM8_2_I6_I9_I12_RetconApplyDryRunApplyIdempotencyAndPrune(t *testing.T) {
+func TestM8_2_I6_I12_RetconApplyDryRunApplyIdempotencyAndPrune(t *testing.T) {
 	project := strings.TrimSpace(os.Getenv("RETCON_SPANNER_PROJECT"))
 	instance := strings.TrimSpace(os.Getenv("RETCON_SPANNER_INSTANCE"))
 	if project == "" || instance == "" {
@@ -131,20 +131,6 @@ databases:
       - name: ledger.ComplianceTags
         tracking: sidecar
         policy: READ_ONLY_TRACKED
-    escrow:
-      routes:
-        - action_type: wire.transfer
-          risk_tier: HIGH
-          hold_seconds: 900
-          sink:
-            type: pubsub
-            topic: retcon-actions
-          hold_rules:
-            - path: amount
-              op: ">="
-              value: 1000
-              hold_seconds: 86400
-              require_approval: true
     drift:
       trusted_tags:
         - tag: core-batch
@@ -208,7 +194,6 @@ databases:
 		"CREATE OR REPLACE VIEW `Accounts_Clean`",
 		"+ [add] retcon.TrackedTables Accounts",
 		"+ [add] retcon.TablePolicies Accounts",
-		"+ [add] retcon.EscrowPolicies wire.transfer",
 		"+ [add] retcon.DriftRules (*, core-batch)",
 		"+ [add] retcon.GuardRules neg-balance",
 		"+ [add] retcon.NamedQueries account_entries",
@@ -267,12 +252,9 @@ databases:
 		}
 	}
 
-	// 5. Seed GuardRules.LastRunAt, an unmanaged DriftRules row (I6), and a
-	// pre-existing sent COMPENSATION_REQUIRED action (I9), then update manifest
-	// to add compensation_sink and change guard interval.
+	// 5. Seed GuardRules.LastRunAt and unmanaged DriftRules / NamedQueries rows (I6),
+	// then update manifest to change guard interval and named query max_rows.
 	lastRunTs := time.Now().UTC().Truncate(time.Microsecond)
-	stepID := uuid.NewString()
-	actionID := uuid.NewString()
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
 		spanner.UpdateMap("retcon.GuardRules", map[string]any{
 			"RuleName":  "neg-balance",
@@ -283,16 +265,6 @@ databases:
 			"TransactionTag": "manual-tag",
 			"Disposition":    "TRUSTED",
 			"UpdatedAt":      spanner.CommitTimestamp,
-		}),
-		spanner.InsertMap(store.TableActions, map[string]any{
-			"ActionId":   actionID,
-			"StepId":     stepID,
-			"ActionType": "wire.transfer",
-			"Payload":    spanner.NullJSON{Value: map[string]any{"amount": 500}, Valid: true},
-			"Status":     store.ActionStatusCompensationRequired,
-			"HoldUntil":  lastRunTs,
-			"SentAt":     spanner.CommitTimestamp,
-			"CreatedAt":  spanner.CommitTimestamp,
 		}),
 		spanner.InsertMap(store.TableNamedQueries, map[string]any{
 			"QueryName":   "manual_query",
@@ -307,27 +279,19 @@ databases:
 		t.Fatalf("seed update scenario: %v", err)
 	}
 
-	manifestV2 := strings.Replace(manifestV1,
-		"            topic: retcon-actions\n",
-		"            topic: retcon-actions\n          compensation_sink:\n            type: pubsub\n            topic: retcon-compensations\n",
-		1,
-	)
-	manifestV2 = strings.Replace(manifestV2, "interval: 60s", "interval: 120s", 1)
+	manifestV2 := strings.Replace(manifestV1, "interval: 60s", "interval: 120s", 1)
 	manifestV2 = strings.Replace(manifestV2, "max_rows: 100", "max_rows: 250", 1)
 	if err := os.WriteFile(manifestPath, []byte(manifestV2), 0o600); err != nil {
 		t.Fatalf("WriteFile v2: %v", err)
 	}
 
-	// Dry-run v2: must show compensable action notice (I9), changes for escrow+guard, and NOT delete manual-tag (I6).
+	// Dry-run v2: must show guard and named query changes and NOT delete manual-tag (I6).
 	stdout.Reset()
 	stderr.Reset()
 	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--dry-run"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply dry-run v2 exit=%d stderr=%q", code, stderr.String())
 	}
 	dryV2 := stdout.String()
-	if !strings.Contains(dryV2, "makes 1 existing COMPENSATION_REQUIRED action(s) eligible") {
-		t.Errorf("expected compensable action notice in dry-run v2:\n%s", dryV2)
-	}
 	if strings.Contains(dryV2, "manual-tag") {
 		t.Errorf("I6: dry-run without --prune must not remove unmanaged manual-tag:\n%s", dryV2)
 	}
@@ -338,14 +302,11 @@ databases:
 		t.Errorf("expected NamedQueries account_entries update in dry-run v2:\n%s", dryV2)
 	}
 
-	// Apply v2: prints notice before applying, preserves LastRunAt and manual-tag.
+	// Apply v2: preserves LastRunAt and manual-tag.
 	stdout.Reset()
 	stderr.Reset()
 	if code := run([]string{"apply", "-f", manifestPath, "--database=brownfield-test", "--apply"}, env, &stdout, &stderr); code != 0 {
 		t.Fatalf("retcon apply v2 exit=%d stderr=%q", code, stderr.String())
-	}
-	if !strings.Contains(stdout.String(), "makes 1 existing COMPENSATION_REQUIRED action(s) eligible") {
-		t.Errorf("expected compensable action notice before apply v2:\n%s", stdout.String())
 	}
 
 	// Verify GuardRules.LastRunAt was preserved.

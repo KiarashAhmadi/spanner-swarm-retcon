@@ -65,29 +65,13 @@ type Overview struct {
 	AsOf                  time.Time         `json:"as_of"`
 	IncidentsByPhase      map[string]int64  `json:"incidents_by_phase"`
 	OpenReviews           int64             `json:"open_reviews"`
-	ActionsByStatus       map[string]int64  `json:"actions_by_status"`
 	ActiveQuarantinedRows int64             `json:"active_quarantined_rows"`
 	TotalDriftEvents      int64             `json:"total_drift_events"`
 	OpenAlerts            int64             `json:"open_alerts"`
 	TotalSteps            int64             `json:"total_steps"`
 	QuarantinedSteps      int64             `json:"quarantined_steps"`
-	CompensationActions   []ActionSummary   `json:"compensation_actions"`
 	RecentDrift           []DriftEvent      `json:"recent_drift"`
 	Partitions            []PartitionStatus `json:"partitions"`
-}
-
-// ActionSummary describes an entry from Actions.
-type ActionSummary struct {
-	ActionID   string     `json:"action_id"`
-	StepID     string     `json:"step_id"`
-	ActionType string     `json:"action_type"`
-	Payload    any        `json:"payload"`
-	Status     string     `json:"status"`
-	HoldUntil  time.Time  `json:"hold_until"`
-	SendingAt  *time.Time `json:"sending_at,omitempty"`
-	SentAt     *time.Time `json:"sent_at,omitempty"`
-	IncidentID string     `json:"incident_id,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
 }
 
 // HandoffSummary describes an entry from Handoffs.
@@ -210,7 +194,6 @@ type StepDetail struct {
 	Scopes      []StepScope      `json:"scopes"`
 	Writes      []StepWrite      `json:"writes"`
 	Handoffs    []HandoffSummary `json:"handoffs"`
-	Actions     []ActionSummary  `json:"actions"`
 }
 
 // LineageOptions configures GET /v1/lineage/{step_id}.
@@ -269,7 +252,6 @@ type LineageGraph struct {
 	Edges      []LineageEdge    `json:"edges"`
 	Rows       []LineageRow     `json:"rows"`
 	Handoffs   []HandoffSummary `json:"handoffs"`
-	Actions    []ActionSummary  `json:"actions"`
 }
 
 // TableColumn describes a non-generated data column of a business table.

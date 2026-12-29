@@ -169,3 +169,49 @@ func TestAPI_HealthIncidentsAndResume(t *testing.T) {
 		t.Fatalf("resolvedIDs = %v, want [inc-resolve]", resolvedIDs)
 	}
 }
+
+func TestM11_4_RemovedActionRoutesReturn404(t *testing.T) {
+	srv := NewServer(nil)
+	multi, err := NewMultiServer([]DatabaseServer{
+		{ID: "db1", Server: NewServer(nil)},
+	})
+	if err != nil {
+		t.Fatalf("NewMultiServer: %v", err)
+	}
+
+	routes := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/v1/actions", ""},
+		{http.MethodPost, "/v1/actions/a1/approval", `{"decision":"approve","decided_by":"op@example.com"}`},
+		{http.MethodGet, "/v1/db/db1/actions", ""},
+		{http.MethodPost, "/v1/db/db1/actions/a1/approval", `{"decision":"approve","decided_by":"op@example.com"}`},
+	}
+
+	handlers := []struct {
+		name string
+		h    http.Handler
+	}{
+		{"Server", srv},
+		{"MultiServer", multi},
+	}
+
+	for _, hd := range handlers {
+		for _, tc := range routes {
+			var body *bytes.Reader
+			if tc.body != "" {
+				body = bytes.NewReader([]byte(tc.body))
+			} else {
+				body = bytes.NewReader(nil)
+			}
+			req := httptest.NewRequest(tc.method, tc.path, body)
+			rec := httptest.NewRecorder()
+			hd.h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("%s %s %s = %d, want 404 (body=%s)", hd.name, tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+		}
+	}
+}

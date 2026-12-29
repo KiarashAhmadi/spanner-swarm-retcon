@@ -11,8 +11,10 @@ import (
 )
 
 // ReversalConfig describes how APPEND_REVERSAL builds a compensating reversal
-// row (mode="ROW") or enqueues a compensating external action (mode="ACTION")
-// without domain-specific Go code.
+// row (mode="ROW") without domain-specific Go code. Legacy stored rows with
+// mode="ACTION" (and obsolete keys such as action_type) are still decoded
+// leniently so LoadCatalog does not fail and resolve can route them to review
+// (D34).
 type ReversalConfig struct {
 	Mode            string            `json:"mode,omitempty"`
 	NegateColumns   []string          `json:"negate_columns,omitempty"`
@@ -20,7 +22,6 @@ type ReversalConfig struct {
 	SetColumns      map[string]any    `json:"set_columns,omitempty"`
 	ReferenceColumn string            `json:"reference_column,omitempty"`
 	IncidentColumn  string            `json:"incident_column,omitempty"`
-	ActionType      string            `json:"action_type,omitempty"`
 }
 
 // EffectiveMode returns the normalized uppercase mode ("ROW" by default).

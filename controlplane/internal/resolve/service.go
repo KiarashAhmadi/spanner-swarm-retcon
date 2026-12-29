@@ -28,16 +28,6 @@ func ConeInputFromLineage(c *lineage.Cone) ConeInput {
 			CommitTimes: append([]time.Time(nil), r.CommitTimes...),
 		}
 	}
-	actions := make([]ActionPreview, len(c.Actions))
-	for i, a := range c.Actions {
-		actions[i] = ActionPreview{
-			ActionID:       a.ActionID,
-			StepID:         a.StepID,
-			ActionType:     a.ActionType,
-			CurrentStatus:  a.Status,
-			PlannedOutcome: PlanActionOutcome(a.Status),
-		}
-	}
 	handoffs := make([]HandoffPreview, len(c.Handoffs))
 	for i, h := range c.Handoffs {
 		handoffs[i] = HandoffPreview{
@@ -51,7 +41,6 @@ func ConeInputFromLineage(c *lineage.Cone) ConeInput {
 	return ConeInput{
 		Steps:    c.StepIDs(),
 		Rows:     rows,
-		Actions:  actions,
 		Handoffs: handoffs,
 	}
 }

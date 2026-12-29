@@ -8,7 +8,6 @@ import (
 
 	"cloud.google.com/go/spanner"
 	"github.com/google/uuid"
-	"google.golang.org/grpc/codes"
 
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
@@ -49,16 +48,6 @@ type HandoffSpec struct {
 	Payload   map[string]any
 }
 
-// ActionSpec describes an outgoing external action written to Actions (+ ActionQueue when PENDING).
-type ActionSpec struct {
-	ActionID    string // auto-generated UUID if empty
-	ActionType  string
-	Payload     map[string]any
-	Status      string     // defaults to store.ActionStatusPending
-	HoldSeconds *int64     // overrides EscrowPolicies lookup when HoldUntil is nil
-	HoldUntil   *time.Time // overrides computed HoldUntil when set
-}
-
 // StepSpec describes a single agent/human/import/retcon step to commit transactionally.
 type StepSpec struct {
 	StepID          string    // auto-generated UUID if empty
@@ -74,7 +63,6 @@ type StepSpec struct {
 	Scopes          []ScopeSpec
 	Writes          []RowMutation
 	Handoffs        []HandoffSpec
-	Actions         []ActionSpec
 }
 
 // CommitResult returns identifiers and commit timestamp for a committed fixture step.
@@ -82,7 +70,6 @@ type CommitResult struct {
 	StepID     string
 	CommitTs   time.Time
 	HandoffIDs []string
-	ActionIDs  []string
 }
 
 // Commit writes a fixture step transactionally matching the SDK schema contract,
@@ -132,27 +119,10 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 		}
 	}
 
-	actionIDs := make([]string, len(spec.Actions))
-	for i, a := range spec.Actions {
-		if a.ActionID != "" {
-			actionIDs[i] = a.ActionID
-		} else {
-			actionIDs[i] = uuid.NewString()
-		}
-	}
-
 	commitTs, err := client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		// 1. Perform all reads before buffering any PENDING_COMMIT_TIMESTAMP() mutations.
 		var now time.Time
 		needNow := spec.SnapshotTs.IsZero()
-		if !needNow {
-			for _, a := range spec.Actions {
-				if a.HoldUntil == nil {
-					needNow = true
-					break
-				}
-			}
-		}
 		if needNow {
 			row, err := txn.Query(ctx, spanner.Statement{SQL: "SELECT CURRENT_TIMESTAMP()"}).Next()
 			if err != nil {
@@ -177,29 +147,6 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 			if err := row.Columns(&handoffSenderStepID); err != nil {
 				return fmt.Errorf("scan consumed handoff %s: %w", spec.ConsumedHandoff, err)
 			}
-		}
-
-		holdByType := make(map[string]int64)
-		for _, a := range spec.Actions {
-			if a.HoldUntil != nil || a.HoldSeconds != nil {
-				continue
-			}
-			if _, ok := holdByType[a.ActionType]; ok {
-				continue
-			}
-			row, err := txn.ReadRow(ctx, store.TableEscrowPolicies, spanner.Key{a.ActionType}, []string{"HoldSeconds"})
-			if err != nil {
-				if spanner.ErrCode(err) == codes.NotFound {
-					holdByType[a.ActionType] = store.DefaultHoldSeconds
-					continue
-				}
-				return fmt.Errorf("read EscrowPolicies(%s): %w", a.ActionType, err)
-			}
-			var holdSec int64
-			if err := row.Columns(&holdSec); err != nil {
-				return fmt.Errorf("scan EscrowPolicies(%s): %w", a.ActionType, err)
-			}
-			holdByType[a.ActionType] = holdSec
 		}
 
 		// 2. Buffer mutations: parent tables before interleaved children / queues.
@@ -368,56 +315,6 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 			))
 		}
 
-		// Outgoing Actions + ActionQueue (parent before queue send).
-		for i, a := range spec.Actions {
-			aid := actionIDs[i]
-			payload := a.Payload
-			if payload == nil {
-				payload = map[string]any{}
-			}
-			actionStatus := a.Status
-			if actionStatus == "" {
-				actionStatus = store.ActionStatusPending
-			}
-
-			var holdUntil time.Time
-			switch {
-			case a.HoldUntil != nil:
-				holdUntil = *a.HoldUntil
-			case a.HoldSeconds != nil:
-				holdUntil = now.Add(time.Duration(*a.HoldSeconds) * time.Second)
-			default:
-				holdUntil = now.Add(time.Duration(holdByType[a.ActionType]) * time.Second)
-			}
-
-			actionCols := map[string]any{
-				"ActionId":   aid,
-				"StepId":     stepID,
-				"ActionType": a.ActionType,
-				"Payload":    spanner.NullJSON{Value: payload, Valid: true},
-				"Status":     actionStatus,
-				"HoldUntil":  holdUntil,
-				"CreatedAt":  spanner.CommitTimestamp,
-			}
-			switch actionStatus {
-			case store.ActionStatusSending:
-				actionCols["SendingAt"] = spanner.CommitTimestamp
-			case store.ActionStatusSent:
-				actionCols["SendingAt"] = spanner.CommitTimestamp
-				actionCols["SentAt"] = spanner.CommitTimestamp
-			}
-
-			muts = append(muts, spanner.InsertMap(store.TableActions, actionCols))
-			if actionStatus == store.ActionStatusPending {
-				muts = append(muts, spanner.Send(
-					store.QueueAction,
-					spanner.Key{aid},
-					spanner.NullJSON{Value: map[string]any{"action_type": a.ActionType}, Valid: true},
-					spanner.WithDeliveryTime(holdUntil),
-				))
-			}
-		}
-
 		return txn.BufferWrite(muts)
 	})
 	if err != nil {
@@ -428,7 +325,6 @@ func CommitStep(ctx context.Context, client *spanner.Client, spec StepSpec) (Com
 		StepID:     stepID,
 		CommitTs:   commitTs,
 		HandoffIDs: handoffIDs,
-		ActionIDs:  actionIDs,
 	}, nil
 }
 

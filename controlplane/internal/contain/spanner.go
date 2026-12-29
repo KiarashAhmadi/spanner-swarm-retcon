@@ -303,9 +303,6 @@ const (
 	sqlLoadIncidentByStep = `SELECT IncidentId, FlaggedStepId, Reason, FlaggedBy, Phase, Sweeps, CreatedAt, ContainedAt, ResolvedAt
 		      FROM retcon.Incidents@{FORCE_INDEX=` + "`retcon.IncidentsByStep`" + `}
 		      WHERE FlaggedStepId = @stepID`
-	sqlActionsByStep = `SELECT ActionId, Status, IncidentId
-		      FROM retcon.Actions@{FORCE_INDEX=` + "`retcon.ActionsByStep`" + `}
-		      WHERE StepId IN UNNEST(@stepIDs)`
 	sqlHandoffsByStep = `SELECT HandoffId, Status, IncidentId
 		      FROM retcon.Handoffs@{FORCE_INDEX=` + "`retcon.HandoffsByStep`" + `}
 		      WHERE StepId IN UNNEST(@stepIDs)`
@@ -318,17 +315,13 @@ const (
 )
 
 // QueryStatementsForPlanCheck returns the exact SQL statements executed by
-// containment on Actions, Handoffs, Incidents, RowWrites, and QuarantinedRows
+// containment on Handoffs, Incidents, RowWrites, and QuarantinedRows
 // so integration tests can inspect their real Spanner query plans.
 func QueryStatementsForPlanCheck() map[string]spanner.Statement {
 	return map[string]spanner.Statement{
 		"IncidentsByStep": {
 			SQL:    sqlLoadIncidentByStep,
 			Params: map[string]any{"stepID": "step-1"},
-		},
-		"ActionsByStep": {
-			SQL:    sqlActionsByStep,
-			Params: map[string]any{"stepIDs": []string{"step-1", "step-2"}},
 		},
 		"HandoffsByStep": {
 			SQL:    sqlHandoffsByStep,
@@ -368,8 +361,8 @@ func (s *spannerBackend) loadIncidentByStepStrong(ctx context.Context, stepID st
 
 // quarantineStepsInTxn performs all reads inside txn and returns the atomic
 // mutations to quarantine stepIDs, upsert QuarantinedRows with minimum PoisonTs,
-// transition Actions/Handoffs, and delete pending ActionQueue/HandoffQueue
-// messages in the same ReadWriteTransaction (I4).
+// transition Handoffs, and delete pending HandoffQueue messages in the same
+// ReadWriteTransaction (I4).
 func quarantineStepsInTxn(
 	ctx context.Context,
 	txn *spanner.ReadWriteTransaction,
@@ -474,50 +467,7 @@ func quarantineStepsInTxn(
 		}
 	}
 
-	// 3. Re-read Actions for stepIDs inside the write txn:
-	//    PENDING -> CANCELLED + Ack/delete ActionQueue in same txn (I4).
-	//    SENDING/SENT -> COMPENSATION_REQUIRED.
-	actStmt := spanner.Statement{
-		SQL:    sqlActionsByStep,
-		Params: map[string]any{"stepIDs": stepIDs},
-	}
-	actIter := txn.Query(ctx, actStmt)
-	defer actIter.Stop()
-	for {
-		row, err := actIter.Next()
-		if err == iterator.Done {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("query Actions for batch: %w", err)
-		}
-		var actionID, status string
-		var existingInc spanner.NullString
-		if err := row.Columns(&actionID, &status, &existingInc); err != nil {
-			return nil, err
-		}
-		nextStatus, deleteQueue, changed := NextActionStatus(status)
-		if !changed {
-			continue
-		}
-		cols := map[string]any{
-			"ActionId": actionID,
-			"Status":   nextStatus,
-		}
-		if !existingInc.Valid || existingInc.StringVal == "" {
-			cols["IncidentId"] = incidentID
-		}
-		muts = append(muts, spanner.UpdateMap(store.TableActions, cols))
-		if deleteQueue {
-			muts = append(muts, spanner.Ack(
-				store.QueueAction,
-				spanner.Key{actionID},
-				spanner.WithIgnoreNotFound(true),
-			))
-		}
-	}
-
-	// 4. Re-read Handoffs for stepIDs inside the write txn:
+	// 3. Re-read Handoffs for stepIDs inside the write txn:
 	//    QUEUED -> CANCELLED + Ack/delete HandoffQueue in same txn (I4).
 	hStmt := spanner.Statement{
 		SQL:    sqlHandoffsByStep,

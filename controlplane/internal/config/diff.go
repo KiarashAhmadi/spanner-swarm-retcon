@@ -33,18 +33,6 @@ type TablePolicyRow struct {
 	ReversalConfig string // canonical JSON or "" for NULL
 }
 
-// EscrowPolicyRow mirrors a row in retcon.EscrowPolicies.
-type EscrowPolicyRow struct {
-	ActionType             string
-	RiskTier               string
-	HoldSeconds            int64
-	SinkType               string // "" for NULL
-	SinkConfig             string // canonical JSON or "" for NULL
-	CompensationSinkType   string // "" for NULL
-	CompensationSinkConfig string // canonical JSON or "" for NULL
-	HoldRules              string // canonical JSON array or "" for NULL
-}
-
 // DriftRuleRow mirrors a row in retcon.DriftRules.
 type DriftRuleRow struct {
 	TableName      string
@@ -86,15 +74,14 @@ type querySourceJSON struct {
 	Step  *string  `json:"step"`
 }
 
-// MetadataState holds the current or desired rows across the six metadata
+// MetadataState holds the current or desired rows across the five metadata
 // tables managed by `retcon apply`.
 type MetadataState struct {
-	TrackedTables  map[string]TrackedTableRow
-	TablePolicies  map[string]TablePolicyRow
-	EscrowPolicies map[string]EscrowPolicyRow
-	DriftRules     map[DriftRuleKey]DriftRuleRow
-	GuardRules     map[string]GuardRuleRow
-	NamedQueries   map[string]NamedQueryRow
+	TrackedTables map[string]TrackedTableRow
+	TablePolicies map[string]TablePolicyRow
+	DriftRules    map[DriftRuleKey]DriftRuleRow
+	GuardRules    map[string]GuardRuleRow
+	NamedQueries  map[string]NamedQueryRow
 }
 
 // DriftRuleKey is the composite primary key of retcon.DriftRules.
@@ -106,12 +93,11 @@ type DriftRuleKey struct {
 // NewMetadataState returns an initialized empty MetadataState.
 func NewMetadataState() *MetadataState {
 	return &MetadataState{
-		TrackedTables:  make(map[string]TrackedTableRow),
-		TablePolicies:  make(map[string]TablePolicyRow),
-		EscrowPolicies: make(map[string]EscrowPolicyRow),
-		DriftRules:     make(map[DriftRuleKey]DriftRuleRow),
-		GuardRules:     make(map[string]GuardRuleRow),
-		NamedQueries:   make(map[string]NamedQueryRow),
+		TrackedTables: make(map[string]TrackedTableRow),
+		TablePolicies: make(map[string]TablePolicyRow),
+		DriftRules:    make(map[DriftRuleKey]DriftRuleRow),
+		GuardRules:    make(map[string]GuardRuleRow),
+		NamedQueries:  make(map[string]NamedQueryRow),
 	}
 }
 
@@ -132,9 +118,6 @@ type MetadataDiff struct {
 	PolicyUpserts []TablePolicyRow
 	PolicyDeletes []string
 
-	EscrowUpserts []EscrowPolicyRow
-	EscrowDeletes []string
-
 	DriftUpserts []DriftRuleRow
 	DriftDeletes []DriftRuleKey
 
@@ -145,10 +128,6 @@ type MetadataDiff struct {
 	QueryInserts []NamedQueryRow
 	QueryUpdates []NamedQueryRow
 	QueryDeletes []string
-
-	// NewlyCompensatedActionTypes lists action types whose CompensationSinkType
-	// transitions from empty/NULL to non-empty.
-	NewlyCompensatedActionTypes []string
 
 	// Changes is a deterministic, ordered list of all row changes for display.
 	Changes []RowChange
@@ -189,40 +168,6 @@ func DesiredMetadata(db *DatabaseConfig) (*MetadataState, error) {
 			Policy:         t.Policy,
 			DeltaColumns:   deltaCols,
 			ReversalConfig: revJSON,
-		}
-	}
-
-	if db.Escrow != nil {
-		for _, r := range db.Escrow.Routes {
-			row := EscrowPolicyRow{
-				ActionType:  r.ActionType,
-				RiskTier:    r.RiskTier,
-				HoldSeconds: *r.HoldSeconds,
-			}
-			if r.Sink != nil {
-				row.SinkType = r.Sink.Type
-				s, err := canonicalJSON(r.Sink.ToConfigMap())
-				if err != nil {
-					return nil, fmt.Errorf("escrow route %s sink json: %w", r.ActionType, err)
-				}
-				row.SinkConfig = s
-			}
-			if r.CompensationSink != nil {
-				row.CompensationSinkType = r.CompensationSink.Type
-				s, err := canonicalJSON(r.CompensationSink.ToConfigMap())
-				if err != nil {
-					return nil, fmt.Errorf("escrow route %s compensation_sink json: %w", r.ActionType, err)
-				}
-				row.CompensationSinkConfig = s
-			}
-			if len(r.HoldRules) > 0 {
-				s, err := canonicalJSON(r.HoldRules)
-				if err != nil {
-					return nil, fmt.Errorf("escrow route %s hold_rules json: %w", r.ActionType, err)
-				}
-				row.HoldRules = s
-			}
-			st.EscrowPolicies[r.ActionType] = row
 		}
 	}
 
@@ -402,49 +347,7 @@ func DiffMetadata(current, desired *MetadataState, prune bool) *MetadataDiff {
 		}
 	}
 
-	// 3. retcon.EscrowPolicies
-	for _, k := range sortedKeys(desired.EscrowPolicies) {
-		want := desired.EscrowPolicies[k]
-		cur, exists := current.EscrowPolicies[k]
-		if !exists {
-			diff.EscrowUpserts = append(diff.EscrowUpserts, want)
-			diff.Changes = append(diff.Changes, RowChange{
-				Table:  "retcon.EscrowPolicies",
-				Key:    k,
-				Op:     DiffAdd,
-				Detail: formatEscrowSummary(want),
-			})
-			if want.CompensationSinkType != "" {
-				diff.NewlyCompensatedActionTypes = append(diff.NewlyCompensatedActionTypes, k)
-			}
-		} else if !escrowPolicyEqual(cur, want) {
-			diff.EscrowUpserts = append(diff.EscrowUpserts, want)
-			diff.Changes = append(diff.Changes, RowChange{
-				Table:  "retcon.EscrowPolicies",
-				Key:    k,
-				Op:     DiffChange,
-				Detail: fmt.Sprintf("%s -> %s", formatEscrowSummary(cur), formatEscrowSummary(want)),
-			})
-			if cur.CompensationSinkType == "" && want.CompensationSinkType != "" {
-				diff.NewlyCompensatedActionTypes = append(diff.NewlyCompensatedActionTypes, k)
-			}
-		}
-	}
-	if prune {
-		for _, k := range sortedKeys(current.EscrowPolicies) {
-			if _, ok := desired.EscrowPolicies[k]; !ok {
-				diff.EscrowDeletes = append(diff.EscrowDeletes, k)
-				diff.Changes = append(diff.Changes, RowChange{
-					Table:  "retcon.EscrowPolicies",
-					Key:    k,
-					Op:     DiffRemove,
-					Detail: formatEscrowSummary(current.EscrowPolicies[k]),
-				})
-			}
-		}
-	}
-
-	// 4. retcon.DriftRules
+	// 3. retcon.DriftRules
 	for _, k := range sortedDriftKeys(desired.DriftRules) {
 		want := desired.DriftRules[k]
 		cur, exists := current.DriftRules[k]
@@ -481,7 +384,7 @@ func DiffMetadata(current, desired *MetadataState, prune bool) *MetadataDiff {
 		}
 	}
 
-	// 5. retcon.GuardRules
+	// 4. retcon.GuardRules
 	for _, k := range sortedKeys(desired.GuardRules) {
 		want := desired.GuardRules[k]
 		cur, exists := current.GuardRules[k]
@@ -517,7 +420,7 @@ func DiffMetadata(current, desired *MetadataState, prune bool) *MetadataDiff {
 		}
 	}
 
-	// 6. retcon.NamedQueries
+	// 5. retcon.NamedQueries
 	for _, k := range sortedKeys(desired.NamedQueries) {
 		want := desired.NamedQueries[k]
 		cur, exists := current.NamedQueries[k]
@@ -553,7 +456,6 @@ func DiffMetadata(current, desired *MetadataState, prune bool) *MetadataDiff {
 		}
 	}
 
-	sort.Strings(diff.NewlyCompensatedActionTypes)
 	return diff
 }
 
@@ -565,17 +467,6 @@ func tablePolicyEqual(a, b TablePolicyRow) bool {
 		return false
 	}
 	return jsonSemanticEqual(a.ReversalConfig, b.ReversalConfig)
-}
-
-func escrowPolicyEqual(a, b EscrowPolicyRow) bool {
-	return a.ActionType == b.ActionType &&
-		strings.EqualFold(a.RiskTier, b.RiskTier) &&
-		a.HoldSeconds == b.HoldSeconds &&
-		strings.EqualFold(a.SinkType, b.SinkType) &&
-		jsonSemanticEqual(a.SinkConfig, b.SinkConfig) &&
-		strings.EqualFold(a.CompensationSinkType, b.CompensationSinkType) &&
-		jsonSemanticEqual(a.CompensationSinkConfig, b.CompensationSinkConfig) &&
-		jsonSemanticEqual(a.HoldRules, b.HoldRules)
 }
 
 func guardRuleEqual(a, b GuardRuleRow) bool {
@@ -706,23 +597,6 @@ func formatPolicySummary(p TablePolicyRow) string {
 	}
 	if p.ReversalConfig != "" {
 		parts = append(parts, "reversal="+p.ReversalConfig)
-	}
-	return strings.Join(parts, " ")
-}
-
-func formatEscrowSummary(e EscrowPolicyRow) string {
-	parts := []string{
-		fmt.Sprintf("risk=%s", e.RiskTier),
-		fmt.Sprintf("hold=%ds", e.HoldSeconds),
-	}
-	if e.SinkType != "" {
-		parts = append(parts, "sink="+e.SinkType)
-	}
-	if e.CompensationSinkType != "" {
-		parts = append(parts, "compensation_sink="+e.CompensationSinkType)
-	}
-	if e.HoldRules != "" {
-		parts = append(parts, "hold_rules="+e.HoldRules)
 	}
 	return strings.Join(parts, " ")
 }

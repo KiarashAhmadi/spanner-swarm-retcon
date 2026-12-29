@@ -33,30 +33,6 @@ databases:
       - name: AgentMemory
         tracking: inline
         policy: MVCC_RESTORE
-    escrow:
-      routes:
-        - action_type: refund.issue
-          risk_tier: HIGH
-          hold_seconds: 900
-          sink:
-            type: pubsub
-            topic: retcon-actions
-          compensation_sink:
-            type: pubsub
-            topic: retcon-compensations
-          hold_rules:
-            - path: amount_cents
-              op: ">="
-              value: 100000
-              hold_seconds: 86400
-              require_approval: true
-        - action_type: email.send
-          risk_tier: LOW
-          hold_seconds: 60
-          sink:
-            type: http
-            url: ${RETCON_SMOKE_SINK_URL:-https://example.invalid/actions}
-            auth: oidc
     drift:
       trusted_tags:
         - tag: legacy-sync
@@ -125,23 +101,6 @@ databases:
       - name: ledger.ComplianceTags
         tracking: sidecar
         policy: READ_ONLY_TRACKED
-    escrow:
-      routes:
-        - action_type: wire.transfer
-          risk_tier: HIGH
-          hold_seconds: 900
-          sink:
-            type: pubsub
-            topic: retcon-actions
-          compensation_sink:
-            type: pubsub
-            topic: retcon-compensations
-          hold_rules:
-            - path: amount
-              op: ">="
-              value: 1000
-              hold_seconds: 86400
-              require_approval: true
     drift:
       trusted_tags:
         - tag: core-batch

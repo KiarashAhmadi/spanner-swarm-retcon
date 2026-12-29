@@ -60,7 +60,7 @@ resource "google_service_account_iam_member" "coordinator_impersonate_db" {
   member             = "serviceAccount:${google_service_account.coordinator.email}"
 }
 
-# Per-database runtime SAs publish escrow actions, compensations, and quarantine notifications.
+# Per-database runtime SAs publish quarantine notifications.
 resource "google_pubsub_topic_iam_member" "db_runtime_publisher" {
   for_each = local.db_pubsub_publisher_pairs
 

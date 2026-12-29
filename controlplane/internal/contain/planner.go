@@ -12,12 +12,6 @@ const (
 	stepStatusClean       = store.StepStatusClean
 	stepStatusQuarantined = store.StepStatusQuarantined
 
-	actionStatusPending              = store.ActionStatusPending
-	actionStatusSending              = store.ActionStatusSending
-	actionStatusSent                 = store.ActionStatusSent
-	actionStatusCancelled            = store.ActionStatusCancelled
-	actionStatusCompensationRequired = store.ActionStatusCompensationRequired
-
 	handoffStatusQueued    = store.HandoffStatusQueued
 	handoffStatusConsumed  = store.HandoffStatusConsumed
 	handoffStatusCancelled = store.HandoffStatusCancelled
@@ -44,13 +38,6 @@ func PlanSweep(cone *lineage.Cone, existingQuarantined map[lineage.RowRef]time.T
 
 	writesByStep := cone.WritesByStep()
 
-	actionNeedsWorkByStep := make(map[string]bool)
-	for _, a := range cone.Actions {
-		if _, _, changed := NextActionStatus(a.Status); changed {
-			actionNeedsWorkByStep[a.StepID] = true
-		}
-	}
-
 	handoffNeedsWorkByStep := make(map[string]bool)
 	for _, h := range cone.Handoffs {
 		if _, _, changed := NextHandoffStatus(h.Status); changed {
@@ -61,7 +48,6 @@ func PlanSweep(cone *lineage.Cone, existingQuarantined map[lineage.RowRef]time.T
 	var pendingSteps []string
 	for _, s := range cone.Steps {
 		needsWork := s.Status != stepStatusQuarantined ||
-			actionNeedsWorkByStep[s.StepID] ||
 			handoffNeedsWorkByStep[s.StepID]
 
 		if !needsWork {
@@ -129,21 +115,6 @@ func ShouldUpsertQuarantinedRow(exists bool, existingPoisonTs, newPoisonTs time.
 		return true
 	}
 	return newPoisonTs.Before(existingPoisonTs)
-}
-
-// NextActionStatus computes the containment transition for an Actions row.
-// PENDING -> CANCELLED (and delete ActionQueue message in the same txn, I4).
-// SENDING / SENT -> COMPENSATION_REQUIRED.
-// CANCELLED / COMPENSATION_REQUIRED -> no-op.
-func NextActionStatus(currentStatus string) (nextStatus string, deleteQueue bool, changed bool) {
-	switch currentStatus {
-	case actionStatusPending:
-		return actionStatusCancelled, true, true
-	case actionStatusSending, actionStatusSent:
-		return actionStatusCompensationRequired, false, true
-	default:
-		return currentStatus, false, false
-	}
 }
 
 // NextHandoffStatus computes the containment transition for a Handoffs row.

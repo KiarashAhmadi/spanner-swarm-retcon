@@ -52,7 +52,7 @@ variable "mcp_image" {
 }
 
 variable "portal_backend_image" {
-  description = "Digest-pinned portal backend container image (controller, worker, sink entrypoints)."
+  description = "Digest-pinned portal backend container image (controller and worker entrypoints)."
   type        = string
 }
 
@@ -92,7 +92,7 @@ variable "extra_invokers" {
 }
 
 variable "worker_instances" {
-  description = "Manual instance count for Retcon detector and dispatcher worker pools (0 pauses billing)."
+  description = "Manual instance count for the Retcon detector worker pool (0 pauses billing)."
   type        = number
   default     = 1
 

@@ -32,12 +32,10 @@ func (f *fakeDashboard) GetOverview(_ context.Context) (*dashboard.Overview, err
 		return nil, f.overviewErr
 	}
 	return &dashboard.Overview{
-		AsOf:                time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC),
-		IncidentsByPhase:    map[string]int64{store.IncidentPhaseContained: 1},
-		ActionsByStatus:     map[string]int64{store.ActionStatusPending: 2},
-		CompensationActions: []dashboard.ActionSummary{},
-		RecentDrift:         []dashboard.DriftEvent{},
-		Partitions:          []dashboard.PartitionStatus{},
+		AsOf:             time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC),
+		IncidentsByPhase: map[string]int64{store.IncidentPhaseContained: 1},
+		RecentDrift:      []dashboard.DriftEvent{},
+		Partitions:       []dashboard.PartitionStatus{},
 	}, nil
 }
 
@@ -69,7 +67,6 @@ func (f *fakeDashboard) GetStep(_ context.Context, stepID string) (*dashboard.St
 		Scopes:      []dashboard.StepScope{},
 		Writes:      []dashboard.StepWrite{},
 		Handoffs:    []dashboard.HandoffSummary{},
-		Actions:     []dashboard.ActionSummary{},
 	}, nil
 }
 
@@ -85,7 +82,6 @@ func (f *fakeDashboard) GetLineage(_ context.Context, stepID string, opts dashbo
 		Edges:      []dashboard.LineageEdge{},
 		Rows:       []dashboard.LineageRow{},
 		Handoffs:   []dashboard.HandoffSummary{},
-		Actions:    []dashboard.ActionSummary{},
 	}, nil
 }
 

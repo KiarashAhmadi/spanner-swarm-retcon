@@ -50,7 +50,7 @@ func snapshotTableCounts(t *testing.T, client *spanner.Client) map[string]int64 
 	t.Helper()
 	tables := []string{
 		store.TableAgentSteps, store.TableRowWrites, store.TableStepInputs, store.TableStepScopes,
-		store.TableHandoffs, store.TableActions, store.TableIncidents, store.TableQuarantinedRows,
+		store.TableHandoffs, store.TableIncidents, store.TableQuarantinedRows,
 		store.TableReviewItems, store.TableDriftEvents, store.TableStreamPartitions,
 		store.TableTrackedTables, store.TableRowHeads,
 	}
@@ -110,11 +110,6 @@ func TestI6_I12_DashboardReadOnly_AllEndpointsAndZeroMutations(t *testing.T) {
 			ToAgent: "worker-" + tag,
 			Payload: map[string]any{"note": "check"},
 		}},
-		Actions: []testdb.ActionSpec{{
-			ActionType: "send_notice",
-			Payload:    map[string]any{"to": "alpha@example.com"},
-			Status:     store.ActionStatusSent,
-		}},
 	})
 	s1 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID:    agentID,
@@ -156,7 +151,7 @@ func TestI6_I12_DashboardReadOnly_AllEndpointsAndZeroMutations(t *testing.T) {
 		})
 	})
 
-	// Flag and contain s0 so we get a CONTAINED incident, quarantined rows, and a COMPENSATION_REQUIRED action.
+	// Flag and contain s0 so we get a CONTAINED incident and quarantined rows.
 	resp, err := http.Post(srv.URL+"/v1/incidents", "application/json",
 		bytes.NewBufferString(`{"step_id":"`+s0.StepID+`","reason":"`+tag+`","flagged_by":"op@example.com"}`))
 	if err != nil {
@@ -180,17 +175,11 @@ func TestI6_I12_DashboardReadOnly_AllEndpointsAndZeroMutations(t *testing.T) {
 		t.Fatalf("GET /v1/overview = %d", code)
 	}
 	if ov.IncidentsByPhase[store.IncidentPhaseContained] < 1 ||
-		ov.ActionsByStatus[store.ActionStatusCompensationRequired] < 1 ||
 		ov.ActiveQuarantinedRows < 1 || ov.TotalDriftEvents < 1 ||
 		ov.TotalSteps < 3 || ov.QuarantinedSteps < 3 {
 		t.Fatalf("unexpected overview counts: %+v", ov)
 	}
-	foundComp, foundDrift, foundPart := false, false, false
-	for _, a := range ov.CompensationActions {
-		if a.ActionID == s0.ActionIDs[0] {
-			foundComp = true
-		}
-	}
+	foundDrift, foundPart := false, false
 	for _, d := range ov.RecentDrift {
 		if d.Table == "Entities" && d.RowKey == entRK {
 			foundDrift = true
@@ -204,8 +193,8 @@ func TestI6_I12_DashboardReadOnly_AllEndpointsAndZeroMutations(t *testing.T) {
 			}
 		}
 	}
-	if !foundComp || !foundDrift || !foundPart {
-		t.Fatalf("overview missing seeded rows: comp=%v drift=%v part=%v", foundComp, foundDrift, foundPart)
+	if !foundDrift || !foundPart {
+		t.Fatalf("overview missing seeded rows: drift=%v part=%v", foundDrift, foundPart)
 	}
 
 	// 2. GET /v1/incidents with phase filter and pagination.
@@ -254,7 +243,7 @@ func TestI6_I12_DashboardReadOnly_AllEndpointsAndZeroMutations(t *testing.T) {
 	}
 	if len(detail.NextStepIDs) != 1 || detail.NextStepIDs[0] != s1.StepID ||
 		len(detail.Scopes) != 1 || len(detail.Writes) != 1 ||
-		len(detail.Handoffs) != 1 || len(detail.Actions) != 1 {
+		len(detail.Handoffs) != 1 {
 		t.Fatalf("unexpected step detail: %+v", detail)
 	}
 	if code := getJSON(t, srv.URL+"/v1/steps/"+uuid.NewString(), nil); code != http.StatusNotFound {

@@ -10,9 +10,6 @@ const (
 	// Reserved identifiers.
 	UntrackedSourceStepID = "untracked"
 	RetconAgentID         = "retcon"
-
-	// Default escrow hold window for action types without an EscrowPolicies row.
-	DefaultHoldSeconds int64 = 900
 )
 
 // AgentSteps.Kind values.
@@ -59,22 +56,6 @@ const (
 	HandoffStatusCancelled = "CANCELLED"
 )
 
-// EscrowPolicies.RiskTier values.
-const (
-	RiskTierLow    = "LOW"
-	RiskTierMedium = "MEDIUM"
-	RiskTierHigh   = "HIGH"
-)
-
-// Actions.Status values.
-const (
-	ActionStatusPending              = "PENDING"
-	ActionStatusSending              = "SENDING"
-	ActionStatusSent                 = "SENT"
-	ActionStatusCancelled            = "CANCELLED"
-	ActionStatusCompensationRequired = "COMPENSATION_REQUIRED"
-)
-
 // Incidents.Phase values.
 const (
 	IncidentPhaseFlagged    = "FLAGGED"
@@ -116,7 +97,9 @@ const (
 
 // ReversalConfig mode and key_columns directive values (APPEND_REVERSAL).
 const (
-	ReversalModeRow            = "ROW"
+	ReversalModeRow = "ROW"
+	// ReversalModeAction is legacy-only (external actions were removed in M11, D34);
+	// retained solely for the stored-policy safety net in internal/resolve.
 	ReversalModeAction         = "ACTION"
 	ReversalKeyGenerateUUID    = "GENERATE_UUID"
 	ReversalKeyCommitTimestamp = "COMMIT_TIMESTAMP"
@@ -161,11 +144,4 @@ const (
 const (
 	GuardModeContain = "CONTAIN"
 	GuardModePreview = "PREVIEW"
-)
-
-// Actions.ApprovalStatus values.
-const (
-	ApprovalStatusRequired = "REQUIRED"
-	ApprovalStatusApproved = "APPROVED"
-	ApprovalStatusRejected = "REJECTED"
 )

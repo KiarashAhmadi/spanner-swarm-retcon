@@ -5,7 +5,6 @@ go 1.27.0
 require (
 	cloud.google.com/go v0.123.0
 	cloud.google.com/go/auth v0.24.7
-	cloud.google.com/go/pubsub/v2 v2.10.0
 	cloud.google.com/go/spanner v1.96.2
 	github.com/google/uuid v1.6.0
 	golang.org/x/oauth2 v0.38.0
@@ -31,7 +30,6 @@ require (
 	github.com/go-jose/go-jose/v4 v4.1.6 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
-	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/s2a-go v0.1.11 // indirect
 	github.com/googleapis/enterprise-certificate-proxy v0.3.26 // indirect
 	github.com/googleapis/gax-go/v2 v2.27.1 // indirect

@@ -27,7 +27,7 @@ variable "enable_apis" {
 }
 
 variable "controlplane_image" {
-  description = "Versioned container image reference (preferably digest-pinned) for the Retcon controlplane image containing coordinator, dispatcher, detector, guard, and retcon."
+  description = "Versioned container image reference (preferably digest-pinned) for the Retcon controlplane image containing coordinator, detector, guard, and retcon."
   type        = string
 }
 
@@ -113,19 +113,15 @@ variable "mcp_agent_bindings" {
 variable "databases" {
   description = "Map of existing Spanner databases managed by Retcon, keyed by logical database ID. This module never creates Spanner instances or databases and never runs DDL."
   type = map(object({
-    project             = optional(string)
-    instance            = string
-    database            = string
-    service_account_id  = optional(string)
-    detector_args       = optional(list(string), [])
-    detector_env        = optional(map(string), {})
-    dispatcher_sink     = optional(string, "log")
-    dispatcher_sink_url = optional(string, "")
-    dispatcher_args     = optional(list(string), [])
-    dispatcher_env      = optional(map(string), {})
-    enable_guard        = optional(bool, true)
-    guard_schedule      = optional(string, "* * * * *")
-    guard_env           = optional(map(string), {})
+    project            = optional(string)
+    instance           = string
+    database           = string
+    service_account_id = optional(string)
+    detector_args      = optional(list(string), [])
+    detector_env       = optional(map(string), {})
+    enable_guard       = optional(bool, true)
+    guard_schedule     = optional(string, "* * * * *")
+    guard_env          = optional(map(string), {})
   }))
 
   validation {
@@ -159,7 +155,7 @@ variable "dashboard_iap_members" {
 }
 
 variable "worker_instances" {
-  description = "Manual instance count for every detector and dispatcher worker pool (set to 0 to pause worker billing)."
+  description = "Manual instance count for every detector worker pool (set to 0 to pause worker billing)."
   type        = number
   default     = 1
 
@@ -170,13 +166,13 @@ variable "worker_instances" {
 }
 
 variable "worker_cpu" {
-  description = "CPU limit for detector and dispatcher worker pool containers."
+  description = "CPU limit for detector worker pool containers."
   type        = string
   default     = "1"
 }
 
 variable "worker_memory" {
-  description = "Memory limit for detector and dispatcher worker pool containers."
+  description = "Memory limit for detector worker pool containers."
   type        = string
   default     = "512Mi"
 }
@@ -230,7 +226,7 @@ variable "resume_schedule" {
 }
 
 variable "create_pubsub_topics" {
-  description = "Whether to create the Retcon Pub/Sub topics (actions, compensations, quarantine events) and grant publisher IAM to per-database runtime SAs."
+  description = "Whether to create the Retcon Pub/Sub topic (quarantine events) and grant publisher IAM to per-database runtime SAs."
   type        = bool
   default     = true
 }
@@ -238,8 +234,6 @@ variable "create_pubsub_topics" {
 variable "pubsub_topic_names" {
   description = "Names of the Pub/Sub topics created when create_pubsub_topics is true."
   type = object({
-    actions           = optional(string, "retcon-actions")
-    compensations     = optional(string, "retcon-compensations")
     quarantine_events = optional(string, "retcon-quarantine-events")
   })
   default = {}

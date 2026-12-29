@@ -6,7 +6,6 @@ set -euo pipefail
 #   - controlplane (context: controlplane/)
 #   - dashboard    (context: dashboard/)
 #   - mcp            (context: repo root, -f mcp/Dockerfile)
-#   - smoke-sink     (optional, --with-smoke-sink; context: repo root, -f e2e/smoke_sink/Dockerfile)
 #   - portal-backend (optional, --with-portal/--portal-only; context: repo root, demo/cloudbuild.yaml)
 #   - portal-web     (optional, --with-portal/--portal-only; context: dashboard/, dashboard/cloudbuild.support.yaml)
 
@@ -15,7 +14,6 @@ usage() {
 Usage: ./infra/build-images.sh [OPTIONS]
 
 Options:
-  --with-smoke-sink  Also build and push the smoke-sink image (e2e/smoke_sink/Dockerfile).
   --with-portal      Also build and push portal-backend and portal-web images.
   --portal-only      Build and push only portal-backend and portal-web images.
   --env              Print KEY=VALUE lines on stdout (logs go to stderr).
@@ -31,17 +29,12 @@ Environment:
 EOF
 }
 
-WITH_SMOKE_SINK="${RETCON_SMOKE_FIXTURES:-false}"
 WITH_PORTAL=false
 PORTAL_ONLY=false
 ENV_OUTPUT=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --with-smoke-sink)
-      WITH_SMOKE_SINK=true
-      shift
-      ;;
     --with-portal)
       WITH_PORTAL=true
       shift
@@ -204,7 +197,6 @@ EOF
 CONTROLPLANE_IMAGE=""
 DASHBOARD_IMAGE=""
 MCP_IMAGE=""
-SMOKE_SINK_IMAGE=""
 PORTAL_BACKEND_IMAGE=""
 PORTAL_WEB_IMAGE=""
 
@@ -215,12 +207,6 @@ if [[ "${PORTAL_ONLY}" != true ]]; then
   MCP_CB="${TMP_DIR}/mcp.cloudbuild.yaml"
   write_root_cloudbuild "mcp/Dockerfile" "${MCP_CB}"
   MCP_IMAGE="$(build_with_config "mcp" "${REPO_ROOT}" "${MCP_CB}" "${ROOT_IGNORE}")"
-
-  if [[ "${WITH_SMOKE_SINK}" == true ]]; then
-    SMOKE_CB="${TMP_DIR}/smoke_sink.cloudbuild.yaml"
-    write_root_cloudbuild "e2e/smoke_sink/Dockerfile" "${SMOKE_CB}"
-    SMOKE_SINK_IMAGE="$(build_with_config "smoke-sink" "${REPO_ROOT}" "${SMOKE_CB}" "${ROOT_IGNORE}")"
-  fi
 fi
 
 if [[ "${WITH_PORTAL}" == true ]]; then
@@ -233,7 +219,6 @@ if [[ "${ENV_OUTPUT}" == true ]]; then
     printf 'CONTROLPLANE_IMAGE=%s\n' "${CONTROLPLANE_IMAGE}"
     printf 'DASHBOARD_IMAGE=%s\n' "${DASHBOARD_IMAGE}"
     printf 'MCP_IMAGE=%s\n' "${MCP_IMAGE}"
-    printf 'SMOKE_SINK_IMAGE=%s\n' "${SMOKE_SINK_IMAGE}"
   fi
   if [[ "${WITH_PORTAL}" == true ]]; then
     printf 'PORTAL_BACKEND_IMAGE=%s\n' "${PORTAL_BACKEND_IMAGE}"
@@ -246,9 +231,6 @@ else
     echo "  controlplane:   ${CONTROLPLANE_IMAGE}"
     echo "  dashboard:      ${DASHBOARD_IMAGE}"
     echo "  mcp:            ${MCP_IMAGE}"
-    if [[ -n "${SMOKE_SINK_IMAGE}" ]]; then
-      echo "  smoke-sink:     ${SMOKE_SINK_IMAGE}"
-    fi
   fi
   if [[ "${WITH_PORTAL}" == true ]]; then
     echo "  portal-backend: ${PORTAL_BACKEND_IMAGE}"

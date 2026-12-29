@@ -30,8 +30,6 @@ type fakeBackend struct {
 	writes          []lineage.RowWrite
 	handoffs        map[string]lineage.Handoff
 	handoffQueue    map[string]bool
-	actions         map[string]lineage.Action
-	actionQueue     map[string]bool
 	incidents       map[string]Incident
 	incidentByStep  map[string]string
 	quarantinedRows map[string]map[lineage.RowRef]time.Time // incidentID -> row -> PoisonTs
@@ -46,8 +44,6 @@ func newFakeBackend() *fakeBackend {
 		steps:           make(map[string]lineage.Step),
 		handoffs:        make(map[string]lineage.Handoff),
 		handoffQueue:    make(map[string]bool),
-		actions:         make(map[string]lineage.Action),
-		actionQueue:     make(map[string]bool),
 		incidents:       make(map[string]Incident),
 		incidentByStep:  make(map[string]string),
 		quarantinedRows: make(map[string]map[lineage.RowRef]time.Time),
@@ -87,24 +83,6 @@ func (f *fakeBackend) applyBatchLocked(incidentID string, batch BatchPlan) {
 		existing, ok := f.quarantinedRows[incidentID][ref]
 		if ShouldUpsertQuarantinedRow(ok, existing, minTs) {
 			f.quarantinedRows[incidentID][ref] = minTs
-		}
-	}
-
-	for id, a := range f.actions {
-		if _, ok := stepSet[a.StepID]; !ok {
-			continue
-		}
-		next, delQ, changed := NextActionStatus(a.Status)
-		if !changed {
-			continue
-		}
-		a.Status = next
-		if a.IncidentID == "" {
-			a.IncidentID = incidentID
-		}
-		f.actions[id] = a
-		if delQ {
-			delete(f.actionQueue, id)
 		}
 	}
 
@@ -271,12 +249,6 @@ func (f *fakeBackend) StrongSweep(_ context.Context, flaggedStepID, incidentID s
 			handoffs = append(handoffs, h)
 		}
 	}
-	var actions []lineage.Action
-	for _, a := range f.actions {
-		if _, ok := visited[a.StepID]; ok {
-			actions = append(actions, a)
-		}
-	}
 
 	existing := make(map[lineage.RowRef]time.Time)
 	for ref, ts := range f.quarantinedRows[incidentID] {
@@ -290,7 +262,6 @@ func (f *fakeBackend) StrongSweep(_ context.Context, flaggedStepID, incidentID s
 		StepsByID:     visited,
 		Rows:          rows,
 		Handoffs:      handoffs,
-		Actions:       actions,
 	}, existing, nil
 }
 
@@ -334,7 +305,7 @@ func (f *fakeBackend) ListIncompleteIncidents(_ context.Context) ([]Incident, er
 	return out, nil
 }
 
-func TestI4_I5_I6_ContainmentActionsHandoffsAndMidSweepCommit(t *testing.T) {
+func TestI4_I5_I6_ContainmentHandoffsAndMidSweepCommit(t *testing.T) {
 	b := newFakeBackend()
 	t0 := b.now
 
@@ -348,14 +319,6 @@ func TestI4_I5_I6_ContainmentActionsHandoffsAndMidSweepCommit(t *testing.T) {
 		lineage.RowWrite{StepID: "s1", TableName: "Entities", RowKey: `["e42"]`, Op: "UPDATE", CommitTs: t0.Add(2 * time.Second)},
 		lineage.RowWrite{StepID: "healthy", TableName: "Entities", RowKey: `["e99"]`, Op: "UPDATE", CommitTs: t0.Add(2 * time.Second)},
 	)
-
-	// Actions: PENDING -> CANCELLED + queue deleted; SENDING & SENT -> COMPENSATION_REQUIRED; healthy untouched.
-	b.actions["a_pending"] = lineage.Action{ActionID: "a_pending", StepID: "s1", Status: actionStatusPending}
-	b.actionQueue["a_pending"] = true
-	b.actions["a_sending"] = lineage.Action{ActionID: "a_sending", StepID: "s1", Status: actionStatusSending}
-	b.actions["a_sent"] = lineage.Action{ActionID: "a_sent", StepID: "s1", Status: actionStatusSent}
-	b.actions["a_healthy"] = lineage.Action{ActionID: "a_healthy", StepID: "healthy", Status: actionStatusPending}
-	b.actionQueue["a_healthy"] = true
 
 	// Handoffs: QUEUED -> CANCELLED + queue deleted; CONSUMED stays CONSUMED; healthy untouched.
 	b.handoffs["h_queued"] = lineage.Handoff{HandoffID: "h_queued", StepID: "s1", Status: handoffStatusQueued}
@@ -371,8 +334,8 @@ func TestI4_I5_I6_ContainmentActionsHandoffsAndMidSweepCommit(t *testing.T) {
 			defer fb.mu.Unlock()
 			fb.steps["s_late"] = lineage.Step{StepID: "s_late", Status: stepStatusClean, CommitTs: t0.Add(10 * time.Second)}
 			fb.edges = append(fb.edges, fakeEdge{source: "s1", dst: "s_late", kind: "READ", table: "Entities", rowKey: `["e42"]`, snapTs: t0.Add(9 * time.Second)})
-			fb.actions["a_late"] = lineage.Action{ActionID: "a_late", StepID: "s_late", Status: actionStatusPending}
-			fb.actionQueue["a_late"] = true
+			fb.handoffs["h_late"] = lineage.Handoff{HandoffID: "h_late", StepID: "s_late", Status: handoffStatusQueued}
+			fb.handoffQueue["h_late"] = true
 		}
 	}
 
@@ -399,21 +362,12 @@ func TestI4_I5_I6_ContainmentActionsHandoffsAndMidSweepCommit(t *testing.T) {
 		t.Fatal("ContainedAt must be set")
 	}
 
-	// Verify I4: pending actions & queued handoffs cancelled and queue rows deleted.
-	if b.actions["a_pending"].Status != actionStatusCancelled || b.actionQueue["a_pending"] {
-		t.Fatalf("a_pending not cancelled+deleted: %+v inQueue=%v", b.actions["a_pending"], b.actionQueue["a_pending"])
-	}
-	if b.actions["a_late"].Status != actionStatusCancelled || b.actionQueue["a_late"] {
-		t.Fatalf("a_late not cancelled+deleted: %+v inQueue=%v", b.actions["a_late"], b.actionQueue["a_late"])
-	}
-	if b.actions["a_sending"].Status != actionStatusCompensationRequired {
-		t.Fatalf("a_sending status = %q, want COMPENSATION_REQUIRED", b.actions["a_sending"].Status)
-	}
-	if b.actions["a_sent"].Status != actionStatusCompensationRequired {
-		t.Fatalf("a_sent status = %q, want COMPENSATION_REQUIRED", b.actions["a_sent"].Status)
-	}
+	// Verify I4: queued handoffs (including mid-sweep late handoff) cancelled and queue rows deleted.
 	if b.handoffs["h_queued"].Status != handoffStatusCancelled || b.handoffQueue["h_queued"] {
 		t.Fatalf("h_queued not cancelled+deleted: %+v inQueue=%v", b.handoffs["h_queued"], b.handoffQueue["h_queued"])
+	}
+	if b.handoffs["h_late"].Status != handoffStatusCancelled || b.handoffQueue["h_late"] {
+		t.Fatalf("h_late not cancelled+deleted: %+v inQueue=%v", b.handoffs["h_late"], b.handoffQueue["h_late"])
 	}
 	if b.handoffs["h_consumed"].Status != handoffStatusConsumed {
 		t.Fatalf("h_consumed status = %q, want CONSUMED", b.handoffs["h_consumed"].Status)
@@ -425,12 +379,9 @@ func TestI4_I5_I6_ContainmentActionsHandoffsAndMidSweepCommit(t *testing.T) {
 		t.Fatalf("QuarantinedRows PoisonTs = %v, want %v", got, t0.Add(1*time.Second))
 	}
 
-	// Verify I6: healthy step, row, action, and handoff completely untouched.
+	// Verify I6: healthy step, row, and handoff completely untouched.
 	if b.steps["healthy"].Status != stepStatusClean {
 		t.Fatalf("healthy step modified: %+v", b.steps["healthy"])
-	}
-	if b.actions["a_healthy"].Status != actionStatusPending || !b.actionQueue["a_healthy"] {
-		t.Fatalf("healthy action modified: %+v inQueue=%v", b.actions["a_healthy"], b.actionQueue["a_healthy"])
 	}
 	if b.handoffs["h_healthy"].Status != handoffStatusQueued || !b.handoffQueue["h_healthy"] {
 		t.Fatalf("healthy handoff modified: %+v inQueue=%v", b.handoffs["h_healthy"], b.handoffQueue["h_healthy"])

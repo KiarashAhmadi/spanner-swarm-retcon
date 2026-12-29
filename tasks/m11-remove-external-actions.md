@@ -24,7 +24,7 @@ Retcon recovers **agent state in Spanner**. Applications own external business e
   - **Scope:** Remove action APIs, `request_action`, policy discovery, hold evaluation, staged action state, action IDs in results, and action writes and queue sends. Reject legacy turns containing staged actions explicitly rather than silently committing only the remaining writes. Keep handoff send, receive, and acknowledgement in the same commit protocol as business data and lineage.
   - **Done when:** Tool discovery and SDK exports expose no external action capability. Tests cover legacy-turn rejection without partial writes, cross-instance turn resumption, atomic handoffs, quarantine races, and caller isolation (I1–I3, I10, I13).
 
-- [ ] **M11.4 Remove dispatch, escrow, and action recovery**
+- [x] **M11.4 Remove dispatch, escrow, and action recovery**
   - **Needs:** M11.3; approved I9 retirement from M11.1
   - **Files:** `controlplane/`, `dashboard/`, `e2e/`, `infra/`, `docs/`, `AGENTS.md`, `Makefile`
   - **Scope:** Remove the Dispatcher binary, escrow package, sink adapters, build targets, dependencies, action APIs and approvals, and action reads/writes in lineage, preview, containment, resolution, resume, and dashboard queries. Remove escrow configuration and reject obsolete manifests and `APPEND_REVERSAL` mode `ACTION` with migration guidance. Keep `ROW` reversals atomic and idempotent. Retire I9 explicitly without renumbering other invariants; narrow I4 to pending handoffs. Remove dispatcher and portal sink resources, dedicated IAM, config, and smoke fixtures from modules, live roots, examples, and scripts. Preserve shared infrastructure and non-action notification paths.

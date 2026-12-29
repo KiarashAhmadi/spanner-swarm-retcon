@@ -620,19 +620,7 @@ func TestI6_I7_I12_PlanRow_AllCases(t *testing.T) {
 	}
 }
 
-func TestI12_SummarizePlan_And_ActionHandoffOutcomes(t *testing.T) {
-	if got := PlanActionOutcome("PENDING"); got != "CANCEL" {
-		t.Errorf("PENDING -> %q, want CANCEL", got)
-	}
-	if got := PlanActionOutcome("SENDING"); got != "COMPENSATE" {
-		t.Errorf("SENDING -> %q, want COMPENSATE", got)
-	}
-	if got := PlanActionOutcome("SENT"); got != "COMPENSATE" {
-		t.Errorf("SENT -> %q, want COMPENSATE", got)
-	}
-	if got := PlanActionOutcome("CANCELLED"); got != "CANCELLED" {
-		t.Errorf("CANCELLED -> %q, want CANCELLED", got)
-	}
+func TestI12_SummarizePlan_And_HandoffOutcomes(t *testing.T) {
 	if got := PlanHandoffOutcome("QUEUED"); got != "CANCEL" {
 		t.Errorf("QUEUED -> %q, want CANCEL", got)
 	}
@@ -648,22 +636,15 @@ func TestI12_SummarizePlan_And_ActionHandoffOutcomes(t *testing.T) {
 		{Action: PlanNoop},
 		{Action: PlanReview, ReviewReason: ReviewOverlap},
 	}
-	actions := []ActionPreview{
-		{ActionID: "a1", PlannedOutcome: "CANCEL"},
-		{ActionID: "a2", PlannedOutcome: "CANCEL"},
-		{ActionID: "a3", PlannedOutcome: "COMPENSATE"},
-	}
 
-	got := SummarizePlan(rows, actions)
+	got := SummarizePlan(rows)
 	want := PlanSummary{
-		InsertsToDelete:     1,
-		RowsToRestore:       1,
-		RowsToMerge:         1,
-		DeletesToReinsert:   1,
-		NoopRows:            1,
-		ReviewsRequired:     1,
-		ActionsToCancel:     2,
-		ActionsToCompensate: 1,
+		InsertsToDelete:   1,
+		RowsToRestore:     1,
+		RowsToMerge:       1,
+		DeletesToReinsert: 1,
+		NoopRows:          1,
+		ReviewsRequired:   1,
 	}
 	if got != want {
 		t.Fatalf("SummarizePlan = %+v, want %+v", got, want)

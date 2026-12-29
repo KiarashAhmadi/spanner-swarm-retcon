@@ -1,6 +1,6 @@
 # Isolated Cloud Support Portal Terraform root (M10, D33).
-# Wraps infra/terraform/modules/retcon with distinct names, service accounts, and
-# Pub/Sub topics so it never collides with or alters infra/terraform/live/runtime.
+# Wraps infra/terraform/modules/retcon with distinct names, service accounts, and a
+# Pub/Sub topic so it never collides with or alters infra/terraform/live/runtime.
 # Never creates, drops, or runs DDL against any Cloud Spanner database.
 
 data "google_project" "current" {
@@ -38,7 +38,7 @@ locals {
 
   queue_full_name         = "projects/${var.project_id}/locations/${var.region}/queues/${google_cloud_tasks_queue.work.name}"
   budget_metric_name      = "${replace(var.name_prefix, "-", "_")}_budget_exhausted"
-  portal_service_id_regex = "${var.name_prefix}-(controller|worker|sink|web)"
+  portal_service_id_regex = "${var.name_prefix}-(controller|worker|web)"
 }
 
 resource "google_project_service" "portal_apis" {
@@ -82,13 +82,7 @@ resource "google_service_account" "portal_scheduler" {
   display_name = "Support Portal Reconciler Scheduler"
 }
 
-resource "google_service_account" "portal_sink" {
-  project      = var.project_id
-  account_id   = "${var.name_prefix}-sink"
-  display_name = "Support Portal Escrow Sink (No Spanner IAM)"
-}
-
-# Isolated Retcon control plane, dashboard, MCP server, worker pools, and guard job.
+# Isolated Retcon control plane, dashboard, MCP server, detector worker pool, and guard job.
 
 module "retcon" {
   source = "../../modules/retcon"
@@ -103,8 +97,6 @@ module "retcon" {
   mcp_max_instances    = var.mcp_max_instances
   create_pubsub_topics = true
   pubsub_topic_names = {
-    actions           = "${var.name_prefix}-actions"
-    compensations     = "${var.name_prefix}-compensations"
     quarantine_events = "${var.name_prefix}-quarantine-events"
   }
   mcp_agent_bindings = {
@@ -126,12 +118,11 @@ module "retcon" {
   }
   databases = {
     (var.spanner_database) = {
-      project         = var.project_id
-      instance        = var.spanner_instance
-      database        = var.spanner_database
-      dispatcher_sink = "log"
-      enable_guard    = true
-      guard_schedule  = "*/5 * * * *"
+      project        = var.project_id
+      instance       = var.spanner_instance
+      database       = var.spanner_database
+      enable_guard   = true
+      guard_schedule = "*/5 * * * *"
     }
   }
   default_database_id   = var.spanner_database
@@ -271,11 +262,6 @@ resource "google_cloud_run_v2_service" "controller" {
       }
 
       env {
-        name  = "PORTAL_ALLOWED_SINK_SA"
-        value = google_service_account.portal_sink.email
-      }
-
-      env {
         name  = "PORTAL_TASKS_QUEUE"
         value = local.queue_full_name
       }
@@ -393,14 +379,6 @@ resource "google_cloud_run_v2_service_iam_member" "controller_scheduler_invoker"
   name     = google_cloud_run_v2_service.controller.name
   role     = "roles/run.invoker"
   member   = "serviceAccount:${google_service_account.portal_scheduler.email}"
-}
-
-resource "google_cloud_run_v2_service_iam_member" "controller_sink_invoker" {
-  project  = var.project_id
-  location = var.region
-  name     = google_cloud_run_v2_service.controller.name
-  role     = "roles/run.invoker"
-  member   = "serviceAccount:${google_service_account.portal_sink.email}"
 }
 
 resource "google_cloud_run_v2_service" "worker" {
@@ -527,87 +505,6 @@ resource "google_cloud_run_v2_service_iam_member" "worker_tasks_invoker" {
   name     = google_cloud_run_v2_service.worker.name
   role     = "roles/run.invoker"
   member   = "serviceAccount:${google_service_account.portal_tasks.email}"
-}
-
-resource "google_cloud_run_v2_service" "sink" {
-  project             = var.project_id
-  location            = var.region
-  name                = "${var.name_prefix}-sink"
-  ingress             = "INGRESS_TRAFFIC_ALL"
-  deletion_protection = false
-  labels              = local.labels
-
-  template {
-    service_account = google_service_account.portal_sink.email
-
-    scaling {
-      min_instance_count = 0
-      max_instance_count = 4
-    }
-
-    containers {
-      image   = var.portal_backend_image
-      command = ["retcon-portal-sink"]
-
-      ports {
-        container_port = 8080
-      }
-
-      resources {
-        cpu_idle = true
-        limits = {
-          cpu    = "1"
-          memory = "512Mi"
-        }
-      }
-
-      env {
-        name  = "PORTAL_AUTH_MODE"
-        value = "cloud-run"
-      }
-
-      env {
-        name  = "PORTAL_ALLOWED_DISPATCHER_SA"
-        value = module.retcon.database_service_account_emails[var.spanner_database]
-      }
-
-      env {
-        name  = "PORTAL_CONTROLLER_URL"
-        value = google_cloud_run_v2_service.controller.uri
-      }
-
-      startup_probe {
-        initial_delay_seconds = 2
-        period_seconds        = 5
-        timeout_seconds       = 3
-        failure_threshold     = 6
-        http_get {
-          path = "/health"
-          port = 8080
-        }
-      }
-
-      liveness_probe {
-        period_seconds    = 30
-        timeout_seconds   = 5
-        failure_threshold = 3
-        http_get {
-          path = "/health"
-          port = 8080
-        }
-      }
-    }
-  }
-
-  depends_on = [google_cloud_run_v2_service_iam_member.controller_sink_invoker]
-}
-
-resource "google_cloud_run_v2_service_iam_member" "sink_dispatcher_invoker" {
-  project  = var.project_id
-  location = var.region
-  name     = google_cloud_run_v2_service.sink.name
-  role     = "roles/run.invoker"
-  member   = "serviceAccount:${module.retcon.database_service_account_emails[var.spanner_database]}"
 }
 
 resource "google_cloud_run_v2_service" "web" {

@@ -13,13 +13,13 @@ Status: M0–M10 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.
 
 ## Repository Layout
 
-- `controlplane/` — Go control plane: multi-database `coordinator`, multi-sink escrow `dispatcher`, coexistence-aware drift `detector`, SQL rule `guard`, onboarding/declarative `retcon` CLI (`inspect`, `attach`, `detach`, `upgrade`, `views`, `apply`, `registry`), `migrate` CLI, and internal packages.
+- `controlplane/` — Go control plane: multi-database `coordinator`, coexistence-aware drift `detector`, SQL rule `guard`, onboarding/declarative `retcon` CLI (`inspect`, `attach`, `detach`, `upgrade`, `views`, `apply`, `registry`), `migrate` CLI, and internal packages.
 - `dashboard/` — Standalone operator dashboard: Go IAP-verifying reverse proxy (with multi-DB routing, server-side identity stamping, and 403 trigger restriction) and React/Vite/TypeScript SPA (`dashboard/web/`).
-- `sdk/` — Python agent SDK (`retcon-sdk`) for single-snapshot reads, lineage capture, dynamic escrow hold rules, read-only policy checks, and quarantine-gated commits.
+- `sdk/` — Python agent SDK (`retcon-sdk`) for single-snapshot reads, lineage capture, read-only policy checks, and quarantine-gated commits.
 - `mcp/` — Python MCP server (`retcon-mcp`, D25) exposing Retcon-tracked Spanner tables over stdio and streamable HTTP (`/mcp` and `GET /health`).
 - `schema/` — Cloud Spanner DDL migrations (`0001_retcon_core.sql`) and shared golden vectors (`rowkey_vectors.json`, `hold_rule_vectors.json`); the sole contract shared between Go and Python.
 - `demo/` — E-commerce support swarm proof-of-concept workload.
-- `e2e/` — Cross-component integration, brownfield attach, MCP recovery, PoC demo, and deployed smoke tests (plus `e2e/smoke_sink/`).
+- `e2e/` — Cross-component integration, brownfield attach, MCP recovery, PoC demo, and deployed smoke tests.
 - `infra/` — Reusable Terraform modules (`infra/terraform/`), `retcon.example.yaml`, Spanner setup scripts, and Terraform deploy/teardown wrappers.
 - `docs/` — High-level design, invariants, binding contracts, guardrails guide, Spanner notes, decisions, and open questions.
 - `tasks/` — Milestone task backlog (M0–M10 complete; deferred items noted per file) with dependencies, owned files, and done criteria.

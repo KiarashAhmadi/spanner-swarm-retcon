@@ -94,17 +94,13 @@ func TestI6_I7_I8_I12_FullCoordinatorHTTP_PreviewContainResolveReviewResumeRepla
 		},
 	})
 
-	// 2. Poison root step consumes intakeRoot, mutates entMerge and entOverlap, queues pending action.
-	holdLong := int64(600)
+	// 2. Poison root step consumes intakeRoot and mutates entMerge and entOverlap.
 	poisonRoot := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID:         "agent-7",
 		ConsumedHandoff: intakeRoot.HandoffIDs[0],
 		Writes: []testdb.RowMutation{
 			{TableName: "Entities", Op: store.OpUpdate, RowKey: rkMerge, Columns: map[string]any{"EntityId": entMerge, "AttrB": "ELEVATED"}},
 			{TableName: "Entities", Op: store.OpUpdate, RowKey: rkOverlap, Columns: map[string]any{"EntityId": entOverlap, "AttrB": "ELEVATED"}},
-		},
-		Actions: []testdb.ActionSpec{
-			{ActionType: "dispatch_webhook", Payload: map[string]any{"amount": 5000}, HoldSeconds: &holdLong},
 		},
 	})
 
@@ -155,7 +151,7 @@ func TestI6_I7_I8_I12_FullCoordinatorHTTP_PreviewContainResolveReviewResumeRepla
 	if len(preview.Steps) != 2 {
 		t.Fatalf("preview steps = %v, want 2 (%s, %s)", preview.Steps, poisonRoot.StepID, poisonChild.StepID)
 	}
-	if preview.Summary.RowsToMerge != 1 || preview.Summary.ReviewsRequired != 1 || preview.Summary.InsertsToDelete != 1 || preview.Summary.ActionsToCancel != 1 {
+	if preview.Summary.RowsToMerge != 1 || preview.Summary.ReviewsRequired != 1 || preview.Summary.InsertsToDelete != 1 {
 		t.Fatalf("unexpected preview summary: %+v", preview.Summary)
 	}
 	// Verify preview mutated nothing (I12).

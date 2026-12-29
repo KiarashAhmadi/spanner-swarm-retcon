@@ -133,15 +133,6 @@ type RowPlan struct {
 	RestoreValues map[string]ColumnValue `json:"-"`
 }
 
-// ActionPreview describes the planned fate of an action in the contaminated cone.
-type ActionPreview struct {
-	ActionID       string `json:"action_id"`
-	StepID         string `json:"step_id"`
-	ActionType     string `json:"action_type"`
-	CurrentStatus  string `json:"current_status"`
-	PlannedOutcome string `json:"planned_outcome"`
-}
-
 // HandoffPreview describes the planned fate of a handoff in the contaminated cone.
 type HandoffPreview struct {
 	HandoffID      string `json:"handoff_id"`
@@ -151,18 +142,16 @@ type HandoffPreview struct {
 	PlannedOutcome string `json:"planned_outcome"`
 }
 
-// PlanSummary aggregates counts across all planned rows and actions.
+// PlanSummary aggregates counts across all planned rows.
 type PlanSummary struct {
-	InsertsToDelete     int `json:"inserts_to_delete"`
-	RowsToRestore       int `json:"rows_to_restore"`
-	RowsToMerge         int `json:"rows_to_merge"`
-	DeletesToReinsert   int `json:"deletes_to_reinsert"`
-	RowsToReverse       int `json:"rows_to_reverse"`
-	RowsToReconcile     int `json:"rows_to_reconcile"`
-	NoopRows            int `json:"noop_rows"`
-	ReviewsRequired     int `json:"reviews_required"`
-	ActionsToCancel     int `json:"actions_to_cancel"`
-	ActionsToCompensate int `json:"actions_to_compensate"`
+	InsertsToDelete   int `json:"inserts_to_delete"`
+	RowsToRestore     int `json:"rows_to_restore"`
+	RowsToMerge       int `json:"rows_to_merge"`
+	DeletesToReinsert int `json:"deletes_to_reinsert"`
+	RowsToReverse     int `json:"rows_to_reverse"`
+	RowsToReconcile   int `json:"rows_to_reconcile"`
+	NoopRows          int `json:"noop_rows"`
+	ReviewsRequired   int `json:"reviews_required"`
 }
 
 // PlanRow computes the undo plan for a single row from its historical MVCC snapshots,
@@ -288,6 +277,14 @@ func planRowAppendReversal(
 			plan.Action = PlanReview
 			plan.ReviewReason = ReviewEditedInsert
 			plan.ConflictColumns = sortedKeys(healthySet)
+			return plan
+		}
+		// Stored legacy APPEND_REVERSAL mode="ACTION" safety net (D34, I12):
+		// route to POLICY_REVIEW instead of PlanReverse so preview and resolve agree
+		// and a legacy row cannot stall an incident in RESOLVING on resume.
+		if h.Policy.ReversalConfig != nil && h.Policy.ReversalConfig.EffectiveMode() == store.ReversalModeAction {
+			plan.Action = PlanReview
+			plan.ReviewReason = ReviewPolicyReview
 			return plan
 		}
 		// Poison inserted the row and it is present and unedited -> REVERSE.
@@ -551,18 +548,6 @@ func planRowMVCC(
 	return plan
 }
 
-// PlanActionOutcome returns the expected containment/resolution outcome for an action status.
-func PlanActionOutcome(status string) string {
-	switch status {
-	case "PENDING":
-		return "CANCEL"
-	case "SENDING", "SENT":
-		return "COMPENSATE"
-	default:
-		return status
-	}
-}
-
 // PlanHandoffOutcome returns the expected containment/resolution outcome for a handoff status.
 func PlanHandoffOutcome(status string) string {
 	switch status {
@@ -573,8 +558,8 @@ func PlanHandoffOutcome(status string) string {
 	}
 }
 
-// SummarizePlan computes aggregate counts for a set of row plans and action previews.
-func SummarizePlan(rows []RowPlan, actions []ActionPreview) PlanSummary {
+// SummarizePlan computes aggregate counts for a set of row plans.
+func SummarizePlan(rows []RowPlan) PlanSummary {
 	var s PlanSummary
 	for _, r := range rows {
 		switch r.Action {
@@ -594,14 +579,6 @@ func SummarizePlan(rows []RowPlan, actions []ActionPreview) PlanSummary {
 			s.NoopRows++
 		case PlanReview:
 			s.ReviewsRequired++
-		}
-	}
-	for _, a := range actions {
-		switch a.PlannedOutcome {
-		case "CANCEL", "CANCELLED":
-			s.ActionsToCancel++
-		case "COMPENSATE", "COMPENSATION_REQUIRED":
-			s.ActionsToCompensate++
 		}
 	}
 	return s

@@ -227,10 +227,6 @@ func TestI6_I12_PreviewAndSurgicalUndo_InsertUpdateDeleteAndUntouched(t *testing
 			{TableName: "Records", RowKey: rkRec, CommitTimes: []time.Time{poison.CommitTs}},
 			{TableName: "Embeddings", RowKey: rkEmb, CommitTimes: []time.Time{poison.CommitTs}},
 		},
-		Actions: []resolve.ActionPreview{
-			{ActionID: "a1", StepID: poison.StepID, ActionType: "dispatch_webhook", CurrentStatus: store.ActionStatusPending},
-			{ActionID: "a2", StepID: poison.StepID, ActionType: "dispatch_webhook", CurrentStatus: store.ActionStatusSent},
-		},
 	}
 
 	// 1. Dry-run preview (I12) must compute exact plan and mutate NOTHING.
@@ -242,9 +238,6 @@ func TestI6_I12_PreviewAndSurgicalUndo_InsertUpdateDeleteAndUntouched(t *testing
 	}
 	if preview.Summary.InsertsToDelete != 2 || preview.Summary.RowsToRestore != 1 || preview.Summary.DeletesToReinsert != 1 {
 		t.Fatalf("unexpected preview summary: %+v", preview.Summary)
-	}
-	if preview.Summary.ActionsToCancel != 1 || preview.Summary.ActionsToCompensate != 1 {
-		t.Fatalf("unexpected preview action summary: %+v", preview.Summary)
 	}
 
 	// Verify DB state is completely unchanged after preview (I12).
@@ -930,7 +923,6 @@ func TestM6_2_I4_I5_I6_I7_I12_UniversalPKTypes_ContainResolveAndMerge(t *testing
 	})
 
 	// 2. Poison step updates TypedItems[merge].Payload, inserts TypedItems[ins], and updates BinaryKeys[binPK].Label.
-	holdLong := int64(600)
 	poison := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "agent-typed",
 		Writes: []testdb.RowMutation{
@@ -961,11 +953,6 @@ func TestM6_2_I4_I5_I6_I7_I12_UniversalPKTypes_ContainResolveAndMerge(t *testing
 				Columns:   map[string]any{"KeyBytes": binPK, "Label": "bad"},
 			},
 		},
-		Actions: []testdb.ActionSpec{{
-			ActionType:  "dispatch_webhook",
-			Payload:     map[string]any{"k": "v"},
-			HoldSeconds: &holdLong,
-		}},
 	})
 
 	// 3. Disjoint healthy update on TypedItems[merge].Amount (NUMERIC) -> 3-way merge (I7).
@@ -984,12 +971,12 @@ func TestM6_2_I4_I5_I6_I7_I12_UniversalPKTypes_ContainResolveAndMerge(t *testing
 		}},
 	})
 
-	// 4. Dry-run preview (I12): 1 merge + 1 delete + 1 restore, 1 action to cancel, zero mutations.
+	// 4. Dry-run preview (I12): 1 merge + 1 delete + 1 restore, zero mutations.
 	preview, err := resolve.Preview(ctx, client, poison.StepID)
 	if err != nil {
 		t.Fatalf("Preview: %v", err)
 	}
-	if preview.Summary.RowsToMerge != 1 || preview.Summary.InsertsToDelete != 1 || preview.Summary.RowsToRestore != 1 || preview.Summary.ActionsToCancel != 1 {
+	if preview.Summary.RowsToMerge != 1 || preview.Summary.InsertsToDelete != 1 || preview.Summary.RowsToRestore != 1 {
 		t.Fatalf("unexpected preview summary: %+v", preview.Summary)
 	}
 

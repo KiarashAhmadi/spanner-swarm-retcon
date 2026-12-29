@@ -97,21 +97,17 @@ variable "mcp_agent_bindings" {
 variable "databases" {
   description = "Ordered list of Retcon-managed Spanner databases (accepts the JSON array printed by `retcon registry -f retcon.yaml`; index 0 is the default database)."
   type = list(object({
-    id                  = string
-    project             = optional(string)
-    instance            = string
-    database            = string
-    service_account     = optional(string)
-    service_account_id  = optional(string)
-    detector_args       = optional(list(string), [])
-    detector_env        = optional(map(string), {})
-    dispatcher_sink     = optional(string, "log")
-    dispatcher_sink_url = optional(string, "")
-    dispatcher_args     = optional(list(string), [])
-    dispatcher_env      = optional(map(string), {})
-    enable_guard        = optional(bool, true)
-    guard_schedule      = optional(string, "* * * * *")
-    guard_env           = optional(map(string), {})
+    id                 = string
+    project            = optional(string)
+    instance           = string
+    database           = string
+    service_account    = optional(string)
+    service_account_id = optional(string)
+    detector_args      = optional(list(string), [])
+    detector_env       = optional(map(string), {})
+    enable_guard       = optional(bool, true)
+    guard_schedule     = optional(string, "* * * * *")
+    guard_env          = optional(map(string), {})
   }))
 
   validation {
@@ -145,7 +141,7 @@ variable "dashboard_iap_members" {
 }
 
 variable "worker_instances" {
-  description = "Manual instance count for detector and dispatcher worker pools (0 pauses worker billing)."
+  description = "Manual instance count for detector worker pools (0 pauses worker billing)."
   type        = number
   default     = 1
 }
@@ -157,7 +153,7 @@ variable "schedules_paused" {
 }
 
 variable "create_pubsub_topics" {
-  description = "Whether to create Retcon Pub/Sub topics (retcon-actions, retcon-compensations, retcon-quarantine-events)."
+  description = "Whether to create the Retcon Pub/Sub topic (retcon-quarantine-events)."
   type        = bool
   default     = true
 }
@@ -217,20 +213,7 @@ variable "vpc_sc_perimeter_name" {
 
 # Smoke-test-only fixtures (disabled by default for customer deployments).
 variable "smoke_fixtures" {
-  description = "When true, creates test-only fixtures: retcon-smoke-sink Cloud Run service, retcon-sink-token secret, retcon-action-sink Cloud Workflow, pull subscriptions for the three Pub/Sub topics, and the Spanner-less retcon-smoke-agent service account."
+  description = "When true, creates test-only fixtures: a pull subscription for the quarantine-events Pub/Sub topic and the Spanner-less retcon-smoke-agent service account."
   type        = bool
   default     = false
-}
-
-variable "smoke_sink_image" {
-  description = "Digest-pinned smoke-sink container image (used when smoke_fixtures is true)."
-  type        = string
-  default     = ""
-}
-
-variable "smoke_sink_token" {
-  description = "Non-production bearer token stored in retcon-sink-token when smoke_fixtures is true."
-  type        = string
-  sensitive   = true
-  default     = "retcon-smoke-test-token"
 }

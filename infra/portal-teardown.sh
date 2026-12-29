@@ -252,7 +252,7 @@ if [[ "${DROP_DATABASE}" == true ]]; then
       --instance="${INSTANCE}" \
       --project="${PROJECT}" \
       --sql="SELECT Value FROM portal.Meta WHERE Key = 'owner'" \
-      --format='value(Value)' 2>/dev/null | tr -d '[:space:]' || true)"
+      --format=json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); rows=d.get("rows") or []; print((rows[0][0] if rows else "").strip())' || true)"
     if [[ "${OWNER}" != "support-portal" ]]; then
       echo "Error: refusing to drop '${INSTANCE}/${DATABASE}' because portal.Meta owner='${OWNER}' (expected 'support-portal')." >&2
       exit 1

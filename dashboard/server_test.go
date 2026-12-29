@@ -1295,11 +1295,11 @@ func TestUpstreamUnreachableReturns502(t *testing.T) {
 	assertSecurityHeaders(t, rec.Header())
 }
 
-// TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping verifies that multi-database
+// TestI6_I12_MultiDBProxyRoutingAndActorStamping verifies that multi-database
 // routes (/api/databases, /api/db/{db}/*) preserve database isolation on upstream
-// forwarding (I6, I12) and enforce server-side identity stamping for flagged_by,
-// resolved_by, and action approval decided_by (I9) on both prefixed and unprefixed paths.
-func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
+// forwarding (I6, I12) and enforce server-side identity stamping for flagged_by
+// and resolved_by on both prefixed and unprefixed paths.
+func TestI6_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 	var (
 		hits       atomic.Int32
 		gotMu      sync.Mutex
@@ -1360,7 +1360,7 @@ func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 			{"/api/db/brownfield-db/overview", "/v1/db/brownfield-db/overview", ""},
 			{"/api/db/brownfield-db/policies", "/v1/db/brownfield-db/policies", ""},
 			{"/api/db/brownfield-db/alerts?kind=GUARD_BREACH&limit=25&offset=0", "/v1/db/brownfield-db/alerts", "kind=GUARD_BREACH&limit=25&offset=0"},
-			{"/api/db/brownfield-db/actions?approval_status=REQUIRED&limit=50", "/v1/db/brownfield-db/actions", "approval_status=REQUIRED&limit=50"},
+			{"/api/db/support-swarm/alerts?limit=50", "/v1/db/support-swarm/alerts", "limit=50"},
 			{"/api/db/support-swarm/tables", "/v1/db/support-swarm/tables", ""},
 		}
 		for _, tc := range cases {
@@ -1378,7 +1378,7 @@ func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 		}
 	})
 
-	t.Run("stamps flagged_by, resolved_by, and decided_by on unprefixed and prefixed routes", func(t *testing.T) {
+	t.Run("stamps flagged_by and resolved_by on unprefixed and prefixed routes", func(t *testing.T) {
 		cases := []struct {
 			name    string
 			inPath  string
@@ -1387,22 +1387,6 @@ func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 			dupKey  string
 			body    string
 		}{
-			{
-				name:    "unprefixed action approval",
-				inPath:  "/api/actions/act-1/approval",
-				wantEsc: "/v1/actions/act-1/approval",
-				field:   "decided_by",
-				dupKey:  "DECIDED_BY",
-				body:    `{"decision":"approve","decided_by":"spoof@evil","DECIDED_BY":"spoof2@evil"}`,
-			},
-			{
-				name:    "unprefixed action approval trailing slash",
-				inPath:  "/api/actions/act-1/approval/",
-				wantEsc: "/v1/actions/act-1/approval/",
-				field:   "decided_by",
-				dupKey:  "Decided_By",
-				body:    `{"decision":"reject","Decided_By":"spoof@evil"}`,
-			},
 			{
 				name:    "prefixed incidents flag",
 				inPath:  "/api/db/brownfield-db/incidents",
@@ -1434,30 +1418,6 @@ func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 				field:   "resolved_by",
 				dupKey:  "RESOLVED_BY",
 				body:    `{"table":"LedgerEntries","row_key":"[\"e1\"]","choice":"keep_current","RESOLVED_BY":"spoof@evil"}`,
-			},
-			{
-				name:    "prefixed action approval",
-				inPath:  "/api/db/brownfield-db/actions/act-99/approval",
-				wantEsc: "/v1/db/brownfield-db/actions/act-99/approval",
-				field:   "decided_by",
-				dupKey:  "DECIDED_BY",
-				body:    `{"decision":"approve","decided_by":"spoof@evil","DECIDED_BY":"spoof2@evil"}`,
-			},
-			{
-				name:    "prefixed action approval trailing slash",
-				inPath:  "/api/db/brownfield-db/actions/act-99/approval/",
-				wantEsc: "/v1/db/brownfield-db/actions/act-99/approval/",
-				field:   "decided_by",
-				dupKey:  "Decided_By",
-				body:    `{"decision":"reject","Decided_By":"spoof@evil"}`,
-			},
-			{
-				name:    "encoded db and action id preserve RawPath and stamp",
-				inPath:  "/%61pi/db/team%2Fprod/actions/act%2F7/approval",
-				wantEsc: "/v1/db/team%2Fprod/actions/act%2F7/approval",
-				field:   "decided_by",
-				dupKey:  "DECIDED_BY",
-				body:    `{"decision":"approve","DECIDED_BY":"spoof@evil"}`,
 			},
 		}
 
@@ -1494,10 +1454,8 @@ func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 			"/api/db//incidents",
 			"/api//db/brownfield-db/incidents",
 			"/api/db/brownfield-db//incidents",
-			"/api/db/brownfield-db/actions//act-1/approval",
-			"/api/actions//act-1/approval",
 		} {
-			req := httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{"decision":"approve","decided_by":"evil"}`))
+			req := httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{"step_id":"s-1","flagged_by":"evil"}`))
 			req.Header.Set(iapJWTHeader, "valid")
 			rec := httptest.NewRecorder()
 			srv.ServeHTTP(rec, req)
@@ -1507,16 +1465,16 @@ func TestI6_I9_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 		}
 	})
 
-	t.Run("unauthenticated and invalid JSON on prefixed approval route fail before forwarding", func(t *testing.T) {
+	t.Run("unauthenticated and invalid JSON on prefixed review route fail before forwarding", func(t *testing.T) {
 		before := hits.Load()
-		req := httptest.NewRequest(http.MethodPost, "/api/db/brownfield-db/actions/act-1/approval", strings.NewReader(`{bad`))
+		req := httptest.NewRequest(http.MethodPost, "/api/db/brownfield-db/incidents/inc-1/reviews", strings.NewReader(`{bad`))
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("unauthenticated status = %d, want 401", rec.Code)
 		}
 
-		req = httptest.NewRequest(http.MethodPost, "/api/db/brownfield-db/actions/act-1/approval", strings.NewReader(`[]`))
+		req = httptest.NewRequest(http.MethodPost, "/api/db/brownfield-db/incidents/inc-1/reviews", strings.NewReader(`[]`))
 		req.Header.Set(iapJWTHeader, "valid")
 		rec = httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)

@@ -25,15 +25,14 @@ var coreRecoveryTables = []string{
 // ApplyPlan captures the complete DDL and metadata changes required to
 // reconcile one Spanner database against its DatabaseConfig entry.
 type ApplyPlan struct {
-	DatabaseID         string
-	Project            string
-	Instance           string
-	Database           string
-	DDL                []string
-	DDLBatches         [][]string
-	Metadata           *MetadataDiff
-	CompensableActions map[string]int64
-	Warnings           []string
+	DatabaseID string
+	Project    string
+	Instance   string
+	Database   string
+	DDL        []string
+	DDLBatches [][]string
+	Metadata   *MetadataDiff
+	Warnings   []string
 }
 
 // IsNoop reports whether applying this plan performs zero DDL and zero metadata changes.
@@ -79,14 +78,13 @@ func BuildApplyPlan(
 	metaDiff := DiffMetadata(snap.Metadata, desiredMeta, prune)
 
 	plan := &ApplyPlan{
-		DatabaseID:         db.ID,
-		Project:            db.Project,
-		Instance:           db.Instance,
-		Database:           db.Database,
-		DDL:                []string{},
-		Metadata:           metaDiff,
-		CompensableActions: map[string]int64{},
-		Warnings:           append([]string(nil), report.Warnings...),
+		DatabaseID: db.ID,
+		Project:    db.Project,
+		Instance:   db.Instance,
+		Database:   db.Database,
+		DDL:        []string{},
+		Metadata:   metaDiff,
+		Warnings:   append([]string(nil), report.Warnings...),
 	}
 
 	var (
@@ -475,85 +473,7 @@ func ReadDatabaseState(
 		}
 	}
 
-	// 3. retcon.EscrowPolicies (supports both M6 3-col and M7 8-col schema)
-	if cols := retconCols[store.TableEscrowPolicies]; len(cols) > 0 {
-		hasM7Cols := cols["SinkType"] && cols["SinkConfig"] && cols["CompensationSinkType"] && cols["CompensationSinkConfig"] && cols["HoldRules"]
-		if hasM7Cols {
-			iter := ro.Query(ctx, spanner.Statement{
-				SQL: `SELECT ActionType, RiskTier, HoldSeconds, SinkType, SinkConfig,
-				             CompensationSinkType, CompensationSinkConfig, HoldRules
-				      FROM ` + store.TableEscrowPolicies,
-			})
-			defer iter.Stop()
-			for {
-				row, err := iter.Next()
-				if err == iterator.Done {
-					break
-				}
-				if err != nil {
-					return nil, fmt.Errorf("read %s: %w", store.TableEscrowPolicies, err)
-				}
-				var (
-					actionType, riskTier string
-					holdSeconds          int64
-					sinkType, compType   spanner.NullString
-					sinkCfg, compCfg     spanner.NullJSON
-					holdRules            spanner.NullJSON
-				)
-				if err := row.Columns(&actionType, &riskTier, &holdSeconds, &sinkType, &sinkCfg, &compType, &compCfg, &holdRules); err != nil {
-					return nil, fmt.Errorf("scan %s: %w", store.TableEscrowPolicies, err)
-				}
-				sc, err := nullJSONToCanonical(sinkCfg)
-				if err != nil {
-					return nil, fmt.Errorf("normalize %s.SinkConfig (%s): %w", store.TableEscrowPolicies, actionType, err)
-				}
-				cc, err := nullJSONToCanonical(compCfg)
-				if err != nil {
-					return nil, fmt.Errorf("normalize %s.CompensationSinkConfig (%s): %w", store.TableEscrowPolicies, actionType, err)
-				}
-				hr, err := nullJSONToCanonical(holdRules)
-				if err != nil {
-					return nil, fmt.Errorf("normalize %s.HoldRules (%s): %w", store.TableEscrowPolicies, actionType, err)
-				}
-				state.EscrowPolicies[actionType] = EscrowPolicyRow{
-					ActionType:             actionType,
-					RiskTier:               riskTier,
-					HoldSeconds:            holdSeconds,
-					SinkType:               nullStringVal(sinkType),
-					SinkConfig:             sc,
-					CompensationSinkType:   nullStringVal(compType),
-					CompensationSinkConfig: cc,
-					HoldRules:              hr,
-				}
-			}
-		} else {
-			iter := ro.Query(ctx, spanner.Statement{
-				SQL: `SELECT ActionType, RiskTier, HoldSeconds FROM ` + store.TableEscrowPolicies,
-			})
-			defer iter.Stop()
-			for {
-				row, err := iter.Next()
-				if err == iterator.Done {
-					break
-				}
-				if err != nil {
-					return nil, fmt.Errorf("read %s: %w", store.TableEscrowPolicies, err)
-				}
-				var actionType, riskTier string
-				var holdSeconds int64
-				if err := row.Columns(&actionType, &riskTier, &holdSeconds); err != nil {
-					return nil, fmt.Errorf("scan %s: %w", store.TableEscrowPolicies, err)
-				}
-				state.EscrowPolicies[actionType] = EscrowPolicyRow{
-					ActionType:  actionType,
-					RiskTier:    riskTier,
-					HoldSeconds: holdSeconds,
-				}
-			}
-		}
-	}
-
-	// 4. retcon.DriftRules
+	// 3. retcon.DriftRules
 	if cols := retconCols[store.TableDriftRules]; len(cols) > 0 {
 		iter := ro.Query(ctx, spanner.Statement{
 			SQL: `SELECT TableName, TransactionTag, Disposition FROM ` + store.TableDriftRules,
@@ -580,7 +500,7 @@ func ReadDatabaseState(
 		}
 	}
 
-	// 5. retcon.GuardRules
+	// 4. retcon.GuardRules
 	if cols := retconCols[store.TableGuardRules]; len(cols) > 0 {
 		iter := ro.Query(ctx, spanner.Statement{
 			SQL: `SELECT RuleName, Query, IntervalSeconds, Mode, AlertChannels, Enabled FROM ` + store.TableGuardRules,
@@ -614,7 +534,7 @@ func ReadDatabaseState(
 		}
 	}
 
-	// 6. retcon.NamedQueries
+	// 5. retcon.NamedQueries
 	if cols := retconCols[store.TableNamedQueries]; len(cols) > 0 {
 		iter := ro.Query(ctx, spanner.Statement{
 			SQL: `SELECT QueryName, Description, Statement, Params, Sources, MaxRows, Enabled FROM ` + store.TableNamedQueries,
@@ -659,69 +579,6 @@ func ReadDatabaseState(
 	}
 
 	return snap, nil
-}
-
-// CountCompensableActions counts existing COMPENSATION_REQUIRED actions with
-// SentAt IS NOT NULL (and CompensationSentAt IS NULL when the column exists)
-// for action types newly receiving a compensation sink.
-func CountCompensableActions(
-	ctx context.Context,
-	client *spanner.Client,
-	actionTypes []string,
-) (map[string]int64, error) {
-	counts := make(map[string]int64)
-	if client == nil || len(actionTypes) == 0 {
-		return counts, nil
-	}
-
-	ro := client.ReadOnlyTransaction().WithTimestampBound(spanner.StrongRead())
-	defer ro.Close()
-
-	retconCols, err := readRetconColumns(ctx, ro)
-	if err != nil {
-		return nil, err
-	}
-	actionCols := retconCols[store.TableActions]
-	if len(actionCols) == 0 {
-		return counts, nil
-	}
-
-	sql := `SELECT ActionType, COUNT(*)
-	        FROM ` + store.TableActions + `
-	        WHERE Status = @status
-	          AND SentAt IS NOT NULL
-	          AND ActionType IN UNNEST(@types)`
-	if actionCols["CompensationSentAt"] {
-		sql += ` AND CompensationSentAt IS NULL`
-	}
-	sql += ` GROUP BY ActionType`
-
-	iter := ro.Query(ctx, spanner.Statement{
-		SQL: sql,
-		Params: map[string]any{
-			"status": store.ActionStatusCompensationRequired,
-			"types":  actionTypes,
-		},
-	})
-	defer iter.Stop()
-	for {
-		row, err := iter.Next()
-		if err == iterator.Done {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("count compensable actions: %w", err)
-		}
-		var actionType string
-		var n int64
-		if err := row.Columns(&actionType, &n); err != nil {
-			return nil, fmt.Errorf("scan compensable action count: %w", err)
-		}
-		if n > 0 {
-			counts[actionType] = n
-		}
-	}
-	return counts, nil
 }
 
 func readRetconColumns(ctx context.Context, ro *spanner.ReadOnlyTransaction) (map[string]map[string]bool, error) {
@@ -849,40 +706,7 @@ func buildMetadataMutations(diff *MetadataDiff) ([]*spanner.Mutation, error) {
 		muts = append(muts, spanner.Delete(store.TableTablePolicies, spanner.KeySets(keys...)))
 	}
 
-	// 3. retcon.EscrowPolicies
-	for _, u := range diff.EscrowUpserts {
-		sinkCfg, err := canonicalToNullJSON(u.SinkConfig)
-		if err != nil {
-			return nil, fmt.Errorf("encode EscrowPolicies.SinkConfig (%s): %w", u.ActionType, err)
-		}
-		compCfg, err := canonicalToNullJSON(u.CompensationSinkConfig)
-		if err != nil {
-			return nil, fmt.Errorf("encode EscrowPolicies.CompensationSinkConfig (%s): %w", u.ActionType, err)
-		}
-		holdRules, err := canonicalToNullJSON(u.HoldRules)
-		if err != nil {
-			return nil, fmt.Errorf("encode EscrowPolicies.HoldRules (%s): %w", u.ActionType, err)
-		}
-		muts = append(muts, spanner.InsertOrUpdateMap(store.TableEscrowPolicies, map[string]any{
-			"ActionType":             u.ActionType,
-			"RiskTier":               u.RiskTier,
-			"HoldSeconds":            u.HoldSeconds,
-			"SinkType":               stringToNullString(u.SinkType),
-			"SinkConfig":             sinkCfg,
-			"CompensationSinkType":   stringToNullString(u.CompensationSinkType),
-			"CompensationSinkConfig": compCfg,
-			"HoldRules":              holdRules,
-		}))
-	}
-	if len(diff.EscrowDeletes) > 0 {
-		keys := make([]spanner.KeySet, len(diff.EscrowDeletes))
-		for i, k := range diff.EscrowDeletes {
-			keys[i] = spanner.Key{k}
-		}
-		muts = append(muts, spanner.Delete(store.TableEscrowPolicies, spanner.KeySets(keys...)))
-	}
-
-	// 4. retcon.DriftRules
+	// 3. retcon.DriftRules
 	for _, u := range diff.DriftUpserts {
 		muts = append(muts, spanner.InsertOrUpdateMap(store.TableDriftRules, map[string]any{
 			"TableName":      u.TableName,
@@ -899,7 +723,7 @@ func buildMetadataMutations(diff *MetadataDiff) ([]*spanner.Mutation, error) {
 		muts = append(muts, spanner.Delete(store.TableDriftRules, spanner.KeySets(keys...)))
 	}
 
-	// 5. retcon.GuardRules (InsertMap leaves LastRunAt NULL; UpdateMap preserves LastRunAt)
+	// 4. retcon.GuardRules (InsertMap leaves LastRunAt NULL; UpdateMap preserves LastRunAt)
 	for _, ins := range diff.GuardInserts {
 		muts = append(muts, spanner.InsertMap(store.TableGuardRules, map[string]any{
 			"RuleName":        ins.RuleName,
@@ -928,7 +752,7 @@ func buildMetadataMutations(diff *MetadataDiff) ([]*spanner.Mutation, error) {
 		muts = append(muts, spanner.Delete(store.TableGuardRules, spanner.KeySets(keys...)))
 	}
 
-	// 6. retcon.NamedQueries
+	// 5. retcon.NamedQueries
 	for _, ins := range diff.QueryInserts {
 		vals, err := namedQueryMutationMap(ins)
 		if err != nil {
@@ -1006,32 +830,6 @@ func FormatApplyPlan(plan *ApplyPlan) string {
 	if plan.Metadata != nil && !plan.Metadata.IsEmpty() {
 		b.WriteString("  Metadata:\n")
 		b.WriteString(FormatMetadataDiff(plan.Metadata))
-	}
-	if notices := FormatCompensableNotices(plan.CompensableActions); notices != "" {
-		b.WriteString(notices)
-	}
-	return b.String()
-}
-
-// FormatCompensableNotices formats notices about existing COMPENSATION_REQUIRED
-// actions that become eligible for dispatch when a compensation sink is added.
-func FormatCompensableNotices(counts map[string]int64) string {
-	if len(counts) == 0 {
-		return ""
-	}
-	types := make([]string, 0, len(counts))
-	for t, n := range counts {
-		if n > 0 {
-			types = append(types, t)
-		}
-	}
-	if len(types) == 0 {
-		return ""
-	}
-	sort.Strings(types)
-	var b strings.Builder
-	for _, t := range types {
-		fmt.Fprintf(&b, "  Notice: adding compensation sink for %s makes %d existing COMPENSATION_REQUIRED action(s) eligible for compensation.\n", t, counts[t])
 	}
 	return b.String()
 }

@@ -12,8 +12,8 @@ import (
 // be unit-tested offline as well as run against real Cloud Spanner.
 type backend interface {
 	// FlagStep creates or fetches the incident for req.StepID and atomically
-	// quarantines the flagged step alone (including its rows, actions, handoffs,
-	// and queue messages per I4).
+	// quarantines the flagged step alone (including its rows, handoffs, and
+	// handoff queue messages per I4).
 	FlagStep(ctx context.Context, req FlagRequest) (*Incident, error)
 
 	// LoadIncident reads an Incidents row by ID.
@@ -24,8 +24,8 @@ type backend interface {
 	StrongSweep(ctx context.Context, flaggedStepID, incidentID string) (*lineage.Cone, map[lineage.RowRef]time.Time, error)
 
 	// QuarantineBatch atomically quarantines one batch of steps, upserts their
-	// QuarantinedRows with minimum PoisonTs, transitions Actions/Handoffs and
-	// deletes cancelled queue messages, and moves Incidents.Phase FLAGGED ->
+	// QuarantinedRows with minimum PoisonTs, transitions Handoffs and deletes
+	// cancelled handoff queue messages, and moves Incidents.Phase FLAGGED ->
 	// CONTAINING, all in one ReadWriteTransaction (I4). When incrementSweep is
 	// true (the final batch of a sweep), it also increments Incidents.Sweeps in
 	// that same transaction to avoid an extra round trip.

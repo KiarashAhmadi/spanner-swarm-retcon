@@ -48,8 +48,6 @@ locals {
   iap_service_agent      = "service-${data.google_project.current.number}@gcp-sa-iap.iam.gserviceaccount.com"
 
   pubsub_topics_map = var.create_pubsub_topics ? {
-    actions           = var.pubsub_topic_names.actions
-    compensations     = var.pubsub_topic_names.compensations
     quarantine_events = var.pubsub_topic_names.quarantine_events
   } : {}
 

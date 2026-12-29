@@ -2,16 +2,13 @@ package resolve
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
 	"cloud.google.com/go/spanner"
 	"github.com/google/uuid"
-	"google.golang.org/grpc/codes"
 
-	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/escrow"
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
@@ -22,54 +19,8 @@ type reversalMutations struct {
 	needRetconStep bool
 }
 
-type escrowHoldPolicy struct {
-	holdSeconds int64
-	holdRules   []escrow.HoldRule
-}
-
-type reversalActionSpec struct {
-	actionID        string
-	actionType      string
-	payload         map[string]any
-	holdUntil       time.Time
-	requireApproval bool
-}
-
-func planReversalAction(
-	incidentID string,
-	table store.Table,
-	origRowKey string,
-	currentDisplay map[string]any,
-	now time.Time,
-	holdPolicy escrowHoldPolicy,
-) (reversalActionSpec, error) {
-	cfg := table.Policy.ReversalConfig
-	if cfg == nil || strings.TrimSpace(cfg.ActionType) == "" {
-		return reversalActionSpec{}, fmt.Errorf("table %s: APPEND_REVERSAL mode=ACTION requires action_type", table.Name)
-	}
-	actionType := strings.TrimSpace(cfg.ActionType)
-	baseHold := holdPolicy.holdSeconds
-	if baseHold < 0 {
-		baseHold = store.DefaultHoldSeconds
-	}
-	payload := map[string]any{
-		"table":        table.Name,
-		"row_key":      origRowKey,
-		"incident_id":  incidentID,
-		"original_row": currentDisplay,
-	}
-	rawPayload, err := json.Marshal(payload)
-	if err != nil {
-		return reversalActionSpec{}, fmt.Errorf("table %s: marshal reversal action payload: %w", table.Name, err)
-	}
-	eval := escrow.EvaluateHoldRules(baseHold, holdPolicy.holdRules, rawPayload)
-	return reversalActionSpec{
-		actionID:        uuid.NewString(),
-		actionType:      actionType,
-		payload:         payload,
-		holdUntil:       now.UTC().Add(time.Duration(eval.HoldSeconds) * time.Second),
-		requireApproval: eval.RequireApproval,
-	}, nil
+func legacyActionReversalErr(tableName string) error {
+	return fmt.Errorf("table %s: APPEND_REVERSAL mode ACTION is no longer supported (external actions were removed in M11, D34); migrate to mode ROW or another recovery policy (see infra/README.md)", tableName)
 }
 
 func readTxnCurrentTimestamp(ctx context.Context, txn *spanner.ReadWriteTransaction) (time.Time, error) {
@@ -86,39 +37,8 @@ func readTxnCurrentTimestamp(ctx context.Context, txn *spanner.ReadWriteTransact
 	return now.UTC(), nil
 }
 
-func readEscrowHoldPolicy(ctx context.Context, txn *spanner.ReadWriteTransaction, actionType string) (escrowHoldPolicy, error) {
-	row, err := txn.ReadRow(ctx, store.TableEscrowPolicies, spanner.Key{actionType}, []string{"HoldSeconds", "HoldRules"})
-	if err != nil {
-		if spanner.ErrCode(err) == codes.NotFound {
-			return escrowHoldPolicy{holdSeconds: store.DefaultHoldSeconds}, nil
-		}
-		return escrowHoldPolicy{}, fmt.Errorf("read %s(%s): %w", store.TableEscrowPolicies, actionType, err)
-	}
-	var holdSeconds int64
-	var holdRulesJSON spanner.NullJSON
-	if err := row.Columns(&holdSeconds, &holdRulesJSON); err != nil {
-		return escrowHoldPolicy{}, fmt.Errorf("scan %s(%s): %w", store.TableEscrowPolicies, actionType, err)
-	}
-	var rules []escrow.HoldRule
-	if holdRulesJSON.Valid && holdRulesJSON.Value != nil {
-		rawRules, err := json.Marshal(holdRulesJSON.Value)
-		if err != nil {
-			return escrowHoldPolicy{}, fmt.Errorf("encode HoldRules for %s: %w", actionType, err)
-		}
-		rules, err = escrow.ParseHoldRules(rawRules)
-		if err != nil {
-			return escrowHoldPolicy{}, fmt.Errorf("parse HoldRules for %s: %w", actionType, err)
-		}
-	}
-	return escrowHoldPolicy{
-		holdSeconds: holdSeconds,
-		holdRules:   rules,
-	}, nil
-}
-
 // buildReversalMutations constructs the atomic mutations for an APPEND_REVERSAL
-// row: either inserting a compensating reversal row (mode="ROW") or enqueuing a
-// compensating action under the RETCON step (mode="ACTION"), plus D22's tracking
+// row: inserting a compensating reversal row (mode="ROW"), plus D22's tracking
 // re-stamp on the original poisoned row without altering any business columns.
 func buildReversalMutations(
 	incidentID, stepID string,
@@ -126,9 +46,7 @@ func buildReversalMutations(
 	origRowKey string,
 	origPKKey spanner.Key,
 	currentSnap *RowSnapshot,
-	currentDisplay map[string]any,
 	now time.Time,
-	holdPolicy escrowHoldPolicy,
 ) (reversalMutations, error) {
 	if currentSnap == nil {
 		return reversalMutations{}, fmt.Errorf("cannot build reversal for absent row (%s, %s)", table.Name, origRowKey)
@@ -160,33 +78,7 @@ func buildReversalMutations(
 
 	switch mode {
 	case store.ReversalModeAction:
-		spec, err := planReversalAction(incidentID, table, origRowKey, currentDisplay, now, holdPolicy)
-		if err != nil {
-			return reversalMutations{}, err
-		}
-		actionRow := map[string]any{
-			"ActionId":   spec.actionID,
-			"StepId":     stepID,
-			"ActionType": spec.actionType,
-			"Payload":    spanner.NullJSON{Value: spec.payload, Valid: true},
-			"Status":     store.ActionStatusPending,
-			"HoldUntil":  spec.holdUntil,
-			"CreatedAt":  spanner.CommitTimestamp,
-		}
-		if spec.requireApproval {
-			actionRow["ApprovalStatus"] = escrow.ApprovalStatusRequired
-		}
-		res.needRetconStep = true
-		res.metaMuts = append(res.metaMuts, spanner.InsertMap(store.TableActions, actionRow))
-		if !spec.requireApproval {
-			res.metaMuts = append(res.metaMuts, spanner.Send(
-				store.QueueAction,
-				spanner.Key{spec.actionID},
-				spanner.NullJSON{Value: map[string]any{"action_type": spec.actionType}, Valid: true},
-				spanner.WithDeliveryTime(spec.holdUntil),
-			))
-		}
-		return res, nil
+		return reversalMutations{}, legacyActionReversalErr(table.Name)
 
 	case store.ReversalModeRow:
 		colMap := make(map[string]any, len(currentSnap.Columns)+2)

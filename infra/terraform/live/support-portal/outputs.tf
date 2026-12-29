@@ -28,11 +28,6 @@ output "mcp_url" {
   value       = module.retcon.mcp_url
 }
 
-output "sink_url" {
-  description = "HTTPS URL of the Support Portal sandbox escrow HTTP sink Cloud Run service."
-  value       = google_cloud_run_v2_service.sink.uri
-}
-
 output "queue_name" {
   description = "Short name of the Cloud Tasks queue dispatching portal work items."
   value       = google_cloud_tasks_queue.work.name
@@ -46,11 +41,6 @@ output "worker_service_account_email" {
 output "controller_service_account_email" {
   description = "Service account email for the portal controller service."
   value       = google_service_account.portal_controller.email
-}
-
-output "sink_service_account_email" {
-  description = "Service account email for the Spanner-less portal sandbox escrow sink service."
-  value       = google_service_account.portal_sink.email
 }
 
 output "database_service_account_email" {

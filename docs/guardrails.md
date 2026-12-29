@@ -29,8 +29,8 @@ Specify **exactly one** of the following step locators:
 
 | Mode | Behavior |
 | :--- | :--- |
-| `"contain"` | Runs the coordinator's synchronous `FlagAndContain` path (`FlaggedBy = "guard:<source>"`), which quarantines the causal cone and cancels pending escrowed actions/handoffs atomically (I4, I5). Records one `retcon.GuardTriggers` row keyed by `(source, dedupe_key)` and one `retcon.Alerts` row (`Kind = "GUARD_BREACH"`, `Severity = "HIGH"`). |
-| `"preview"` | Runs a read-only dry-run blast-radius preview (`resolve.Preview`, I12—zero mutations to business tables, `AgentSteps`, `Incidents`, `QuarantinedRows`, `Actions`, or `Handoffs`). Records one `retcon.GuardTriggers` row keyed by `(source, dedupe_key)` and one `retcon.Alerts` row (`Kind = "GUARD_BREACH"`, `Severity = "MEDIUM"`) with the preview payload. |
+| `"contain"` | Runs the coordinator's synchronous `FlagAndContain` path (`FlaggedBy = "guard:<source>"`), which quarantines the causal cone and cancels pending handoffs atomically (I4, I5). Records one `retcon.GuardTriggers` row keyed by `(source, dedupe_key)` and one `retcon.Alerts` row (`Kind = "GUARD_BREACH"`, `Severity = "HIGH"`). |
+| `"preview"` | Runs a read-only dry-run blast-radius preview (`resolve.Preview`, I12—zero mutations to business tables, `AgentSteps`, `Incidents`, `QuarantinedRows`, or `Handoffs`). Records one `retcon.GuardTriggers` row keyed by `(source, dedupe_key)` and one `retcon.Alerts` row (`Kind = "GUARD_BREACH"`, `Severity = "MEDIUM"`) with the preview payload. |
 
 - `dedupe_key` is optional and defaults to the resolved `step_id`.
 - Repeating a trigger with the same `(source, dedupe_key)` returns HTTP `200` with `"deduplicated": true` and the original incident (in `contain` mode) or original preview (in `preview` mode) without creating duplicate alerts or incidents.
@@ -102,7 +102,7 @@ Store domain-specific SQL checks in `retcon.GuardRules` (or declare them under `
 
 ### Example Rule 1: Refund Velocity Check
 
-Flags any clean agent step whose conversation run queued more than 3 refund actions within the last 10 minutes:
+Flags the earliest clean agent step in any conversation run that wrote more than 3 `Refunds` rows within the last 10 minutes:
 
 ```sql
 INSERT INTO retcon.GuardRules (RuleName, Query, IntervalSeconds, Mode, AlertChannels, Enabled)
@@ -110,16 +110,16 @@ VALUES (
   'refund-velocity',
   '''
   SELECT DISTINCT s.StepId,
-         CONCAT('Refund velocity breach: ', CAST(cnt.ActionCount AS STRING), ' refunds in 10m') AS Reason
+         CONCAT('Refund velocity breach: ', CAST(cnt.RefundCount AS STRING), ' refunds in 10m') AS Reason
   FROM retcon.AgentSteps s
   JOIN (
-    SELECT a_step.RunId, COUNT(*) AS ActionCount
-    FROM retcon.Actions a
-    JOIN retcon.AgentSteps a_step ON a_step.StepId = a.StepId
-    WHERE a.ActionType = 'refund.issue'
-      AND a.CreatedAt >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 10 MINUTE)
-      AND a_step.Status = 'CLEAN'
-    GROUP BY a_step.RunId
+    SELECT rw_step.RunId, COUNT(*) AS RefundCount
+    FROM retcon.RowWrites rw
+    JOIN retcon.AgentSteps rw_step ON rw_step.StepId = rw.StepId
+    WHERE rw.TableName = 'Refunds'
+      AND rw.CommitTs >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 10 MINUTE)
+      AND rw_step.Status = 'CLEAN'
+    GROUP BY rw_step.RunId
     HAVING COUNT(*) > 3
   ) cnt ON cnt.RunId = s.RunId
   WHERE s.Status = 'CLEAN'

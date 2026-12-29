@@ -13,7 +13,6 @@ RUN go mod download
 
 COPY . .
 RUN go build -trimpath -ldflags="-s -w" -o /out/coordinator ./cmd/coordinator && \
-    go build -trimpath -ldflags="-s -w" -o /out/dispatcher ./cmd/dispatcher && \
     go build -trimpath -ldflags="-s -w" -o /out/detector ./cmd/detector && \
     go build -trimpath -ldflags="-s -w" -o /out/guard ./cmd/guard && \
     go build -trimpath -ldflags="-s -w" -o /out/retcon ./cmd/retcon
@@ -21,7 +20,6 @@ RUN go build -trimpath -ldflags="-s -w" -o /out/coordinator ./cmd/coordinator &&
 FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /out/coordinator /usr/local/bin/coordinator
-COPY --from=builder /out/dispatcher /usr/local/bin/dispatcher
 COPY --from=builder /out/detector /usr/local/bin/detector
 COPY --from=builder /out/guard /usr/local/bin/guard
 COPY --from=builder /out/retcon /usr/local/bin/retcon

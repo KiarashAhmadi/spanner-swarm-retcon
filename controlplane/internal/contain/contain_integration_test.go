@@ -28,9 +28,7 @@ func TestI4_I6_ContainmentAtomicQueueDeleteAndHealthyIsolation(t *testing.T) {
 	rkPoison, _ := store.RowKey(entPoison)
 	rkHealthy, _ := store.RowKey(entHealthy)
 
-	pastHold := time.Now().UTC().Add(-time.Minute)
-
-	// Poisoned root s0 writes Entities[entPoison], sends handoff hConsumed, and queues a PENDING action on root itself.
+	// Poisoned root s0 writes Entities[entPoison] and sends handoff hConsumed.
 	s0 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "poison-0",
 		Writes: []testdb.RowMutation{{
@@ -48,18 +46,11 @@ func TestI4_I6_ContainmentAtomicQueueDeleteAndHealthyIsolation(t *testing.T) {
 			ToAgent: "poison-1",
 			Payload: map[string]any{"task": "process"},
 		}},
-		Actions: []testdb.ActionSpec{{
-			ActionType: "dispatch_webhook",
-			Payload:    map[string]any{"amount": 100},
-			Status:     store.ActionStatusPending,
-			HoldUntil:  &pastHold,
-		}},
 	})
 	hConsumed := s0.HandoffIDs[0]
-	actRootPending := s0.ActionIDs[0]
 
 	// Downstream s1 consumes hConsumed, updates Entities[entPoison] again (later CommitTs),
-	// queues PENDING/SENDING/SENT actions and a QUEUED handoff.
+	// and queues a QUEUED handoff.
 	s1 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID:         "poison-1",
 		ConsumedHandoff: hConsumed,
@@ -77,18 +68,10 @@ func TestI4_I6_ContainmentAtomicQueueDeleteAndHealthyIsolation(t *testing.T) {
 			ToAgent: "poison-2",
 			Payload: map[string]any{"task": "followup"},
 		}},
-		Actions: []testdb.ActionSpec{
-			{ActionType: "dispatch_webhook", Payload: map[string]any{"n": 1}, Status: store.ActionStatusPending, HoldUntil: &pastHold},
-			{ActionType: "dispatch_webhook", Payload: map[string]any{"n": 2}, Status: store.ActionStatusSending, HoldUntil: &pastHold},
-			{ActionType: "send_notice", Payload: map[string]any{"n": 3}, Status: store.ActionStatusSent, HoldUntil: &pastHold},
-		},
 	})
 	hQueued := s1.HandoffIDs[0]
-	actPending := s1.ActionIDs[0]
-	actSending := s1.ActionIDs[1]
-	actSent := s1.ActionIDs[2]
 
-	// Healthy step with its own row, pending action, and queued handoff (I6).
+	// Healthy step with its own row and queued handoff (I6).
 	healthy := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID: "healthy-agent",
 		Writes: []testdb.RowMutation{{
@@ -106,15 +89,8 @@ func TestI4_I6_ContainmentAtomicQueueDeleteAndHealthyIsolation(t *testing.T) {
 			ToAgent: "healthy-next",
 			Payload: map[string]any{"ok": true},
 		}},
-		Actions: []testdb.ActionSpec{{
-			ActionType: "dispatch_webhook",
-			Payload:    map[string]any{"healthy": true},
-			Status:     store.ActionStatusPending,
-			HoldUntil:  &pastHold,
-		}},
 	})
 	hHealthy := healthy.HandoffIDs[0]
-	actHealthy := healthy.ActionIDs[0]
 
 	runner := contain.NewRunner(client)
 	inc, err := runner.FlagAndContain(ctx, contain.FlagRequest{
@@ -173,17 +149,6 @@ func TestI4_I6_ContainmentAtomicQueueDeleteAndHealthyIsolation(t *testing.T) {
 		t.Fatalf("QuarantinedRows.RestoredTs should be NULL, got %v", restoredTs.Time)
 	}
 
-	// Verify retcon.Actions statuses and retcon_ActionQueue deletions (I4).
-	assertActionStatus(t, ctx, ro, actRootPending, store.ActionStatusCancelled, inc.IncidentID)
-	assertActionStatus(t, ctx, ro, actPending, store.ActionStatusCancelled, inc.IncidentID)
-	assertActionStatus(t, ctx, ro, actSending, store.ActionStatusCompensationRequired, inc.IncidentID)
-	assertActionStatus(t, ctx, ro, actSent, store.ActionStatusCompensationRequired, inc.IncidentID)
-	assertActionStatus(t, ctx, ro, actHealthy, store.ActionStatusPending, "")
-
-	assertQueueRowExists(t, ctx, ro, store.QueueAction, "ActionId", actRootPending, false)
-	assertQueueRowExists(t, ctx, ro, store.QueueAction, "ActionId", actPending, false)
-	assertQueueRowExists(t, ctx, ro, store.QueueAction, "ActionId", actHealthy, true)
-
 	// Verify retcon.Handoffs statuses and retcon_HandoffQueue deletions (I4).
 	assertHandoffStatus(t, ctx, ro, hQueued, store.HandoffStatusCancelled, inc.IncidentID)
 	assertHandoffStatus(t, ctx, ro, hConsumed, store.HandoffStatusConsumed, "")
@@ -192,16 +157,8 @@ func TestI4_I6_ContainmentAtomicQueueDeleteAndHealthyIsolation(t *testing.T) {
 	assertQueueRowExists(t, ctx, ro, store.QueueHandoff, "HandoffId", hQueued, false)
 	assertQueueRowExists(t, ctx, ro, store.QueueHandoff, "HandoffId", hHealthy, true)
 
-	// Confirm RECEIVE_retcon_ActionQueue and RECEIVE_retcon_HandoffQueue do NOT deliver cancelled messages
+	// Confirm RECEIVE_retcon_HandoffQueue does NOT deliver cancelled messages
 	// while still delivering untouched healthy messages (confirms real Spanner queue kill switch).
-	receivedActions := receiveQueueIDs(t, ctx, client, "SELECT ActionId FROM RECEIVE_retcon_ActionQueue(max_duration=>'2s')")
-	if receivedActions[actRootPending] || receivedActions[actPending] {
-		t.Fatalf("cancelled action(s) still delivered by RECEIVE_retcon_ActionQueue: %v", receivedActions)
-	}
-	if !receivedActions[actHealthy] {
-		t.Fatalf("healthy action %s was not delivered by RECEIVE_retcon_ActionQueue: %v", actHealthy, receivedActions)
-	}
-
 	receivedHandoffs := receiveQueueIDs(t, ctx, client, "SELECT HandoffId FROM RECEIVE_retcon_HandoffQueue(max_duration=>'2s')")
 	if receivedHandoffs[hQueued] {
 		t.Fatalf("cancelled handoff %s still delivered by RECEIVE_retcon_HandoffQueue: %v", hQueued, receivedHandoffs)
@@ -212,7 +169,6 @@ func TestI4_I6_ContainmentAtomicQueueDeleteAndHealthyIsolation(t *testing.T) {
 
 	// Clean up healthy queue messages so subsequent tests on the shared DB stay clean.
 	_, _ = client.Apply(ctx, []*spanner.Mutation{
-		spanner.Ack(store.QueueAction, spanner.Key{actHealthy}, spanner.WithIgnoreNotFound(true)),
 		spanner.Ack(store.QueueHandoff, spanner.Key{hHealthy}, spanner.WithIgnoreNotFound(true)),
 	})
 }
@@ -269,9 +225,9 @@ func TestI5_ContainmentCatchesMidSweepCommitOnStrongRead(t *testing.T) {
 						RowKey:       rkEnt,
 						SnapshotTs:   s1.CommitTs,
 					}},
-					Actions: []testdb.ActionSpec{{
-						ActionType: "dispatch_webhook",
-						Payload:    map[string]any{"late": true},
+					Handoffs: []testdb.HandoffSpec{{
+						ToAgent: "a-late-next",
+						Payload: map[string]any{"late": true},
 					}},
 				})
 				return err
@@ -304,8 +260,8 @@ func TestI5_ContainmentCatchesMidSweepCommitOnStrongRead(t *testing.T) {
 	ro := client.ReadOnlyTransaction().WithTimestampBound(spanner.StrongRead())
 	defer ro.Close()
 	assertStepStatus(t, ctx, ro, sLate.StepID, store.StepStatusQuarantined, inc.IncidentID)
-	assertActionStatus(t, ctx, ro, sLate.ActionIDs[0], store.ActionStatusCancelled, inc.IncidentID)
-	assertQueueRowExists(t, ctx, ro, store.QueueAction, "ActionId", sLate.ActionIDs[0], false)
+	assertHandoffStatus(t, ctx, ro, sLate.HandoffIDs[0], store.HandoffStatusCancelled, inc.IncidentID)
+	assertQueueRowExists(t, ctx, ro, store.QueueHandoff, "HandoffId", sLate.HandoffIDs[0], false)
 }
 
 func TestOverlappingIncidents_DoNotOverwriteIncidentID(t *testing.T) {
@@ -470,7 +426,6 @@ func TestContainmentQueryPlans_NoFullTableScan(t *testing.T) {
 
 	expectedIndex := map[string]string{
 		"IncidentsByStep":           store.IndexIncidentsByStep,
-		"ActionsByStep":             store.IndexActionsByStep,
 		"HandoffsByStep":            store.IndexHandoffsByStep,
 		"QuarantinedRowsByIncident": store.IndexQuarantinedRowsByIncident,
 		"RowWritesByStep":           "", // PK prefix seek on retcon.RowWrites
@@ -536,22 +491,6 @@ func assertStepStatus(t *testing.T, ctx context.Context, ro *spanner.ReadOnlyTra
 	}
 	if status != wantStatus || incID.StringVal != wantIncident {
 		t.Fatalf("retcon.AgentSteps(%s) = (status=%q, incident=%q), want (%q, %q)", stepID, status, incID.StringVal, wantStatus, wantIncident)
-	}
-}
-
-func assertActionStatus(t *testing.T, ctx context.Context, ro *spanner.ReadOnlyTransaction, actionID, wantStatus, wantIncident string) {
-	t.Helper()
-	row, err := ro.ReadRow(ctx, store.TableActions, spanner.Key{actionID}, []string{"Status", "IncidentId"})
-	if err != nil {
-		t.Fatalf("read retcon.Actions(%s): %v", actionID, err)
-	}
-	var status string
-	var incID spanner.NullString
-	if err := row.Columns(&status, &incID); err != nil {
-		t.Fatalf("scan retcon.Actions(%s): %v", actionID, err)
-	}
-	if status != wantStatus || incID.StringVal != wantIncident {
-		t.Fatalf("retcon.Actions(%s) = (status=%q, incident=%q), want (%q, %q)", actionID, status, incID.StringVal, wantStatus, wantIncident)
 	}
 }
 

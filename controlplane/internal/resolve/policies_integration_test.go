@@ -75,8 +75,8 @@ func commitRawStep(
 // TestM7_1_I6_I7_I8_I12_PerTablePolicies exercises all five M7.1 recovery
 // policies against real Cloud Spanner in a dedicated temporary database:
 //   - APPEND_REVERSAL (ROW mode inline & sidecar with D22 re-stamp, byte-identical
-//     poisoned row, I8 resume non-double-posting, ACTION mode, live-child
-//     REFERENTIAL_CONFLICT on poisoned parent, 409 on restore_base, and apply_policy)
+//     poisoned row, I8 resume non-double-posting, live-child REFERENTIAL_CONFLICT
+//     on poisoned parent, 409 on restore_base, and apply_policy)
 //   - DELTA_RECONCILE (concurrent healthy deposit racing NUMERIC reconciliation,
 //     CHECK constraint violation routed to CONSTRAINT_VIOLATION review)
 //   - REVIEW_ALWAYS (undo row -> POLICY_REVIEW; no-op row -> NOOP without review)
@@ -131,12 +131,6 @@ func TestM7_1_I6_I7_I8_I12_PerTablePolicies(t *testing.T) {
 			ReversesEntryId STRING(36),
 			RetconIncidentId STRING(36)
 		) PRIMARY KEY (EntryId)`,
-		`CREATE TABLE ExternalLedger (
-			EntryId STRING(36) NOT NULL,
-			Amount INT64 NOT NULL,
-			RetconStepId STRING(36),
-			RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
-		) PRIMARY KEY (EntryId)`,
 		`CREATE TABLE AuditConfig (
 			KeyId STRING(36) NOT NULL,
 			Val STRING(128),
@@ -179,18 +173,10 @@ func TestM7_1_I6_I7_I8_I12_PerTablePolicies(t *testing.T) {
 		"reference_column": "ReversesEntryId",
 		"incident_column":  "RetconIncidentId",
 	}
-	actionRevCfg := map[string]any{
-		"mode":        "ACTION",
-		"action_type": "ledger.reverse",
-	}
-
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
 		spanner.Insert(store.TableTrackedTables,
 			[]string{"TableName", "TrackingMode", "AttachedAt"},
 			[]any{"SidecarLedger", store.TrackingModeSidecar, spanner.CommitTimestamp}),
-		spanner.Insert(store.TableEscrowPolicies,
-			[]string{"ActionType", "RiskTier", "HoldSeconds"},
-			[]any{"ledger.reverse", store.RiskTierMedium, int64(60)}),
 		spanner.Insert(store.TableTablePolicies,
 			[]string{"TableName", "Policy", "DeltaColumns", "ReversalConfig", "UpdatedAt"},
 			[]any{"Accounts", store.PolicyDeltaReconcile, []string{"Balance"}, spanner.NullJSON{}, spanner.CommitTimestamp}),
@@ -200,9 +186,6 @@ func TestM7_1_I6_I7_I8_I12_PerTablePolicies(t *testing.T) {
 		spanner.Insert(store.TableTablePolicies,
 			[]string{"TableName", "Policy", "DeltaColumns", "ReversalConfig", "UpdatedAt"},
 			[]any{"SidecarLedger", store.PolicyAppendReversal, nil, spanner.NullJSON{Value: sidecarRevCfg, Valid: true}, spanner.CommitTimestamp}),
-		spanner.Insert(store.TableTablePolicies,
-			[]string{"TableName", "Policy", "DeltaColumns", "ReversalConfig", "UpdatedAt"},
-			[]any{"ExternalLedger", store.PolicyAppendReversal, nil, spanner.NullJSON{Value: actionRevCfg, Valid: true}, spanner.CommitTimestamp}),
 		spanner.Insert(store.TableTablePolicies,
 			[]string{"TableName", "Policy", "DeltaColumns", "ReversalConfig", "UpdatedAt"},
 			[]any{"AuditConfig", store.PolicyReviewAlways, nil, spanner.NullJSON{}, spanner.CommitTimestamp}),
@@ -307,10 +290,9 @@ func TestM7_1_I6_I7_I8_I12_PerTablePolicies(t *testing.T) {
 	// 4. LedgerEntries(le-1): INSERT under acc-1 (APPEND_REVERSAL ROW inline)
 	// 5. LedgerEntries(le-child): INSERT under acc-parent (APPEND_REVERSAL ROW -> retained child blocks acc-parent DELETE!)
 	// 6. SidecarLedger(sl-1): INSERT (APPEND_REVERSAL ROW sidecar)
-	// 7. ExternalLedger(el-1): INSERT (APPEND_REVERSAL ACTION)
-	// 8. AuditConfig(cfg-change): v0 -> v1 (REVIEW_ALWAYS -> POLICY_REVIEW)
-	// 9. AuditConfig(cfg-noop): same -> same (REVIEW_ALWAYS no-op -> NOOP)
-	// 10. ReferenceRates(USD): 1.00 -> 2.50 (READ_ONLY_TRACKED -> POLICY_REVIEW)
+	// 7. AuditConfig(cfg-change): v0 -> v1 (REVIEW_ALWAYS -> POLICY_REVIEW)
+	// 8. AuditConfig(cfg-noop): same -> same (REVIEW_ALWAYS no-op -> NOOP)
+	// 9. ReferenceRates(USD): 1.00 -> 2.50 (READ_ONLY_TRACKED -> POLICY_REVIEW)
 	postedTs := time.Now().UTC().Truncate(time.Microsecond)
 	poisonRun := uuid.NewString()
 	poisonStepID, _ := commitRawStep(t, ctx, client, "poison-agent", poisonRun, 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
@@ -341,10 +323,6 @@ func TestM7_1_I6_I7_I8_I12_PerTablePolicies(t *testing.T) {
 				"EntryId": "sl-1", "Amount": int64(250), "EntryType": "CHARGE",
 			}),
 			store.RowHeadUpsert("SidecarLedger", `["sl-1"]`, stepID),
-			spanner.InsertMap("ExternalLedger", map[string]any{
-				"EntryId": "el-1", "Amount": int64(500),
-				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
-			}),
 			spanner.UpdateMap("AuditConfig", map[string]any{
 				"KeyId": "cfg-change", "Val": "v1",
 				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
@@ -364,7 +342,6 @@ func TestM7_1_I6_I7_I8_I12_PerTablePolicies(t *testing.T) {
 			{TableName: "LedgerEntries", RowKey: `["le-1"]`, Op: store.OpInsert},
 			{TableName: "LedgerEntries", RowKey: `["le-child"]`, Op: store.OpInsert},
 			{TableName: "SidecarLedger", RowKey: `["sl-1"]`, Op: store.OpInsert},
-			{TableName: "ExternalLedger", RowKey: `["el-1"]`, Op: store.OpInsert},
 			{TableName: "AuditConfig", RowKey: `["cfg-change"]`, Op: store.OpUpdate},
 			{TableName: "AuditConfig", RowKey: `["cfg-noop"]`, Op: store.OpUpdate},
 			{TableName: "ReferenceRates", RowKey: `["USD"]`, Op: store.OpUpdate},
@@ -395,8 +372,8 @@ func TestM7_1_I6_I7_I8_I12_PerTablePolicies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve.Preview: %v", err)
 	}
-	if preview.Summary.RowsToReverse != 4 || preview.Summary.RowsToReconcile != 2 {
-		t.Fatalf("preview summary = %+v, want RowsToReverse=4 RowsToReconcile=2", preview.Summary)
+	if preview.Summary.RowsToReverse != 3 || preview.Summary.RowsToReconcile != 2 {
+		t.Fatalf("preview summary = %+v, want RowsToReverse=3 RowsToReconcile=2", preview.Summary)
 	}
 	planByRow := map[string]resolve.RowPlan{}
 	for _, rp := range preview.Rows {
@@ -406,7 +383,6 @@ func TestM7_1_I6_I7_I8_I12_PerTablePolicies(t *testing.T) {
 		planByRow[`Accounts:["acc-1"]`].Policy != store.PolicyDeltaReconcile ||
 		planByRow[`LedgerEntries:["le-1"]`].Action != resolve.PlanReverse ||
 		planByRow[`SidecarLedger:["sl-1"]`].Action != resolve.PlanReverse ||
-		planByRow[`ExternalLedger:["el-1"]`].Action != resolve.PlanReverse ||
 		planByRow[`AuditConfig:["cfg-change"]`].Action != resolve.PlanReview ||
 		planByRow[`AuditConfig:["cfg-noop"]`].Action != resolve.PlanNoop ||
 		planByRow[`ReferenceRates:["USD"]`].Action != resolve.PlanReview {
@@ -524,26 +500,7 @@ func TestM7_1_I6_I7_I8_I12_PerTablePolicies(t *testing.T) {
 		t.Fatalf("SidecarLedger reversal mismatch: amt=%d type=%s inc=%s err=%v", slRevAmt, slRevType, slRevInc, err)
 	}
 
-	// 7. Verify APPEND_REVERSAL ACTION (ExternalLedger):
-	//    - Original row el-1 intact & re-stamped; PENDING action enqueued with ActionType='ledger.reverse'.
-	var elAmt int64
-	var elStep string
-	row, err = client.Single().ReadRow(ctx, "ExternalLedger", spanner.Key{"el-1"}, []string{"Amount", store.ColRetconStepID})
-	if err != nil || row.Columns(&elAmt, &elStep) != nil || elAmt != 500 || elStep == poisonStepID {
-		t.Fatalf("ExternalLedger(el-1) mismatch: amt=%d step=%q err=%v", elAmt, elStep, err)
-	}
-	var actCount int64
-	aIter := client.Single().Query(ctx, spanner.Statement{
-		SQL:    `SELECT COUNT(*) FROM retcon.Actions WHERE ActionType = 'ledger.reverse' AND Status = 'PENDING' AND StepId = @step`,
-		Params: map[string]any{"step": elStep},
-	})
-	aRow, err := aIter.Next()
-	aIter.Stop()
-	if err != nil || aRow.Columns(&actCount) != nil || actCount != 1 {
-		t.Fatalf("expected 1 enqueued ledger.reverse action for step %s, got %d (err=%v)", elStep, actCount, err)
-	}
-
-	// 8. Verify I8 resume idempotency: re-running Resolve when already in REVIEW /
+	// 7. Verify I8 resume idempotency: re-running Resolve when already in REVIEW /
 	//    forced RESOLVING does NOT double-post any reversal row!
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
 		spanner.UpdateMap(store.TableIncidents, map[string]any{
@@ -565,7 +522,7 @@ func TestM7_1_I6_I7_I8_I12_PerTablePolicies(t *testing.T) {
 		t.Fatalf("I8 resume double-posted reversal rows: count=%d err=%v", revCountAfterResume, err)
 	}
 
-	// 9. Verify ReviewItems created:
+	// 8. Verify ReviewItems created:
 	//    - Accounts(acc-chk): CONSTRAINT_VIOLATION
 	//    - Accounts(acc-parent): REFERENTIAL_CONFLICT (retained le-child blocks parent delete!)
 	//    - AuditConfig(cfg-change): POLICY_REVIEW (while cfg-noop closed with NO review item!)
@@ -596,7 +553,7 @@ func TestM7_1_I6_I7_I8_I12_PerTablePolicies(t *testing.T) {
 		t.Fatalf("READ_ONLY_TRACKED table was unexpectedly mutated: rate=%s step=%s err=%v", usdRate.FloatString(2), usdStep, err)
 	}
 
-	// 10. Verify restore_base returns ErrConflict (409) on READ_ONLY_TRACKED!
+	// 9. Verify restore_base returns ErrConflict (409) on READ_ONLY_TRACKED!
 	if _, err := resolve.ResolveReview(ctx, client, inc.IncidentID, resolve.ResolveReviewRequest{
 		TableName:  "ReferenceRates",
 		RowKey:     `["USD"]`,
@@ -619,7 +576,7 @@ func TestM7_1_I6_I7_I8_I12_PerTablePolicies(t *testing.T) {
 		t.Fatalf("keep_current mutated READ_ONLY_TRACKED table: step=%s err=%v", usdStep, err)
 	}
 
-	// 11. Test APPEND_REVERSAL review: edited insert -> EDITED_INSERT review ->
+	// 10. Test APPEND_REVERSAL review: edited insert -> EDITED_INSERT review ->
 	//     restore_base returns ErrConflict (409), apply_policy executes reversal!
 	poison2Run := uuid.NewString()
 	p2StepID, _ := commitRawStep(t, ctx, client, "poison-edited", poison2Run, 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
@@ -982,259 +939,5 @@ func TestI7_DeltaReconcileApplyPolicy_RestoresNonDeltaAndRejectsOverlap(t *testi
 	row, err = client.Single().ReadRow(ctx, store.TableIncidents, spanner.Key{incB.IncidentID}, []string{"Phase"})
 	if err != nil || row.Columns(&incBPhase) != nil || incBPhase != store.IncidentPhaseReview {
 		t.Fatalf("Incident(B).Phase = %q err=%v, want REVIEW", incBPhase, err)
-	}
-}
-
-// TestI9_ReversalModeAction_HoldRulesAndApproval_RealSpanner reproduces audit
-// finding F4 (resolve half) on real Cloud Spanner: APPEND_REVERSAL with
-// mode="ACTION" evaluates HoldRules via escrow.ParseHoldRules / EvaluateHoldRules
-// during both Resolve and ResolveReview(apply_policy). HoldUntil reflects the
-// evaluated hold, and when approval is required the action is inserted with
-// ApprovalStatus='REQUIRED' and is NOT sent to retcon_ActionQueue until
-// approved (I9).
-func TestI9_ReversalModeAction_HoldRulesAndApproval_RealSpanner(t *testing.T) {
-	project := strings.TrimSpace(os.Getenv("RETCON_SPANNER_PROJECT"))
-	instance := strings.TrimSpace(os.Getenv("RETCON_SPANNER_INSTANCE"))
-	if project == "" || instance == "" {
-		t.Fatal("RETCON_SPANNER_PROJECT and RETCON_SPANNER_INSTANCE must be set for integration tests")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-
-	dbID := randomPolicyDBID(t)
-	t.Cleanup(func() {
-		dropCtx, dropCancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer dropCancel()
-		if err := migrate.DropDatabase(dropCtx, project, instance, dbID); err != nil {
-			t.Logf("warning: drop database %s: %v", dbID, err)
-		}
-	})
-
-	stmts := migrate.EmbeddedCoreStatements(dbID)
-	stmts = append(stmts,
-		`CREATE TABLE ExternalLedger (
-			EntryId STRING(36) NOT NULL,
-			Amount INT64 NOT NULL,
-			Memo STRING(64),
-			RetconStepId STRING(36),
-			RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
-		) PRIMARY KEY (EntryId)`,
-	)
-	if err := migrate.CreateDatabaseRaw(ctx, project, instance, dbID, stmts); err != nil {
-		t.Fatalf("CreateDatabaseRaw(%s): %v", dbID, err)
-	}
-
-	dbPath := fmt.Sprintf("projects/%s/instances/%s/databases/%s", project, instance, dbID)
-	client, err := spanner.NewClient(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("spanner.NewClient: %v", err)
-	}
-	defer client.Close()
-
-	holdRules := []map[string]any{
-		{
-			"path":             "original_row.Amount",
-			"op":               ">=",
-			"value":            1000,
-			"hold_seconds":     3600,
-			"require_approval": true,
-		},
-		{
-			"path":             "original_row.Amount",
-			"op":               ">=",
-			"value":            500,
-			"hold_seconds":     300,
-			"require_approval": false,
-		},
-	}
-	actionRevCfg := map[string]any{
-		"mode":        "ACTION",
-		"action_type": "ledger.reverse.gated",
-	}
-
-	if _, err := client.Apply(ctx, []*spanner.Mutation{
-		spanner.Insert(store.TableEscrowPolicies,
-			[]string{"ActionType", "RiskTier", "HoldSeconds", "HoldRules"},
-			[]any{"ledger.reverse.gated", store.RiskTierHigh, int64(60), spanner.NullJSON{Value: holdRules, Valid: true}}),
-		spanner.Insert(store.TableTablePolicies,
-			[]string{"TableName", "Policy", "DeltaColumns", "ReversalConfig", "UpdatedAt"},
-			[]any{"ExternalLedger", store.PolicyAppendReversal, nil, spanner.NullJSON{Value: actionRevCfg, Valid: true}, spanner.CommitTimestamp}),
-	}); err != nil {
-		t.Fatalf("seed policies: %v", err)
-	}
-
-	// Helper to inspect the reversal action created for a given ExternalLedger EntryId.
-	type actionState struct {
-		ActionID       string
-		Status         string
-		ApprovalStatus string
-		HoldUntil      time.Time
-		CreatedAt      time.Time
-		QueueCount     int64
-	}
-	lookupActionByEntry := func(entryID string) actionState {
-		t.Helper()
-		iter := client.Single().Query(ctx, spanner.Statement{
-			SQL: `SELECT ActionId, Status, ApprovalStatus, HoldUntil, CreatedAt
-			      FROM retcon.Actions
-			      WHERE ActionType = 'ledger.reverse.gated'
-			        AND JSON_VALUE(Payload, '$.original_row.EntryId') = @entryID`,
-			Params: map[string]any{"entryID": entryID},
-		})
-		defer iter.Stop()
-		row, err := iter.Next()
-		if err != nil {
-			t.Fatalf("lookup action for entry %s: %v", entryID, err)
-		}
-		var st actionState
-		var appr spanner.NullString
-		if err := row.Columns(&st.ActionID, &st.Status, &appr, &st.HoldUntil, &st.CreatedAt); err != nil {
-			t.Fatalf("scan action for entry %s: %v", entryID, err)
-		}
-		if appr.Valid {
-			st.ApprovalStatus = appr.StringVal
-		}
-
-		qIter := client.Single().Query(ctx, spanner.Statement{
-			SQL:    `SELECT COUNT(*) FROM retcon_ActionQueue WHERE ActionId = @id`,
-			Params: map[string]any{"id": st.ActionID},
-		})
-		qRow, err := qIter.Next()
-		qIter.Stop()
-		if err != nil || qRow.Columns(&st.QueueCount) != nil {
-			t.Fatalf("count retcon_ActionQueue(%s): %v", st.ActionID, err)
-		}
-		return st
-	}
-
-	runner := contain.NewRunner(client)
-	srv := api.NewServer(client)
-
-	// 1. Poison inserts high-value (2500 -> approval REQUIRED, hold 3600s) and
-	//    medium-value (750 -> no approval, hold 300s) rows, resolved automatically.
-	poisonStep1, _ := commitRawStep(t, ctx, client, "poison-ext-1", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
-		return []*spanner.Mutation{
-			spanner.InsertMap("ExternalLedger", map[string]any{
-				"EntryId": "el-high", "Amount": int64(2500), "Memo": "big",
-				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
-			}),
-			spanner.InsertMap("ExternalLedger", map[string]any{
-				"EntryId": "el-med", "Amount": int64(750), "Memo": "mid",
-				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
-			}),
-		}, []store.Write{
-			{TableName: "ExternalLedger", RowKey: `["el-high"]`, Op: store.OpInsert},
-			{TableName: "ExternalLedger", RowKey: `["el-med"]`, Op: store.OpInsert},
-		}
-	})
-
-	inc1, err := runner.FlagAndContain(ctx, contain.FlagRequest{
-		StepID:    poisonStep1,
-		Reason:    "F4 reversal mode ACTION hold rules test",
-		FlaggedBy: "test@example.com",
-	})
-	if err != nil {
-		t.Fatalf("FlagAndContain(1): %v", err)
-	}
-	res1, err := resolve.Resolve(ctx, client, inc1.IncidentID)
-	if err != nil || res1.Phase != store.IncidentPhaseResolved {
-		t.Fatalf("Resolve(1) = (%+v, %v), want RESOLVED", res1, err)
-	}
-
-	highAct := lookupActionByEntry("el-high")
-	if highAct.Status != store.ActionStatusPending || highAct.ApprovalStatus != "REQUIRED" {
-		t.Fatalf("el-high action = (%s, approval=%q), want (PENDING, REQUIRED)", highAct.Status, highAct.ApprovalStatus)
-	}
-	if highAct.QueueCount != 0 {
-		t.Fatalf("el-high approval-required action must NOT be queued in retcon_ActionQueue (I9), got %d messages", highAct.QueueCount)
-	}
-	if holdDur := highAct.HoldUntil.Sub(highAct.CreatedAt); holdDur < 3590*time.Second || holdDur > 3610*time.Second {
-		t.Fatalf("el-high HoldUntil - CreatedAt = %v, want ~3600s", holdDur)
-	}
-
-	// Verify GET /v1/actions?approval_status=REQUIRED surfaces el-high and POST /v1/actions/{id}/approval works.
-	{
-		recList := httptest.NewRecorder()
-		srv.ServeHTTP(recList, httptest.NewRequest(http.MethodGet, "/v1/actions?approval_status=REQUIRED", nil))
-		if recList.Code != http.StatusOK || !strings.Contains(recList.Body.String(), highAct.ActionID) {
-			t.Fatalf("GET /v1/actions?approval_status=REQUIRED = %d %s, want %s", recList.Code, recList.Body.String(), highAct.ActionID)
-		}
-
-		approveBody := bytes.NewBufferString(`{"decision":"approve","decided_by":"approver@example.com"}`)
-		recApprove := httptest.NewRecorder()
-		reqApprove := httptest.NewRequest(http.MethodPost, "/v1/actions/"+highAct.ActionID+"/approval", approveBody)
-		reqApprove.Header.Set("Content-Type", "application/json")
-		srv.ServeHTTP(recApprove, reqApprove)
-		if recApprove.Code != http.StatusOK {
-			t.Fatalf("POST /v1/actions/%s/approval = %d: %s", highAct.ActionID, recApprove.Code, recApprove.Body.String())
-		}
-
-		afterApprove := lookupActionByEntry("el-high")
-		if afterApprove.ApprovalStatus != "APPROVED" || afterApprove.QueueCount != 1 {
-			t.Fatalf("el-high after approval = (approval=%q, queue=%d), want (APPROVED, 1)", afterApprove.ApprovalStatus, afterApprove.QueueCount)
-		}
-	}
-
-	medAct := lookupActionByEntry("el-med")
-	if medAct.Status != store.ActionStatusPending || medAct.ApprovalStatus != "" {
-		t.Fatalf("el-med action = (%s, approval=%q), want (PENDING, empty)", medAct.Status, medAct.ApprovalStatus)
-	}
-	if medAct.QueueCount != 1 {
-		t.Fatalf("el-med non-approval action should be queued once, got %d", medAct.QueueCount)
-	}
-	if holdDur := medAct.HoldUntil.Sub(medAct.CreatedAt); holdDur < 290*time.Second || holdDur > 310*time.Second {
-		t.Fatalf("el-med HoldUntil - CreatedAt = %v, want ~300s", holdDur)
-	}
-
-	// 2. Also verify ResolveReview(choice="apply_policy") on an edited ExternalLedger insert.
-	poisonStep2, _ := commitRawStep(t, ctx, client, "poison-ext-2", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
-		return []*spanner.Mutation{
-			spanner.InsertMap("ExternalLedger", map[string]any{
-				"EntryId": "el-review-high", "Amount": int64(5000), "Memo": "orig",
-				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
-			}),
-		}, []store.Write{
-			{TableName: "ExternalLedger", RowKey: `["el-review-high"]`, Op: store.OpInsert},
-		}
-	})
-	commitRawStep(t, ctx, client, "healthy-edit-ext", uuid.NewString(), 0, func(stepID string) ([]*spanner.Mutation, []store.Write) {
-		return []*spanner.Mutation{
-			spanner.UpdateMap("ExternalLedger", map[string]any{
-				"EntryId": "el-review-high", "Memo": "edited",
-				store.ColRetconStepID: stepID, store.ColRetconCommitTs: spanner.CommitTimestamp,
-			}),
-		}, []store.Write{
-			{TableName: "ExternalLedger", RowKey: `["el-review-high"]`, Op: store.OpUpdate},
-		}
-	})
-	inc2, err := runner.FlagAndContain(ctx, contain.FlagRequest{
-		StepID:    poisonStep2,
-		Reason:    "F4 review apply_policy reversal mode ACTION test",
-		FlaggedBy: "test@example.com",
-	})
-	if err != nil {
-		t.Fatalf("FlagAndContain(2): %v", err)
-	}
-	res2, err := resolve.Resolve(ctx, client, inc2.IncidentID)
-	if err != nil || res2.Phase != store.IncidentPhaseReview {
-		t.Fatalf("Resolve(2) = (%+v, %v), want REVIEW", res2, err)
-	}
-	rr2, err := resolve.ResolveReview(ctx, client, inc2.IncidentID, resolve.ResolveReviewRequest{
-		TableName:  "ExternalLedger",
-		RowKey:     `["el-review-high"]`,
-		Choice:     store.ReviewChoiceApplyPolicy,
-		ResolvedBy: "op@example.com",
-	})
-	if err != nil || rr2.IncidentPhase != store.IncidentPhaseResolved {
-		t.Fatalf("ResolveReview(apply_policy) = (%+v, %v), want RESOLVED", rr2, err)
-	}
-	revHighAct := lookupActionByEntry("el-review-high")
-	if revHighAct.Status != store.ActionStatusPending || revHighAct.ApprovalStatus != "REQUIRED" || revHighAct.QueueCount != 0 {
-		t.Fatalf("el-review-high action = (%s, approval=%q, queue=%d), want (PENDING, REQUIRED, 0)",
-			revHighAct.Status, revHighAct.ApprovalStatus, revHighAct.QueueCount)
-	}
-	if holdDur := revHighAct.HoldUntil.Sub(revHighAct.CreatedAt); holdDur < 3590*time.Second || holdDur > 3610*time.Second {
-		t.Fatalf("el-review-high HoldUntil - CreatedAt = %v, want ~3600s", holdDur)
 	}
 }

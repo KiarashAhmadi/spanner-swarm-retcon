@@ -42,7 +42,6 @@ func snapshotDBCounts(t *testing.T, client *spanner.Client) dbTableSnapshot {
 		store.TableStepInputs,
 		store.TableStepScopes,
 		store.TableHandoffs,
-		store.TableActions,
 		store.TableIncidents,
 		store.TableQuarantinedRows,
 		store.TableReviewItems,

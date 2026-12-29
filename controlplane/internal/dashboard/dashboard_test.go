@@ -544,7 +544,6 @@ type fakeLineageReader struct {
 	writes      []rowWriteRecord
 	quarantined map[rowRef]string
 	handoffs    []HandoffSummary
-	actions     []ActionSummary
 }
 
 func (f *fakeLineageReader) GetSteps(_ context.Context, ids []string) (map[string]StepSummary, error) {
@@ -668,20 +667,6 @@ func (f *fakeLineageReader) QueryHandoffsBySteps(_ context.Context, stepIDs []st
 	return out, nil
 }
 
-func (f *fakeLineageReader) QueryActionsBySteps(_ context.Context, stepIDs []string) ([]ActionSummary, error) {
-	set := make(map[string]bool, len(stepIDs))
-	for _, id := range stepIDs {
-		set[id] = true
-	}
-	var out []ActionSummary
-	for _, a := range f.actions {
-		if set[a.StepID] {
-			out = append(out, a)
-		}
-	}
-	return out, nil
-}
-
 func TestTraverseLineage_ForwardUpstreamRowCarryAndRestoredCutoff(t *testing.T) {
 	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
 	mkStep := func(id string, seq int64, offset time.Duration, status, inc string) StepSummary {
@@ -736,9 +721,6 @@ func TestTraverseLineage_ForwardUpstreamRowCarryAndRestoredCutoff(t *testing.T) 
 		handoffs: []HandoffSummary{
 			{HandoffID: "h1", StepID: "s2", ToAgent: "agent-s3", Status: store.HandoffStatusConsumed, ConsumedByStepID: "s3", CreatedAt: t0.Add(6 * time.Second)},
 		},
-		actions: []ActionSummary{
-			{ActionID: "a1", StepID: "s3", ActionType: "dispatch_webhook", Status: store.ActionStatusCancelled, CreatedAt: t0.Add(7 * time.Second)},
-		},
 	}
 
 	// 1. Bidirectional from s1.
@@ -779,9 +761,6 @@ func TestTraverseLineage_ForwardUpstreamRowCarryAndRestoredCutoff(t *testing.T) 
 	}
 	if len(g.Handoffs) != 1 || g.Handoffs[0].HandoffID != "h1" {
 		t.Fatalf("unexpected handoffs: %+v", g.Handoffs)
-	}
-	if len(g.Actions) != 1 || g.Actions[0].ActionID != "a1" {
-		t.Fatalf("unexpected actions: %+v", g.Actions)
 	}
 	if len(g.Rows) != 2 {
 		t.Fatalf("expected 2 row writes (s0 and s1), got %+v", g.Rows)

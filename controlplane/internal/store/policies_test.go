@@ -31,8 +31,17 @@ func TestTablePolicyHelpersAndReversalConfigDecode(t *testing.T) {
 	if got := nilCfg.EffectiveMode(); got != ReversalModeRow {
 		t.Fatalf("nil ReversalConfig.EffectiveMode() = %q, want ROW", got)
 	}
+	// Legacy ACTION mode (D34) remains recognized so resolve can safely route it to review,
+	// and obsolete action_type keys in stored JSON are ignored without failing decode.
 	if got := (&ReversalConfig{Mode: "action"}).EffectiveMode(); got != ReversalModeAction {
 		t.Fatalf("ReversalConfig(action).EffectiveMode() = %q, want ACTION", got)
+	}
+	legacyCfg, err := decodeReversalConfig(json.RawMessage(`{"mode":"ACTION","action_type":"legacy.reverse"}`))
+	if err != nil {
+		t.Fatalf("decodeReversalConfig(legacy ACTION): %v", err)
+	}
+	if legacyCfg.EffectiveMode() != ReversalModeAction {
+		t.Fatalf("legacyCfg.EffectiveMode() = %q, want ACTION", legacyCfg.EffectiveMode())
 	}
 
 	raw := json.RawMessage(`{

@@ -63,7 +63,6 @@ type lineageReader interface {
 	QueryUpstreamRowCarry(ctx context.Context, queries []upstreamRowCarryQuery) ([]rowWriteRecord, error)
 	QueryActiveQuarantinedRows(ctx context.Context, refs []rowRef) (map[rowRef]string, error)
 	QueryHandoffsBySteps(ctx context.Context, stepIDs []string) ([]HandoffSummary, error)
-	QueryActionsBySteps(ctx context.Context, stepIDs []string) ([]ActionSummary, error)
 }
 
 type lineageBuilder struct {
@@ -505,7 +504,6 @@ func (b *lineageBuilder) finalize(ctx context.Context, reader lineageReader, roo
 		firstErr    error
 		extraWrites []rowWriteRecord
 		handoffs    []HandoffSummary
-		actions     []ActionSummary
 	)
 	setErr := func(e error) {
 		if e == nil {
@@ -535,7 +533,7 @@ func (b *lineageBuilder) finalize(ctx context.Context, reader lineageReader, roo
 		}()
 	}
 
-	wg.Add(2)
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		for _, chunk := range chunkStrings(allStepIDs, lineageStepChunkSize) {
@@ -546,19 +544,6 @@ func (b *lineageBuilder) finalize(ctx context.Context, reader lineageReader, roo
 			}
 			mu.Lock()
 			handoffs = append(handoffs, got...)
-			mu.Unlock()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		for _, chunk := range chunkStrings(allStepIDs, lineageStepChunkSize) {
-			got, e := reader.QueryActionsBySteps(ctx, chunk)
-			if e != nil {
-				setErr(fmt.Errorf("dashboard lineage: query actions: %w", e))
-				return
-			}
-			mu.Lock()
-			actions = append(actions, got...)
 			mu.Unlock()
 		}
 	}()
@@ -657,16 +642,6 @@ func (b *lineageBuilder) finalize(ctx context.Context, reader lineageReader, roo
 		return handoffs[i].HandoffID < handoffs[j].HandoffID
 	})
 
-	if actions == nil {
-		actions = []ActionSummary{}
-	}
-	sort.Slice(actions, func(i, j int) bool {
-		if !actions[i].CreatedAt.Equal(actions[j].CreatedAt) {
-			return actions[i].CreatedAt.Before(actions[j].CreatedAt)
-		}
-		return actions[i].ActionID < actions[j].ActionID
-	})
-
 	return &LineageGraph{
 		RootStepID: rootStepID,
 		Direction:  b.opts.Direction,
@@ -675,7 +650,6 @@ func (b *lineageBuilder) finalize(ctx context.Context, reader lineageReader, roo
 		Edges:      edges,
 		Rows:       rows,
 		Handoffs:   handoffs,
-		Actions:    actions,
 	}, nil
 }
 

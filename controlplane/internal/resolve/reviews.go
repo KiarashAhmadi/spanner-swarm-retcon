@@ -378,7 +378,6 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 		var currentSnap *RowSnapshot
 		var needCleanStepRestamp bool
 		var txnNow time.Time
-		actionHoldPolicy := escrowHoldPolicy{holdSeconds: store.DefaultHoldSeconds}
 		var deltaPlan *RowPlan
 		sidecar := table.IsSidecar()
 
@@ -405,21 +404,15 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 			}
 			switch effPolicy {
 			case store.PolicyAppendReversal:
+				if cfg := table.Policy.ReversalConfig; cfg != nil && cfg.EffectiveMode() == store.ReversalModeAction {
+					return fmt.Errorf("%w: %v", ErrConflict, legacyActionReversalErr(table.Name))
+				}
 				if currentSnap == nil {
 					return fmt.Errorf("%w: cannot apply_policy on absent row %s(%s)", ErrConflict, table.Name, req.RowKey)
 				}
 				txnNow, err = readTxnCurrentTimestamp(ctx, txn)
 				if err != nil {
 					return err
-				}
-				if cfg := table.Policy.ReversalConfig; cfg != nil && cfg.EffectiveMode() == store.ReversalModeAction {
-					at := strings.TrimSpace(cfg.ActionType)
-					if at != "" {
-						actionHoldPolicy, err = readEscrowHoldPolicy(ctx, txn, at)
-						if err != nil {
-							return err
-						}
-					}
 				}
 
 			case store.PolicyDeltaReconcile:
@@ -566,10 +559,9 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 			stepID := uuid.NewString()
 			switch effPolicy {
 			case store.PolicyAppendReversal:
-				ignored := buildIgnoredSet(nil)
 				rev, err := buildReversalMutations(
 					incidentID, stepID, table, req.RowKey, pkKey,
-					currentSnap, snapshotToDisplay(currentSnap, ignored), txnNow, actionHoldPolicy,
+					currentSnap, txnNow,
 				)
 				if err != nil {
 					return fmt.Errorf("%w: %v", ErrConflict, err)

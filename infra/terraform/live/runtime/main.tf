@@ -2,19 +2,15 @@ locals {
   default_database_id = var.default_database_id != "" ? var.default_database_id : var.databases[0].id
   databases_map = {
     for db in var.databases : db.id => {
-      project             = db.project
-      instance            = db.instance
-      database            = db.database
-      service_account_id  = db.service_account_id
-      detector_args       = db.detector_args
-      detector_env        = db.detector_env
-      dispatcher_sink     = db.dispatcher_sink
-      dispatcher_sink_url = db.dispatcher_sink_url
-      dispatcher_args     = db.dispatcher_args
-      dispatcher_env      = db.dispatcher_env
-      enable_guard        = db.enable_guard
-      guard_schedule      = db.guard_schedule
-      guard_env           = db.guard_env
+      project            = db.project
+      instance           = db.instance
+      database           = db.database
+      service_account_id = db.service_account_id
+      detector_args      = db.detector_args
+      detector_env       = db.detector_env
+      enable_guard       = db.enable_guard
+      guard_schedule     = db.guard_schedule
+      guard_env          = db.guard_env
     }
   }
   smoke_agent_bindings = var.smoke_fixtures ? {

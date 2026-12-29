@@ -187,8 +187,7 @@ func TestM7_4_I12_TriggerService_LocatorsModesAndIdempotency(t *testing.T) {
 			StepID: stepID,
 			Steps:  []string{stepID, stepID + "-child"},
 			Summary: resolve.PlanSummary{
-				RowsToRestore:   1,
-				ActionsToCancel: 1,
+				RowsToRestore: 1,
 			},
 		}, nil
 	}

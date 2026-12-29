@@ -16,24 +16,12 @@ const (
 	PolicyReviewAlways    = store.PolicyReviewAlways
 	PolicyReadOnlyTracked = store.PolicyReadOnlyTracked
 
-	// Reversal modes (matching TablePolicies.ReversalConfig.mode).
-	ReversalModeRow    = "ROW"
-	ReversalModeAction = "ACTION"
+	// Reversal mode (matching TablePolicies.ReversalConfig.mode).
+	ReversalModeRow = "ROW"
 
 	// Key column generators supported in ReversalConfig.key_columns.
 	KeyGenUUID            = "GENERATE_UUID"
 	KeyGenCommitTimestamp = "COMMIT_TIMESTAMP"
-
-	// Escrow sink types (matching retcon.EscrowPolicies.SinkType / CompensationSinkType).
-	SinkTypePubSub   = "PUBSUB"
-	SinkTypeHTTP     = "HTTP"
-	SinkTypeWorkflow = "WORKFLOW"
-	SinkTypeLog      = "LOG"
-
-	// HTTP sink auth modes.
-	HTTPAuthNone   = "none"
-	HTTPAuthOIDC   = "oidc"
-	HTTPAuthSecret = "secret"
 
 	// Drift rule dispositions (re-exported from store).
 	DriftDispositionTrusted = store.DriftDispositionTrusted
@@ -66,7 +54,6 @@ type DatabaseConfig struct {
 	Retention      string        `yaml:"retention,omitempty"`
 	HiddenColumns  string        `yaml:"hidden_columns,omitempty"`
 	Tables         []TableConfig `yaml:"tables,omitempty"`
-	Escrow         *EscrowConfig `yaml:"escrow,omitempty"`
 	Drift          *DriftConfig  `yaml:"drift,omitempty"`
 	Guards         []GuardConfig `yaml:"guards,omitempty"`
 	Queries        []QueryConfig `yaml:"queries,omitempty"`
@@ -90,46 +77,6 @@ type ReversalConfig struct {
 	SetColumns      map[string]any    `yaml:"set_columns,omitempty" json:"set_columns,omitempty"`
 	ReferenceColumn string            `yaml:"reference_column,omitempty" json:"reference_column,omitempty"`
 	IncidentColumn  string            `yaml:"incident_column,omitempty" json:"incident_column,omitempty"`
-	ActionType      string            `yaml:"action_type,omitempty" json:"action_type,omitempty"`
-}
-
-// EscrowConfig declares escrow action routing and dynamic hold policies.
-type EscrowConfig struct {
-	Routes []EscrowRouteConfig `yaml:"routes,omitempty"`
-}
-
-// EscrowRouteConfig maps one ActionType to a row in retcon.EscrowPolicies.
-type EscrowRouteConfig struct {
-	ActionType       string           `yaml:"action_type"`
-	RiskTier         string           `yaml:"risk_tier,omitempty"`
-	HoldSeconds      *int64           `yaml:"hold_seconds,omitempty"`
-	Sink             *SinkConfig      `yaml:"sink,omitempty"`
-	CompensationSink *SinkConfig      `yaml:"compensation_sink,omitempty"`
-	HoldRules        []HoldRuleConfig `yaml:"hold_rules,omitempty"`
-}
-
-// SinkConfig configures a primary or compensation sink for an escrow route.
-type SinkConfig struct {
-	Type     string            `yaml:"type"`
-	Topic    string            `yaml:"topic,omitempty"`
-	Project  string            `yaml:"project,omitempty"`
-	URL      string            `yaml:"url,omitempty"`
-	Auth     string            `yaml:"auth,omitempty"`
-	Audience string            `yaml:"audience,omitempty"`
-	Secret   string            `yaml:"secret,omitempty"`
-	Headers  map[string]string `yaml:"headers,omitempty"`
-	Workflow string            `yaml:"workflow,omitempty"`
-	Location string            `yaml:"location,omitempty"`
-	Region   string            `yaml:"region,omitempty"`
-}
-
-// HoldRuleConfig is one dynamic hold / approval rule stored in retcon.EscrowPolicies.HoldRules.
-type HoldRuleConfig struct {
-	Path            string `yaml:"path" json:"path"`
-	Op              string `yaml:"op" json:"op"`
-	Value           any    `yaml:"value,omitempty" json:"value,omitempty"`
-	HoldSeconds     int64  `yaml:"hold_seconds" json:"hold_seconds"`
-	RequireApproval bool   `yaml:"require_approval,omitempty" json:"require_approval,omitempty"`
 }
 
 // DriftConfig declares legacy-traffic drift rules for retcon.DriftRules.

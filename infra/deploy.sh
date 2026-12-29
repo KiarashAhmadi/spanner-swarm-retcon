@@ -16,9 +16,10 @@ Usage: ./infra/deploy.sh [OPTIONS]
 
 Options:
   --config <path>    Path to retcon.yaml (defaults to ./retcon.yaml if present).
-  --smoke-fixtures   Enable test-only smoke fixtures (smoke-sink, secret, workflow, pull subscriptions, smoke-agent SA).
+  --smoke-fixtures   Enable test-only smoke fixtures (quarantine-events pull subscription and retcon-smoke-agent SA).
   --skip-build       Skip building images (requires RETCON_CONTROLPLANE_IMAGE, RETCON_DASHBOARD_IMAGE, and RETCON_MCP_IMAGE).
   --plan-only        Run terraform plan for live/runtime instead of apply.
+  --allow-deletions  Allow terraform apply to destroy or replace existing resources.
   -h, --help         Show this help message.
 
 Environment:
@@ -35,8 +36,9 @@ Environment:
   RETCON_MCP_AGENT_BINDINGS Optional JSON object mapping serviceAccount:<email> or user:<email>
                            to {"agents":[...],"kinds":["AGENT"]} for retcon-mcp (default: {})
   RETCON_SMOKE_FIXTURES    Enable smoke fixtures (default: false)
-  RETCON_WORKER_INSTANCES  Manual instance count for worker pools (default: 1)
+  RETCON_WORKER_INSTANCES  Manual instance count for detector worker pools (default: 1)
   RETCON_SCHEDULES_PAUSED  Pause Cloud Scheduler jobs (default: false)
+  RETCON_ALLOW_DELETIONS   Allow terraform apply to destroy or replace resources (default: false)
 EOF
 }
 
@@ -47,6 +49,7 @@ CONFIG_PATH="${RETCON_CONFIG:-}"
 SMOKE_FIXTURES="${RETCON_SMOKE_FIXTURES:-false}"
 SKIP_BUILD="${RETCON_SKIP_BUILD:-false}"
 PLAN_ONLY=false
+ALLOW_DELETIONS="${RETCON_ALLOW_DELETIONS:-false}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -64,6 +67,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --plan-only)
       PLAN_ONLY=true
+      shift
+      ;;
+    --allow-deletions)
+      ALLOW_DELETIONS=true
       shift
       ;;
     -h|--help)
@@ -210,23 +217,17 @@ if [[ "${SKIP_BUILD}" == true ]]; then
   CONTROLPLANE_IMAGE="${RETCON_CONTROLPLANE_IMAGE:?Set RETCON_CONTROLPLANE_IMAGE when using --skip-build}"
   DASHBOARD_IMAGE="${RETCON_DASHBOARD_IMAGE:?Set RETCON_DASHBOARD_IMAGE when using --skip-build}"
   MCP_IMAGE="${RETCON_MCP_IMAGE:?Set RETCON_MCP_IMAGE when using --skip-build}"
-  SMOKE_SINK_IMAGE="${RETCON_SMOKE_SINK_IMAGE:-}"
 else
-  BUILD_ARGS=(--env)
-  if [[ "${SMOKE_FIXTURES}" == true ]]; then
-    BUILD_ARGS+=(--with-smoke-sink)
-  fi
   BUILD_ENV="$(
     RETCON_SPANNER_PROJECT="${PROJECT}" \
     RETCON_REGION="${REGION}" \
     RETCON_AR_REPO="${AR_REPO}" \
     RETCON_BUILD_BUCKET="${BUILD_BUCKET}" \
-      "${SCRIPT_DIR}/build-images.sh" "${BUILD_ARGS[@]}"
+      "${SCRIPT_DIR}/build-images.sh" --env
   )"
   CONTROLPLANE_IMAGE="$(printf '%s\n' "${BUILD_ENV}" | awk -F= '$1=="CONTROLPLANE_IMAGE"{print substr($0, index($0,"=")+1)}')"
   DASHBOARD_IMAGE="$(printf '%s\n' "${BUILD_ENV}" | awk -F= '$1=="DASHBOARD_IMAGE"{print substr($0, index($0,"=")+1)}')"
   MCP_IMAGE="$(printf '%s\n' "${BUILD_ENV}" | awk -F= '$1=="MCP_IMAGE"{print substr($0, index($0,"=")+1)}')"
-  SMOKE_SINK_IMAGE="$(printf '%s\n' "${BUILD_ENV}" | awk -F= '$1=="SMOKE_SINK_IMAGE"{print substr($0, index($0,"=")+1)}')"
 fi
 
 echo "[4/5] Resolving database registry for Terraform runtime root..."
@@ -257,7 +258,6 @@ export TF_VAR_dashboard_iap_members="${DASHBOARD_MEMBERS_JSON}"
 export TF_VAR_worker_instances="${WORKER_INSTANCES}"
 export TF_VAR_schedules_paused="${SCHEDULES_PAUSED}"
 export TF_VAR_smoke_fixtures="${SMOKE_FIXTURES}"
-export TF_VAR_smoke_sink_image="${SMOKE_SINK_IMAGE}"
 
 terraform -chdir="${RUNTIME_DIR}" init -reconfigure -input=false \
   -backend-config="bucket=${TFSTATE_BUCKET}" \
@@ -268,7 +268,36 @@ if [[ "${PLAN_ONLY}" == true ]]; then
   exit 0
 fi
 
-terraform -chdir="${RUNTIME_DIR}" apply -auto-approve -input=false
+PLAN_FILE="$(mktemp)"
+cleanup_plan() {
+  rm -f "${PLAN_FILE}"
+}
+trap cleanup_plan EXIT
+
+terraform -chdir="${RUNTIME_DIR}" plan -out="${PLAN_FILE}" -input=false
+DELETIONS="$(terraform -chdir="${RUNTIME_DIR}" show -json "${PLAN_FILE}" | python3 - <<'PY'
+import json, sys
+plan = json.load(sys.stdin)
+for rc in plan.get("resource_changes") or []:
+    actions = (rc.get("change") or {}).get("actions") or []
+    if "delete" in actions:
+        addr = rc.get("address") or ""
+        if addr:
+            print(addr)
+PY
+)"
+if [[ -n "${DELETIONS}" && "${ALLOW_DELETIONS}" != true ]]; then
+  echo "Error: Terraform plan for infra/terraform/live/runtime includes resource deletion(s):" >&2
+  while IFS= read -r addr; do
+    [[ -n "${addr}" ]] && echo "  - ${addr}" >&2
+  done <<< "${DELETIONS}"
+  echo "Review the plan above and re-run with --allow-deletions (or RETCON_ALLOW_DELETIONS=true) to proceed." >&2
+  rm -f "${PLAN_FILE}"
+  exit 1
+fi
+
+terraform -chdir="${RUNTIME_DIR}" apply -auto-approve -input=false "${PLAN_FILE}"
+rm -f "${PLAN_FILE}"
 
 echo ""
 echo "Deployment complete. Terraform outputs:"

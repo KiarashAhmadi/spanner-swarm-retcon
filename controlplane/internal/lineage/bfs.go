@@ -28,7 +28,6 @@ type graphReader interface {
 	QueryFedSteps(ctx context.Context, sourceStepIDs []string) ([]Step, error)
 	QueryWroteRows(ctx context.Context, stepIDs []string) ([]RowWrite, error)
 	QueryHandoffs(ctx context.Context, stepIDs []string) ([]Handoff, error)
-	QueryActions(ctx context.Context, stepIDs []string) ([]Action, error)
 	QueryRowCarrySteps(ctx context.Context, queries []rowCarryQuery) ([]Step, error)
 }
 
@@ -60,7 +59,6 @@ func blastRadius(ctx context.Context, reader graphReader, stepID, incidentID str
 	needRestoredRows := incidentID != ""
 
 	handoffsByID := make(map[string]Handoff)
-	actionsByID := make(map[string]Action)
 
 	for len(frontierSteps) > 0 || len(pendingRowQueries) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -75,7 +73,6 @@ func blastRadius(ctx context.Context, reader graphReader, stepID, incidentID str
 			waveSteps []Step
 			waveRows  []RowWrite
 			waveHando []Handoff
-			waveActs  []Action
 		)
 
 		recordErr := func(e error) {
@@ -113,7 +110,7 @@ func blastRadius(ctx context.Context, reader graphReader, stepID, incidentID str
 			for _, chunk := range chunks {
 				chunk := chunk
 
-				wg.Add(4)
+				wg.Add(3)
 				go func() {
 					defer wg.Done()
 					steps, e := reader.QueryFedSteps(waveCtx, chunk)
@@ -149,18 +146,6 @@ func blastRadius(ctx context.Context, reader graphReader, stepID, incidentID str
 					waveHando = append(waveHando, handoffs...)
 					mu.Unlock()
 				}()
-
-				go func() {
-					defer wg.Done()
-					actions, e := reader.QueryActions(waveCtx, chunk)
-					if e != nil {
-						recordErr(fmt.Errorf("lineage: query actions: %w", e))
-						return
-					}
-					mu.Lock()
-					waveActs = append(waveActs, actions...)
-					mu.Unlock()
-				}()
 			}
 		}
 
@@ -189,12 +174,9 @@ func blastRadius(ctx context.Context, reader graphReader, stepID, incidentID str
 			return nil, firstErr
 		}
 
-		// Merge handoffs and actions from this wave.
+		// Merge handoffs from this wave.
 		for _, h := range waveHando {
 			handoffsByID[h.HandoffID] = h
-		}
-		for _, a := range waveActs {
-			actionsByID[a.ActionID] = a
 		}
 
 		// Merge newly discovered steps into the next frontier.
@@ -262,7 +244,7 @@ func blastRadius(ctx context.Context, reader graphReader, stepID, incidentID str
 		pendingRowQueries = nextRowQueries
 	}
 
-	return buildCone(stepID, incidentID, visitedSteps, writesByRow, handoffsByID, actionsByID), nil
+	return buildCone(stepID, incidentID, visitedSteps, writesByRow, handoffsByID), nil
 }
 
 func buildCone(
@@ -270,7 +252,6 @@ func buildCone(
 	visitedSteps map[string]Step,
 	writesByRow map[RowRef]map[string]RowWrite,
 	handoffsByID map[string]Handoff,
-	actionsByID map[string]Action,
 ) *Cone {
 	steps := make([]Step, 0, len(visitedSteps))
 	for _, s := range visitedSteps {
@@ -325,14 +306,6 @@ func buildCone(
 		return handoffs[i].HandoffID < handoffs[j].HandoffID
 	})
 
-	actions := make([]Action, 0, len(actionsByID))
-	for _, a := range actionsByID {
-		actions = append(actions, a)
-	}
-	sort.Slice(actions, func(i, j int) bool {
-		return actions[i].ActionID < actions[j].ActionID
-	})
-
 	return &Cone{
 		FlaggedStepID: flaggedStepID,
 		IncidentID:    incidentID,
@@ -340,7 +313,6 @@ func buildCone(
 		StepsByID:     visitedSteps,
 		Rows:          rows,
 		Handoffs:      handoffs,
-		Actions:       actions,
 	}
 }
 

@@ -34,7 +34,6 @@ func TestSpannerSmokeWriteReadAndCatalog(t *testing.T) {
 		"UntrackedNotes",
 		"AgentSteps",
 		store.TableAgentSteps,
-		store.TableActions,
 		store.TableTrackedTables,
 		store.TableRowHeads,
 	} {
@@ -55,9 +54,8 @@ func TestSpannerSmokeWriteReadAndCatalog(t *testing.T) {
 			entities.Schema, entities.RawName, entities.Name, entities.TrackingMode)
 	}
 
-	// Verify default-schema Actions coexists with retcon.Actions with zero collision.
+	// Verify default-schema Actions can be read and written without colliding with the retcon schema.
 	userActionID := uuid.NewString()
-	retconActionID := userActionID // identical PK across both schemas
 	if _, err := client.Apply(ctx, []*spanner.Mutation{
 		spanner.Insert("Actions", []string{"ActionId", "Note"}, []any{userActionID, "user table row"}),
 	}); err != nil {
@@ -69,22 +67,6 @@ func TestSpannerSmokeWriteReadAndCatalog(t *testing.T) {
 		})
 	})
 
-	holdLong := int64(3600)
-	actStep := testdb.Commit(t, client, testdb.StepSpec{
-		AgentID: "smoke-agent",
-		Actions: []testdb.ActionSpec{{
-			ActionID:    retconActionID,
-			ActionType:  "dispatch_webhook",
-			Payload:     map[string]any{"k": "v"},
-			HoldSeconds: &holdLong,
-		}},
-	})
-	t.Cleanup(func() {
-		_, _ = client.Apply(context.Background(), []*spanner.Mutation{
-			spanner.Ack(store.QueueAction, spanner.Key{retconActionID}, spanner.WithIgnoreNotFound(true)),
-		})
-	})
-
 	userRow, err := client.Single().WithTimestampBound(spanner.StrongRead()).
 		ReadRow(ctx, "Actions", spanner.Key{userActionID}, []string{"Note"})
 	if err != nil {
@@ -93,16 +75,6 @@ func TestSpannerSmokeWriteReadAndCatalog(t *testing.T) {
 	var note string
 	if err := userRow.Columns(&note); err != nil || note != "user table row" {
 		t.Fatalf("default-schema Actions = (%q, %v), want ('user table row', nil)", note, err)
-	}
-
-	retconRow, err := client.Single().WithTimestampBound(spanner.StrongRead()).
-		ReadRow(ctx, store.TableActions, spanner.Key{retconActionID}, []string{"StepId", "ActionType"})
-	if err != nil {
-		t.Fatalf("read retcon.Actions: %v", err)
-	}
-	var gotStepID, gotActionType string
-	if err := retconRow.Columns(&gotStepID, &gotActionType); err != nil || gotStepID != actStep.StepID || gotActionType != "dispatch_webhook" {
-		t.Fatalf("retcon.Actions = (%q, %q, %v), want (%q, 'dispatch_webhook', nil)", gotStepID, gotActionType, err, actStep.StepID)
 	}
 
 	// Write a business row via testdb.Commit (matching the SDK lineage contract) and read it back.

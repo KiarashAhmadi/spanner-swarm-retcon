@@ -22,7 +22,6 @@ type fakeGraphReader struct {
 	inputs        []fakeInput
 	writes        []RowWrite
 	handoffs      []Handoff
-	actions       []Action
 	restoredRows  map[string]map[RowRef]time.Time // incidentID -> row -> RestoredTs
 	rowCarryCalls int
 }
@@ -85,20 +84,6 @@ func (f *fakeGraphReader) QueryHandoffs(_ context.Context, stepIDs []string) ([]
 	for _, h := range f.handoffs {
 		if _, ok := set[h.StepID]; ok {
 			out = append(out, h)
-		}
-	}
-	return out, nil
-}
-
-func (f *fakeGraphReader) QueryActions(_ context.Context, stepIDs []string) ([]Action, error) {
-	set := make(map[string]struct{}, len(stepIDs))
-	for _, id := range stepIDs {
-		set[id] = struct{}{}
-	}
-	var out []Action
-	for _, a := range f.actions {
-		if _, ok := set[a.StepID]; ok {
-			out = append(out, a)
 		}
 	}
 	return out, nil
@@ -170,11 +155,6 @@ func TestBlastRadius_BranchAndDiamondAndHealthyIsolation(t *testing.T) {
 			{HandoffID: "h1", StepID: "s4", ToAgent: "a5", Status: "QUEUED", CreatedAt: ts(5)},
 			{HandoffID: "hh", StepID: "healthy1", ToAgent: "h2", Status: "QUEUED", CreatedAt: ts(1)},
 		},
-		actions: []Action{
-			{ActionID: "act1", StepID: "s3", ActionType: "dispatch_webhook", Status: "PENDING", HoldUntil: ts(60), CreatedAt: ts(4)},
-			{ActionID: "act2", StepID: "s4", ActionType: "send_notice", Status: "SENT", HoldUntil: ts(10), CreatedAt: ts(5)},
-			{ActionID: "acth", StepID: "healthy2", ActionType: "dispatch_webhook", Status: "PENDING", HoldUntil: ts(60), CreatedAt: ts(2)},
-		},
 	}
 
 	cone, err := blastRadius(context.Background(), reader, "s0", "")
@@ -204,9 +184,6 @@ func TestBlastRadius_BranchAndDiamondAndHealthyIsolation(t *testing.T) {
 
 	if len(cone.Handoffs) != 2 || cone.Handoffs[0].HandoffID != "h0" || cone.Handoffs[1].HandoffID != "h1" {
 		t.Fatalf("handoffs = %+v, want [h0, h1]", cone.Handoffs)
-	}
-	if len(cone.Actions) != 2 || cone.Actions[0].ActionID != "act1" || cone.Actions[1].ActionID != "act2" {
-		t.Fatalf("actions = %+v, want [act1, act2]", cone.Actions)
 	}
 }
 

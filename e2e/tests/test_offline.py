@@ -1,38 +1,8 @@
-"""Offline unit tests for retcon_e2e (fake payment server and metrics formatting)."""
+"""Offline unit tests for retcon_e2e (metrics formatting)."""
 
 from __future__ import annotations
 
-import httpx
-
-from retcon_e2e import DemoAcceptanceMetrics, FakePaymentServer, format_metrics_report
-
-
-def test_fake_payment_server_records_posts_and_idempotency_keys() -> None:
-    with FakePaymentServer() as srv:
-        r1 = httpx.post(
-            srv.url,
-            headers={"Idempotency-Key": "act-1"},
-            json={"action_id": "act-1", "amount_cents": 4500},
-            timeout=5.0,
-        )
-        assert r1.status_code == 200
-        assert r1.json()["duplicate"] is False
-
-        # Re-sending the same Idempotency-Key is recorded and flagged as duplicate.
-        r2 = httpx.post(
-            srv.url,
-            headers={"Idempotency-Key": "act-1"},
-            json={"action_id": "act-1", "amount_cents": 4500},
-            timeout=5.0,
-        )
-        assert r2.status_code == 200
-        assert r2.json()["duplicate"] is True
-
-        req = srv.wait_for_key("act-1", timeout=2.0)
-        assert req.idempotency_key == "act-1"
-        assert req.body["amount_cents"] == 4500
-        assert srv.idempotency_keys() == ["act-1", "act-1"]
-        assert len(srv.requests()) == 2
+from retcon_e2e import DemoAcceptanceMetrics, format_metrics_report
 
 
 def test_format_metrics_report_contains_all_checks() -> None:

@@ -72,19 +72,6 @@ type Handoff struct {
 	CreatedAt        time.Time `json:"created_at"`
 }
 
-// Action describes an external action queued by a contaminated step.
-type Action struct {
-	ActionID   string    `json:"action_id"`
-	StepID     string    `json:"step_id"`
-	ActionType string    `json:"action_type"`
-	Status     string    `json:"status"`
-	HoldUntil  time.Time `json:"hold_until"`
-	SendingAt  time.Time `json:"sending_at,omitempty"`
-	SentAt     time.Time `json:"sent_at,omitempty"`
-	IncidentID string    `json:"incident_id,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
-}
-
 // Cone is the full forward causal blast radius of a flagged step.
 type Cone struct {
 	FlaggedStepID string          `json:"flagged_step_id"`
@@ -93,7 +80,6 @@ type Cone struct {
 	StepsByID     map[string]Step `json:"-"`
 	Rows          []AffectedRow   `json:"rows"`
 	Handoffs      []Handoff       `json:"handoffs"`
-	Actions       []Action        `json:"actions"`
 }
 
 // StepIDs returns all contaminated step IDs in the cone's deterministic order.

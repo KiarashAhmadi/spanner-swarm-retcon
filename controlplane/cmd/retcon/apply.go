@@ -134,29 +134,17 @@ func runApply(args []string, getenv func(string) string, stdout, stderr io.Write
 			return 1
 		}
 		snap, readErr := config.ReadDatabaseState(ctx, client, report)
+		client.Close()
 		if readErr != nil {
-			client.Close()
 			fmt.Fprintf(stderr, "retcon apply (%s): %v\n", db.ID, readErr)
 			return 1
 		}
 
 		plan, err := config.BuildApplyPlan(report, snap, db, parsed.prune)
 		if err != nil {
-			client.Close()
 			fmt.Fprintf(stderr, "retcon apply (%s): %v\n", db.ID, err)
 			return 1
 		}
-
-		if len(plan.Metadata.NewlyCompensatedActionTypes) > 0 {
-			counts, err := config.CountCompensableActions(ctx, client, plan.Metadata.NewlyCompensatedActionTypes)
-			if err != nil {
-				client.Close()
-				fmt.Fprintf(stderr, "retcon apply (%s): %v\n", db.ID, err)
-				return 1
-			}
-			plan.CompensableActions = counts
-		}
-		client.Close()
 
 		if parsed.dryRun {
 			fmt.Fprint(stdout, config.FormatApplyPlan(plan))
@@ -166,11 +154,6 @@ func runApply(args []string, getenv func(string) string, stdout, stderr io.Write
 		if plan.IsNoop() {
 			fmt.Fprintf(stdout, "Database %s: no changes required.\n", db.ID)
 			continue
-		}
-
-		// Print compensable-action notices before applying (plan M7.3).
-		if notices := config.FormatCompensableNotices(plan.CompensableActions); notices != "" {
-			fmt.Fprint(stdout, notices)
 		}
 
 		if err := config.ApplyDatabasePlan(ctx, plan); err != nil {

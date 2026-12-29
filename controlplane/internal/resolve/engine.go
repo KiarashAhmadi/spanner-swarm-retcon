@@ -29,7 +29,6 @@ type RowTarget struct {
 type ConeInput struct {
 	Steps    []string
 	Rows     []RowTarget
-	Actions  []ActionPreview
 	Handoffs []HandoffPreview
 }
 
@@ -38,7 +37,6 @@ type PreviewResult struct {
 	StepID   string           `json:"step_id"`
 	Steps    []string         `json:"steps"`
 	Rows     []RowPlan        `json:"rows"`
-	Actions  []ActionPreview  `json:"actions"`
 	Handoffs []HandoffPreview `json:"handoffs"`
 	Summary  PlanSummary      `json:"summary"`
 }
@@ -187,12 +185,6 @@ func PreviewFromCone(
 		rowPlans = append(rowPlans, plan)
 	}
 
-	actions := make([]ActionPreview, len(cone.Actions))
-	for i, a := range cone.Actions {
-		a.PlannedOutcome = PlanActionOutcome(a.CurrentStatus)
-		actions[i] = a
-	}
-
 	handoffs := make([]HandoffPreview, len(cone.Handoffs))
 	for i, h := range cone.Handoffs {
 		h.PlannedOutcome = PlanHandoffOutcome(h.CurrentStatus)
@@ -206,9 +198,8 @@ func PreviewFromCone(
 		StepID:   stepID,
 		Steps:    steps,
 		Rows:     rowPlans,
-		Actions:  actions,
 		Handoffs: handoffs,
-		Summary:  SummarizePlan(rowPlans, actions),
+		Summary:  SummarizePlan(rowPlans),
 	}, nil
 }
 
@@ -480,7 +471,7 @@ func ResolveFromCone(
 		Rows:        allPlans,
 		OpenReviews: int(openReviews),
 		RetconSteps: retconSteps,
-		Summary:     SummarizePlan(allPlans, nil),
+		Summary:     SummarizePlan(allPlans),
 	}, nil
 }
 
@@ -581,28 +572,14 @@ func applyResolveBatch(
 			hasLastSingle = true
 		}
 
-		// 1a. Pre-read CURRENT_TIMESTAMP() and EscrowPolicies for any PlanReverse
-		// entry before buffering any PENDING_COMMIT_TIMESTAMP() mutations.
+		// 1a. Pre-read CURRENT_TIMESTAMP() for any PlanReverse entry before
+		// buffering any PENDING_COMMIT_TIMESTAMP() mutations.
 		var txnNow time.Time
 		needNow := false
-		actionHoldByType := make(map[string]escrowHoldPolicy)
 		for _, e := range entries {
-			if e.plan.Action != PlanReverse {
-				continue
-			}
-			needNow = true
-			cfg := e.hist.Table.Policy.ReversalConfig
-			if cfg != nil && cfg.EffectiveMode() == store.ReversalModeAction {
-				at := strings.TrimSpace(cfg.ActionType)
-				if at != "" {
-					if _, seen := actionHoldByType[at]; !seen {
-						hp, err := readEscrowHoldPolicy(ctx, txn, at)
-						if err != nil {
-							return err
-						}
-						actionHoldByType[at] = hp
-					}
-				}
+			if e.plan.Action == PlanReverse {
+				needNow = true
+				break
 			}
 		}
 		if needNow {
@@ -754,15 +731,9 @@ func applyResolveBatch(
 				metaMuts = append(metaMuts, restoredMutation(tableName, rowKey, incidentID))
 
 			case PlanReverse:
-				holdPolicy := escrowHoldPolicy{holdSeconds: store.DefaultHoldSeconds}
-				if cfg := e.hist.Table.Policy.ReversalConfig; cfg != nil && cfg.EffectiveMode() == store.ReversalModeAction {
-					if hp, ok := actionHoldByType[strings.TrimSpace(cfg.ActionType)]; ok {
-						holdPolicy = hp
-					}
-				}
 				rev, err := buildReversalMutations(
 					incidentID, stepID, e.hist.Table, rowKey, e.hist.PKKey,
-					e.currentSnap, e.plan.CurrentImage, txnNow, holdPolicy,
+					e.currentSnap, txnNow,
 				)
 				if err != nil {
 					return err

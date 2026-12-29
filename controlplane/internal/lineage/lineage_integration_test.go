@@ -95,7 +95,7 @@ func TestM1_4_I6_BlastRadius_BranchesSharedDescendantsAndHealthyIsolation(t *tes
 		}},
 	})
 
-	// Shared descendant s3 reads BOTH s1 (Records) and s2 (app.Assets), updates Entities[entPoison], queues pending action.
+	// Shared descendant s3 reads BOTH s1 (Records) and s2 (app.Assets), updates Entities[entPoison].
 	maxSnap := s2.CommitTs
 	if s1.CommitTs.After(maxSnap) {
 		maxSnap = s1.CommitTs
@@ -118,14 +118,9 @@ func TestM1_4_I6_BlastRadius_BranchesSharedDescendantsAndHealthyIsolation(t *tes
 				"Notes":    "Confirmed elevated",
 			},
 		}},
-		Actions: []testdb.ActionSpec{{
-			ActionType: "dispatch_webhook",
-			Payload:    map[string]any{"amount": 5000},
-			Status:     store.ActionStatusPending,
-		}},
 	})
 
-	// Turn-chained s4 (PrevStepId = s3) queues another handoff and a SENT action.
+	// Turn-chained s4 (PrevStepId = s3) queues another handoff.
 	s4 := testdb.Commit(t, client, testdb.StepSpec{
 		AgentID:    "agent-3",
 		RunID:      "run-s3-" + uid,
@@ -135,11 +130,6 @@ func TestM1_4_I6_BlastRadius_BranchesSharedDescendantsAndHealthyIsolation(t *tes
 		Handoffs: []testdb.HandoffSpec{{
 			ToAgent: "agent-5",
 			Payload: map[string]any{"followup": true},
-		}},
-		Actions: []testdb.ActionSpec{{
-			ActionType: "send_notice",
-			Payload:    map[string]any{"to": "alpha@example.com"},
-			Status:     store.ActionStatusSent,
 		}},
 	})
 
@@ -160,10 +150,6 @@ func TestM1_4_I6_BlastRadius_BranchesSharedDescendantsAndHealthyIsolation(t *tes
 		Handoffs: []testdb.HandoffSpec{{
 			ToAgent: "healthy-agent-2",
 			Payload: map[string]any{"ok": true},
-		}},
-		Actions: []testdb.ActionSpec{{
-			ActionType: "send_notice",
-			Payload:    map[string]any{"to": "beta@example.com"},
 		}},
 	})
 	healthy1 := testdb.Commit(t, client, testdb.StepSpec{
@@ -208,7 +194,7 @@ func TestM1_4_I6_BlastRadius_BranchesSharedDescendantsAndHealthyIsolation(t *tes
 		t.Fatalf("Entities CommitTimes = %v, want %v", entRow.CommitTimes, wantCommitTimes)
 	}
 
-	// Expect exact 2 handoffs (h0 consumed, s4's queued) and 2 actions (s3's pending, s4's sent).
+	// Expect exact 2 handoffs (h0 consumed, s4's queued).
 	wantHandoffs := map[string]bool{h0: true, s4.HandoffIDs[0]: true}
 	if len(cone.Handoffs) != len(wantHandoffs) {
 		t.Fatalf("len(cone.Handoffs) = %d, want 2: %+v", len(cone.Handoffs), cone.Handoffs)
@@ -216,16 +202,6 @@ func TestM1_4_I6_BlastRadius_BranchesSharedDescendantsAndHealthyIsolation(t *tes
 	for _, h := range cone.Handoffs {
 		if !wantHandoffs[h.HandoffID] {
 			t.Fatalf("unexpected handoff %q in cone", h.HandoffID)
-		}
-	}
-
-	wantActions := map[string]bool{s3.ActionIDs[0]: true, s4.ActionIDs[0]: true}
-	if len(cone.Actions) != len(wantActions) {
-		t.Fatalf("len(cone.Actions) = %d, want 2: %+v", len(cone.Actions), cone.Actions)
-	}
-	for _, a := range cone.Actions {
-		if !wantActions[a.ActionID] {
-			t.Fatalf("unexpected action %q in cone", a.ActionID)
 		}
 	}
 }
@@ -341,7 +317,6 @@ func TestLineageQueryPlans_NoFullTableScan(t *testing.T) {
 	client := testdb.Client(t)
 
 	expectedIndex := map[string]string{
-		"LineageActionsByStep":             store.IndexActionsByStep,
 		"LineageHandoffsByStep":            store.IndexHandoffsByStep,
 		"LineageQuarantinedRowsByIncident": store.IndexQuarantinedRowsByIncident,
 		"LineageRowCarryBatched":           store.IndexStepInputsByRow,

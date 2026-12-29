@@ -39,20 +39,6 @@ databases:
           reference_column: ReversesEntryId
           incident_column: RetconIncidentId
       - {name: ledger.ComplianceTags, tracking: sidecar, policy: READ_ONLY_TRACKED}
-    escrow:
-      routes:
-        - action_type: refund.issue
-          hold_seconds: 900
-          sink: {type: pubsub, topic: retcon-actions}
-          compensation_sink: {type: pubsub, topic: retcon-compensations}
-          hold_rules:
-            - {path: amount, op: ">=", value: 1000, hold_seconds: 86400, require_approval: true}
-        - action_type: webhook.notify
-          risk_tier: low
-          hold_seconds: 30
-          sink: {type: http, url: "https://example.invalid/hook", auth: oidc}
-        - action_type: workflow.run
-          sink: {type: workflows, workflow: retcon-action-sink, region: europe-west1}
     drift:
       trusted_tags:
         - {tag: erp-sync, tables: ["*"]}
@@ -105,12 +91,6 @@ databases:
 	}
 	if db.Tables[2].Reversal.Mode != ReversalModeRow || db.Tables[2].Reversal.KeyColumns["EntryId"] != KeyGenUUID {
 		t.Fatalf("unexpected reversal normalization: %+v", db.Tables[2].Reversal)
-	}
-	if db.Escrow.Routes[0].RiskTier != store.RiskTierMedium {
-		t.Fatalf("expected default RiskTier MEDIUM, got %q", db.Escrow.Routes[0].RiskTier)
-	}
-	if db.Escrow.Routes[2].Sink.Type != SinkTypeWorkflow || db.Escrow.Routes[2].Sink.Location != "europe-west1" {
-		t.Fatalf("unexpected workflow sink normalization: %+v", db.Escrow.Routes[2].Sink)
 	}
 	if db.Guards[0].IntervalSeconds != 60 || db.Guards[0].Mode != GuardModeContain || db.Guards[0].Enabled == nil || !*db.Guards[0].Enabled {
 		t.Fatalf("unexpected guard normalization: %+v", db.Guards[0])
@@ -207,14 +187,9 @@ func TestParse_RejectsUnknownKeysDuplicateKeysAndInvalidConfigs(t *testing.T) {
 			wantErr: "cannot manage internal table",
 		},
 		{
-			name:    "escrow negative hold_seconds",
-			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    escrow:\n      routes:\n        - {action_type: pay, hold_seconds: -1}\n",
-			wantErr: "hold_seconds must be >= 0",
-		},
-		{
-			name:    "escrow http auth=secret missing secret",
-			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    escrow:\n      routes:\n        - {action_type: pay, sink: {type: http, url: 'https://example.invalid/x', auth: secret}}\n",
-			wantErr: "requires secret",
+			name:    "invalid reversal mode",
+			yaml:    "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables:\n      - {name: Ledger, policy: APPEND_REVERSAL, reversal: {mode: BOGUS}}\n",
+			wantErr: "expected ROW",
 		},
 		{
 			name:    "drift wildcard in middle of tag",
@@ -336,6 +311,56 @@ func TestParse_RejectsUnknownKeysDuplicateKeysAndInvalidConfigs(t *testing.T) {
 	}
 }
 
+func TestParse_RejectsObsoleteExternalActionFieldsWithMigrationGuidance(t *testing.T) {
+	env := mapEnv(map[string]string{
+		"REV_MODE": "action",
+	})
+
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{
+			name: "databases.escrow block",
+			yaml: "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    escrow:\n      routes: []\n",
+			want: `retcon.yaml: databases[0].escrow is no longer supported; external actions were removed in M11 (D34); remove the escrow block — see infra/README.md, "Removing external actions (M11 cutover runbook)"`,
+		},
+		{
+			name: "databases[1].escrow null",
+			yaml: "apiVersion: retcon.dev/v1\ndatabases:\n  - {id: a, project: p, instance: i, database: db1}\n  - {id: b, project: p, instance: i, database: db2, escrow: null}\n",
+			want: `retcon.yaml: databases[1].escrow is no longer supported; external actions were removed in M11 (D34); remove the escrow block — see infra/README.md, "Removing external actions (M11 cutover runbook)"`,
+		},
+		{
+			name: "reversal.action_type",
+			yaml: "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables:\n      - {name: Ledger, policy: APPEND_REVERSAL, reversal: {mode: ROW, action_type: refund.issue}}\n",
+			want: `retcon.yaml: databases[0].tables[0].reversal.action_type is no longer supported; external actions were removed in M11 (D34); migrate to mode: ROW or another recovery policy — see infra/README.md, "Removing external actions (M11 cutover runbook)"`,
+		},
+		{
+			name: "reversal.mode ACTION uppercase",
+			yaml: "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables:\n      - {name: Accounts}\n      - {name: Ledger, policy: APPEND_REVERSAL, reversal: {mode: ACTION}}\n",
+			want: `retcon.yaml: databases[0].tables[1].reversal.mode "ACTION" is no longer supported; external actions were removed in M11 (D34); migrate to mode: ROW or another recovery policy — see infra/README.md, "Removing external actions (M11 cutover runbook)"`,
+		},
+		{
+			name: "reversal.mode action case-insensitive and env interpolated",
+			yaml: "apiVersion: retcon.dev/v1\ndatabases:\n  - id: a\n    project: p\n    instance: i\n    database: db1\n    tables:\n      - {name: Ledger, policy: APPEND_REVERSAL, reversal: {mode: \"${REV_MODE}\"}}\n",
+			want: `retcon.yaml: databases[0].tables[0].reversal.mode "ACTION" is no longer supported; external actions were removed in M11 (D34); migrate to mode: ROW or another recovery policy — see infra/README.md, "Removing external actions (M11 cutover runbook)"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.yaml), env)
+			if err == nil {
+				t.Fatalf("expected error %q, got nil", tc.want)
+			}
+			if err.Error() != tc.want {
+				t.Fatalf("error = %q, want %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
 func TestExampleManifestAndRegistryJSON(t *testing.T) {
 	examplePath := filepath.Join("..", "..", "..", "infra", "retcon.example.yaml")
 	env := mapEnv(map[string]string{
@@ -373,7 +398,7 @@ func TestExampleManifestAndRegistryJSON(t *testing.T) {
 	}
 }
 
-func TestI6_I9_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *testing.T) {
+func TestI6_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *testing.T) {
 	desired := NewMetadataState()
 	desired.TrackedTables["Accounts"] = TrackedTableRow{TableName: "Accounts", TrackingMode: store.TrackingModeInline}
 	desired.TablePolicies["Accounts"] = TablePolicyRow{
@@ -385,16 +410,6 @@ func TestI6_I9_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *t
 		TableName:      "Ledger",
 		Policy:         PolicyAppendReversal,
 		ReversalConfig: `{"mode":"ROW","negate_columns":["Delta"]}`,
-	}
-	desired.EscrowPolicies["refund.issue"] = EscrowPolicyRow{
-		ActionType:             "refund.issue",
-		RiskTier:               store.RiskTierHigh,
-		HoldSeconds:            900,
-		SinkType:               SinkTypePubSub,
-		SinkConfig:             `{"topic":"retcon-actions"}`,
-		CompensationSinkType:   SinkTypePubSub,
-		CompensationSinkConfig: `{"topic":"retcon-compensations"}`,
-		HoldRules:              `[{"hold_seconds":86400,"op":">=","path":"amount","require_approval":true,"value":1000}]`,
 	}
 	desired.DriftRules[DriftRuleKey{TableName: "*", TransactionTag: "erp-sync"}] = DriftRuleRow{
 		TableName: "*", TransactionTag: "erp-sync", Disposition: DriftDispositionTrusted,
@@ -421,7 +436,6 @@ func TestI6_I9_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *t
 
 	// Current state has:
 	// - Ledger with differently-ordered JSON keys/spaces (must produce ZERO diff!)
-	// - refund.issue without compensation sink yet (must be a change + NewlyCompensatedActionTypes!)
 	// - extra unmanaged rows in every table (must be untouched when prune=false, removed when prune=true!)
 	current := NewMetadataState()
 	current.TrackedTables["Accounts"] = TrackedTableRow{TableName: "Accounts", TrackingMode: store.TrackingModeInline}
@@ -432,15 +446,6 @@ func TestI6_I9_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *t
 		ReversalConfig: `{ "negate_columns" : ["Delta"], "mode" : "ROW" }`,
 	}
 	current.TablePolicies["ExtraTable"] = TablePolicyRow{TableName: "ExtraTable", Policy: PolicyReviewAlways}
-	current.EscrowPolicies["refund.issue"] = EscrowPolicyRow{
-		ActionType:  "refund.issue",
-		RiskTier:    store.RiskTierHigh,
-		HoldSeconds: 900,
-		SinkType:    SinkTypePubSub,
-		SinkConfig:  `{"topic": "retcon-actions"}`,
-		HoldRules:   `[{"value": 1000.0, "path": "amount", "op": ">=", "hold_seconds": 86400, "require_approval": true}]`,
-	}
-	current.EscrowPolicies["legacy.action"] = EscrowPolicyRow{ActionType: "legacy.action", RiskTier: store.RiskTierLow, HoldSeconds: 60}
 	current.DriftRules[DriftRuleKey{TableName: "*", TransactionTag: "old-tag"}] = DriftRuleRow{
 		TableName: "*", TransactionTag: "old-tag", Disposition: DriftDispositionTrusted,
 	}
@@ -470,17 +475,13 @@ func TestI6_I9_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *t
 	// 1. Without --prune: unmanaged rows are left alone (I6).
 	diffNoPrune := DiffMetadata(current, desired, false)
 	if len(diffNoPrune.TrackedDeletes) != 0 || len(diffNoPrune.PolicyDeletes) != 0 ||
-		len(diffNoPrune.EscrowDeletes) != 0 || len(diffNoPrune.DriftDeletes) != 0 ||
+		len(diffNoPrune.DriftDeletes) != 0 ||
 		len(diffNoPrune.GuardDeletes) != 0 || len(diffNoPrune.QueryDeletes) != 0 {
 		t.Fatalf("prune=false must not delete unmanaged rows: %+v", diffNoPrune)
 	}
 	// Ledger JSON was semantically equal -> only Accounts should be in PolicyUpserts.
 	if len(diffNoPrune.PolicyUpserts) != 1 || diffNoPrune.PolicyUpserts[0].TableName != "Accounts" {
 		t.Fatalf("expected only Accounts policy upsert (Ledger JSON should match), got %+v", diffNoPrune.PolicyUpserts)
-	}
-	// refund.issue added compensation sink -> NewlyCompensatedActionTypes must include it (I9).
-	if !reflect.DeepEqual(diffNoPrune.NewlyCompensatedActionTypes, []string{"refund.issue"}) {
-		t.Fatalf("NewlyCompensatedActionTypes = %v, want [refund.issue]", diffNoPrune.NewlyCompensatedActionTypes)
 	}
 	// g1 existed with different interval -> GuardUpdates (not GuardInserts, so LastRunAt is preserved).
 	if len(diffNoPrune.GuardInserts) != 0 || len(diffNoPrune.GuardUpdates) != 1 || diffNoPrune.GuardUpdates[0].RuleName != "g1" {
@@ -496,11 +497,10 @@ func TestI6_I9_I12_DiffMetadata_AddChangeRemovePruneAndJSONCanonicalization(t *t
 	diffPrune := DiffMetadata(current, desired, true)
 	if !reflect.DeepEqual(diffPrune.TrackedDeletes, []string{"ExtraTable"}) ||
 		!reflect.DeepEqual(diffPrune.PolicyDeletes, []string{"ExtraTable"}) ||
-		!reflect.DeepEqual(diffPrune.EscrowDeletes, []string{"legacy.action"}) ||
 		len(diffPrune.DriftDeletes) != 1 ||
 		!reflect.DeepEqual(diffPrune.GuardDeletes, []string{"old-guard"}) ||
 		!reflect.DeepEqual(diffPrune.QueryDeletes, []string{"old_query"}) {
-		t.Fatalf("prune=true expected deletes across all 6 tables: %+v", diffPrune)
+		t.Fatalf("prune=true expected deletes across all 5 tables: %+v", diffPrune)
 	}
 
 	// 3. Matching state produces an empty diff (I12 idempotency).

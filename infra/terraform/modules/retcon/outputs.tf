@@ -38,11 +38,6 @@ output "detector_worker_pool_names" {
   value       = { for k, v in google_cloud_run_v2_worker_pool.detector : k => v.name }
 }
 
-output "dispatcher_worker_pool_names" {
-  description = "Map of logical database ID to Cloud Run dispatcher worker pool name."
-  value       = { for k, v in google_cloud_run_v2_worker_pool.dispatcher : k => v.name }
-}
-
 output "guard_job_names" {
   description = "Map of logical database ID to Cloud Run guard job name."
   value       = { for k, v in google_cloud_run_v2_job.guard : k => v.name }
@@ -94,7 +89,7 @@ output "registry_json" {
 }
 
 output "pubsub_topics" {
-  description = "Map of logical Pub/Sub topic key (actions, compensations, quarantine_events) to topic name."
+  description = "Map of logical Pub/Sub topic key (quarantine_events) to topic name."
   value       = { for k, v in google_pubsub_topic.retcon : k => v.name }
 }
 
