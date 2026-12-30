@@ -1,6 +1,6 @@
 # Demo & Cloud Support Portal Infrastructure
 
-This directory owns the deployment stack for the interactive Cloud Support Portal and the two demo workload manifests ([D33, D41](../../docs/decisions.md)). The portal deploys its own isolated Retcon services by calling the reusable [Retcon Terraform module](../../infra/terraform/modules/retcon) directly. It does **not** deploy `infra/terraform/live/runtime` first or consume its state.
+This directory owns the deployment stack for the interactive Cloud Support Portal and the two demo workload manifests ([D33, D41, D42](../../docs/decisions.md)). The portal deploys its own isolated Retcon services by calling the reusable [Retcon Terraform module](../../infra/terraform/modules/retcon) directly. It does **not** deploy `infra/terraform/live/runtime` first or consume its state.
 
 Never commit real GCP project IDs, instance names, emails, credentials, or internal URLs. Keep local settings in git-ignored `.env`, `retcon.yaml`, and `*.tfvars` files.
 
@@ -13,6 +13,9 @@ demo/infra/
     variables.tf                  Portal inputs (budgets, models, IAP, queue, catalog revision)
     outputs.tf                    Service URLs, service accounts, digests, and operational state
     versions.tf                   Terraform >= 1.10.0, GCS backend block, google ~> 8.12
+  build-images.sh                 Five-image Cloud Build command
+  portal_inputs.py                Image staging, fingerprints, manifest and bootstrap inputs
+  portal_plan.py                  Portal targets, operational outputs, catalog refresh and seeding
   portal-deploy.sh                Full, preview, and incremental portal deployment wrapper
   portal-teardown.sh              Pause and destroy wrapper (with optional verified DB drop)
   support-portal.example.yaml     Declarative manifest for the 10 portal tables + customer_links
@@ -25,8 +28,8 @@ For standalone customer onboarding, use the generic [infra/retcon.example.yaml](
 
 1. Follow [Prerequisites & Environment Variables](../../infra/README.md#prerequisites--environment-variables) and [Step 1: Cloud Spanner Enterprise Instance](../../infra/README.md#step-1-cloud-spanner-enterprise-instance) first. You need Bash, `gcloud`, Terraform (`>= 1.10.0`), Go, Python 3, and `uv`, plus Application Default Credentials and the project's OAuth consent screen for Cloud Run IAP.
 2. Verify `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE` against your private `.env` and backend configuration, export `CLOUDSDK_CORE_PROJECT="$RETCON_SPANNER_PROJECT"`, and pass `--project="$RETCON_SPANNER_PROJECT"` to `gcloud`. Never rely on an ambient CLI default project.
-3. Shared Cloud Build and wrapper tooling stays under `infra/` (`infra/terraform/live/build`, `infra/build-images.sh`, `infra/deploy-common.sh`, `infra/deploy_inputs.py`, and `infra/deploy_plan.py`). Default portal runs reuse and guard-apply `infra/terraform/live/build`. Isolated runs (non-default `RETCON_TFSTATE_PREFIX`) require that shared build infrastructure to already exist and never modify it; see [isolated run-owned verification stacks](../../infra/README.md#isolated-run-owned-verification-stacks-m132m136).
-4. Both wrappers can run from any working directory: they resolve shared tooling from the repository root and portal files (`terraform/live/support-portal` and `support-portal.example.yaml`) from `demo/infra/`. No forwarding scripts or symlinks remain under `infra/`.
+3. The portal uses the shared build root and generic helpers directly, not the standalone runtime build command. Default portal runs reuse and guard-apply `infra/terraform/live/build`. Isolated runs (non-default `RETCON_TFSTATE_PREFIX`) require that shared build infrastructure to already exist and never modify it; see [isolated run-owned verification stacks](../../infra/README.md#isolated-run-owned-verification-stacks-m132m136).
+4. The build, deploy and teardown commands can run from any working directory: they resolve shared tooling from the repository root and portal files (`terraform/live/support-portal` and `support-portal.example.yaml`) from `demo/infra/`. No forwarding scripts or symlinks remain under `infra/`.
 
 Default targets (`name_prefix = "portal"`, database `support-portal`, state prefix `retcon/support-portal`) are **not** a disposable test stack.
 
@@ -37,14 +40,19 @@ Default targets (`name_prefix = "portal"`, database `support-portal`, state pref
 The portal deploys five digest-pinned images built in Google Cloud Build (no local Docker, [D38](../../docs/decisions.md)): the three core Retcon images (`controlplane`, `dashboard`, `mcp`) plus `portal-backend` (`demo/cloudbuild.yaml`) and `portal-web` (`dashboard/cloudbuild.support.yaml`, built from the support proxy and SPA in `dashboard/`).
 
 ```bash
-./infra/build-images.sh --with-portal   # all 5 images (default without flags stays the 3 core images)
-./infra/build-images.sh --portal-only   # portal-backend and portal-web only
-./infra/build-images.sh --images <csv>  # explicit subset; pair with --concurrency <n> (default: 2)
+# Choose one command from the repository root:
+./demo/infra/build-images.sh --with-portal --env  # all five (also the default without --with-portal)
+./demo/infra/build-images.sh --portal-only        # portal-backend and portal-web only
+./demo/infra/build-images.sh --images portal-web,mcp --concurrency 1  # explicit subset, serial
 ```
+
+Use only one selection flag. The default concurrency is two. Relative `--fingerprints-out` and `--digests-out` paths resolve from the caller's working directory; results are written only after all builds succeed. The standalone `./infra/build-images.sh` accepts only the three core images and rejects portal flags and image names.
 
 When pre-building with `--env` before `--skip-build`, export `CONTROLPLANE_IMAGE`, `DASHBOARD_IMAGE`, and `MCP_IMAGE` as `RETCON_CONTROLPLANE_IMAGE`, `RETCON_DASHBOARD_IMAGE`, and `RETCON_MCP_IMAGE`; `PORTAL_BACKEND_IMAGE` and `PORTAL_WEB_IMAGE` already match. Supply all five immutable `@sha256:...` digests for `--skip-build` applies (see [Step 4](../../infra/README.md#step-4-building-images--deploying-deploysh--teardownsh)).
 
-`infra/deploy_inputs.py` excludes `demo/infra/` from `portal-backend` image staging, and hashes non-image inputs per stack: editing `demo/infra/` invalidates only the portal stack (never `infra/terraform/live/runtime`), while editing shared Terraform modules, `infra/terraform/live/build`, or shared deploy helpers invalidates both.
+[portal_inputs.py](portal_inputs.py) excludes `demo/infra/` from `portal-backend` staging. [portal_plan.py](portal_plan.py) maps that image to both controller and worker, maps `portal-web` to the web service, and handles operational outputs, catalog markers and seed requests.
+
+**Which changes require a full deployment?** The portal fingerprints its own build command, deploy wrapper and two Python helpers, not `infra/build-images.sh` or `infra/deploy.sh`. Changing a portal wrapper affects only the portal. Changing a shared Terraform module, the build root or one of the three shared helpers (`infra/deploy-common.sh`, `infra/deploy_inputs.py`, `infra/deploy_plan.py`) invalidates both stacks' incremental baselines.
 
 ## Declarative Manifests
 
@@ -59,7 +67,7 @@ Run from the repository root (or invoke the scripts directly from any working di
 ./demo/infra/portal-deploy.sh                 # full rollout (or: make portal-deploy)
 ./demo/infra/portal-deploy.sh --plan-only     # read-only preview (preserves custom queue, shows pending builds/refresh & staged intake transitions)
 ./demo/infra/portal-deploy.sh --incremental   # opt-in repeat image-only update (preserves live intake, schedule, catalog revision & custom queue)
-./demo/infra/portal-deploy.sh --skip-build --skip-bootstrap --enable-intake  # explicit 5 immutable digests (clears local baseline if inputs differ)
+./demo/infra/portal-deploy.sh --skip-build --skip-bootstrap --enable-intake  # explicit 5 immutable digests (clears local baseline)
 ./demo/infra/portal-teardown.sh --pause       # or: make portal-pause (pauses schedules + queue, disables intake, retains mcp_catalog_revision)
 ./demo/infra/portal-teardown.sh --destroy     # destroys demo/infra/terraform/live/support-portal only; pass --drop-database to also drop the owned DB
 ```
@@ -84,9 +92,11 @@ Both `portal-deploy.sh` and `portal-teardown.sh` share the repository-relative d
 
 Shared rules live in [Preview, Incremental Updates, and Rollback](../../infra/README.md#preview-incremental-updates-and-rollback). Portal-specific rules:
 
-- **First incremental after the split (D41):** Moving the portal root, wrappers, and manifest changes deployment inputs, so the first `--incremental` run may refuse an older baseline. Run a reviewed full `./demo/infra/portal-deploy.sh` to establish a new baseline rather than forcing an incremental update.
+- **Preview:** Supply all five immutable digests or use live Terraform outputs. `--plan-only` never submits builds, applies changes, seeds data, resumes the queue or clears a pending refresh.
+- **First incremental after the split (D41–D42):** Moving the portal root, wrappers, manifest and build rules changes deployment inputs, so the first `--incremental` run may refuse an older baseline. Run a reviewed full `./demo/infra/portal-deploy.sh` to establish a new baseline rather than forcing an incremental update.
 - **Prerequisites:** `--incremental` requires a live stack exposing `mcp_catalog_revision` (non-empty), `intake_enabled`, `schedules_paused`, `queue_name`, and all five immutable `*_image` outputs, with no pending catalog-refresh marker. Older stacks missing those outputs need one reviewed full rollout first.
 - **Flags & schedule state:** `--incremental` rejects `--skip-build`, `--skip-bootstrap`, `--enable-intake`, `--allow-deletions`, and `--plan-only`. Omit `PORTAL_SCHEDULES_PAUSED` during `--incremental` to preserve paused or unpaused state; passing an override that differs from live outputs fails closed.
+- **Image-only updates:** A `portal-backend` change must update both controller and worker. The saved plan must contain only expected in-place image changes, matching image outputs and permitted status fields. A change to the manifest, schema or bootstrap/seed inputs requires a full rollout. A full `--skip-build` deployment clears the baseline; supplied digests alone do not verify source inputs.
 - **Baseline handling with `--skip-bootstrap`:** A full deploy with `--skip-bootstrap` keeps the local baseline only when `bootstrap_seed` and `schema` inputs already match a verified baseline; otherwise it clears the baseline so unexecuted bootstrap or seed edits cannot later use `--incremental`.
 - **Rollback:** Supply all five previous immutable `@sha256:...` digests, preview with `--skip-build --plan-only`, then run `./demo/infra/portal-deploy.sh --skip-build --skip-bootstrap --enable-intake` (or omit `--enable-intake` to keep intake disabled) to restore container images without re-seeding.
 
@@ -129,5 +139,5 @@ All portal service accounts are prefixed with `name_prefix` (default `portal`). 
 ## Verification
 
 - **Architecture & local integration:** See [demo/README.md](../README.md#cloud-support-portal-m10) (`make check-integration-portal`).
-- **Offline wrapper & Terraform checks:** `make check-deploy` syntax-checks both `infra/*.sh` and `demo/infra/*.sh` and runs offline deploy tests; `make check-terraform` format-checks both `infra/terraform` and `demo/infra/terraform` and validates all seven configurations.
+- **Offline wrapper & Terraform checks:** `make check-deploy` syntax-checks both `infra/*.sh` and `demo/infra/*.sh`, checks both sets of Python helpers and tests with `ruff`, and runs offline deployment tests in `e2e/` and `demo/`; `make check-terraform` format-checks both `infra/terraform` and `demo/infra/terraform` and validates all seven configurations.
 - **Deployed smoke tests:** See [e2e/README.md](../../e2e/README.md#portal--make-smoke-support-portal) for reading isolated portal outputs with `TF_DATA_DIR` and running `make smoke-support-portal` (add `PORTAL_TEST_ALLOW_PAID=true` for the Gemini scenario).

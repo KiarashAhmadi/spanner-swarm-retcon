@@ -4,7 +4,7 @@ The integration and deployed suites exercise `retcon-mcp`, the support swarm and
 
 ## Test Suites
 
-`retcon-e2e` installs and collects tests without the demo package. Its [test-only HTTP client](src/retcon_e2e/mcp_client.py) uses public MCP tools on loopback and Cloud Run. Demo tests use [their own client](../demo/src/retcon_demo/portal/mcp_client.py) and may reuse the generic test harness. Running **all** offline checks still requires a full checkout: the deployment wrapper tests still include portal cases.
+`retcon-e2e` installs and collects tests without the demo package. Its [test-only HTTP client](src/retcon_e2e/mcp_client.py) uses public MCP tools on loopback and Cloud Run. Demo tests use [their own client](../demo/src/retcon_demo/portal/mcp_client.py) and may reuse the generic test harness. Runtime deployment tests run without the demo tree. Full repository checks also require the separate portal suite.
 
 ### Offline checks (`make check`)
 
@@ -13,8 +13,8 @@ The integration and deployed suites exercise `retcon-mcp`, the support swarm and
 - [Platform manifest checks](tests/test_manifests.py) verify registry JSON and placeholders for `infra/retcon.example.yaml`. [M8.1](tests/test_m8_1_mcp_e2e.py) checks query selection, seeding and tool parity using the [neutral manifest](schemas/named_queries_fixture.yaml). Supply the manifest path, database ID and expected queries explicitly.
 - [Demo manifest checks](../demo/tests/test_manifests.py) verify both workload registries and their named queries, including swarm seeding parity (**I1, I11**). [Metrics tests](../demo/tests/test_metrics_offline.py) cover M5.2 reporting.
 - [Markdown checks](../repo_checks/test_docs.py) validate relative links and heading anchors across the working tree (ignored files excluded). Backticked repository paths must exist except in historical records under `tasks/` and `docs/decisions.md`.
-- `tests/test_deploy_inputs.py` — Offline unit tests for deterministic image input selection, scoped stack hashing, invalidation boundaries, standalone/no-demo safety, `demo/infra/` exclusion from staged contexts, parallel build failures, unique digest resolution, and atomic baseline verification (no cloud calls). Runs in `make check` and `make check-deploy`.
-- `tests/test_deploy.py` — Offline command-recording wrapper tests exercising `infra/deploy.sh`, `demo/infra/portal-deploy.sh`, and `demo/infra/portal-teardown.sh` across preview, opt-in incremental, full, and standalone no-demo flows (including caller-relative paths and invocation outside the repository root) without cloud credentials (**I12**, **I13**, and workflow checks). Runs in `make check` and `make check-deploy`.
+- [Runtime inputs](tests/test_deploy_inputs.py) and [wrapper tests](tests/test_deploy.py) cover three-image staging, immutable digests, baseline verification, caller bindings, preview and incremental deployment without demo files (**I12**, **I13**).
+- [Portal inputs](../demo/tests/test_deploy_inputs.py) and [wrapper tests](../demo/tests/test_deploy.py) cover five-image staging, invalidation across stacks, controller and worker updates, seed and catalog refresh, queue preservation and read-only preview (**I12**). Both suites use recorded commands, not live cloud resources.
 
 ### Platform scenarios
 
@@ -55,8 +55,9 @@ Focused iteration targets reuse the same recipes but do not replace full gates. 
 
 ```bash
 make check-web                 # Single typecheck, both Vite bundles (dist/ and dist-support/), Vitest
-make check-portal              # Demo Python ruff + offline tests in demo/
-make check-deploy              # Individual bash -n on infra/*.sh and demo/infra/*.sh, ruff on infra/deploy_*.py, offline tests/test_deploy*.py (excl. test_deployed*.py)
+make check-portal              # Ruff in demo/ + demo/tests/test_portal_offline.py
+make check-python              # All offline Python checks, including both sets of deployment helpers and tests
+make check-deploy              # Both shell groups, ruff on helpers/tests, offline deploy suites in e2e/ and demo/ (not test_deployed*.py)
 make check-integration-core    # Phase 1: Go (-p 1), mcp/, core e2e/ on --secondary generic fixture
 make check-integration-demo    # Phase 2: demo/ swarm integration including multi-run isolation
 make check-integration-portal  # Phase 3: demo/ portal_integration on layered portal fixture

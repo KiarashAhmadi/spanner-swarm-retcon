@@ -92,12 +92,12 @@ make check-dashboard  # Go proxy plus both SPAs (typecheck, builds, frontend tes
 
 ## Container Build
 
-`Dockerfile` performs a multi-stage build (Node 24 builds `web/dist`, Go 1.27 builds a static binary, final image is `gcr.io/distroless/static-debian12:nonroot`). Per the standing cloud-only policy ([D38](../docs/decisions.md)), build and push images in Google Cloud Build (no local Docker) via [infra/build-images.sh](../infra/build-images.sh), which invokes `dashboard/cloudbuild.yaml` (or `dashboard/cloudbuild.support.yaml` for `portal-web`) with `_IMAGE` and `_IMAGE_LATEST` substitutions and `CLOUD_LOGGING_ONLY` logging, publishing immutable `@sha256:...` digests to Artifact Registry:
+`Dockerfile` performs a multi-stage build (Node 24 builds `web/dist`, Go 1.27 builds a static binary, final image is `gcr.io/distroless/static-debian12:nonroot`). Per the standing cloud-only policy ([D38](../docs/decisions.md)), build and push images in Google Cloud Build (no local Docker) via [the platform command](../infra/build-images.sh) for `dashboard/cloudbuild.yaml` or [the demo command](../demo/infra/build-images.sh) for `dashboard/cloudbuild.support.yaml` with `_IMAGE` and `_IMAGE_LATEST` substitutions and `CLOUD_LOGGING_ONLY` logging, publishing immutable `@sha256:...` digests to Artifact Registry:
 
 ```bash
 ./infra/build-images.sh --images dashboard
 # Or for the Cloud Support Portal SPA:
-./infra/build-images.sh --images portal-web
+./demo/infra/build-images.sh --images portal-web
 ```
 
 These repository-root commands build images only. Use the [infrastructure guide](../infra/README.md) for the standalone runtime deployment or the [portal deployment guide](../demo/infra/README.md) for the isolated support portal, then verify the live Cloud Run revisions against the pinned digests.

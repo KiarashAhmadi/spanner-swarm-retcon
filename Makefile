@@ -8,6 +8,8 @@ DEADCODE := go run golang.org/x/tools/cmd/deadcode@v0.54.0
 
 # Explicit infra Python helpers and repository-wide checks linted with e2e/'s ruff config (invoked from e2e/).
 INFRA_DEPLOY_PY := ../infra/deploy_inputs.py ../infra/deploy_plan.py
+# Explicit demo infra Python helpers linted with demo/'s ruff config (invoked from demo/).
+DEMO_INFRA_DEPLOY_PY := infra/portal_inputs.py infra/portal_plan.py
 REPO_CHECKS_DIR := ../repo_checks
 
 # Report phase start, outcome, and elapsed wall seconds without weakening -euo pipefail.
@@ -25,13 +27,13 @@ help: ## Show available targets
 	@echo ""
 	@echo "Focused iteration targets (do not replace make check or make check-integration):"
 	@echo "  make check-go                  Run gofmt, go mod tidy -diff, go vet (incl. integration tag), go build, staticcheck, deadcode, and go test in controlplane/"
-	@echo "  make check-python              Run ruff check, ruff format --check, and offline pytest in demo/, mcp/, e2e/, and repo_checks/ (plus ruff on infra deploy helpers)"
+	@echo "  make check-python              Run ruff check, ruff format --check, and offline pytest in demo/, mcp/, e2e/, and repo_checks/ (plus ruff on infra/ and demo/infra/ deploy helpers)"
 	@echo "  make check-dashboard           Run check-dashboard-go and check-web (offline)"
 	@echo "  make check-dashboard-go        Run gofmt/mod tidy/vet/build/staticcheck/deadcode/test in dashboard/"
 	@echo "  make check-web                 Run a single typecheck, build dist/ and dist-support/, and run Vitest in dashboard/web/"
 	@echo "  make check-portal              Run ruff and offline portal pytest (tests/test_portal_offline.py) in demo/"
 	@echo "  make check-shell               Syntax-check each infra/*.sh and demo/infra/*.sh script separately with bash -n"
-	@echo "  make check-deploy              Run check-shell plus ruff on infra deploy helpers and offline e2e/tests/test_deploy*.py (excl. test_deployed*.py)"
+	@echo "  make check-deploy              Run check-shell plus ruff on infra/ and demo/infra/ deploy helpers and offline deploy tests in e2e/ and demo/ (excl. test_deployed*.py)"
 	@echo "  make check-integration-core    Phase 1: Go (-p 1), mcp/, and core e2e/ on --secondary generic fixture"
 	@echo "  make check-integration-demo    Phase 2: demo/ swarm integration tests and multi-run isolation"
 	@echo "  make check-integration-portal  Phase 3: demo/ portal_integration on layered portal fixture"
@@ -146,7 +148,7 @@ check-shell: ## Syntax-check each infra/*.sh and demo/infra/*.sh script separate
 	done
 
 check-deploy: check-shell ## Syntax-check infra/*.sh and demo/infra/*.sh and run offline deploy-wrapper tests
-	@phase=check-deploy; $(PHASE_TRAP); \
+	@phase="check-deploy (e2e)"; $(PHASE_TRAP); \
 	cd e2e && \
 		shopt -s nullglob && \
 		files=() && \
@@ -163,6 +165,23 @@ check-deploy: check-shell ## Syntax-check infra/*.sh and demo/infra/*.sh and run
 		uv run ruff check "$${files[@]}" $(INFRA_DEPLOY_PY) && \
 		uv run ruff format --check "$${files[@]}" $(INFRA_DEPLOY_PY) && \
 		uv run pytest -q -m "not integration and not deployed" "$${files[@]}"
+	@phase="check-deploy (demo)"; $(PHASE_TRAP); \
+	cd demo && \
+		shopt -s nullglob && \
+		files=() && \
+		for f in tests/test_deploy*.py; do \
+			case "$$f" in \
+				tests/test_deployed*) ;; \
+				*) files+=("$$f") ;; \
+			esac; \
+		done && \
+		if [ $${#files[@]} -eq 0 ]; then \
+			echo "No offline deploy tests matched demo/tests/test_deploy*.py (excluding test_deployed*.py)." >&2; \
+			exit 1; \
+		fi && \
+		uv run ruff check "$${files[@]}" $(DEMO_INFRA_DEPLOY_PY) && \
+		uv run ruff format --check "$${files[@]}" $(DEMO_INFRA_DEPLOY_PY) && \
+		uv run pytest -q -m "not integration and not portal_integration and not demo and not deployed and not portal_deployed" "$${files[@]}"
 
 check-terraform: ## Format-check and validate all Terraform modules, examples, and live roots (needs provider download access)
 	terraform fmt -check -recursive infra/terraform

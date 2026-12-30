@@ -2,44 +2,35 @@
 """Standard-library helpers for Retcon deployment wrappers.
 
 Provides CSV principal normalization, immutable image checks, Terraform output
-and evaluation helpers, atomic MCP catalog-refresh marker management,
-`retcon apply --json` decision logic, and fail-closed structural validation of
-saved Terraform plan JSON (`show -json`).
+and evaluation helpers, atomic JSON writes, and fail-closed structural
+validation of saved Terraform plan JSON (``show -json``). Platform CLI commands
+handle the ``runtime`` stack only; workload wrappers import these reusable
+primitives with explicit validated specs.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
 import sys
 import tempfile
-import urllib.error
-import urllib.parse
-import urllib.request
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 _IMMUTABLE_IMAGE_RE = re.compile(
     r"^[a-z0-9._-]+(?::[0-9]+)?(?:/[a-z0-9._-]+)+(?::[A-Za-z0-9_.-]+)?@sha256:[0-9a-f]{64}$"
 )
-_CATALOG_REV_RE = re.compile(r"^r([1-9][0-9]*)-([0-9a-f]{16})$")
-_CATALOG_DIGEST_RE = re.compile(r"^[0-9a-f]{16}$")
 _GUARD_ADDRESS_RE = re.compile(r'^module\.retcon\.google_cloud_run_v2_job\.guard\["([^"\\]+)"\]$')
+_OUTPUT_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _PRINCIPAL_PREFIXES = ("user:", "group:", "serviceAccount:", "domain:")
-_ALLOWED_OUTPUT_KEYS = frozenset(
+
+CORE_ALLOWED_OUTPUT_KEYS = frozenset(
     {
         "PREVIEW_SUPPLIED_CSV",
         "PREVIEW_LINES",
-        "CURRENT_REV",
-        "CURRENT_INTAKE",
-        "CURRENT_PAUSED",
-        "LEGACY_MISSING_CSV",
-        "EXISTING_QUEUE",
-        "LIVE_INSTANCE",
-        "LIVE_DATABASE",
         "CURRENT_IMAGES_JSON",
         "EXPECTED_IMAGES_JSON",
         "CHANGED_IMAGES_JSON",
@@ -48,48 +39,23 @@ _ALLOWED_OUTPUT_KEYS = frozenset(
         "EVAL_STATUS",
         "EVAL_BUILD_CSV",
         "EVAL_REASONS",
-        "EVAL_SKIP_BOOTSTRAP_OK",
-        "MARKER_EXISTS",
-        "MARKER_CORRUPT",
-        "MARKER_STATUS",
-        "MARKER_BASE",
-        "MARKER_TARGET",
-        "MARKER_PATH",
-        "REFRESH_NEEDED",
-        "TARGET_REV",
-        "OUT_QUEUE_NAME",
-        "OUT_MCP_CATALOG_REVISION",
-        "OUT_CONTROLLER_URL",
-        "OUT_PORTAL_WEB_URL",
         "OUT_DASHBOARD_URL",
         "TF_VAR_controlplane_image",
         "TF_VAR_dashboard_image",
         "TF_VAR_mcp_image",
-        "TF_VAR_portal_backend_image",
-        "TF_VAR_portal_web_image",
     }
 )
 
 # (logical_name, env_var, tf_output_and_var_key)
-_IMAGE_SPECS: dict[str, tuple[tuple[str, str, str], ...]] = {
-    "runtime": (
-        ("controlplane", "RETCON_CONTROLPLANE_IMAGE", "controlplane_image"),
-        ("dashboard", "RETCON_DASHBOARD_IMAGE", "dashboard_image"),
-        ("mcp", "RETCON_MCP_IMAGE", "mcp_image"),
-    ),
-    "support-portal": (
-        ("controlplane", "RETCON_CONTROLPLANE_IMAGE", "controlplane_image"),
-        ("dashboard", "RETCON_DASHBOARD_IMAGE", "dashboard_image"),
-        ("mcp", "RETCON_MCP_IMAGE", "mcp_image"),
-        ("portal-backend", "PORTAL_BACKEND_IMAGE", "portal_backend_image"),
-        ("portal-web", "PORTAL_WEB_IMAGE", "portal_web_image"),
-    ),
-}
-_STACK_IMAGES = {s: tuple(n for n, _, _ in specs) for s, specs in _IMAGE_SPECS.items()}
-_IMAGE_TO_KEY = {n: k for specs in _IMAGE_SPECS.values() for n, _, k in specs}
+CORE_IMAGE_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("controlplane", "RETCON_CONTROLPLANE_IMAGE", "controlplane_image"),
+    ("dashboard", "RETCON_DASHBOARD_IMAGE", "dashboard_image"),
+    ("mcp", "RETCON_MCP_IMAGE", "mcp_image"),
+)
+_CORE_IMAGE_TO_KEY: dict[str, str] = {n: k for n, _, k in CORE_IMAGE_SPECS}
 
 # address -> (image_name, kind, module_address, type, name)
-_RUNTIME_TARGETS: dict[str, tuple[str, str, str, str, str]] = {
+CORE_TARGETS: dict[str, tuple[str, str, str, str, str]] = {
     "module.retcon.google_cloud_run_v2_service.coordinator": (
         "controlplane",
         "service",
@@ -112,7 +78,7 @@ _RUNTIME_TARGETS: dict[str, tuple[str, str, str, str, str]] = {
         "mcp",
     ),
 }
-_RUNTIME_OPTIONAL_TARGETS: dict[str, tuple[str, str, str, str, str, int]] = {
+RUNTIME_OPTIONAL_TARGETS: dict[str, tuple[str, str, str, str, str, int]] = {
     "google_cloud_run_v2_service.mcp_b[0]": (
         "mcp",
         "service",
@@ -122,40 +88,7 @@ _RUNTIME_OPTIONAL_TARGETS: dict[str, tuple[str, str, str, str, str, int]] = {
         0,
     ),
 }
-_STACK_TARGETS: dict[str, dict[str, tuple[str, str, str, str, str]]] = {
-    "runtime": _RUNTIME_TARGETS,
-    "support-portal": {
-        **_RUNTIME_TARGETS,
-        "google_cloud_run_v2_service.controller": (
-            "portal-backend",
-            "service",
-            "",
-            "google_cloud_run_v2_service",
-            "controller",
-        ),
-        "google_cloud_run_v2_service.worker": (
-            "portal-backend",
-            "service",
-            "",
-            "google_cloud_run_v2_service",
-            "worker",
-        ),
-        "google_cloud_run_v2_service.web": (
-            "portal-web",
-            "service",
-            "",
-            "google_cloud_run_v2_service",
-            "web",
-        ),
-    },
-}
-_REQUIRED_TARGETS = {
-    stack: {
-        img: tuple(addr for addr, meta in targets.items() if meta[0] == img)
-        for img in _STACK_IMAGES[stack]
-    }
-    for stack, targets in _STACK_TARGETS.items()
-}
+
 _IMAGE_PATHS: dict[str, tuple[str | int, ...]] = {
     "service": ("template", 0, "containers", 0, "image"),
     "job": ("template", 0, "template", 0, "containers", 0, "image"),
@@ -179,16 +112,19 @@ _ALLOWED_UNKNOWN = {
 }
 
 
-def _die(msg: str, code: int = 1) -> int:
+def die(msg: str, code: int = 1) -> int:
+    """Print an error message to stderr and return ``code``."""
     print(f"Error: {msg}", file=sys.stderr)
     return code
 
 
-def _emit_kv(values: dict[str, str]) -> None:
-    """Write allowlisted KEY\\0VALUE\\0 records to stdout (never evaluated by a shell)."""
+def emit_kv(
+    values: Mapping[str, str], *, allowed_keys: Collection[str] = CORE_ALLOWED_OUTPUT_KEYS
+) -> None:
+    """Write allowlisted ``KEY\\0VALUE\\0`` records to stdout (never evaluated by a shell)."""
     chunks: list[bytes] = []
     for key, val in values.items():
-        if key not in _ALLOWED_OUTPUT_KEYS or "\x00" in key:
+        if key not in allowed_keys or "\x00" in key:
             raise ValueError(f"disallowed output key: {key!r}")
         if "\x00" in val:
             raise ValueError(f"NUL byte disallowed in value for {key!r}")
@@ -197,14 +133,16 @@ def _emit_kv(values: dict[str, str]) -> None:
     sys.stdout.buffer.flush()
 
 
-def _load_json(path: str) -> Any:
+def load_json(path: str) -> Any:
+    """Read and parse JSON from ``path``, raising ``ValueError`` on I/O or decode failure."""
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"cannot load JSON from {path}: {exc}") from exc
 
 
-def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
+def atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
+    """Atomically write compact JSON to ``path`` with ``fsync`` and ``mode``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -230,7 +168,8 @@ def _fmt_path(path: tuple[str | int, ...]) -> str:
     return out or "<root>"
 
 
-def _tf_out_value(outputs: dict[str, Any], key: str) -> tuple[bool, Any]:
+def tf_out_value(outputs: Mapping[str, Any], key: str) -> tuple[bool, Any]:
+    """Return ``(present_non_null, value)`` for a key in ``terraform output -json``."""
     if key not in outputs:
         return False, None
     entry = outputs[key]
@@ -241,7 +180,39 @@ def _tf_out_value(outputs: dict[str, Any], key: str) -> tuple[bool, Any]:
     return True, entry["value"]
 
 
+def read_outputs_dict(path: str) -> dict[str, Any]:
+    """Load ``terraform output -json`` and verify its root is a JSON object."""
+    data = load_json(path)
+    if not isinstance(data, dict):
+        raise TypeError("terraform output JSON must be an object.")
+    return data
+
+
+def read_string_bool_outputs(outputs: Mapping[str, Any], keys_csv: str) -> dict[str, str]:
+    """Extract validated ``OUT_<UPPER>`` string/bool values from ``outputs``."""
+    res: dict[str, str] = {}
+    for key in keys_csv.split(","):
+        if not key:
+            continue
+        if not _OUTPUT_KEY_RE.fullmatch(key):
+            raise ValueError(f"invalid Terraform output key: {key!r}")
+        hv, val = tf_out_value(outputs, key)
+        if not hv:
+            s = ""
+        elif isinstance(val, bool):
+            s = "true" if val else "false"
+        elif isinstance(val, str):
+            s = val
+        else:
+            raise TypeError(
+                f"Terraform output '{key}' must be a string or boolean, got {type(val).__name__}."
+            )
+        res[f"OUT_{key.upper()}"] = s
+    return res
+
+
 def normalize_principals_csv(raw: str) -> list[str]:
+    """Normalize a comma-separated list of IAM principals."""
     out: list[str] = []
     for item in raw.split(","):
         s = item.strip()
@@ -257,6 +228,7 @@ def normalize_principals_csv(raw: str) -> list[str]:
 
 
 def normalize_emails_csv(raw: str) -> list[str]:
+    """Normalize a comma-separated list of user/service-account emails."""
     out: list[str] = []
     for item in raw.split(","):
         s = item.strip()
@@ -269,17 +241,14 @@ def normalize_emails_csv(raw: str) -> list[str]:
 
 
 def is_immutable_image_ref(ref: str) -> bool:
+    """Return True iff ``ref`` is a valid immutable ``@sha256:<64-hex>`` container reference."""
     return bool(
         ref and ref == ref.strip() and ref != "placeholder" and _IMMUTABLE_IMAGE_RE.fullmatch(ref)
     )
 
 
-def parse_catalog_revision(rev: str) -> tuple[int, str]:
-    m = _CATALOG_REV_RE.fullmatch(rev.strip())
-    return (int(m.group(1)), m.group(2)) if m else (0, "")
-
-
 def find_deletions(plan: Any) -> list[str]:
+    """Return addresses of resources scheduled for deletion or replacement in ``plan``."""
     if not isinstance(plan, dict):
         raise TypeError("Terraform plan JSON root must be an object.")
     if plan.get("errored"):
@@ -303,12 +272,18 @@ def find_deletions(plan: Any) -> list[str]:
     return deletions
 
 
-def _match_target(stack: str, rc: dict[str, Any]) -> tuple[str, str] | None:
+def _match_target(
+    rc: Mapping[str, Any],
+    req_targets: Mapping[str, tuple[str, str, str, str, str]],
+    opt_targets: Mapping[str, tuple[str, str, str, str, str, int]],
+    *,
+    allow_guard_jobs: bool,
+) -> tuple[str, str] | None:
     addr = rc.get("address")
     if not isinstance(addr, str) or not addr or rc.get("mode") != "managed":
         return None
     mod = rc.get("module_address")
-    exact = _STACK_TARGETS[stack].get(addr)
+    exact = req_targets.get(addr)
     if exact is not None:
         img, kind, exp_mod, exp_type, exp_name = exact
         if (
@@ -319,28 +294,28 @@ def _match_target(stack: str, rc: dict[str, Any]) -> tuple[str, str] | None:
         ):
             return img, kind
         return None
-    if stack == "runtime":
-        opt = _RUNTIME_OPTIONAL_TARGETS.get(addr)
-        if opt is not None:
-            img, kind, exp_mod, exp_type, exp_name, exp_idx = opt
-            idx = rc.get("index")
-            idx_ok = idx is None or (type(idx) is int and idx == exp_idx)
-            if (
-                rc.get("type") == exp_type
-                and rc.get("name") == exp_name
-                and idx_ok
-                and (exp_mod if mod is None else str(mod)) == exp_mod
-            ):
-                return img, kind
-            return None
-    gm = _GUARD_ADDRESS_RE.fullmatch(addr)
-    if gm and rc.get("type") == "google_cloud_run_v2_job" and rc.get("name") == "guard":
-        if ("module.retcon" if mod is None else str(mod)) != "module.retcon":
-            return None
+    opt = opt_targets.get(addr)
+    if opt is not None:
+        img, kind, exp_mod, exp_type, exp_name, exp_idx = opt
         idx = rc.get("index")
-        if idx is not None and (not isinstance(idx, str) or idx != gm.group(1)):
-            return None
-        return "controlplane", "job"
+        idx_ok = idx is None or (type(idx) is int and idx == exp_idx)
+        if (
+            rc.get("type") == exp_type
+            and rc.get("name") == exp_name
+            and idx_ok
+            and (exp_mod if mod is None else str(mod)) == exp_mod
+        ):
+            return img, kind
+        return None
+    if allow_guard_jobs:
+        gm = _GUARD_ADDRESS_RE.fullmatch(addr)
+        if gm and rc.get("type") == "google_cloud_run_v2_job" and rc.get("name") == "guard":
+            if ("module.retcon" if mod is None else str(mod)) != "module.retcon":
+                return None
+            idx = rc.get("index")
+            if idx is not None and (not isinstance(idx, str) or idx != gm.group(1)):
+                return None
+            return "controlplane", "job"
     return None
 
 
@@ -431,8 +406,8 @@ def _check_update_resource(
     image_name: str,
     kind: str,
     change: dict[str, Any],
-    current_images: dict[str, str],
-    expected_images: dict[str, str],
+    current_images: Mapping[str, str],
+    expected_images: Mapping[str, str],
     changed_images: set[str],
 ) -> list[str]:
     if image_name not in changed_images:
@@ -485,13 +460,46 @@ def _check_update_resource(
 def validate_incremental_plan(
     plan: Any,
     stack: str,
-    current_images: dict[str, str],
-    expected_images: dict[str, str],
+    current_images: Mapping[str, str],
+    expected_images: Mapping[str, str],
     changed_images: set[str],
+    *,
+    image_specs: Sequence[tuple[str, str, str]] | None = None,
+    targets: Mapping[str, tuple[str, str, str, str, str]] | None = None,
+    optional_targets: Mapping[str, tuple[str, str, str, str, str, int]] | None = None,
+    allow_guard_jobs: bool = True,
 ) -> tuple[bool, list[str], list[str], list[str]]:
     """Validate saved Terraform plan JSON for incremental image-only rollout."""
-    if stack not in _STACK_IMAGES:
-        return False, [f"unsupported stack '{stack}'"], [], []
+    if image_specs is None and targets is None:
+        if stack != "runtime":
+            return False, [f"unsupported stack '{stack}'"], [], []
+        specs = CORE_IMAGE_SPECS
+        req_targets: Mapping[str, tuple[str, str, str, str, str]] = CORE_TARGETS
+        opt_targets: Mapping[str, tuple[str, str, str, str, str, int]] = (
+            RUNTIME_OPTIONAL_TARGETS if optional_targets is None else optional_targets
+        )
+    else:
+        if image_specs is None or targets is None:
+            return False, ["image_specs and targets must both be provided."], [], []
+        if not isinstance(stack, str) or not stack.strip():
+            return False, ["stack must be a non-empty string."], [], []
+        specs = tuple(image_specs)
+        req_targets = targets
+        opt_targets = {} if optional_targets is None else optional_targets
+
+    stack_imgs = {n for n, _, _ in specs}
+    image_to_key = {n: k for n, _, k in specs}
+    if not stack_imgs:
+        return False, ["image_specs must not be empty."], [], []
+    for addr, meta in req_targets.items():
+        if meta[0] not in stack_imgs or meta[1] not in _IMAGE_PATHS:
+            return False, [f"invalid required target spec for '{addr}'."], [], []
+    for addr, meta in opt_targets.items():
+        if meta[0] not in stack_imgs or meta[1] not in _IMAGE_PATHS:
+            return False, [f"invalid optional target spec for '{addr}'."], [], []
+    if allow_guard_jobs and "controlplane" not in stack_imgs:
+        return False, ["allow_guard_jobs requires 'controlplane' in image_specs."], [], []
+
     if not isinstance(plan, dict):
         return False, ["Terraform plan JSON root must be an object."], [], []
     reasons: list[str] = []
@@ -504,7 +512,6 @@ def validate_incremental_plan(
     rcs = plan.get("resource_changes")
     if not isinstance(rcs, list):
         return False, [*reasons, "Terraform plan JSON is missing resource_changes list."], [], []
-    stack_imgs = set(_STACK_IMAGES[stack])
     if set(current_images) != stack_imgs or set(expected_images) != stack_imgs:
         reasons.append(f"image map keys do not match stack '{stack}' ({sorted(stack_imgs)}).")
     elif not all(
@@ -516,6 +523,11 @@ def validate_incremental_plan(
         reasons.append(f"unknown changed image name(s): {sorted(changed_images - stack_imgs)}.")
     if reasons:
         return False, reasons, [], []
+
+    required_by_img = {
+        img: tuple(addr for addr, meta in req_targets.items() if meta[0] == img)
+        for img in stack_imgs
+    }
 
     seen: set[str] = set()
     updated_resources: list[str] = []
@@ -554,10 +566,10 @@ def validate_incremental_plan(
             if actions not in (["no-op"], ["read"]):
                 reasons.append(f"{addr}: data source has disallowed action(s) {actions}.")
             continue
-        matched = _match_target(stack, rc)
+        matched = _match_target(rc, req_targets, opt_targets, allow_guard_jobs=allow_guard_jobs)
         if matched and matched[1] == "job":
             present_guards.add(addr)
-        elif matched and stack == "runtime" and addr in _RUNTIME_OPTIONAL_TARGETS:
+        elif matched and addr in opt_targets:
             present_optional[matched[0]].add(addr)
         if actions == ["no-op"]:
             if matched and matched[0] in changed_images:
@@ -599,7 +611,7 @@ def validate_incremental_plan(
         if not isinstance(out_changes, dict):
             reasons.append("Terraform plan output_changes must be an object.")
         else:
-            key_to_img = {_IMAGE_TO_KEY[k]: k for k in stack_imgs}
+            key_to_img = {image_to_key[k]: k for k in stack_imgs}
             for name, oc in sorted(out_changes.items()):
                 oa = oc.get("actions") if isinstance(oc, dict) else None
                 img = key_to_img.get(name)
@@ -637,8 +649,8 @@ def validate_incremental_plan(
         else:
             for img in sorted(changed_images):
                 req = (
-                    set(_REQUIRED_TARGETS[stack][img])
-                    | (present_guards if img == "controlplane" else set())
+                    set(required_by_img[img])
+                    | (present_guards if allow_guard_jobs and img == "controlplane" else set())
                     | present_optional[img]
                 )
                 if missing := sorted(req - updated_by_image[img]):
@@ -649,58 +661,204 @@ def validate_incremental_plan(
     return not reasons, reasons, sorted(updated_resources), sorted(updated_outputs)
 
 
-def catalog_marker_path(
-    state_dir: Path,
-    backend_bucket: str,
-    backend_prefix: str,
-    project: str,
-    region: str,
-    name_prefix: str,
-    spanner_instance: str,
-    spanner_database: str,
-) -> Path:
-    scope = {
-        "backend_bucket": backend_bucket,
-        "backend_prefix": backend_prefix,
-        "project": project,
-        "region": region,
-        "name_prefix": name_prefix,
-        "spanner_instance": spanner_instance,
-        "spanner_database": spanner_database,
+def validate_images_from_env(image_specs: Sequence[tuple[str, str, str]]) -> dict[str, str]:
+    """Read and validate immutable ``--skip-build`` image env vars for ``image_specs``."""
+    out: dict[str, str] = {}
+    for _, env_name, key in image_specs:
+        val = os.environ.get(env_name, "")
+        if not val:
+            raise ValueError(f"Set {env_name} when using --skip-build.")
+        if not is_immutable_image_ref(val):
+            raise ValueError(
+                f"{env_name} must be an immutable digest (<registry>/<repo>/<name>@sha256:<64-hex>), got {val!r}."
+            )
+        out[f"TF_VAR_{key}"] = val
+    return out
+
+
+def extract_built_images(
+    digests_file: str, image_specs: Sequence[tuple[str, str, str]]
+) -> dict[str, str]:
+    """Load built digest JSON and return validated ``TF_VAR_*`` mappings."""
+    data = load_json(digests_file)
+    if not isinstance(data, dict):
+        raise TypeError("built digests file must be a JSON object.")
+    out: dict[str, str] = {}
+    for name, _, key in image_specs:
+        val = data.get(name, "")
+        if not isinstance(val, str) or not is_immutable_image_ref(val):
+            raise TypeError(f"built {name} image is missing or not an immutable digest: {val!r}.")
+        out[f"TF_VAR_{key}"] = val
+    return out
+
+
+def resolve_preview_images(
+    outputs: Mapping[str, Any], image_specs: Sequence[tuple[str, str, str]]
+) -> tuple[dict[str, str], list[str]]:
+    """Resolve ``--plan-only`` image digests from env overrides or Terraform ``outputs``."""
+    out: dict[str, str] = {}
+    supplied: list[str] = []
+    missing: list[str] = []
+    lines: list[str] = []
+    for name, env_name, key in image_specs:
+        ev = os.environ.get(env_name, "")
+        if ev:
+            if not is_immutable_image_ref(ev):
+                raise ValueError(
+                    f"{env_name} must be an immutable digest (no placeholder/tags), got {ev!r}."
+                )
+            supplied.append(name)
+            src, ref = "supplied", ev
+        else:
+            has_v, ov = tf_out_value(outputs, key)
+            if has_v and not isinstance(ov, str):
+                raise TypeError(f"Terraform output '{key}' must be a string.")
+            if has_v and ov:
+                if not is_immutable_image_ref(ov):
+                    raise ValueError(
+                        f"Terraform output {key} must be an immutable digest, got {ov!r}."
+                    )
+                src, ref = "current", ov
+            else:
+                missing.append(f"{name} (env {env_name} / output {key})")
+                continue
+        out[f"TF_VAR_{key}"] = ref
+        lines.append(f"  {name + ':':<15} {src} ({ref})")
+    out["PREVIEW_SUPPLIED_CSV"] = ",".join(supplied)
+    out["PREVIEW_LINES"] = "\n".join(lines)
+    return out, missing
+
+
+def format_missing_preview_error(
+    missing: Sequence[str], *, build_hint: str, deploy_cmd: str
+) -> None:
+    """Print the standard missing-digest error for ``--plan-only`` previews to stderr."""
+    print(
+        "Error: cannot run --plan-only without real immutable image digests (placeholder refs are forbidden):",
+        file=sys.stderr,
+    )
+    for item in missing:
+        print(f"  - missing {item}", file=sys.stderr)
+    print(
+        f"Build images explicitly with '{build_hint}' or run '{deploy_cmd}' first.",
+        file=sys.stderr,
+    )
+
+
+def inspect_live_images(
+    outputs: Mapping[str, Any],
+    image_specs: Sequence[tuple[str, str, str]],
+    *,
+    require_all: bool = False,
+) -> tuple[dict[str, str], list[str]]:
+    """Extract live image digests and list any missing output keys from ``outputs``."""
+    cur_imgs: dict[str, str] = {}
+    missing: list[str] = []
+    for name, _, key in image_specs:
+        hv, val = tf_out_value(outputs, key)
+        if hv and not isinstance(val, str):
+            raise TypeError(f"Terraform output '{key}' must be a string.")
+        if not hv or not val:
+            missing.append(key)
+        else:
+            if require_all and not is_immutable_image_ref(val):
+                raise ValueError(
+                    f"Terraform output {key} must be an immutable digest, got {val!r}."
+                )
+            cur_imgs[name] = val
+    return cur_imgs, missing
+
+
+def inspect_eval_dict(ev: Any) -> dict[str, str]:
+    """Emit any ``input_warnings`` to stderr and return core ``EVAL_*`` KV pairs."""
+    if not isinstance(ev, dict):
+        raise TypeError("evaluate output must be a JSON object.")
+    for w in ev.get("input_warnings") or []:
+        print(f"Warning: {w}", file=sys.stderr)
+    status = str(ev.get("baseline_status") or "unknown")
+    return {
+        "EVAL_ELIGIBLE": "true" if ev.get("eligible") is True else "false",
+        "EVAL_STATUS": status,
+        "EVAL_BUILD_CSV": ",".join(str(x) for x in (ev.get("build") or [])),
+        "EVAL_REASONS": "\n".join(str(x) for x in (ev.get("reasons") or [])),
     }
-    digest = hashlib.sha256(
-        json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()[:16]
-    return state_dir / f"catalog-refresh-{digest}.json"
 
 
-def _cmd_csv(args: argparse.Namespace) -> int:
-    fn = normalize_principals_csv if args.kind == "principals" else normalize_emails_csv
-    print(json.dumps(fn(args.csv)))
-    return 0
-
-
-def _cmd_check_deletions(args: argparse.Namespace) -> int:
+def merge_images(
+    current_json: str, built_file: str, image_to_key: Mapping[str, str]
+) -> dict[str, str]:
+    """Merge ``built_file`` digests into ``current_json`` and emit ``TF_VAR_*`` and diff keys."""
     try:
-        for addr in find_deletions(_load_json(args.plan_json)):
-            print(addr)
-        return 0
-    except (ValueError, TypeError) as exc:
-        return _die(str(exc), 2)
-
-
-def _cmd_check_incremental(args: argparse.Namespace) -> int:
-    try:
-        plan = _load_json(args.plan_json)
-        cur = json.loads(args.current_images_json)
-        exp = json.loads(args.expected_images_json)
-        chg = json.loads(args.changed_images_json)
+        cur = json.loads(current_json)
+        built = load_json(built_file) if built_file else {}
     except (ValueError, json.JSONDecodeError) as exc:
-        return _die(str(exc), 2)
+        raise ValueError(str(exc)) from exc
+    if not isinstance(cur, dict) or not isinstance(built, dict):
+        raise TypeError("current_json and built_file must decode to JSON objects.")
+    merged = {**cur, **built}
+    changed = sorted(k for k in merged if cur.get(k) != merged[k])
+    out = {
+        "EXPECTED_IMAGES_JSON": json.dumps(merged, sort_keys=True, separators=(",", ":")),
+        "CHANGED_IMAGES_JSON": json.dumps(changed, sort_keys=True, separators=(",", ":")),
+        "CHANGED_CSV": ",".join(changed),
+    }
+    for name, ref in merged.items():
+        if name not in image_to_key:
+            raise ValueError(f"unknown image name in merge-images: {name!r}")
+        out[f"TF_VAR_{image_to_key[name]}"] = ref
+    return out
+
+
+def write_settings_file(out: str, kv: Sequence[str], exclude_tf_var: Sequence[str]) -> None:
+    """Atomically write explicit ``key=val`` entries plus non-excluded ``TF_VAR_*`` env vars."""
+    settings: dict[str, str] = {}
+    for item in kv:
+        k, v = item.split("=", 1)
+        settings[k] = v
+    excluded = set(exclude_tf_var)
+    for env_k in sorted(os.environ):
+        if env_k.startswith("TF_VAR_"):
+            tf_name = env_k.removeprefix("TF_VAR_")
+            if tf_name not in excluded:
+                settings[f"tf_var:{tf_name}"] = os.environ[env_k]
+    atomic_write_json(Path(out), settings, mode=0o600)
+
+
+def run_check_incremental(
+    plan_json: str,
+    stack: str,
+    current_images_json: str,
+    expected_images_json: str,
+    changed_images_json: str,
+    *,
+    as_json: bool = False,
+    image_specs: Sequence[tuple[str, str, str]] | None = None,
+    targets: Mapping[str, tuple[str, str, str, str, str]] | None = None,
+    optional_targets: Mapping[str, tuple[str, str, str, str, str, int]] | None = None,
+    allow_guard_jobs: bool = True,
+) -> int:
+    """CLI runner for ``check-incremental`` supporting custom stack specs."""
+    try:
+        plan = load_json(plan_json)
+        cur = json.loads(current_images_json)
+        exp = json.loads(expected_images_json)
+        chg = json.loads(changed_images_json)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return die(str(exc), 2)
     if not (isinstance(cur, dict) and isinstance(exp, dict) and isinstance(chg, list)):
-        return _die("image arguments must be two JSON objects and a JSON list.", 2)
-    ok, reasons, ur, uo = validate_incremental_plan(plan, args.stack, cur, exp, set(chg))
-    if args.json:
+        return die("image arguments must be two JSON objects and a JSON list.", 2)
+    ok, reasons, ur, uo = validate_incremental_plan(
+        plan,
+        stack,
+        cur,
+        exp,
+        set(chg),
+        image_specs=image_specs,
+        targets=targets,
+        optional_targets=optional_targets,
+        allow_guard_jobs=allow_guard_jobs,
+    )
+    if as_json:
         print(
             json.dumps(
                 {"ok": ok, "reasons": reasons, "updated_resources": ur, "updated_outputs": uo},
@@ -713,414 +871,123 @@ def _cmd_check_incremental(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
-def _cmd_validate_images(args: argparse.Namespace) -> int:
-    out: dict[str, str] = {}
-    for name, env_name, key in _IMAGE_SPECS[args.stack]:
-        val = os.environ.get(env_name, "")
-        if not val:
-            return _die(f"Set {env_name} when using --skip-build.")
-        if not is_immutable_image_ref(val):
-            return _die(
-                f"{env_name} must be an immutable digest (<registry>/<repo>/<name>@sha256:<64-hex>), got {val!r}."
-            )
-        out[f"TF_VAR_{key}"] = val
-    _emit_kv(out)
+def _cmd_csv(args: argparse.Namespace) -> int:
+    fn = normalize_principals_csv if args.kind == "principals" else normalize_emails_csv
+    print(json.dumps(fn(args.csv)))
     return 0
+
+
+def _cmd_check_deletions(args: argparse.Namespace) -> int:
+    try:
+        for addr in find_deletions(load_json(args.plan_json)):
+            print(addr)
+        return 0
+    except (ValueError, TypeError) as exc:
+        return die(str(exc), 2)
+
+
+def _cmd_check_incremental(args: argparse.Namespace) -> int:
+    return run_check_incremental(
+        args.plan_json,
+        args.stack,
+        args.current_images_json,
+        args.expected_images_json,
+        args.changed_images_json,
+        as_json=args.json,
+    )
+
+
+def _cmd_validate_images(_args: argparse.Namespace) -> int:
+    try:
+        emit_kv(validate_images_from_env(CORE_IMAGE_SPECS))
+        return 0
+    except ValueError as exc:
+        return die(str(exc), 1)
 
 
 def _cmd_extract_built(args: argparse.Namespace) -> int:
     try:
-        data = _load_json(args.digests_file)
+        out = extract_built_images(args.digests_file, CORE_IMAGE_SPECS)
     except ValueError as exc:
-        return _die(str(exc), 2)
-    if not isinstance(data, dict):
-        return _die("built digests file must be a JSON object.")
-    out: dict[str, str] = {}
-    for name, _, key in _IMAGE_SPECS[args.stack]:
-        val = data.get(name, "")
-        if not isinstance(val, str) or not is_immutable_image_ref(val):
-            return _die(f"built {name} image is missing or not an immutable digest: {val!r}.")
-        out[f"TF_VAR_{key}"] = val
-    _emit_kv(out)
+        return die(str(exc), 2)
+    except TypeError as exc:
+        return die(str(exc), 1)
+    emit_kv(out)
     return 0
-
-
-def _read_outputs_dict(path: str) -> dict[str, Any]:
-    data = _load_json(path)
-    if not isinstance(data, dict):
-        raise TypeError("terraform output JSON must be an object.")
-    return data
-
-
-def _read_portal_ops(outputs: dict[str, Any]) -> tuple[dict[str, str], list[str]]:
-    res: dict[str, str] = {}
-    missing: list[str] = []
-    has_r, rev = _tf_out_value(outputs, "mcp_catalog_revision")
-    if has_r:
-        if not isinstance(rev, str):
-            raise TypeError("Terraform output 'mcp_catalog_revision' must be a string.")
-        res["CURRENT_REV"] = rev
-    else:
-        res["CURRENT_REV"] = ""
-        missing.append("mcp_catalog_revision")
-    for key, var in (("intake_enabled", "CURRENT_INTAKE"), ("schedules_paused", "CURRENT_PAUSED")):
-        has_v, val = _tf_out_value(outputs, key)
-        if has_v:
-            if not isinstance(val, bool):
-                raise TypeError(f"Terraform output '{key}' must be a boolean.")
-            res[var] = "true" if val else "false"
-        else:
-            res[var] = "unknown"
-            missing.append(key)
-    has_q, q = _tf_out_value(outputs, "queue_name")
-    if has_q and not isinstance(q, str):
-        raise TypeError("Terraform output 'queue_name' must be a string.")
-    res["EXISTING_QUEUE"] = q if has_q else ""
-    return res, missing
 
 
 def _cmd_resolve_preview(args: argparse.Namespace) -> int:
     try:
-        outputs = _read_outputs_dict(args.outputs_file)
-        out: dict[str, str] = {}
-        supplied, missing, lines = [], [], []
-        for name, env_name, key in _IMAGE_SPECS[args.stack]:
-            ev = os.environ.get(env_name, "")
-            if ev:
-                if not is_immutable_image_ref(ev):
-                    return _die(
-                        f"{env_name} must be an immutable digest (no placeholder/tags), got {ev!r}."
-                    )
-                supplied.append(name)
-                src, ref = "supplied", ev
-            else:
-                has_v, ov = _tf_out_value(outputs, key)
-                if has_v and not isinstance(ov, str):
-                    raise TypeError(f"Terraform output '{key}' must be a string.")
-                if has_v and ov:
-                    if not is_immutable_image_ref(ov):
-                        return _die(
-                            f"Terraform output {key} must be an immutable digest, got {ov!r}."
-                        )
-                    src, ref = "current", ov
-                else:
-                    missing.append(f"{name} (env {env_name} / output {key})")
-                    continue
-            out[f"TF_VAR_{key}"] = ref
-            lines.append(f"  {name + ':':<15} {src} ({ref})")
-        if missing:
-            print(
-                "Error: cannot run --plan-only without real immutable image digests (placeholder refs are forbidden):",
-                file=sys.stderr,
-            )
-            for m in missing:
-                print(f"  - missing {m}", file=sys.stderr)
-            build_flag = " --with-portal" if args.stack == "support-portal" else ""
-            cmd = (
-                "./demo/infra/portal-deploy.sh"
-                if args.stack == "support-portal"
-                else "./infra/deploy.sh"
-            )
-            print(
-                f"Build images explicitly with './infra/build-images.sh{build_flag} --env' or run '{cmd}' first.",
-                file=sys.stderr,
-            )
-            return 1
-        out["PREVIEW_SUPPLIED_CSV"] = ",".join(supplied)
-        out["PREVIEW_LINES"] = "\n".join(lines)
-        if args.stack == "support-portal":
-            ops, leg_missing = _read_portal_ops(outputs)
-            out.update(ops)
-            out["LEGACY_MISSING_CSV"] = ",".join(leg_missing)
-        _emit_kv(out)
-        return 0
-    except (ValueError, TypeError) as exc:
-        return _die(str(exc), 2)
+        outputs = read_outputs_dict(args.outputs_file)
+        out, missing = resolve_preview_images(outputs, CORE_IMAGE_SPECS)
+    except TypeError as exc:
+        return die(str(exc), 2)
+    except ValueError as exc:
+        msg = str(exc)
+        if msg.startswith("cannot load JSON"):
+            return die(msg, 2)
+        return die(msg, 1)
+    if missing:
+        format_missing_preview_error(
+            missing,
+            build_hint="./infra/build-images.sh --env",
+            deploy_cmd="./infra/deploy.sh",
+        )
+        return 1
+    emit_kv(out)
+    return 0
 
 
 def _cmd_inspect_live(args: argparse.Namespace) -> int:
     try:
-        outputs = _read_outputs_dict(args.outputs_file)
-        out: dict[str, str] = {}
-        cur_imgs: dict[str, str] = {}
-        missing: list[str] = []
-        if args.stack == "support-portal":
-            ops, leg_missing = _read_portal_ops(outputs)
-            out.update(ops)
-            missing.extend(leg_missing)
-            if not ops["EXISTING_QUEUE"]:
-                missing.append("queue_name")
-            for k, v in (
-                ("spanner_instance", "LIVE_INSTANCE"),
-                ("spanner_database", "LIVE_DATABASE"),
-            ):
-                hv, val = _tf_out_value(outputs, k)
-                if hv and not isinstance(val, str):
-                    raise TypeError(f"Terraform output '{k}' must be a string.")
-                out[v] = val if hv else ""
-        for name, _, key in _IMAGE_SPECS[args.stack]:
-            hv, val = _tf_out_value(outputs, key)
-            if hv and not isinstance(val, str):
-                raise TypeError(f"Terraform output '{key}' must be a string.")
-            if not hv or not val:
-                missing.append(key)
-            else:
-                if args.require_all and not is_immutable_image_ref(val):
-                    return _die(f"Terraform output {key} must be an immutable digest, got {val!r}.")
-                cur_imgs[name] = val
-        if args.require_all and missing:
-            return _die(
-                f"incremental rollout requires existing Terraform outputs (missing: {','.join(missing)})."
-            )
-        out["CURRENT_IMAGES_JSON"] = json.dumps(cur_imgs, sort_keys=True, separators=(",", ":"))
-        _emit_kv(out)
-        return 0
-    except (ValueError, TypeError) as exc:
-        return _die(str(exc), 2)
+        outputs = read_outputs_dict(args.outputs_file)
+        cur_imgs, missing = inspect_live_images(
+            outputs, CORE_IMAGE_SPECS, require_all=args.require_all
+        )
+    except TypeError as exc:
+        return die(str(exc), 2)
+    except ValueError as exc:
+        msg = str(exc)
+        if msg.startswith("cannot load JSON"):
+            return die(msg, 2)
+        return die(msg, 1)
+    if args.require_all and missing:
+        return die(
+            f"incremental rollout requires existing Terraform outputs (missing: {','.join(missing)})."
+        )
+    emit_kv({"CURRENT_IMAGES_JSON": json.dumps(cur_imgs, sort_keys=True, separators=(",", ":"))})
+    return 0
 
 
 def _cmd_read_outputs(args: argparse.Namespace) -> int:
     try:
-        outputs = _read_outputs_dict(args.file)
-        res: dict[str, str] = {}
-        for key in args.keys.split(","):
-            if not key:
-                continue
-            hv, val = _tf_out_value(outputs, key)
-            if not hv:
-                s = ""
-            elif isinstance(val, bool):
-                s = "true" if val else "false"
-            elif isinstance(val, str):
-                s = val
-            else:
-                raise TypeError(
-                    f"Terraform output '{key}' must be a string or boolean, got {type(val).__name__}."
-                )
-            res[f"OUT_{key.upper()}"] = s
-        _emit_kv(res)
+        outputs = read_outputs_dict(args.file)
+        res = read_string_bool_outputs(outputs, args.keys)
+        emit_kv(res, allowed_keys=set(res))
         return 0
     except (ValueError, TypeError) as exc:
-        return _die(str(exc), 2)
+        return die(str(exc), 2)
 
 
 def _cmd_inspect_eval(args: argparse.Namespace) -> int:
     try:
-        ev = _load_json(args.eval_file)
-    except ValueError as exc:
-        return _die(str(exc), 2)
-    if not isinstance(ev, dict):
-        return _die("evaluate output must be a JSON object.", 2)
-    for w in ev.get("input_warnings") or []:
-        print(f"Warning: {w}", file=sys.stderr)
-    status = str(ev.get("baseline_status") or "unknown")
-    changed_ni = set(ev.get("changed_non_image") or [])
-    skip_ok = status in ("valid", "non_image_changed") and not (
-        changed_ni & {"bootstrap_seed", "schema"}
-    )
-    _emit_kv(
-        {
-            "EVAL_ELIGIBLE": "true" if ev.get("eligible") is True else "false",
-            "EVAL_STATUS": status,
-            "EVAL_BUILD_CSV": ",".join(str(x) for x in (ev.get("build") or [])),
-            "EVAL_REASONS": "\n".join(str(x) for x in (ev.get("reasons") or [])),
-            "EVAL_SKIP_BOOTSTRAP_OK": "true" if skip_ok else "false",
-        }
-    )
-    return 0
+        ev = load_json(args.eval_file)
+        emit_kv(inspect_eval_dict(ev))
+        return 0
+    except (ValueError, TypeError) as exc:
+        return die(str(exc), 2)
 
 
 def _cmd_merge_images(args: argparse.Namespace) -> int:
     try:
-        cur = json.loads(args.current_json)
-        built = _load_json(args.built_file) if args.built_file else {}
-    except (ValueError, json.JSONDecodeError) as exc:
-        return _die(str(exc), 2)
-    merged = {**cur, **built}
-    changed = sorted(k for k in merged if cur.get(k) != merged[k])
-    out = {
-        "EXPECTED_IMAGES_JSON": json.dumps(merged, sort_keys=True, separators=(",", ":")),
-        "CHANGED_IMAGES_JSON": json.dumps(changed, sort_keys=True, separators=(",", ":")),
-        "CHANGED_CSV": ",".join(changed),
-    }
-    for name, ref in merged.items():
-        out[f"TF_VAR_{_IMAGE_TO_KEY[name]}"] = ref
-    _emit_kv(out)
-    return 0
+        emit_kv(merge_images(args.current_json, args.built_file, _CORE_IMAGE_TO_KEY))
+        return 0
+    except (ValueError, TypeError) as exc:
+        return die(str(exc), 2)
 
 
 def _cmd_write_settings(args: argparse.Namespace) -> int:
-    settings: dict[str, str] = {}
-    for item in args.kv:
-        k, v = item.split("=", 1)
-        settings[k] = v
-    excluded = set(args.exclude_tf_var)
-    for env_k in sorted(os.environ):
-        if env_k.startswith("TF_VAR_"):
-            tf_name = env_k.removeprefix("TF_VAR_")
-            if tf_name not in excluded:
-                settings[f"tf_var:{tf_name}"] = os.environ[env_k]
-    _atomic_write_json(Path(args.out), settings, mode=0o600)
-    return 0
-
-
-def _marker_kv(
-    path: Path,
-    exists: bool,
-    corrupt: bool = False,
-    status: str = "",
-    base: str = "",
-    target: str = "",
-) -> dict[str, str]:
-    return {
-        "MARKER_EXISTS": "true" if exists else "false",
-        "MARKER_CORRUPT": "true" if corrupt else "false",
-        "MARKER_STATUS": status,
-        "MARKER_BASE": base,
-        "MARKER_TARGET": target,
-        "MARKER_PATH": str(path),
-    }
-
-
-def _cmd_catalog_marker(args: argparse.Namespace) -> int:
-    path = catalog_marker_path(
-        Path(args.state_dir),
-        args.backend_bucket,
-        args.backend_prefix,
-        args.project,
-        args.region,
-        args.name_prefix,
-        args.spanner_instance,
-        args.spanner_database,
-    )
-    if args.action == "clear":
-        path.unlink(missing_ok=True)
-        return 0
-    if args.action == "write":
-        _atomic_write_json(
-            path,
-            {
-                "status": args.status,
-                "base_revision": args.base_revision,
-                "target_revision": args.target_revision,
-            },
-            mode=0o600,
-        )
-        return 0
-    # read: check symlink BEFORE exists() so broken symlinks fail closed as corrupt.
-    if path.is_symlink():
-        _emit_kv(_marker_kv(path, exists=True, corrupt=True))
-        return 0
-    if not path.exists():
-        _emit_kv(_marker_kv(path, exists=False))
-        return 0
-    if not path.is_file():
-        _emit_kv(_marker_kv(path, exists=True, corrupt=True))
-        return 0
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise TypeError("marker root is not an object")
-        st, br, tr = data.get("status"), data.get("base_revision"), data.get("target_revision")
-        if st not in ("applying", "pending") or not isinstance(br, str) or not isinstance(tr, str):
-            raise ValueError("invalid marker fields")
-        _emit_kv(_marker_kv(path, exists=True, status=st, base=br, target=tr))
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        _emit_kv(_marker_kv(path, exists=True, corrupt=True))
-    return 0
-
-
-def _cmd_catalog_decide(args: argparse.Namespace) -> int:
-    try:
-        data = _load_json(args.apply_json_file)
-    except ValueError as exc:
-        return _die(str(exc))
-    if not isinstance(data, dict) or not isinstance(data.get("mcp_catalog_changed"), bool):
-        return _die("retcon apply --json must be an object with boolean 'mcp_catalog_changed'.")
-    digest = data.get("mcp_catalog_digest")
-    if not isinstance(digest, str) or not _CATALOG_DIGEST_RE.fullmatch(digest):
-        return _die(
-            f"retcon apply --json 'mcp_catalog_digest' must be 16 lowercase hex chars, got {digest!r}."
-        )
-    cur_seq, cur_dig = parse_catalog_revision(args.current_revision)
-    p_seq, p_dig = parse_catalog_revision(args.prior_marker_target)
-    if (
-        not args.prior_marker_status
-        and not data["mcp_catalog_changed"]
-        and cur_seq >= 1
-        and cur_dig == digest
-    ):
-        _emit_kv({"REFRESH_NEEDED": "false", "TARGET_REV": f"r{cur_seq}-{cur_dig}"})
-        return 0
-    if args.prior_marker_status == "pending" and p_dig == digest and p_seq > cur_seq:
-        target = f"r{p_seq}-{p_dig}"
-    else:
-        target = f"r{max(cur_seq, p_seq) + 1}-{digest}"
-    _emit_kv({"REFRESH_NEEDED": "true", "TARGET_REV": target})
-    return 0
-
-
-def _cmd_invoke_seed(args: argparse.Namespace) -> int:
-    parsed = urllib.parse.urlparse(args.url)
-    host = (parsed.hostname or "").lower()
-    is_loopback = parsed.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}
-    if not parsed.netloc or (parsed.scheme != "https" and not is_loopback):
-        return _die("seed URL must use https (or http for loopback).")
-    if args.timeout <= 0:
-        return _die("--timeout must be positive.", 2)
-
-    token = sys.stdin.read().strip() if args.token_stdin else ""
-    if not token:
-        return _die("empty seed identity token.")
-    if "\r" in token or "\n" in token:
-        return _die("seed identity token contains invalid whitespace.")
-
-    def _scrub(text: str) -> str:
-        return text.replace(token, "<redacted>")
-
-    payload = json.dumps({"enable_intake": bool(args.enable_intake)}).encode("utf-8")
-    req = urllib.request.Request(
-        args.url,
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=args.timeout) as resp:
-            status = int(resp.status)
-            raw = _scrub(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        try:
-            err_body = _scrub(exc.read().decode("utf-8", errors="replace").strip())
-        except OSError:
-            err_body = ""
-        if len(err_body) > 400:
-            err_body = err_body[:400] + "..."
-        detail = f": {err_body}" if err_body else ""
-        return _die(f"controller seed request failed with HTTP {exc.code}{detail}")
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return _die(f"controller seed request failed ({type(exc).__name__}): {_scrub(str(exc))}")
-
-    if status != 200:
-        return _die(f"controller seed request returned unexpected HTTP {status}.")
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        return _die(f"controller seed response is not valid JSON: {exc}")
-    if not isinstance(data, dict) or data.get("seeded") is not True:
-        return _die(f"controller seed did not confirm seeded=true: {raw[:400]}")
-    if args.enable_intake and data.get("intake_enabled") is not True:
-        return _die(f"controller seed did not confirm intake_enabled=true: {raw[:400]}")
-    print(
-        "Controller seed succeeded "
-        f"(already_seeded={data.get('already_seeded')}, "
-        f"seed_version={data.get('seed_version')}, "
-        f"intake_enabled={data.get('intake_enabled')})."
-    )
+    write_settings_file(args.out, args.kv, args.exclude_tf_var)
     return 0
 
 
@@ -1128,11 +995,11 @@ def _cmd_validate_json(args: argparse.Namespace) -> int:
     try:
         parsed = json.loads(args.raw)
     except json.JSONDecodeError as exc:
-        return _die(f"{args.name} is not valid JSON: {exc}")
+        return die(f"{args.name} is not valid JSON: {exc}")
     if args.kind == "object" and not isinstance(parsed, dict):
-        return _die(f"{args.name} must be a JSON object.")
+        return die(f"{args.name} must be a JSON object.")
     if args.kind == "array" and (not isinstance(parsed, list) or not parsed):
-        return _die(f"{args.name} must be a non-empty JSON array.")
+        return die(f"{args.name} must be a non-empty JSON array.")
     print(json.dumps(parsed, sort_keys=True, separators=(",", ":")))
     return 0
 
@@ -1154,7 +1021,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=_cmd_check_deletions)
     sp = sub.add_parser("check-incremental")
     sp.add_argument("plan_json")
-    sp.add_argument("--stack", required=True, choices=tuple(_STACK_IMAGES))
+    sp.add_argument("--stack", required=True, choices=("runtime",))
     sp.add_argument("--current-images-json", required=True)
     sp.add_argument("--expected-images-json", required=True)
     sp.add_argument("--changed-images-json", required=True)
@@ -1167,7 +1034,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("inspect-live", _cmd_inspect_live),
     ):
         sp = sub.add_parser(name)
-        sp.add_argument("--stack", required=True, choices=tuple(_STACK_IMAGES))
+        sp.add_argument("--stack", required=True, choices=("runtime",))
         if name == "extract-built":
             sp.add_argument("--digests-file", required=True)
         if name in ("resolve-preview", "inspect-live"):
@@ -1191,35 +1058,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--kv", action="append", default=[])
     sp.add_argument("--exclude-tf-var", action="append", default=[])
     sp.set_defaults(func=_cmd_write_settings)
-    sp = sub.add_parser("catalog-marker")
-    sp.add_argument("action", choices=("read", "write", "clear"))
-    for f in (
-        "--state-dir",
-        "--backend-bucket",
-        "--backend-prefix",
-        "--project",
-        "--region",
-        "--name-prefix",
-        "--spanner-instance",
-        "--spanner-database",
-    ):
-        sp.add_argument(f, required=True)
-    sp.add_argument("--status", choices=("applying", "pending"), default="applying")
-    sp.add_argument("--base-revision", default="")
-    sp.add_argument("--target-revision", default="")
-    sp.set_defaults(func=_cmd_catalog_marker)
-    sp = sub.add_parser("catalog-decide")
-    sp.add_argument("--apply-json-file", required=True)
-    sp.add_argument("--current-revision", required=True)
-    sp.add_argument("--prior-marker-status", default="")
-    sp.add_argument("--prior-marker-target", default="")
-    sp.set_defaults(func=_cmd_catalog_decide)
-    sp = sub.add_parser("invoke-seed")
-    sp.add_argument("--url", required=True)
-    sp.add_argument("--token-stdin", action="store_true")
-    sp.add_argument("--enable-intake", action="store_true")
-    sp.add_argument("--timeout", type=float, default=300.0)
-    sp.set_defaults(func=_cmd_invoke_seed)
     return p
 
 

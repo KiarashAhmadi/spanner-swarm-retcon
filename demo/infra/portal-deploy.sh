@@ -56,6 +56,56 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 source "${REPO_ROOT}/infra/deploy-common.sh"
 
+PORTAL_BUILD_SH="${SCRIPT_DIR}/build-images.sh"
+PORTAL_INPUTS_PY="${SCRIPT_DIR}/portal_inputs.py"
+PORTAL_PLAN_PY="${SCRIPT_DIR}/portal_plan.py"
+PORTAL_KV_ALLOW_REGEX='^(LEGACY_MISSING_CSV|EXISTING_QUEUE|EXPECTED_IMAGES_JSON|REFRESH_NEEDED|TARGET_REV|(PREVIEW|CURRENT|LIVE|CHANGED|EVAL|MARKER|OUT)_[A-Z0-9_]+|TF_VAR_[a-z][a-z0-9_]*)$'
+
+portal_load_py() {
+  local _plp_tmp _plp_rc=0
+  _plp_tmp="$(mktemp "${DEPLOY_TMP_DIR}/portal-kv.XXXXXX")"
+  python3 "${PORTAL_PLAN_PY}" "$@" > "${_plp_tmp}" || _plp_rc=$?
+  if [[ "${_plp_rc}" -ne 0 ]]; then
+    rm -f "${_plp_tmp}"
+    return "${_plp_rc}"
+  fi
+  deploy_read_kv_file "${_plp_tmp}" "${PORTAL_KV_ALLOW_REGEX}" || _plp_rc=$?
+  rm -f "${_plp_tmp}"
+  return "${_plp_rc}"
+}
+
+portal_run_build() {
+  local concurrency="$1" digests_file="$2" fingerprints_file="$3"
+  shift 3
+  local env_file
+  env_file="$(mktemp "${DEPLOY_TMP_DIR}/portal-build-env.XXXXXX")"
+  RETCON_SPANNER_PROJECT="${PROJECT}" \
+  RETCON_REGION="${REGION}" \
+  RETCON_AR_REPO="${AR_REPO}" \
+  RETCON_BUILD_BUCKET="${BUILD_BUCKET}" \
+  RETCON_BUILD_SA="${BUILD_SA}" \
+    "${PORTAL_BUILD_SH}" \
+      "$@" \
+      --concurrency "${concurrency}" \
+      --env \
+      --digests-out "${digests_file}" \
+      --fingerprints-out "${fingerprints_file}" > "${env_file}"
+}
+
+portal_record_write() {
+  local eval_file="$1" digests_file="$2" fingerprints_file="$3" settings_file="$4"
+  shift 4
+  local extra=()
+  if [[ -n "${digests_file}" ]]; then
+    extra=(--built-digests-file "${digests_file}" --built-fingerprints-file "${fingerprints_file}")
+  fi
+  python3 "${PORTAL_INPUTS_PY}" record-write \
+    "$@" \
+    --evaluate-file "${eval_file}" \
+    "${extra[@]}" \
+    --settings-file "${settings_file}" >/dev/null
+}
+
 SKIP_BUILD=false
 SKIP_BOOTSTRAP=false
 INCREMENTAL=false
@@ -159,7 +209,7 @@ SEED_INVOKERS_RAW="${PORTAL_SEED_INVOKERS-${SEED_IMPERSONATE_SA:-${INVOKER_EMAIL
 SEED_INVOKERS_JSON="$(python3 "${DEPLOY_PLAN_PY}" principals-from-csv "${SEED_INVOKERS_RAW}")"
 
 if [[ "${PLAN_ONLY}" != true && "${SKIP_BUILD}" == true ]]; then
-  deploy_load_py validate-images --stack support-portal
+  portal_load_py validate-images --stack support-portal
 fi
 
 BUILD_DIR="${REPO_ROOT}/infra/terraform/live/build"
@@ -207,9 +257,9 @@ preserve_queue() {
   fi
 }
 run_evaluate() {
-  python3 "${DEPLOY_INPUTS_PY}" evaluate "${SCOPE_ARGS[@]}" \
+  python3 "${PORTAL_INPUTS_PY}" evaluate "${SCOPE_ARGS[@]}" \
     --live-outputs-file "$1" --settings-file "${SETTINGS_FILE}" > "$2" || return $?
-  deploy_load_py inspect-eval "$2"
+  portal_load_py inspect-eval "$2"
 }
 run_bootstrap() {
   (
@@ -237,7 +287,7 @@ if [[ "${PLAN_ONLY}" == true ]]; then
   init_portal
   OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
   deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
-  deploy_load_py resolve-preview --stack support-portal --outputs-file "${OUT_FILE}"
+  portal_load_py resolve-preview --stack support-portal --outputs-file "${OUT_FILE}"
   preserve_queue
   deploy_print_preview_images
 
@@ -248,7 +298,7 @@ if [[ "${PLAN_ONLY}" == true ]]; then
     echo "Note: stack is missing newer Terraform output(s): ${LEGACY_MISSING_CSV} (run a reviewed full deploy before using --incremental)."
   fi
 
-  deploy_load_py catalog-marker read "${MARKER_ARGS[@]}"
+  portal_load_py catalog-marker read "${MARKER_ARGS[@]}"
   PLANNED_REV="${CURRENT_REV}"
   HAS_PENDING_REFRESH=$([[ -z "${CURRENT_REV}" ]] && echo true || echo false)
   if [[ "${MARKER_EXISTS}" == true ]]; then
@@ -285,7 +335,7 @@ fi
 
 if [[ "${INCREMENTAL}" == true ]]; then
   echo "[incremental] Checking eligibility for demo/infra/terraform/live/support-portal..."
-  deploy_load_py catalog-marker read "${MARKER_ARGS[@]}"
+  portal_load_py catalog-marker read "${MARKER_ARGS[@]}"
   if [[ "${MARKER_EXISTS}" == true ]]; then
     echo "Error: incremental rollout blocked — pending/interrupted MCP catalog refresh (status=${MARKER_STATUS:-corrupt}, target='${MARKER_TARGET}', marker=${MARKER_PATH})." >&2
     echo "Run a full deployment to finish and clear the catalog refresh: ./demo/infra/portal-deploy.sh" >&2
@@ -296,7 +346,7 @@ if [[ "${INCREMENTAL}" == true ]]; then
   init_portal
   OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
   deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
-  deploy_load_py inspect-live --stack support-portal --outputs-file "${OUT_FILE}" --require-all
+  portal_load_py inspect-live --stack support-portal --outputs-file "${OUT_FILE}" --require-all
 
   if [[ -z "${CURRENT_REV}" ]]; then
     echo "Error: incremental rollout blocked — Terraform output mcp_catalog_revision is empty. Run ./demo/infra/portal-deploy.sh first." >&2; exit 1
@@ -329,10 +379,55 @@ if [[ "${INCREMENTAL}" == true ]]; then
 
   preserve_queue
   export TF_VAR_mcp_catalog_revision="${CURRENT_REV}" TF_VAR_intake_enabled="${CURRENT_INTAKE}" TF_VAR_schedules_paused="${CURRENT_PAUSED}"
-  deploy_execute_incremental "${PORTAL_DIR}" "demo/infra/terraform/live/support-portal" "support-portal" \
-    "./demo/infra/portal-deploy.sh" "${EVAL_FILE}" "${SETTINGS_FILE}" \
-    "; intake_enabled=${CURRENT_INTAKE}, schedules_paused=${CURRENT_PAUSED}, queue=${EXISTING_QUEUE}" \
-    "${SCOPE_ARGS[@]}"
+  INC_SUFFIX="; intake_enabled=${CURRENT_INTAKE}, schedules_paused=${CURRENT_PAUSED}, queue=${EXISTING_QUEUE}"
+  INC_DIGESTS_FILE="" INC_FINGERPRINTS_FILE=""
+  if [[ -n "${EVAL_BUILD_CSV}" ]]; then
+    INC_DIGESTS_FILE="$(mktemp "${DEPLOY_TMP_DIR}/digests.XXXXXX")"
+    INC_FINGERPRINTS_FILE="$(mktemp "${DEPLOY_TMP_DIR}/fingerprints.XXXXXX")"
+    echo "[incremental] Building changed image(s): ${EVAL_BUILD_CSV} (concurrency=${BUILD_CONCURRENCY})..."
+    portal_run_build "${BUILD_CONCURRENCY}" "${INC_DIGESTS_FILE}" "${INC_FINGERPRINTS_FILE}" --images "${EVAL_BUILD_CSV}"
+    portal_load_py merge-images --current-json "${CURRENT_IMAGES_JSON}" --built-file "${INC_DIGESTS_FILE}"
+  else
+    echo "[incremental] All support-portal images match verified baseline; skipping Cloud Build (0 builds)."
+    portal_load_py merge-images --current-json "${CURRENT_IMAGES_JSON}"
+  fi
+
+  deploy_tf_plan_capture "${PORTAL_DIR}" "demo/infra/terraform/live/support-portal"
+  if [[ "${DEPLOY_LAST_PLAN_HAS_CHANGES}" != true ]]; then
+    if [[ -n "${CHANGED_CSV}" ]]; then
+      echo "Error: image digest(s) changed (${CHANGED_CSV}) but terraform plan reported no changes." >&2
+      echo "Refusing to update baseline. Run a full deployment to inspect state: ./demo/infra/portal-deploy.sh" >&2
+      exit 1
+    fi
+    if [[ -n "${EVAL_BUILD_CSV}" ]]; then
+      portal_record_write "${EVAL_FILE}" "${INC_DIGESTS_FILE}" "${INC_FINGERPRINTS_FILE}" "${SETTINGS_FILE}" "${SCOPE_ARGS[@]}"
+      echo "Incremental support-portal rollout: no-op (rebuilt ${EVAL_BUILD_CSV} produced identical digest(s); 0 applies)."
+    else
+      echo "Incremental support-portal rollout: no-op (0 builds, 0 applies${INC_SUFFIX})."
+    fi
+    exit 0
+  fi
+
+  INC_CHECK_ERR=""
+  if ! INC_CHECK_ERR="$(python3 "${PORTAL_PLAN_PY}" check-incremental "${DEPLOY_LAST_PLAN_JSON}" \
+    --stack support-portal \
+    --current-images-json "${CURRENT_IMAGES_JSON}" \
+    --expected-images-json "${EXPECTED_IMAGES_JSON}" \
+    --changed-images-json "${CHANGED_IMAGES_JSON}" 2>&1 >/dev/null)"; then
+    rm -f "${DEPLOY_LAST_PLAN_FILE}" "${DEPLOY_LAST_PLAN_JSON}"
+    echo "Error: incremental rollout aborted — saved Terraform plan for demo/infra/terraform/live/support-portal contains disallowed or unexpected changes:" >&2
+    printf '%s\n' "${INC_CHECK_ERR}" >&2
+    echo "No resources were modified. Review the plan above and run a full deployment instead: ./demo/infra/portal-deploy.sh" >&2
+    exit 1
+  fi
+  rm -f "${DEPLOY_LAST_PLAN_JSON}"
+
+  # Mark baseline pending strictly after plan validation succeeds and right before apply.
+  python3 "${PORTAL_INPUTS_PY}" record-begin "${SCOPE_ARGS[@]}" >/dev/null
+  deploy_tf_apply_saved "${PORTAL_DIR}" "${DEPLOY_LAST_PLAN_FILE}"
+  portal_record_write "${EVAL_FILE}" "${INC_DIGESTS_FILE}" "${INC_FINGERPRINTS_FILE}" "${SETTINGS_FILE}" "${SCOPE_ARGS[@]}"
+  echo ""
+  echo "Incremental support-portal deployment complete (updated images: ${CHANGED_CSV}${INC_SUFFIX})."
   exit 0
 fi
 
@@ -358,8 +453,8 @@ FINGERPRINTS_FILE="$(mktemp "${DEPLOY_TMP_DIR}/fingerprints.XXXXXX")"
 if [[ "${SKIP_BUILD}" == true ]]; then
   echo "Using caller-supplied immutable image digests (--skip-build)."
 else
-  deploy_run_build "${BUILD_CONCURRENCY}" "${DIGESTS_FILE}" "${FINGERPRINTS_FILE}" --with-portal
-  deploy_load_py extract-built --stack support-portal --digests-file "${DIGESTS_FILE}"
+  portal_run_build "${BUILD_CONCURRENCY}" "${DIGESTS_FILE}" "${FINGERPRINTS_FILE}" --with-portal
+  portal_load_py extract-built --stack support-portal --digests-file "${DIGESTS_FILE}"
 fi
 
 FIRST_BOOTSTRAP=false
@@ -378,7 +473,7 @@ echo "[4/7] Applying Terraform root (demo/infra/terraform/live/support-portal)..
 init_portal
 OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
 deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
-deploy_load_py inspect-live --stack support-portal --outputs-file "${OUT_FILE}"
+portal_load_py inspect-live --stack support-portal --outputs-file "${OUT_FILE}"
 preserve_queue
 
 EVAL_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-eval.XXXXXX")"
@@ -397,7 +492,7 @@ begin_baseline_mutation() {
   [[ "${BASELINE_MUTATED}" == true ]] && return 0
   BASELINE_MUTATED=true
   local sub=$([[ "${CAN_WRITE_BASELINE}" == true ]] && echo record-begin || echo record-clear)
-  python3 "${DEPLOY_INPUTS_PY}" "${sub}" "${SCOPE_ARGS[@]}" >/dev/null
+  python3 "${PORTAL_INPUTS_PY}" "${sub}" "${SCOPE_ARGS[@]}" >/dev/null
 }
 apply_portal_guarded() {
   deploy_tf_plan_guarded "${PORTAL_DIR}" "demo/infra/terraform/live/support-portal" "${ALLOW_DELETIONS}"
@@ -408,13 +503,13 @@ apply_portal_guarded() {
 }
 
 # Read any prior catalog-refresh marker; remove stale pending marker matching live revision.
-deploy_load_py catalog-marker read "${MARKER_ARGS[@]}"
+portal_load_py catalog-marker read "${MARKER_ARGS[@]}"
 PRIOR_STATUS="" PRIOR_TARGET=""
 if [[ "${MARKER_EXISTS}" == true ]]; then
   if [[ "${MARKER_CORRUPT}" == true ]]; then
     PRIOR_STATUS="applying"
   elif [[ "${MARKER_STATUS}" == "pending" && -n "${MARKER_TARGET}" && "${MARKER_TARGET}" == "${CURRENT_REV}" ]]; then
-    python3 "${DEPLOY_PLAN_PY}" catalog-marker clear "${MARKER_ARGS[@]}"
+    python3 "${PORTAL_PLAN_PY}" catalog-marker clear "${MARKER_ARGS[@]}"
   else
     PRIOR_STATUS="${MARKER_STATUS}"
     PRIOR_TARGET="${MARKER_TARGET}"
@@ -441,7 +536,7 @@ CURRENT_REV="${OUT_MCP_CATALOG_REVISION}"
 
 echo "[5/7] Applying demo/infra/support-portal.example.yaml via 'retcon apply --apply --json'..."
 begin_baseline_mutation
-python3 "${DEPLOY_PLAN_PY}" catalog-marker write "${MARKER_ARGS[@]}" --status applying --base-revision "${CURRENT_REV}" --target-revision ""
+python3 "${PORTAL_PLAN_PY}" catalog-marker write "${MARKER_ARGS[@]}" --status applying --base-revision "${CURRENT_REV}" --target-revision ""
 
 APPLY_JSON="$(mktemp "${DEPLOY_TMP_DIR}/retcon-apply.XXXXXX")"
 if ! (
@@ -451,17 +546,17 @@ if ! (
 ); then
   echo "Error: 'retcon apply --apply --json' failed; leaving catalog-refresh marker intact." >&2; exit 1
 fi
-if ! deploy_load_py catalog-decide --apply-json-file "${APPLY_JSON}" --current-revision "${CURRENT_REV}" \
+if ! portal_load_py catalog-decide --apply-json-file "${APPLY_JSON}" --current-revision "${CURRENT_REV}" \
   --prior-marker-status "${PRIOR_STATUS}" --prior-marker-target "${PRIOR_TARGET}"; then
   echo "Error: failed to parse 'retcon apply --apply --json' output; leaving catalog-refresh marker intact." >&2; exit 1
 fi
 
 if [[ "${REFRESH_NEEDED}" == false ]]; then
   echo "MCP catalog unchanged; keeping mcp_catalog_revision='${CURRENT_REV}'."
-  python3 "${DEPLOY_PLAN_PY}" catalog-marker clear "${MARKER_ARGS[@]}"
+  python3 "${PORTAL_PLAN_PY}" catalog-marker clear "${MARKER_ARGS[@]}"
 else
   echo "MCP catalog refresh required: '${CURRENT_REV:-<unset>}' -> '${TARGET_REV}'."
-  python3 "${DEPLOY_PLAN_PY}" catalog-marker write "${MARKER_ARGS[@]}" --status pending --base-revision "${CURRENT_REV}" --target-revision "${TARGET_REV}"
+  python3 "${PORTAL_PLAN_PY}" catalog-marker write "${MARKER_ARGS[@]}" --status pending --base-revision "${CURRENT_REV}" --target-revision "${TARGET_REV}"
 fi
 
 echo "[6/7] Applying MCP catalog refresh (if needed) and seeding catalog data..."
@@ -475,10 +570,10 @@ if [[ "${TARGET_REV}" != "${CURRENT_REV}" ]]; then
   if [[ "${OUT_MCP_CATALOG_REVISION}" != "${TARGET_REV}" ]]; then
     echo "Error: Terraform output mcp_catalog_revision is '${OUT_MCP_CATALOG_REVISION:-<unset>}', expected '${TARGET_REV}'. Leaving marker intact." >&2; exit 1
   fi
-  python3 "${DEPLOY_PLAN_PY}" catalog-marker clear "${MARKER_ARGS[@]}"
+  python3 "${PORTAL_PLAN_PY}" catalog-marker clear "${MARKER_ARGS[@]}"
   CURRENT_REV="${TARGET_REV}"
 elif [[ "${REFRESH_NEEDED}" == true ]]; then
-  python3 "${DEPLOY_PLAN_PY}" catalog-marker clear "${MARKER_ARGS[@]}"
+  python3 "${PORTAL_PLAN_PY}" catalog-marker clear "${MARKER_ARGS[@]}"
 fi
 
 if [[ "${SKIP_BOOTSTRAP}" != true ]]; then
@@ -490,7 +585,7 @@ if [[ "${SKIP_BOOTSTRAP}" != true ]]; then
   fi
   echo "Seeding catalog data via controller POST /internal/seed..."
   SEED_TOKEN="$(mint_seed_token "${CONTROLLER_URL}")"
-  printf '%s' "${SEED_TOKEN}" | python3 "${DEPLOY_PLAN_PY}" invoke-seed \
+  printf '%s' "${SEED_TOKEN}" | python3 "${PORTAL_PLAN_PY}" invoke-seed \
     --url "${CONTROLLER_URL%/}/internal/seed" \
     --token-stdin \
     --enable-intake
@@ -526,9 +621,9 @@ if [[ "${SCHEDULES_PAUSED}" != true ]]; then
 fi
 
 if [[ "${CAN_WRITE_BASELINE}" == true ]]; then
-  deploy_record_write "${EVAL_FILE}" "${DIGESTS_FILE}" "${FINGERPRINTS_FILE}" "${SETTINGS_FILE}" "${SCOPE_ARGS[@]}"
+  portal_record_write "${EVAL_FILE}" "${DIGESTS_FILE}" "${FINGERPRINTS_FILE}" "${SETTINGS_FILE}" "${SCOPE_ARGS[@]}"
 else
-  python3 "${DEPLOY_INPUTS_PY}" record-clear "${SCOPE_ARGS[@]}" >/dev/null
+  python3 "${PORTAL_INPUTS_PY}" record-clear "${SCOPE_ARGS[@]}" >/dev/null
   if [[ "${SKIP_BUILD}" == true ]]; then
     echo "Note: cleared/skipped local incremental baseline because --skip-build used external image references."
   else

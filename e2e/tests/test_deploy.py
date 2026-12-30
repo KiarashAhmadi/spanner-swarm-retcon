@@ -1,13 +1,13 @@
-"""Offline command-recording wrapper tests for deployment orchestration (MI.6).
+"""Offline command-recording wrapper tests for platform deployment orchestration (MI.6, M14.2).
 
-Covers ``infra/deploy.sh``, ``demo/infra/portal-deploy.sh``, ``demo/infra/portal-teardown.sh``,
-``infra/deploy-common.sh``, and ``infra/deploy_plan.py`` using a strict-allowlist
-minimal synthetic repository fixture in ``tmp_path`` (never copying arbitrary
-untracked or sensitive files) and ``PATH``-prepended recording shims for ``gcloud``,
-``terraform``, ``go``, and ``uv`` (plus fail-closed stubs for ``gsutil``, ``curl``,
-and ``wget``). Real cloud/Retcon/portal/Terraform environment variables are stripped
-and ``HOME`` / ``CLOUDSDK_CONFIG`` / ``XDG_CONFIG_HOME`` are isolated. Never accesses
-real cloud resources, credentials, or a Spanner emulator.
+Covers ``infra/deploy.sh``, ``infra/teardown.sh``, ``infra/deploy-common.sh``,
+and ``infra/deploy_plan.py`` using a strict-allowlist minimal platform-only
+synthetic repository fixture in ``tmp_path`` (never copying external workloads,
+arbitrary untracked files, or sensitive files) and ``PATH``-prepended recording
+shims for ``gcloud``, ``terraform``, ``go``, and ``uv`` (plus fail-closed stubs
+for ``gsutil``, ``curl``, and ``wget``). Real cloud/Retcon/Terraform environment
+variables are stripped and ``HOME`` / ``CLOUDSDK_CONFIG`` / ``XDG_CONFIG_HOME``
+are isolated. Never accesses real cloud resources, credentials, or a Spanner emulator.
 
 Invariant coverage:
 - **I12**: ``test_i12_*`` verify read-only ``--plan-only`` previews mutate nothing.
@@ -20,22 +20,18 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import fcntl
 import importlib.util
 import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import textwrap
-import threading
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 import pytest
 
@@ -43,19 +39,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INFRA_DIR = REPO_ROOT / "infra"
 
 PROJECT, REGION, AR_REPO = "test-proj", "europe-west1", "retcon"
-INSTANCE, RUNTIME_DB, PORTAL_DB = "test-inst", "test-db", "support-portal"
+INSTANCE, RUNTIME_DB = "test-inst", "test-db"
 BUCKET = f"{PROJECT}-retcon-tfstate"
 REGISTRY = f"{REGION}-docker.pkg.dev/{PROJECT}/{AR_REPO}"
 
 RUNTIME_IMAGES = ("controlplane", "dashboard", "mcp")
-PORTAL_IMAGES = ("controlplane", "dashboard", "mcp", "portal-backend", "portal-web")
-IMG_KEY = {i: f"{i.replace('-', '_')}_image" for i in PORTAL_IMAGES}
+IMG_KEY = {i: f"{i.replace('-', '_')}_image" for i in RUNTIME_IMAGES}
 IMG_ENV = {
     "controlplane": "RETCON_CONTROLPLANE_IMAGE",
     "dashboard": "RETCON_DASHBOARD_IMAGE",
     "mcp": "RETCON_MCP_IMAGE",
-    "portal-backend": "PORTAL_BACKEND_IMAGE",
-    "portal-web": "PORTAL_WEB_IMAGE",
 }
 
 ALLOWLIST_COPY = (
@@ -66,14 +59,10 @@ ALLOWLIST_COPY = (
     "infra/teardown.sh",
     "infra/deploy_inputs.py",
     "infra/deploy_plan.py",
-    "demo/infra/portal-deploy.sh",
-    "demo/infra/portal-teardown.sh",
-    "demo/infra/support-portal.example.yaml",
     "controlplane/cloudbuild.yaml",
     "dashboard/cloudbuild.yaml",
     "dashboard/cloudbuild.support.yaml",
     "mcp/cloudbuild.yaml",
-    "demo/cloudbuild.yaml",
 )
 
 FORBIDDEN_ENV = (
@@ -136,30 +125,11 @@ SYNTHETIC_FILES: dict[str, str] = {
     "mcp/src/retcon_mcp/__init__.py": "VERSION = '0'\n",
     "mcp/src/retcon_mcp/_internal/__init__.py": "",
     "mcp/src/retcon_mcp/_internal/client.py": "X = 1\n",
-    "demo/Dockerfile": "FROM scratch\n",
-    "demo/pyproject.toml": '[project]\nname="retcon-demo"\nversion="0.0.0"\n',
-    "demo/README.md": "# demo\n",
-    "demo/schema/support_swarm.sql": "CREATE TABLE T (Id STRING(1)) PRIMARY KEY (Id);\n",
-    "demo/schema/support_portal.sql": "CREATE TABLE P (Id STRING(1)) PRIMARY KEY (Id);\n",
-    "demo/src/retcon_demo/__init__.py": "",
-    "demo/src/retcon_demo/llm.py": "MODEL = 'test'\n",
-    "demo/src/retcon_demo/seed.py": "SEED = 1\n",
-    "demo/src/retcon_demo/portal/__init__.py": "",
-    "demo/src/retcon_demo/portal/bootstrap.py": "BOOT = 1\n",
-    "demo/src/retcon_demo/portal/budget.py": "BUDGET = 1\n",
-    "demo/src/retcon_demo/portal/catalog.py": "CAT = 1\n",
-    "demo/src/retcon_demo/portal/config.py": "CFG = 1\n",
-    "demo/src/retcon_demo/portal/mcp_client.py": "MCP = 1\n",
-    "demo/src/retcon_demo/portal/pending_ops.py": "OPS = 1\n",
-    "demo/src/retcon_demo/portal/store.py": "STORE = 1\n",
-    "demo/src/retcon_demo/portal/vip_seed.py": "VIP = 1\n",
-    "demo/src/retcon_demo/portal/worker.py": "WORKER = 1\n",
     "schema/migrations/0001_retcon_core.sql": "CREATE TABLE R (Id STRING(1)) PRIMARY KEY (Id);\n",
     "infra/terraform/modules/retcon/main.tf": "# stub\n",
     "infra/terraform/modules/retcon-build/main.tf": "# stub\n",
     "infra/terraform/live/build/main.tf": "# stub\n",
     "infra/terraform/live/runtime/main.tf": "# stub\n",
-    "demo/infra/terraform/live/support-portal/main.tf": "# stub\n",
 }
 
 # Lightweight symlinked driver invoked via `python3 -S` (no site/pathlib/runpy overhead).
@@ -170,7 +140,6 @@ _SHIM_BODY = textwrap.dedent(
     SD = os.environ["HARNESS_STATE_DIR"]
     SF, LF, KF = SD + "/state.json", SD + "/commands.jsonl", SD + "/lock"
     IMGS_R = ("controlplane", "dashboard", "mcp")
-    IMGS_P = ("controlplane", "dashboard", "mcp", "portal-backend", "portal-web")
     CU = ("conditions","etag","generation","last_modifier","observed_generation","reconciling","terminal_condition","update_time")
     SU = {k: True for k in CU + ("latest_created_revision","latest_ready_revision","traffic_statuses")}
     JU = {k: True for k in CU + ("execution_count","latest_created_execution")}
@@ -216,8 +185,7 @@ _SHIM_BODY = textwrap.dedent(
                             "type": "google_artifact_registry_repository", "name": "repo",
                             "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}})
             return (2 if chg else 0), {"format_version": "1.2", "resource_changes": rcs}, no
-        portal = root == "support-portal"
-        for img in (IMGS_P if portal else IMGS_R):
+        for img in IMGS_R:
             k = img.replace("-", "_") + "_image"
             ov, nv = tv(cur, k), tfv.get("TF_VAR_" + k, tv(cur, k))
             if nv is not None:
@@ -230,52 +198,20 @@ _SHIM_BODY = textwrap.dedent(
                                 "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}})
                 elif img == "controlplane":
                     rcs.append(rc_obj("module.retcon.google_cloud_run_v2_service.coordinator", "module.retcon", "google_cloud_run_v2_service", "coordinator", ov, nv))
-                    rcs.append(rc_obj('module.retcon.google_cloud_run_v2_job.guard["support-swarm"]', "module.retcon", "google_cloud_run_v2_job", "guard", ov, nv, job=True, idx="support-swarm"))
-                elif img in ("dashboard", "mcp"):
-                    rcs.append(rc_obj(f"module.retcon.google_cloud_run_v2_service.{img}", "module.retcon", "google_cloud_run_v2_service", img, ov, nv))
-                    if img == "mcp" and not portal and tfv.get("TF_VAR_smoke_fixtures") == "true":
-                        rcs.append(rc_obj("google_cloud_run_v2_service.mcp_b[0]", "", "google_cloud_run_v2_service", "mcp_b", ov, nv, idx=0))
-                elif img == "portal-backend":
-                    rcs.append(rc_obj("google_cloud_run_v2_service.controller", "", "google_cloud_run_v2_service", "controller", ov, nv))
-                    rcs.append(rc_obj("google_cloud_run_v2_service.worker", "", "google_cloud_run_v2_service", "worker", ov, nv))
+                    rcs.append(rc_obj('module.retcon.google_cloud_run_v2_job.guard["test-db"]', "module.retcon", "google_cloud_run_v2_job", "guard", ov, nv, job=True, idx="test-db"))
                 else:
-                    rcs.append(rc_obj("google_cloud_run_v2_service.web", "", "google_cloud_run_v2_service", "web", ov, nv))
+                    rcs.append(rc_obj(f"module.retcon.google_cloud_run_v2_service.{img}", "module.retcon", "google_cloud_run_v2_service", img, ov, nv))
+                    if img == "mcp" and tfv.get("TF_VAR_smoke_fixtures") == "true":
+                        rcs.append(rc_obj("google_cloud_run_v2_service.mcp_b[0]", "", "google_cloud_run_v2_service", "mcp_b", ov, nv, idx=0))
                 oc[k] = {"actions": ["update" if ov is not None else "create"], "before": ov, "after": nv, "after_unknown": False}
             elif ov is not None:
                 oc[k] = {"actions": ["no-op"], "before": ov, "after": ov, "after_unknown": False}
-        if portal:
-            q = tfv.get("TF_VAR_work_queue_name") or (tfv.get("TF_VAR_name_prefix", "portal") + "-work")
-            chg = chg or tv(cur, "queue_name") != q
-            no["queue_name"] = {"value": q}
-            rev = tfv.get("TF_VAR_mcp_catalog_revision", tv(cur, "mcp_catalog_revision", ""))
-            if tv(cur, "mcp_catalog_revision") != rev:
-                chg = True
-                oc["mcp_catalog_revision"] = {"actions": ["update"], "before": tv(cur, "mcp_catalog_revision"), "after": rev, "after_unknown": False}
-                rcs.append({"address": "module.retcon.google_cloud_run_v2_service.mcp", "mode": "managed", "type": "google_cloud_run_v2_service",
-                            "name": "mcp", "change": {"actions": ["update"], "before": {"rev": tv(cur, "mcp_catalog_revision")}, "after": {"rev": rev}, "after_unknown": {}}})
-            else:
-                oc["mcp_catalog_revision"] = {"actions": ["no-op"], "before": rev, "after": rev, "after_unknown": False}
-            no["mcp_catalog_revision"] = {"value": rev}
-            for bk in ("intake_enabled", "schedules_paused"):
-                bv = tfv.get("TF_VAR_" + bk, str(tv(cur, bk, False)).lower()) == "true"
-                diff = tv(cur, bk) != bv
-                chg = chg or diff
-                no[bk] = {"value": bv}
-                oc[bk] = {"actions": ["update" if diff else "no-op"], "before": tv(cur, bk), "after": bv, "after_unknown": False}
-            no["spanner_instance"] = {"value": tfv.get("TF_VAR_spanner_instance", tv(cur, "spanner_instance", "test-inst"))}
-            no["spanner_database"] = {"value": tfv.get("TF_VAR_spanner_database", tv(cur, "spanner_database", "support-portal"))}
-            no["controller_url"] = {"value": st.get("controller_url", "https://ctrl.example.test")}
-            no["portal_web_url"] = {"value": "https://portal.example.test"}
-            no["dashboard_url"] = {"value": "https://dash.example.test"}
-        else:
-            no.setdefault("coordinator_url", {"value": "https://coord.example.test"})
+        no.setdefault("coordinator_url", {"value": "https://coord.example.test"})
         return (2 if chg else 0), {"format_version": "1.2", "resource_changes": rcs, "output_changes": oc}, no
 
     def gcloud(a):
         if a[:3] == ["config", "get-value", "account"]:
             print(tx(lambda s: s.get("active_account", "operator@example.com"))); return 0
-        if a[:2] == ["auth", "print-identity-token"]:
-            print(tx(lambda s: s.get("seed_token", "fake-id-token"))); return 0
         if a[:3] == ["iam", "service-accounts", "describe"]:
             return 0 if tx(lambda s: bool(s.get("service_accounts", {}).get(a[3]))) else 1
         if a[:3] == ["storage", "buckets", "describe"]:
@@ -318,18 +254,6 @@ _SHIM_BODY = textwrap.dedent(
             return 0
         if a[:3] == ["spanner", "databases", "describe"]:
             return 0 if tx(lambda s: bool(s["spanner_dbs"].get(a[3]))) else 1
-        if a[:3] == ["tasks", "queues", "resume"]:
-            rc = tx(lambda s: int(s["queue_resume_queue"].pop(0)) if s["queue_resume_queue"] else 0)
-            if rc:
-                print("FAILED_PRECONDITION", file=sys.stderr)
-            else:
-                tx(lambda s: s.__setitem__("queue_state", "RUNNING"))
-            return rc
-        if a[:3] == ["tasks", "queues", "pause"]:
-            tx(lambda s: s.__setitem__("queue_state", "PAUSED")); return 0
-        if a[:3] == ["tasks", "queues", "describe"]:
-            v = tx(lambda s: s.get("queue_state", "RUNNING"))
-            sys.stdout.write(v if v.endswith("\\n") else v + "\\n"); return 0
         print(f"unexpected gcloud: {a}", file=sys.stderr); return 98
 
     def terraform(a):
@@ -402,33 +326,13 @@ _SHIM_BODY = textwrap.dedent(
             cfg = a[a.index("-f") + 1] if "-f" in a else ""
             if not cfg or not os.path.isfile(cfg):
                 print(f"missing config: {cfg}", file=sys.stderr); return 1
-            sp = tx(lambda s: s["registry_queue"].pop(0) if s["registry_queue"] else {"exit_code": 0, "stdout": '[{"id":"support-swarm","project":"test-proj","instance":"test-inst","database":"support-swarm"}]'})
+            sp = tx(lambda s: s["registry_queue"].pop(0) if s["registry_queue"] else {"exit_code": 0, "stdout": '[{"id":"test-db","project":"test-proj","instance":"test-inst","database":"test-db"}]'})
             if sp.get("stderr"):
                 print(sp["stderr"], file=sys.stderr)
             if sp.get("exit_code", 0) == 0:
                 print(sp["stdout"])
             return int(sp.get("exit_code", 0))
-        if a[:3] == ["run", "./cmd/retcon", "apply"]:
-            cfg = a[a.index("-f") + 1] if "-f" in a else ""
-            if not cfg or not os.path.isfile(cfg):
-                print(f"missing manifest: {cfg}", file=sys.stderr); return 1
-            sp = tx(lambda s: s["retcon_apply_queue"].pop(0) if s["retcon_apply_queue"] else {"exit_code": 0, "json": {"mode":"apply","changed":False,"applied":False,"mcp_catalog_changed":False,"mcp_catalog_digest":"0123456789abcdef","ddl_count":0,"metadata_change_count":0,"databases":[]}})
-            if sp.get("stderr"):
-                print(sp["stderr"], file=sys.stderr)
-            if int(sp.get("exit_code", 0)) != 0:
-                return int(sp["exit_code"])
-            print(json.dumps(sp["json"]) if "--json" in a else "Database support-portal: no changes required.")
-            return 0
         print(f"unexpected go: {a}", file=sys.stderr); return 98
-
-    def uv_cmd(a):
-        if a[:2] == ["run", "retcon-portal-bootstrap"]:
-            def _u(s):
-                if "--seed-only" not in a:
-                    s["spanner_dbs"][os.environ.get("RETCON_DATABASE", "support-portal")] = True
-                return 0
-            return tx(_u)
-        print(f"unexpected uv: {a}", file=sys.stderr); return 98
 
     tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
     def _log(s):
@@ -439,7 +343,7 @@ _SHIM_BODY = textwrap.dedent(
                                  "cloudsdk_project": os.environ.get("CLOUDSDK_CORE_PROJECT", ""),
                                  "tf_vars": {k: v for k, v in os.environ.items() if k.startswith("TF_VAR_")}}) + "\\n")
     tx(_log)
-    fn = {"gcloud": gcloud, "terraform": terraform, "go": go_cmd, "uv": uv_cmd}.get(tool)
+    fn = {"gcloud": gcloud, "terraform": terraform, "go": go_cmd}.get(tool)
     if not fn:
         print(f"forbidden tool: {tool}", file=sys.stderr); sys.exit(99)
     sys.exit(fn(args))
@@ -469,7 +373,7 @@ def _rc(
     new_i: str,
     *,
     job: bool = False,
-    idx: str | None = None,
+    idx: str | int | None = None,
     actions: list[str] | None = None,
 ) -> dict[str, Any]:
     ukeys = JOB_U if job else SVC_U
@@ -531,7 +435,7 @@ def inputs_mod() -> Any:
 
 @pytest.fixture(scope="module")
 def repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Materialize one git-initialized minimal fixture from strict allowlisted files."""
+    """Materialize one git-initialized minimal platform fixture from allowlisted files."""
     tpl = tmp_path_factory.mktemp("deploy-repo-tpl")
     for rel in ALLOWLIST_COPY:
         assert not _is_sensitive_rel(rel), rel
@@ -562,21 +466,12 @@ def repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 class DeployHarness:
-    """Isolated wrapper environment with strict symlinked recording shims."""
+    """Isolated platform wrapper environment with strict symlinked recording shims."""
 
-    def __init__(
-        self,
-        tmp_path: Path,
-        template: Path,
-        *,
-        repo_name: str = "repo",
-        include_demo: bool = True,
-    ) -> None:
+    def __init__(self, tmp_path: Path, template: Path, *, repo_name: str = "repo") -> None:
         self.root = tmp_path
         self.repo = tmp_path / repo_name
         shutil.copytree(template, self.repo, symlinks=False)
-        if not include_demo:
-            shutil.rmtree(self.repo / "demo")
         self.bin_dir, self.state_dir = tmp_path / "bin", tmp_path / "state"
         self.home, self.tmp, self.caller = (
             tmp_path / "home",
@@ -605,15 +500,11 @@ class DeployHarness:
                 "ar_repos": {},
                 "service_accounts": {},
                 "spanner_dbs": {},
-                "controller_url": "https://ctrl.example.test",
-                "outputs": {"runtime": {}, "support-portal": {}},
+                "outputs": {"runtime": {}},
                 "plan_queue": {},
                 "apply_exit_queue": {},
                 "build_failures": {},
-                "retcon_apply_queue": [],
                 "registry_queue": [],
-                "queue_resume_queue": [],
-                "queue_state": "RUNNING",
                 "build_applied": False,
                 "build_counter": 0,
                 "active_builds": 0,
@@ -691,10 +582,6 @@ class DeployHarness:
         d = self.state_dir_repo()
         return sorted(d.glob(f"{stack}-*.json")) if d.is_dir() else []
 
-    def markers(self) -> list[Path]:
-        d = self.state_dir_repo()
-        return sorted(d.glob("catalog-refresh-*.json")) if d.is_dir() else []
-
     def edit(self, rel: str, suffix: str) -> str:
         p = self.repo / rel
         orig = p.read_text(encoding="utf-8")
@@ -722,64 +609,14 @@ def _rt_env(**extra: str) -> dict[str, str]:
     }
 
 
-def _pt_env(**extra: str) -> dict[str, str]:
-    return {
-        "RETCON_SPANNER_PROJECT": PROJECT,
-        "RETCON_SPANNER_INSTANCE": INSTANCE,
-        "RETCON_PORTAL_DATABASE": PORTAL_DB,
-        "RETCON_REGION": REGION,
-        "RETCON_AR_REPO": AR_REPO,
-        "RETCON_INVOKER_EMAIL": "op@example.com",
-        **extra,
-    }
-
-
-def _img_env(stack: str, ch: str = "a") -> dict[str, str]:
-    imgs = PORTAL_IMAGES if stack == "support-portal" else RUNTIME_IMAGES
-    return {IMG_ENV[i]: _digest(i, ch) for i in imgs}
+def _img_env(ch: str = "a") -> dict[str, str]:
+    return {IMG_ENV[i]: _digest(i, ch) for i in RUNTIME_IMAGES}
 
 
 def _rt_outs(ch: str = "a") -> dict[str, Any]:
     return {IMG_KEY[i]: {"value": _digest(i, ch)} for i in RUNTIME_IMAGES} | {
         "coordinator_url": {"value": "https://coord.example.test"}
     }
-
-
-def _pt_outs(
-    ch: str = "a",
-    *,
-    rev: str = "r1-0123456789abcdef",
-    intake: bool = True,
-    paused: bool = False,
-    queue: str = "portal-work",
-    controller_url: str = "https://ctrl.example.test",
-    legacy: bool = False,
-) -> dict[str, Any]:
-    out: dict[str, Any] = {
-        **{IMG_KEY[i]: {"value": _digest(i, ch)} for i in PORTAL_IMAGES},
-        "queue_name": {"value": queue},
-        "spanner_instance": {"value": INSTANCE},
-        "spanner_database": {"value": PORTAL_DB},
-        "controller_url": {"value": controller_url},
-        "portal_web_url": {"value": "https://portal.example.test"},
-        "dashboard_url": {"value": "https://dash.example.test"},
-    }
-    if not legacy:
-        out.update(
-            {
-                "mcp_catalog_revision": {"value": rev},
-                "intake_enabled": {"value": intake},
-                "schedules_paused": {"value": paused},
-            }
-        )
-    return out
-
-
-_STALE_PORTAL_REF_RE = re.compile(
-    r"(?<!demo/)infra/"
-    r"(?:portal-deploy\.sh|portal-teardown\.sh|support-portal\.example\.yaml"
-    r"|terraform/live/support-portal)"
-)
 
 
 def _tf_chdir(cmd: dict[str, Any]) -> str:
@@ -813,7 +650,7 @@ def _builds(cmds: list[dict[str, Any]]) -> list[str]:
 def _assert_no_mutations(cmds: list[dict[str, Any]]) -> None:
     for c in cmds:
         t, a = c["tool"], c["args"]
-        assert t not in ("gsutil", "curl", "wget"), t
+        assert t not in ("gsutil", "curl", "wget", "uv"), t
         if t == "terraform":
             rest = a[1:] if a and a[0].startswith("-chdir=") else a
             assert rest[0] != "apply", a
@@ -823,102 +660,12 @@ def _assert_no_mutations(cmds: list[dict[str, Any]]) -> None:
             assert a[:3] not in (
                 ["storage", "buckets", "create"],
                 ["storage", "buckets", "update"],
-                ["tasks", "queues", "resume"],
-                ["tasks", "queues", "pause"],
                 ["run", "services", "update"],
             ), a
             assert a[:2] != ["builds", "submit"], a
             assert a[:4] != ["beta", "services", "identity", "create"], a
         if t == "go":
             assert a[:3] != ["run", "./cmd/retcon", "apply"], a
-        assert t not in ("uv", "seed_http"), a
-
-
-class _SeedServer:
-    """Loopback HTTP stub for controller ``POST /internal/seed`` recording into ``harness`` log."""
-
-    def __init__(self, harness: DeployHarness) -> None:
-        self._harness = harness
-        self.queue: list[tuple[int, dict[str, Any] | str]] = []
-        self.calls: list[dict[str, Any]] = []
-        self._lock = threading.Lock()
-        outer = self
-
-        class _Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length") or "0")
-                raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
-                try:
-                    body: Any = json.loads(raw) if raw else {}
-                except json.JSONDecodeError:
-                    body = raw
-                auth = self.headers.get("Authorization", "")
-                with outer._lock:
-                    if outer.queue:
-                        status, resp_obj = outer.queue.pop(0)
-                    else:
-                        status, resp_obj = (
-                            200,
-                            {
-                                "seeded": True,
-                                "already_seeded": False,
-                                "seed_version": "1",
-                                "slots_created": 20,
-                                "intake_enabled": bool(
-                                    isinstance(body, dict) and body.get("enable_intake")
-                                ),
-                            },
-                        )
-                    rec = {"path": self.path, "auth": auth, "body": body, "status": status}
-                    outer.calls.append(rec)
-                outer._append_log(rec)
-                resp_text = resp_obj if isinstance(resp_obj, str) else json.dumps(resp_obj)
-                payload = resp_text.encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, _fmt: str, *_args: object) -> None:
-                return
-
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
-
-    def _append_log(self, rec: dict[str, Any]) -> None:
-        lock_path = self._harness.state_dir / "lock"
-        with open(lock_path, "a+") as lf:
-            fcntl.flock(lf, fcntl.LOCK_EX)
-            st = json.loads(self._harness.state_file.read_text(encoding="utf-8"))
-            st["seq"] += 1
-            self._harness.state_file.write_text(json.dumps(st), encoding="utf-8")
-            with open(self._harness.log_file, "a", encoding="utf-8") as fh:
-                fh.write(
-                    json.dumps(
-                        {
-                            "seq": st["seq"],
-                            "tool": "seed_http",
-                            "args": [rec["path"]],
-                            "auth": rec["auth"],
-                            "body": rec["body"],
-                            "status": rec["status"],
-                            "tf_vars": {},
-                        }
-                    )
-                    + "\n"
-                )
-
-    def __enter__(self) -> Self:
-        self._thread.start()
-        self._harness.update(controller_url=self.url)
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=5.0)
 
 
 def _del_plan(addr: str, *, actions: list[str] | None = None) -> dict[str, Any]:
@@ -935,22 +682,6 @@ def _del_plan(addr: str, *, actions: list[str] | None = None) -> dict[str, Any]:
                     "change": {"actions": actions or ["delete", "create"], "replace_paths": []},
                 }
             ],
-        },
-    }
-
-
-def _apply_resp(changed: bool, digest: str, *, exit_code: int = 0) -> dict[str, Any]:
-    return {
-        "exit_code": exit_code,
-        "json": {
-            "mode": "apply",
-            "changed": changed,
-            "applied": changed,
-            "mcp_catalog_changed": changed,
-            "mcp_catalog_digest": digest,
-            "ddl_count": 0,
-            "metadata_change_count": 1 if changed else 0,
-            "databases": [],
         },
     }
 
@@ -1030,88 +761,8 @@ def _seed_runtime_baseline(
     return h.baselines("runtime")[0]
 
 
-def _seed_portal_baseline(
-    h: DeployHarness,
-    inputs_mod: Any,
-    work_dir: Path,
-    ch: str = "a",
-    *,
-    rev: str = "r1-0123456789abcdef",
-    queue: str = "portal-work",
-) -> Path:
-    """Write a verified portal baseline in-process to avoid redundant full builds."""
-    settings = {
-        "project": PROJECT,
-        "region": REGION,
-        "spanner_instance": INSTANCE,
-        "spanner_database": PORTAL_DB,
-        "name_prefix": "portal",
-        "ar_repo": AR_REPO,
-        "build_bucket": f"{PROJECT}-retcon-build-sources",
-        "enable_iap": "true",
-        "staff_iap_members": '["user:op@example.com"]',
-        "operator_iap_members": '["user:op@example.com"]',
-        "supervisor_emails": '["op@example.com"]',
-        "extra_invokers": '["user:op@example.com"]',
-        "seed_invokers": '["user:op@example.com"]',
-        "allow_web_impersonation": "false",
-        "portal_max_slots": "",
-    }
-    work_dir.mkdir(parents=True, exist_ok=True)
-    sf, of, ef, df, ff = (work_dir / n for n in ("s.json", "o.json", "e.json", "d.json", "f.json"))
-    sf.write_text(json.dumps(settings), encoding="utf-8")
-    of.write_text(json.dumps(_pt_outs(ch, rev=rev, queue=queue)), encoding="utf-8")
-    scope = [
-        "--stack",
-        "support-portal",
-        "--backend",
-        f"gs://{BUCKET}/retcon/support-portal",
-        "--project",
-        PROJECT,
-        "--region",
-        REGION,
-        "--repository",
-        AR_REPO,
-        "--state-dir",
-        str(h.state_dir_repo()),
-        "--repo-root",
-        str(h.repo),
-    ]
-    buf = StringIO()
-    with contextlib.redirect_stdout(buf):
-        assert (
-            inputs_mod.main(
-                ["evaluate", *scope, "--live-outputs-file", str(of), "--settings-file", str(sf)]
-            )
-            == 0
-        )
-    ev = json.loads(buf.getvalue())
-    ef.write_text(buf.getvalue(), encoding="utf-8")
-    df.write_text(json.dumps({i: _digest(i, ch) for i in PORTAL_IMAGES}), encoding="utf-8")
-    ff.write_text(json.dumps(ev["fingerprints"]), encoding="utf-8")
-    with contextlib.redirect_stdout(StringIO()):
-        assert (
-            inputs_mod.main(
-                [
-                    "record-write",
-                    *scope,
-                    "--evaluate-file",
-                    str(ef),
-                    "--built-digests-file",
-                    str(df),
-                    "--built-fingerprints-file",
-                    str(ff),
-                    "--settings-file",
-                    str(sf),
-                ]
-            )
-            == 0
-        )
-    return h.baselines("support-portal")[0]
-
-
 def test_i13_csv_principal_and_email_normalization(plan_mod: Any) -> None:
-    """I13: CSV principal/email normalization and removal of format_principal."""
+    """I13: CSV principal/email normalization and removal of format_principal in infra/."""
     raw = (
         " alice@example.com , , bot@proj.iam.gserviceaccount.com, user:bob@example.com, "
         "group:ops@example.com, serviceAccount:sa@proj.iam.gserviceaccount.com, domain:example.com "
@@ -1128,12 +779,12 @@ def test_i13_csv_principal_and_email_normalization(plan_mod: Any) -> None:
     assert plan_mod.normalize_emails_csv(
         "user:Alice@Example.COM, serviceAccount:Bot@proj.iam.gserviceaccount.com, carol@example.com,"
     ) == ["alice@example.com", "bot@proj.iam.gserviceaccount.com", "carol@example.com"]
-    for rel in ("infra/deploy.sh", "infra/deploy-common.sh", "demo/infra/portal-deploy.sh"):
+    for rel in ("infra/deploy.sh", "infra/deploy-common.sh"):
         assert "format_principal" not in (REPO_ROOT / rel).read_text(encoding="utf-8")
 
 
 def test_workflow_validators_and_hardening(plan_mod: Any, tmp_path: Path) -> None:
-    """Workflow test: image refs, deletions, malformed TF outputs, symlink marker, trimmed rev, no eval."""
+    """Workflow test: image refs, deletions, malformed TF outputs, removed CLI commands, no eval."""
     assert plan_mod.is_immutable_image_ref(_digest("mcp", "a"))
     for bad in (
         "",
@@ -1157,114 +808,47 @@ def test_workflow_validators_and_hardening(plan_mod: Any, tmp_path: Path) -> Non
     with pytest.raises(ValueError, match="errored"):
         plan_mod.find_deletions({"errored": True})
 
-    # Malformed Terraform output entries fail closed (exit 2) instead of being treated as absent/coerced.
+    # Malformed Terraform output entries fail closed (exit 2).
     of = tmp_path / "bad_out.json"
     for bad_out in (
-        {"queue_name": "bare-string"},
-        {"mcp_catalog_revision": {}},
-        {**_pt_outs(), "spanner_instance": {"value": 123}},
-        {**_pt_outs(), "schedules_paused": {"value": "true"}},
+        {"mcp_image": "bare-string"},
+        {"mcp_image": {}},
+        {**_rt_outs(), "mcp_image": {"value": 123}},
     ):
         of.write_text(json.dumps(bad_out), encoding="utf-8")
         assert (
             plan_mod.main(
-                [
-                    "inspect-live",
-                    "--stack",
-                    "support-portal",
-                    "--outputs-file",
-                    str(of),
-                    "--require-all",
-                ]
+                ["inspect-live", "--stack", "runtime", "--outputs-file", str(of), "--require-all"]
             )
             == 2
         )
-    of.write_text(json.dumps({"queue_name": {"value": ["list"]}}), encoding="utf-8")
-    assert plan_mod.main(["read-outputs", str(of), "queue_name"]) == 2
+    of.write_text(json.dumps({"coordinator_url": {"value": ["list"]}}), encoding="utf-8")
+    assert plan_mod.main(["read-outputs", str(of), "coordinator_url"]) == 2
+    of.write_text(json.dumps({"BadKey": {"value": "x"}}), encoding="utf-8")
+    assert plan_mod.main(["read-outputs", str(of), "BadKey"]) == 2
 
-    # Broken-symlink catalog marker is reported as existing + corrupt (never silently absent).
-    sdir = tmp_path / "st"
-    sdir.mkdir()
-    mpath = plan_mod.catalog_marker_path(
-        sdir, BUCKET, "retcon/support-portal", PROJECT, REGION, "portal", INSTANCE, PORTAL_DB
-    )
-    mpath.symlink_to(tmp_path / "missing-target")
-    margs = [
-        "--state-dir",
-        str(sdir),
-        "--backend-bucket",
-        BUCKET,
-        "--backend-prefix",
-        "retcon/support-portal",
-        "--project",
-        PROJECT,
-        "--region",
-        REGION,
-        "--name-prefix",
-        "portal",
-        "--spanner-instance",
-        INSTANCE,
-        "--spanner-database",
-        PORTAL_DB,
-    ]
-    res = subprocess.run(
-        [sys.executable, str(INFRA_DIR / "deploy_plan.py"), "catalog-marker", "read", *margs],
-        capture_output=True,
-        check=False,
-    )
-    assert res.returncode == 0
-    assert (
-        b"MARKER_EXISTS\x00true\x00" in res.stdout and b"MARKER_CORRUPT\x00true\x00" in res.stdout
-    )
-    assert mpath.is_symlink()
+    # Platform deploy_plan.py rejects portal-only subcommands and non-runtime --stack with exit 2.
+    plan_py = str(INFRA_DIR / "deploy_plan.py")
+    for argv in (
+        ["catalog-marker", "read"],
+        ["catalog-decide"],
+        ["invoke-seed"],
+        ["inspect-live", "--stack", "support-portal", "--outputs-file", str(of)],
+        ["resolve-preview", "--stack", "support-portal", "--outputs-file", str(of)],
+        ["validate-images", "--stack", "support-portal"],
+    ):
+        res = subprocess.run(
+            [sys.executable, plan_py, *argv],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 2, (argv, res.returncode, res.stderr)
 
-    # catalog-decide emits trimmed canonical revision.
-    aj = tmp_path / "apply.json"
-    aj.write_text(json.dumps(_apply_resp(False, "0123456789abcdef")["json"]), encoding="utf-8")
-    res = subprocess.run(
-        [
-            sys.executable,
-            str(INFRA_DIR / "deploy_plan.py"),
-            "catalog-decide",
-            "--apply-json-file",
-            str(aj),
-            "--current-revision",
-            "  r1-0123456789abcdef  ",
-        ],
-        capture_output=True,
-        check=False,
-    )
-    assert res.returncode == 0
-    assert (
-        b"REFRESH_NEEDED\x00false\x00" in res.stdout
-        and b"TARGET_REV\x00r1-0123456789abcdef\x00" in res.stdout
-    )
-    res_p = subprocess.run(
-        [
-            sys.executable,
-            str(INFRA_DIR / "deploy_plan.py"),
-            "catalog-decide",
-            "--apply-json-file",
-            str(aj),
-            "--current-revision",
-            "r1-0123456789abcdef",
-            "--prior-marker-status",
-            "pending",
-            "--prior-marker-target",
-            "  r2-0123456789abcdef  ",
-        ],
-        capture_output=True,
-        check=False,
-    )
-    assert res_p.returncode == 0 and b"TARGET_REV\x00r2-0123456789abcdef\x00" in res_p.stdout
-
-    # Zero `eval` in wrapper/build scripts, and deploy_load_py rejects metachar execution, bad streams,
-    # and preserves exact nonzero exit codes (#43, #51).
+    # Zero `eval` in platform wrapper/build scripts, and deploy_load_py hardening.
     for rel in (
         "infra/deploy.sh",
         "infra/teardown.sh",
-        "demo/infra/portal-deploy.sh",
-        "demo/infra/portal-teardown.sh",
         "infra/deploy-common.sh",
         "infra/build-images.sh",
     ):
@@ -1276,7 +860,8 @@ def test_workflow_validators_and_hardening(plan_mod: Any, tmp_path: Path) -> Non
     pwn = tmp_path / "pwned"
     stub = tmp_path / "kv_stub.py"
     stub.write_text(
-        "import sys; sys.stdout.buffer.write(sys.argv[1].encode('latin1').decode('unicode_escape').encode('latin1'))\n"
+        "import sys; sys.stdout.buffer.write(sys.argv[1].encode('latin1').decode('unicode_escape').encode('latin1'))\n",
+        encoding="utf-8",
     )
     common = str(INFRA_DIR / "deploy-common.sh")
     tricky = f"$(touch {pwn}) `id` 'q' \"d\"\\nline2"
@@ -1295,7 +880,7 @@ def test_workflow_validators_and_hardening(plan_mod: Any, tmp_path: Path) -> Non
         check=False,
     )
     assert r.returncode == 0 and not pwn.exists() and r.stdout == tricky.replace("\\n", "\n")
-    for bad_stream in ("OUT_X\\x00", "PATH\\x00/tmp\\x00", "OUT_X"):
+    for bad_stream in ("OUT_X\\x00", "PATH\\x00/tmp\\x00", "OUT_X", "MARKER_STATUS\\x00ok\\x00"):
         r = subprocess.run(
             [
                 "bash",
@@ -1335,7 +920,7 @@ def test_workflow_validators_and_hardening(plan_mod: Any, tmp_path: Path) -> Non
 
 
 def test_workflow_incremental_plan_allowlist_valid(plan_mod: Any) -> None:
-    """Workflow test: accepts valid image-only fan-out plans with read-only unknowns."""
+    """Workflow test: accepts valid runtime image-only fan-out plans with read-only unknowns."""
     cur_r = {i: _digest(i, "a") for i in RUNTIME_IMAGES}
     exp_r = {**cur_r, "controlplane": _digest("controlplane", "b")}
     plan_r = {
@@ -1381,42 +966,12 @@ def test_workflow_incremental_plan_allowlist_valid(plan_mod: Any) -> None:
     )
     assert ok and len(res) == 2 and outs == ["controlplane_image"], reasons
 
-    cur_p = {i: _digest(i, "a") for i in PORTAL_IMAGES}
-    exp_p = {**cur_p, "portal-backend": _digest("portal-backend", "b")}
-    plan_p = {
-        "format_version": "1.2",
-        "resource_changes": [
-            _rc(
-                "google_cloud_run_v2_service.controller",
-                "",
-                "google_cloud_run_v2_service",
-                "controller",
-                cur_p["portal-backend"],
-                exp_p["portal-backend"],
-            ),
-            _rc(
-                "google_cloud_run_v2_service.worker",
-                "",
-                "google_cloud_run_v2_service",
-                "worker",
-                cur_p["portal-backend"],
-                exp_p["portal-backend"],
-            ),
-        ],
-        "output_changes": {
-            "portal_backend_image": {
-                "actions": ["update"],
-                "before": cur_p["portal-backend"],
-                "after": exp_p["portal-backend"],
-                "after_unknown": False,
-            },
-            "mcp_catalog_revision": {"actions": ["no-op"], "before": "r1-0", "after": "r1-0"},
-        },
-    }
-    ok, reasons, res, outs = plan_mod.validate_incremental_plan(
-        plan_p, "support-portal", cur_p, exp_p, {"portal-backend"}
-    )
-    assert ok and len(res) == 2 and outs == ["portal_backend_image"], reasons
+    # Non-runtime stacks are rejected when no explicit target spec is supplied.
+    for bad_stack in ("support-portal", "bogus"):
+        ok_b, reasons_b, _, _ = plan_mod.validate_incremental_plan(
+            plan_r, bad_stack, cur_r, exp_r, {"controlplane"}
+        )
+        assert not ok_b and reasons_b, bad_stack
 
 
 @pytest.mark.parametrize(
@@ -1438,7 +993,7 @@ def test_workflow_incremental_plan_allowlist_valid(plan_mod: Any) -> None:
         "unchanged_updated",
         "wrong_before",
         "wrong_after",
-        "missing_worker",
+        "missing_coordinator",
         "stale_guard_noop",
         "bad_output",
         "output_mismatch",
@@ -1449,39 +1004,41 @@ def test_workflow_incremental_plan_allowlist_valid(plan_mod: Any) -> None:
     ],
 )
 def test_workflow_incremental_plan_rejects_disallowed(plan_mod: Any, case: str) -> None:
-    """Workflow test: incremental plan guard fails closed on disallowed/ambiguous diffs."""
-    cur = {i: _digest(i, "a") for i in PORTAL_IMAGES}
-    exp = {**cur, "portal-backend": _digest("portal-backend", "b")}
-    changed = {"portal-backend"}
-    ctrl = _rc(
-        "google_cloud_run_v2_service.controller",
-        "",
+    """Workflow test: runtime incremental plan guard fails closed on disallowed/ambiguous diffs."""
+    cur = {i: _digest(i, "a") for i in RUNTIME_IMAGES}
+    exp = {**cur, "controlplane": _digest("controlplane", "b")}
+    changed = {"controlplane"}
+    coord = _rc(
+        "module.retcon.google_cloud_run_v2_service.coordinator",
+        "module.retcon",
         "google_cloud_run_v2_service",
-        "controller",
-        cur["portal-backend"],
-        exp["portal-backend"],
+        "coordinator",
+        cur["controlplane"],
+        exp["controlplane"],
     )
-    work = _rc(
-        "google_cloud_run_v2_service.worker",
-        "",
-        "google_cloud_run_v2_service",
-        "worker",
-        cur["portal-backend"],
-        exp["portal-backend"],
+    guard = _rc(
+        'module.retcon.google_cloud_run_v2_job.guard["db-a"]',
+        "module.retcon",
+        "google_cloud_run_v2_job",
+        "guard",
+        cur["controlplane"],
+        exp["controlplane"],
+        job=True,
+        idx="db-a",
     )
     plan: dict[str, Any] = {
         "format_version": "1.2",
-        "resource_changes": [ctrl, work],
+        "resource_changes": [coord, guard],
         "output_changes": {
-            "portal_backend_image": {
+            "controlplane_image": {
                 "actions": ["update"],
-                "before": cur["portal-backend"],
-                "after": exp["portal-backend"],
+                "before": cur["controlplane"],
+                "after": exp["controlplane"],
                 "after_unknown": False,
             }
         },
     }
-    c = ctrl["change"]
+    c = coord["change"]
     if case == "errored":
         plan["errored"] = True
     elif case == "deferred":
@@ -1507,7 +1064,7 @@ def test_workflow_incremental_plan_rejects_disallowed(plan_mod: Any, case: str) 
     elif case == "importing":
         c["importing"] = {"id": "p/s"}
     elif case == "moved":
-        ctrl["previous_address"] = "google_cloud_run_v2_service.old"
+        coord["previous_address"] = "module.retcon.google_cloud_run_v2_service.old"
     elif case == "bad_unknown":
         c["after_unknown"]["ingress"] = True
     elif case == "unknown_non_null":
@@ -1519,59 +1076,39 @@ def test_workflow_incremental_plan_rejects_disallowed(plan_mod: Any, case: str) 
     elif case == "unchanged_updated":
         plan["resource_changes"].append(
             _rc(
-                "google_cloud_run_v2_service.web",
-                "",
+                "module.retcon.google_cloud_run_v2_service.dashboard",
+                "module.retcon",
                 "google_cloud_run_v2_service",
-                "web",
-                cur["portal-web"],
-                _digest("portal-web", "c"),
+                "dashboard",
+                cur["dashboard"],
+                _digest("dashboard", "c"),
             )
         )
     elif case == "wrong_before":
-        c["before"]["template"][0]["containers"][0]["image"] = _digest("portal-backend", "9")
+        c["before"]["template"][0]["containers"][0]["image"] = _digest("controlplane", "9")
     elif case == "wrong_after":
-        c["after"]["template"][0]["containers"][0]["image"] = _digest("portal-backend", "9")
-    elif case == "missing_worker":
-        plan["resource_changes"] = [ctrl]
+        c["after"]["template"][0]["containers"][0]["image"] = _digest("controlplane", "9")
+    elif case == "missing_coordinator":
+        plan["resource_changes"] = [guard]
     elif case == "stale_guard_noop":
-        exp, changed = {**cur, "controlplane": _digest("controlplane", "b")}, {"controlplane"}
-        plan["resource_changes"] = [
-            _rc(
-                "module.retcon.google_cloud_run_v2_service.coordinator",
-                "module.retcon",
-                "google_cloud_run_v2_service",
-                "coordinator",
-                cur["controlplane"],
-                exp["controlplane"],
-            ),
-            _rc(
-                'module.retcon.google_cloud_run_v2_job.guard["db-a"]',
-                "module.retcon",
-                "google_cloud_run_v2_job",
-                "guard",
-                cur["controlplane"],
-                cur["controlplane"],
-                job=True,
-                idx="db-a",
-                actions=["no-op"],
-            ),
-        ]
+        guard["change"]["actions"] = ["no-op"]
+        guard["change"]["after"] = copy.deepcopy(guard["change"]["before"])
         plan["output_changes"] = {}
     elif case == "bad_output":
-        plan["output_changes"]["intake_enabled"] = {
+        plan["output_changes"]["coordinator_url"] = {
             "actions": ["update"],
-            "before": False,
-            "after": True,
+            "before": "https://a.example.test",
+            "after": "https://b.example.test",
         }
     elif case == "output_mismatch":
-        plan["output_changes"]["portal_backend_image"]["after"] = _digest("portal-backend", "9")
+        plan["output_changes"]["controlplane_image"]["after"] = _digest("controlplane", "9")
     elif case == "output_wrong_before":
-        plan["output_changes"]["portal_backend_image"]["before"] = _digest("portal-backend", "9")
+        plan["output_changes"]["controlplane_image"]["before"] = _digest("controlplane", "9")
     elif case == "output_stale_noop":
-        plan["output_changes"]["portal_backend_image"] = {
+        plan["output_changes"]["controlplane_image"] = {
             "actions": ["no-op"],
-            "before": cur["portal-backend"],
-            "after": cur["portal-backend"],
+            "before": cur["controlplane"],
+            "after": cur["controlplane"],
         }
     elif case == "empty_updates":
         plan["resource_changes"], plan["output_changes"] = [], {}
@@ -1580,9 +1117,7 @@ def test_workflow_incremental_plan_rejects_disallowed(plan_mod: Any, case: str) 
             copy.deepcopy(c["after"]["template"][0]["containers"][0])
         )
 
-    ok, reasons, _, _ = plan_mod.validate_incremental_plan(
-        plan, "support-portal", cur, exp, changed
-    )
+    ok, reasons, _, _ = plan_mod.validate_incremental_plan(plan, "runtime", cur, exp, changed)
     assert not ok and reasons, case
 
 
@@ -1609,8 +1144,8 @@ def test_i12_runtime_plan_only_is_read_only_and_rejects_missing_inputs(
     harness.update(buckets={BUCKET: True})
     for extra in (
         {},
-        {**_img_env("runtime"), "RETCON_CONTROLPLANE_IMAGE": "placeholder"},
-        {**_img_env("runtime"), "RETCON_CONTROLPLANE_IMAGE": f"{REGISTRY}/controlplane:latest"},
+        {**_img_env(), "RETCON_CONTROLPLANE_IMAGE": "placeholder"},
+        {**_img_env(), "RETCON_CONTROLPLANE_IMAGE": f"{REGISTRY}/controlplane:latest"},
     ):
         proc, cmds = harness.run("infra/deploy.sh", "--plan-only", env=_rt_env(**extra))
         assert proc.returncode != 0 and _tf(cmds, "plan") == []
@@ -1641,101 +1176,6 @@ def test_i12_runtime_plan_only_is_read_only_and_rejects_missing_inputs(
     proc, cmds = harness.run("infra/deploy.sh", "--plan-only", env=_rt_env())
     assert proc.returncode == 1
     _assert_no_mutations(cmds)
-
-
-def test_i12_portal_plan_only_is_read_only_preserves_queue_and_markers(
-    harness: DeployHarness, plan_mod: Any
-) -> None:
-    """I12: portal --plan-only never mutates infra/markers, preserves queue, ignores caller overrides."""
-    for args, extra, rc in (
-        (("--incremental", "--plan-only"), {}, 2),
-        (("--incremental", "--skip-build"), {}, 2),
-        (("--incremental", "--skip-bootstrap"), {}, 2),
-        (("--incremental", "--enable-intake"), {}, 2),
-        (("--incremental", "--allow-deletions"), {}, 2),
-        (("--concurrency",), {}, 2),
-        (("--plan-only",), {"PORTAL_WORKER_INSTANCES": "1"}, 1),
-    ):
-        proc, cmds = harness.run("demo/infra/portal-deploy.sh", *args, env=_pt_env(**extra))
-        assert proc.returncode == rc and cmds == [], (args, proc.stderr)
-
-    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--plan-only", env=_pt_env())
-    assert proc.returncode != 0
-    assert "./demo/infra/portal-deploy.sh" in proc.stderr
-    assert not _STALE_PORTAL_REF_RE.search(proc.stderr)
-    _assert_no_mutations(cmds)
-    harness.update(buckets={BUCKET: True})
-    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--plan-only", env=_pt_env())
-    assert proc.returncode != 0 and "placeholder" in proc.stderr.lower()
-    assert "./infra/build-images.sh --with-portal --env" in proc.stderr
-    assert "./demo/infra/portal-deploy.sh" in proc.stderr
-    assert not _STALE_PORTAL_REF_RE.search(proc.stderr)
-    _assert_no_mutations(cmds)
-
-    st = harness.read_state()
-    st["outputs"]["support-portal"] = _pt_outs("a", legacy=True)
-    harness.write_state(st)
-    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--plan-only", env=_pt_env())
-    assert proc.returncode == 0 and "missing newer Terraform output(s)" in proc.stdout
-    assert "demo/infra/terraform/live/support-portal" in proc.stdout
-    assert not _STALE_PORTAL_REF_RE.search(proc.stdout)
-    assert _tf_chdir(_tf(cmds, "plan", "support-portal")[0]) == str(
-        harness.repo / "demo/infra/terraform/live/support-portal"
-    )
-    _assert_no_mutations(cmds)
-
-    rev1, rev2 = "r1-0123456789abcdef", "r2-fedcba9876543210"
-    st["outputs"]["support-portal"] = _pt_outs("a", rev=rev1, intake=False, queue="custom-q")
-    harness.write_state(st)
-    mpath = plan_mod.catalog_marker_path(
-        harness.state_dir_repo(),
-        BUCKET,
-        "retcon/support-portal",
-        PROJECT,
-        REGION,
-        "portal",
-        INSTANCE,
-        PORTAL_DB,
-    )
-    mpath.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"status": "pending", "base_revision": rev1, "target_revision": rev2})
-    mpath.write_text(payload, encoding="utf-8")
-    # Caller TF_VAR_mcp_catalog_revision / TF_VAR_intake_enabled overrides must be ignored (#43).
-    proc, cmds = harness.run(
-        "demo/infra/portal-deploy.sh",
-        "--plan-only",
-        env=_pt_env(
-            TF_VAR_mcp_catalog_revision="r9-0000000000000000", TF_VAR_intake_enabled="false"
-        ),
-    )
-    assert proc.returncode == 0 and "Catalog refresh: PENDING" in proc.stdout
-    assert "Staged intake transition: current=false -> stage1=false -> final=true" in proc.stdout
-    pv = _tf(cmds, "plan", "support-portal")[0]["tf_vars"]
-    assert (
-        pv["TF_VAR_work_queue_name"] == "custom-q"
-        and pv["TF_VAR_mcp_catalog_revision"] == rev2
-        and pv["TF_VAR_intake_enabled"] == "true"
-    )
-    assert mpath.read_text() == payload
-    _assert_no_mutations(cmds)
-
-    # Converged pending marker is reported without deletion; plan error propagates exit 1.
-    conv = json.dumps({"status": "pending", "base_revision": "", "target_revision": rev1})
-    mpath.write_text(conv, encoding="utf-8")
-    st["plan_queue"]["support-portal"] = [{"exit_code": 0}, {"exit_code": 1, "stderr": "err"}]
-    harness.write_state(st)
-    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--plan-only", env=_pt_env())
-    assert proc.returncode == 0 and "converged" in proc.stdout and mpath.read_text() == conv
-    _assert_no_mutations(cmds)
-    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--plan-only", env=_pt_env())
-    assert proc.returncode == 1
-    _assert_no_mutations(cmds)
-
-    # Broken-symlink catalog marker blocks --incremental fail-closed without deleting the symlink.
-    mpath.unlink()
-    mpath.symlink_to(harness.root / "nonexistent-marker-target")
-    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
-    assert proc.returncode != 0 and cmds == [] and mpath.is_symlink()
 
 
 def test_i13_runtime_relative_config_and_caller_bindings(harness: DeployHarness) -> None:
@@ -1769,7 +1209,7 @@ def test_i13_runtime_relative_config_and_caller_bindings(harness: DeployHarness)
         and str(cfg.resolve()) in cmds[0]["args"]
     )
 
-    harness.update(buckets={BUCKET: True}, outputs={"runtime": _rt_outs("a"), "support-portal": {}})
+    harness.update(buckets={BUCKET: True}, outputs={"runtime": _rt_outs("a")})
     proc, cmds = harness.run(
         "infra/deploy.sh",
         "--config",
@@ -1879,7 +1319,7 @@ def _flow_runtime_matrix(harness: DeployHarness) -> None:
     assert bfile.read_text() == before_txt
     harness.restore("dashboard/web/src/operator.ts", orig_op)
 
-    # Full deploy runtime deletion guard & --skip-build baseline clearing.
+    # Full deploy runtime deletion guard & --skip-build baseline clearing (never promote supplied digests).
     st["plan_queue"]["runtime"] = [_del_plan("module.retcon.google_cloud_run_v2_service.mcp")]
     harness.write_state(st)
     sb_env = _rt_env(
@@ -1896,391 +1336,60 @@ def _flow_runtime_matrix(harness: DeployHarness) -> None:
     assert proc.returncode != 0 and _builds(cmds) == []
 
 
-def _flow_portal_full_matrix(harness: DeployHarness) -> None:
-    """Workflow test: portal full rollout, incremental dependency matrix, pause & custom queue."""
-    d1 = "1111111111111111"
-    with _SeedServer(harness):
-        harness.update(retcon_apply_queue=[_apply_resp(True, d1)])
-        proc, cmds = harness.run(
-            "demo/infra/portal-deploy.sh", env=_pt_env(TF_VAR_work_queue_name="custom-q")
-        )
-        assert proc.returncode == 0, proc.stderr
-        build_applies = _tf(cmds, "apply", "build")
-        assert len(build_applies) == 1 and _builds(cmds) == list(PORTAL_IMAGES)
-        assert _tf_chdir(build_applies[0]) == str(harness.repo / "infra/terraform/live/build")
-        assert harness.read_state()["max_concurrent"] <= 2 and harness.markers() == []
-        assert all(
-            not any(f.startswith("demo/infra/") for f in s["files"])
-            for s in harness.read_state()["submitted"]
-        )
-        assert not any(
-            c["tool"] == "gcloud" and c["args"][:3] == ["run", "services", "update"] for c in cmds
-        )
-        assert not any(c["tool"] == "uv" and "--seed" in c["args"] for c in cmds)
-
-        applies = _tf(cmds, "apply", "support-portal")
-        ra = next(c for c in cmds if c["tool"] == "go" and "apply" in c["args"])
-        seed = next(c for c in cmds if c["tool"] == "seed_http")
-        res = next(
-            c
-            for c in cmds
-            if c["tool"] == "gcloud" and c["args"][:3] == ["tasks", "queues", "resume"]
-        )
-        assert len(applies) == 3 and "--json" in ra["args"]
-        assert str(harness.repo / "demo/infra/support-portal.example.yaml") in ra["args"]
-        assert all(
-            _tf_chdir(c) == str(harness.repo / "demo/infra/terraform/live/support-portal")
-            for c in applies
-        )
-        assert (
-            applies[0]["seq"]
-            < ra["seq"]
-            < applies[1]["seq"]
-            < seed["seq"]
-            < applies[2]["seq"]
-            < res["seq"]
-        )
-        assert seed["args"] == ["/internal/seed"]
-        assert seed["auth"] == "Bearer fake-id-token"
-        assert seed["body"] == {"enable_intake": True}
-        assert applies[0]["cloudsdk_project"] == PROJECT
-        assert applies[0]["tf_vars"]["TF_VAR_seed_invokers"] == '["user:op@example.com"]'
-        assert applies[0]["tf_vars"]["TF_VAR_allow_web_impersonation"] == "false"
-        assert applies[1]["tf_vars"]["TF_VAR_mcp_catalog_revision"] == f"r1-{d1}"
-        assert (
-            applies[1]["tf_vars"]["TF_VAR_intake_enabled"] == "false"
-            and applies[2]["tf_vars"]["TF_VAR_intake_enabled"] == "true"
-        )
-        assert res["args"][3] == "custom-q"
-
-    # Unchanged incremental preserves custom-q with 0 builds/applies.
-    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
-    assert proc.returncode == 0 and _builds(cmds) == [] and _tf(cmds, "apply") == []
-    assert _tf(cmds, "plan", "support-portal")[0]["tf_vars"]["TF_VAR_work_queue_name"] == "custom-q"
-
-    # Image-selection matrix (UI-only, shared proxy, private engine, worker).
-    for rel, edit, exp_b in (
-        ("dashboard/web/src/support/supportOnly.ts", "export const s2 = 2;\n", ["portal-web"]),
-        ("dashboard/main.go", "// proxy\n", ["dashboard", "portal-web"]),
-        ("mcp/src/retcon_mcp/_internal/client.py", "V = 2\n", ["mcp"]),
-        ("demo/src/retcon_demo/portal/worker.py", "W = 2\n", ["portal-backend"]),
-    ):
-        harness.edit(rel, edit)
-        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
-        assert (
-            proc.returncode == 0
-            and _builds(cmds) == exp_b
-            and len(_tf(cmds, "apply", "support-portal")) == 1
-        )
-        assert not any(c["tool"] in ("uv", "go") for c in cmds)
-        assert not any(
-            c["tool"] == "gcloud" and c["args"][:3] == ["tasks", "queues", "resume"] for c in cmds
-        )
-
-    # Disqualifying non-image edits via wrapper subprocess (additional files checked in-process).
-    for rel in (
-        "demo/src/retcon_demo/portal/bootstrap.py",
-        "demo/src/retcon_demo/portal/mcp_client.py",
-        "demo/src/retcon_demo/portal/pending_ops.py",
-        "demo/infra/terraform/live/support-portal/main.tf",
-    ):
-        orig = harness.edit(rel, "\n# change\n")
-        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
-        assert proc.returncode != 0 and _builds(cmds) == [] and _tf(cmds, "apply") == []
-        assert "./demo/infra/portal-deploy.sh" in proc.stderr
-        assert not _STALE_PORTAL_REF_RE.search(proc.stderr)
-        harness.restore(rel, orig)
-
-
-def _flow_portal_pause_and_overrides(harness: DeployHarness) -> None:
-    """Workflow helper: pause preserves revision/queue; incremental preserves paused state."""
-    d1 = "1111111111111111"
-
-    # Pause preserves mcp_catalog_revision (overriding stale env); incremental preserves paused state.
+def _flow_runtime_parallel_build_failure(harness: DeployHarness, bfile: Path) -> None:
+    """Workflow helper: runtime parallel build failure and plan error never apply or corrupt baseline."""
+    before_txt = bfile.read_text()
+    harness.update(build_failures={"mcp": {"exit_code": 1, "stderr": "mcp boom"}})
+    harness.edit("mcp/src/retcon_mcp/_internal/client.py", "X = 9\n")
+    harness.edit("dashboard/web/src/operator.ts", "export const z = 9;\n")
     proc, cmds = harness.run(
-        "demo/infra/portal-teardown.sh",
-        "--pause",
-        env=_pt_env(TF_VAR_mcp_catalog_revision="r99-stale0000000000"),
+        "infra/deploy.sh", "--incremental", "--concurrency", "2", env=_rt_env()
     )
-    assert proc.returncode == 0
-    pa = _tf(cmds, "apply", "support-portal")[0]["tf_vars"]
-    assert (
-        pa["TF_VAR_mcp_catalog_revision"] == f"r1-{d1}"
-        and pa["TF_VAR_schedules_paused"] == "true"
-        and pa["TF_VAR_intake_enabled"] == "false"
-    )
-
-    harness.edit("dashboard/web/src/support/supportOnly.ts", "export const s3 = 3;\n")
-    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
-    assert proc.returncode == 0 and _builds(cmds) == ["portal-web"]
-    iv = _tf(cmds, "apply", "support-portal")[0]["tf_vars"]
-    assert (
-        iv["TF_VAR_intake_enabled"] == "false"
-        and iv["TF_VAR_schedules_paused"] == "true"
-        and iv["TF_VAR_work_queue_name"] == "custom-q"
-    )
-    assert not any(
-        c["tool"] == "gcloud" and c["args"][:3] == ["tasks", "queues", "resume"] for c in cmds
-    )
-
-    # Conflicting operational overrides, legacy outputs, and empty mcp_catalog_revision rejected.
-    for extra in (
-        {"PORTAL_SCHEDULES_PAUSED": "false"},
-        {"TF_VAR_intake_enabled": "true"},
-        {"TF_VAR_mcp_catalog_revision": f"r2-{d1}"},
-        {"TF_VAR_work_queue_name": "other-q"},
-    ):
-        proc, cmds = harness.run(
-            "demo/infra/portal-deploy.sh", "--incremental", env=_pt_env(**extra)
-        )
-        assert proc.returncode != 0 and _builds(cmds) == []
-    for outs in (_pt_outs("a", legacy=True), _pt_outs("a", rev="")):
-        harness.update(outputs={"runtime": {}, "support-portal": outs})
-        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
-        assert proc.returncode != 0 and _builds(cmds) == []
-
-
-def _flow_portal_catalog_refresh(
-    harness: DeployHarness,
-) -> None:
-    """Workflow test: no-op revision stability, interrupted refresh retry, skip-bootstrap, queue resume."""
-    d1, d2, d3 = "1111111111111111", "2222222222222222", "3333333333333333"
-    sb = _pt_env(**_img_env("support-portal", "a"))
-    with _SeedServer(harness) as srv:
-        harness.update(
-            buckets={BUCKET: True},
-            ar_repos={AR_REPO: True},
-            spanner_dbs={PORTAL_DB: True},
-            build_applied=True,
-            outputs={
-                "runtime": {},
-                "support-portal": _pt_outs(
-                    "a", rev=f"r1-{d1}", intake=True, controller_url=srv.url
-                ),
-            },
-            retcon_apply_queue=[_apply_resp(False, d1)],
-        )
-
-        # No-op keeps r1-d1 stable (0 applies).
-        proc, cmds = harness.run(
-            "demo/infra/portal-deploy.sh",
-            "--skip-build",
-            "--skip-bootstrap",
-            "--enable-intake",
-            env=sb,
-        )
-        assert (
-            proc.returncode == 0
-            and _tf(cmds, "apply", "support-portal") == []
-            and harness.markers() == []
-        )
-
-        # retcon apply failure leaves applying marker and blocks --incremental before TF init.
-        harness.update(retcon_apply_queue=[_apply_resp(False, d1, exit_code=1)])
-        proc, _ = harness.run(
-            "demo/infra/portal-deploy.sh",
-            "--skip-build",
-            "--skip-bootstrap",
-            "--enable-intake",
-            env=sb,
-        )
-        assert (
-            proc.returncode != 0
-            and json.loads(harness.markers()[0].read_text())["status"] == "applying"
-        )
-        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
-        assert proc.returncode != 0 and _builds(cmds) == [] and _tf(cmds, "init") == []
-
-        # Interrupted refresh TF apply leaves pending r2-d2 marker without seeding; retry reuses r2-d2 even on no-op.
-        harness.update(
-            retcon_apply_queue=[_apply_resp(True, d2)], apply_exit_queue={"support-portal": [0, 1]}
-        )
-        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--skip-build", env=sb)
-        assert proc.returncode != 0 and json.loads(harness.markers()[0].read_text()) == {
-            "base_revision": f"r1-{d1}",
-            "status": "pending",
-            "target_revision": f"r2-{d2}",
-        }
-        assert not any(c["tool"] == "seed_http" for c in cmds)
-        assert not any(c["tool"] == "uv" and "--seed" in c["args"] for c in cmds)
-
-        harness.update(
-            retcon_apply_queue=[_apply_resp(False, d2)], apply_exit_queue={"support-portal": []}
-        )
-        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--skip-build", env=sb)
-        assert proc.returncode == 0 and harness.markers() == []
-        assert sum(1 for c in cmds if c["tool"] == "seed_http") == 1
-        op = harness.read_state()["outputs"]["support-portal"]
-        assert (
-            op["mcp_catalog_revision"]["value"] == f"r2-{d2}"
-            and op["intake_enabled"]["value"] is True
-        )
-
-        # Seed failure (HTTP 500 or unconfirmed payload) aborts before enabling intake or resuming queue.
-        for bad_resp in (
-            (500, {"error": "seed failed"}),
-            (200, {"seeded": False, "intake_enabled": False}),
-            (200, {"seeded": True, "intake_enabled": False}),
-        ):
-            srv.queue.append(bad_resp)
-            harness.update(retcon_apply_queue=[_apply_resp(False, d2)])
-            proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--skip-build", env=sb)
-            assert proc.returncode != 0, bad_resp
-            cur_out = harness.read_state()["outputs"]["support-portal"]
-            assert cur_out["intake_enabled"]["value"] is False
-            assert not any(
-                c["tool"] == "gcloud" and c["args"][:3] == ["tasks", "queues", "resume"]
-                for c in cmds
-            )
-
-        # Retry after seed failure succeeds and re-enables intake.
-        harness.update(retcon_apply_queue=[_apply_resp(False, d2)])
-        proc, _ = harness.run("demo/infra/portal-deploy.sh", "--skip-build", env=sb)
-        assert proc.returncode == 0, proc.stderr
-        cur_out = harness.read_state()["outputs"]["support-portal"]
-        assert cur_out["intake_enabled"]["value"] is True
-
-    # --skip-bootstrap --enable-intake re-enables intake after step-6 refresh and clears baseline on bootstrap edit.
-    harness.edit("demo/src/retcon_demo/portal/bootstrap.py", "B = 2\n")
-    harness.update(retcon_apply_queue=[_apply_resp(True, d3)])
-    proc, _ = harness.run(
-        "demo/infra/portal-deploy.sh", "--skip-bootstrap", "--enable-intake", env=_pt_env()
-    )
-    assert proc.returncode == 0 and harness.baselines("support-portal") == []
-    op = harness.read_state()["outputs"]["support-portal"]
-    assert (
-        op["mcp_catalog_revision"]["value"] == f"r3-{d3}" and op["intake_enabled"]["value"] is True
-    )
-
-    # Queue resume failure: PAUSED fails; whitespace-padded RUNNING\r\n succeeds (#43).
-    sb_cur = _pt_env(**{IMG_ENV[i]: op[IMG_KEY[i]]["value"] for i in PORTAL_IMAGES})
-    for q_state, expect_ok in (("PAUSED", False), ("  RUNNING\r\n", True)):
-        harness.update(
-            retcon_apply_queue=[_apply_resp(False, d3)], queue_resume_queue=[1], queue_state=q_state
-        )
-        proc, cmds = harness.run(
-            "demo/infra/portal-deploy.sh",
-            "--skip-build",
-            "--skip-bootstrap",
-            "--enable-intake",
-            env=sb_cur,
-        )
-        assert (proc.returncode == 0) is expect_ok, (q_state, proc.stderr)
-        assert any(
-            c["tool"] == "gcloud" and c["args"][:3] == ["tasks", "queues", "describe"] for c in cmds
-        )
-
-
-def _flow_parallel_build_failure(harness: DeployHarness, bfile: Path) -> None:
-    """Workflow helper: parallel build failure never applies or corrupts baseline; plan error fails."""
-    harness.update(
-        build_failures={"mcp": {"exit_code": 1, "stderr": "mcp boom"}},
-    )
-    proc, cmds = harness.run("infra/deploy.sh", "--concurrency", "2", env=_rt_env())
     assert (
         proc.returncode != 0
         and "mcp boom" in proc.stderr
         and _tf(cmds, "plan", "runtime") == []
         and _tf(cmds, "apply", "runtime") == []
     )
-
-    # Trigger 2-image incremental build where dashboard fails (baseline pre-seeded on main thread).
-    harness.update(build_failures={"dashboard": {"exit_code": 1, "stderr": "dash boom"}})
-    before_txt = bfile.read_text()
-    harness.edit("dashboard/main.go", "// fail\n")
-    proc, cmds = harness.run(
-        "demo/infra/portal-deploy.sh", "--incremental", "--concurrency", "2", env=_pt_env()
-    )
-    assert (
-        proc.returncode != 0
-        and "dash boom" in proc.stderr
-        and _tf(cmds, "plan") == []
-        and _tf(cmds, "apply") == []
-    )
     assert bfile.read_text() == before_txt
 
-    # Nonzero incremental plan error fails without applying and keeps baseline intact.
     harness.update(
-        build_failures={}, plan_queue={"support-portal": [{"exit_code": 1, "stderr": "plan fail"}]}
+        build_failures={}, plan_queue={"runtime": [{"exit_code": 1, "stderr": "plan fail"}]}
     )
-    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
+    proc, cmds = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
     assert proc.returncode == 1 and _tf(cmds, "apply") == [] and bfile.read_text() == before_txt
 
-
-def test_workflow_portal_disqualifying_inputs_in_process(
-    harness: DeployHarness, inputs_mod: Any, tmp_path: Path
-) -> None:
-    """Workflow test: bootstrap/seed/schema/manifest/retcon_cli edits disqualify incremental."""
-    _seed_portal_baseline(harness, inputs_mod, tmp_path / "seed")
-    of = tmp_path / "live.json"
-    of.write_text(json.dumps(_pt_outs("a")), encoding="utf-8")
-    scope = [
-        "--stack",
-        "support-portal",
-        "--backend",
-        f"gs://{BUCKET}/retcon/support-portal",
-        "--project",
-        PROJECT,
-        "--region",
-        REGION,
-        "--repository",
-        AR_REPO,
-        "--state-dir",
-        str(harness.state_dir_repo()),
-        "--repo-root",
-        str(harness.repo),
-    ]
-    for rel in (
-        "demo/src/retcon_demo/seed.py",
-        "demo/src/retcon_demo/llm.py",
-        "demo/src/retcon_demo/portal/mcp_client.py",
-        "demo/src/retcon_demo/portal/pending_ops.py",
-        "demo/infra/support-portal.example.yaml",
-        "demo/infra/portal-deploy.sh",
-        "demo/infra/terraform/live/support-portal/main.tf",
-        "schema/migrations/0001_retcon_core.sql",
-        "controlplane/internal/store/store.go",
-    ):
-        orig = harness.edit(rel, "\n// x\n" if rel.endswith(".go") else "\n# x\n")
-        buf = StringIO()
-        with contextlib.redirect_stdout(buf):
-            assert inputs_mod.main(["evaluate", *scope, "--live-outputs-file", str(of)]) == 0
-        ev = json.loads(buf.getvalue())
-        assert not ev["eligible"] and ev["changed_non_image"], rel
-        harness.restore(rel, orig)
-
-
-def test_workflow_deploy_flows(tmp_path: Path, repo_template: Path, inputs_mod: Any) -> None:
-    """Workflow test: runs 5 isolated end-to-end wrapper flows in parallel (subprocess-only)."""
-    h_rt = DeployHarness(tmp_path / "rt", repo_template)
-    h_pf = DeployHarness(tmp_path / "pf", repo_template)
-    h_pp = DeployHarness(tmp_path / "pp", repo_template)
-    h_pr = DeployHarness(tmp_path / "pr", repo_template)
-    h_bf = DeployHarness(tmp_path / "bf", repo_template)
-
-    # Pre-seed baselines on main thread (deploy_inputs.main stdout redirection is not thread-safe).
-    rev1 = "r1-1111111111111111"
-    h_pp.update(
-        buckets={BUCKET: True},
-        ar_repos={AR_REPO: True},
-        outputs={"runtime": {}, "support-portal": _pt_outs("a", rev=rev1, queue="custom-q")},
+    # Full deploy build failure skips runtime plan/apply completely.
+    harness.update(build_failures={"mcp": {"exit_code": 1, "stderr": "full mcp boom"}})
+    proc, cmds = harness.run("infra/deploy.sh", "--concurrency", "2", env=_rt_env())
+    assert (
+        proc.returncode != 0
+        and "full mcp boom" in proc.stderr
+        and _tf(cmds, "plan", "runtime") == []
+        and _tf(cmds, "apply", "runtime") == []
     )
-    _seed_portal_baseline(h_pp, inputs_mod, tmp_path / "seed-pp", "a", rev=rev1, queue="custom-q")
 
+
+def test_workflow_runtime_deploy_flows(
+    tmp_path: Path, repo_template: Path, inputs_mod: Any
+) -> None:
+    """Workflow test: runs isolated runtime wrapper flows in parallel."""
+    h_rt = DeployHarness(tmp_path / "rt", repo_template)
+    h_bf = DeployHarness(tmp_path / "bf", repo_template)
     h_bf.update(
         buckets={BUCKET: True},
         ar_repos={AR_REPO: True},
         build_applied=True,
-        outputs={"runtime": {}, "support-portal": _pt_outs("a")},
+        outputs={"runtime": _rt_outs("a")},
     )
-    bf_base = _seed_portal_baseline(h_bf, inputs_mod, tmp_path / "seed-bf", "a")
+    bf_base = _seed_runtime_baseline(h_bf, inputs_mod, tmp_path / "seed-bf", "a")
 
     jobs = [
         ("runtime_matrix", lambda: _flow_runtime_matrix(h_rt)),
-        ("portal_full_matrix", lambda: _flow_portal_full_matrix(h_pf)),
-        ("portal_pause_and_overrides", lambda: _flow_portal_pause_and_overrides(h_pp)),
-        ("portal_catalog_refresh", lambda: _flow_portal_catalog_refresh(h_pr)),
-        ("parallel_build_failure", lambda: _flow_parallel_build_failure(h_bf, bf_base)),
+        (
+            "runtime_parallel_build_failure",
+            lambda: _flow_runtime_parallel_build_failure(h_bf, bf_base),
+        ),
     ]
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         futs = [(name, pool.submit(fn)) for name, fn in jobs]
@@ -2289,156 +1398,6 @@ def test_workflow_deploy_flows(tmp_path: Path, repo_template: Path, inputs_mod: 
                 fut.result()
             except Exception as exc:
                 raise AssertionError(f"workflow flow '{name}' failed: {exc}") from exc
-
-
-def test_workflow_portal_isolated_state_and_seed_guards(
-    harness: DeployHarness, plan_mod: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Workflow test: isolated portal state prefix, root-scoped TF_DATA_DIR, and seed hardening."""
-    iso_prefix = "retcon/runs/m13p-a1b2/support-portal"
-    iso_env = _pt_env(
-        RETCON_TFSTATE_PREFIX=iso_prefix,
-        RETCON_PORTAL_PREFIX="m13p-a1b2",
-        RETCON_PORTAL_DATABASE="m13p-a1b2",
-    )
-
-    for bad_prefix in ("", "../x", "/abs", "a/", "a//b", "retcon/build", "retcon/runtime"):
-        proc, cmds = harness.run(
-            "demo/infra/portal-deploy.sh",
-            "--plan-only",
-            env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix},
-        )
-        assert proc.returncode == 2 and cmds == [], (bad_prefix, proc.stderr)
-        proc, cmds = harness.run(
-            "demo/infra/portal-teardown.sh",
-            "--pause",
-            env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix},
-        )
-        assert proc.returncode == 2 and cmds == [], (bad_prefix, proc.stderr)
-
-    for override in ({"RETCON_PORTAL_PREFIX": "portal"}, {"RETCON_PORTAL_DATABASE": PORTAL_DB}):
-        proc, cmds = harness.run(
-            "demo/infra/portal-deploy.sh", "--plan-only", env={**iso_env, **override}
-        )
-        assert proc.returncode == 2 and cmds == [], (override, proc.stderr)
-        proc, cmds = harness.run(
-            "demo/infra/portal-teardown.sh", "--pause", env={**iso_env, **override}
-        )
-        assert proc.returncode == 2 and cmds == [], (override, proc.stderr)
-
-    build_bucket = f"{PROJECT}-retcon-build-sources"
-    build_sa = f"retcon-build@{PROJECT}.iam.gserviceaccount.com"
-    sb = {**iso_env, **_img_env("support-portal", "a")}
-
-    # Missing shared infra fails closed without mutating bucket, IAP, or live/build.
-    for buckets, repos, sas in (
-        ({}, {AR_REPO: True}, {build_sa: True}),
-        ({BUCKET: True}, {}, {build_sa: True}),
-        ({BUCKET: True}, {AR_REPO: True}, {build_sa: True}),
-        ({BUCKET: True, build_bucket: True}, {AR_REPO: True}, {}),
-    ):
-        harness.update(buckets=buckets, ar_repos=repos, service_accounts=sas)
-        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--skip-build", env=sb)
-        assert proc.returncode != 0 and _tf(cmds, "apply") == []
-        _assert_no_mutations(cmds)
-
-    # Full isolated deploy uses root-scoped TF_DATA_DIR, skips shared mutations, and passes impersonation.
-    imp_sa = f"deployer@{PROJECT}.iam.gserviceaccount.com"
-    harness.update(
-        buckets={BUCKET: True, build_bucket: True},
-        ar_repos={AR_REPO: True},
-        service_accounts={build_sa: True},
-        retcon_apply_queue=[_apply_resp(True, "abcdef0123456789")],
-    )
-    secret_tok = "tok-super-secret-value"
-    with _SeedServer(harness) as srv:
-        proc, cmds = harness.run(
-            "demo/infra/portal-deploy.sh",
-            "--skip-build",
-            env={
-                **sb,
-                "PORTAL_SEED_IMPERSONATE_SA": imp_sa,
-                "PORTAL_ALLOW_WEB_IMPERSONATION": "true",
-            },
-        )
-        assert proc.returncode == 0, proc.stderr
-        assert _tf(cmds, "apply", "build") == []
-        assert not any(
-            c["tool"] == "gcloud"
-            and (
-                c["args"][:3]
-                in (["storage", "buckets", "create"], ["storage", "buckets", "update"])
-                or c["args"][:4] == ["beta", "services", "identity", "create"]
-            )
-            for c in cmds
-        )
-        inits = _tf(cmds, "init", "support-portal")
-        assert inits and f"-backend-config=prefix={iso_prefix}" in inits[0]["args"]
-        assert _tf_chdir(inits[0]) == str(harness.repo / "demo/infra/terraform/live/support-portal")
-        tf_data = inits[0]["tf_data_dir"]
-        assert tf_data.startswith(str(harness.state_dir_repo() / "tfdata" / "support-portal-"))
-        assert all(c["tf_data_dir"] == tf_data for c in _tf(cmds, "apply", "support-portal"))
-        assert all(c["cloudsdk_project"] == PROJECT for c in cmds if c["tool"] != "seed_http")
-        applies = _tf(cmds, "apply", "support-portal")
-        assert applies[0]["tf_vars"]["TF_VAR_seed_invokers"] == f'["serviceAccount:{imp_sa}"]'
-        assert applies[0]["tf_vars"]["TF_VAR_allow_web_impersonation"] == "true"
-        tok_cmd = next(
-            c
-            for c in cmds
-            if c["tool"] == "gcloud" and c["args"][:2] == ["auth", "print-identity-token"]
-        )
-        assert f"--impersonate-service-account={imp_sa}" in tok_cmd["args"]
-        assert f"--audiences={srv.url}" in tok_cmd["args"]
-        assert "--include-email" in tok_cmd["args"]
-        assert len(srv.calls) == 1
-
-        # Reflected token in HTTP error body is scrubbed from stderr.
-        srv.queue.append((500, f"echo {secret_tok}"))
-        monkeypatch.setattr(sys, "stdin", StringIO(secret_tok))
-        err_buf = StringIO()
-        with contextlib.redirect_stderr(err_buf):
-            rc = plan_mod.main(
-                ["invoke-seed", "--url", f"{srv.url}/internal/seed", "--token-stdin"]
-            )
-        assert rc != 0 and secret_tok not in err_buf.getvalue()
-
-    # Explicit empty PORTAL_SEED_INVOKERS fails closed to [].
-    proc, cmds = harness.run(
-        "demo/infra/portal-deploy.sh", "--plan-only", env={**sb, "PORTAL_SEED_INVOKERS": ""}
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert _tf(cmds, "plan", "support-portal")[0]["tf_vars"]["TF_VAR_seed_invokers"] == "[]"
-
-    # Relative RETCON_DEPLOY_STATE_DIR is absolutized against caller cwd (not demo/infra/terraform/live/support-portal).
-    proc, cmds = harness.run(
-        "demo/infra/portal-deploy.sh",
-        "--plan-only",
-        env={**sb, "RETCON_DEPLOY_STATE_DIR": "rel-state"},
-        cwd=harness.caller,
-    )
-    assert proc.returncode == 0, proc.stderr
-    rel_tf_data = _tf(cmds, "init", "support-portal")[0]["tf_data_dir"]
-    assert os.path.isabs(rel_tf_data)
-    assert rel_tf_data.startswith(str(harness.caller / "rel-state" / "tfdata" / "support-portal-"))
-
-    # portal-teardown.sh --pause honors isolated prefix and identical root-scoped TF_DATA_DIR.
-    proc, cmds = harness.run("demo/infra/portal-teardown.sh", "--pause", env=iso_env)
-    assert proc.returncode == 0, proc.stderr
-    td_init = _tf(cmds, "init", "support-portal")[0]
-    assert f"-backend-config=prefix={iso_prefix}" in td_init["args"]
-    assert _tf_chdir(td_init) == str(harness.repo / "demo/infra/terraform/live/support-portal")
-    assert td_init["tf_data_dir"] == tf_data
-
-    # invoke-seed rejects non-loopback http URL and empty stdin token.
-    for argv, stdin_text in (
-        (["invoke-seed", "--url", "http://example.com/internal/seed", "--token-stdin"], secret_tok),
-        (["invoke-seed", "--url", "https://example.com/internal/seed", "--token-stdin"], "   "),
-    ):
-        monkeypatch.setattr(sys, "stdin", StringIO(stdin_text))
-        err_buf = StringIO()
-        with contextlib.redirect_stderr(err_buf):
-            assert plan_mod.main(argv) != 0
-        assert secret_tok not in err_buf.getvalue()
 
 
 def test_workflow_incremental_plan_secondary_mcp(plan_mod: Any) -> None:
@@ -2471,7 +1430,6 @@ def test_workflow_incremental_plan_secondary_mcp(plan_mod: Any) -> None:
         idx=0,
     )
 
-    # Single-endpoint runtime plan (no mcp_b) remains valid.
     ok, reasons, res, _ = plan_mod.validate_incremental_plan(
         {"format_version": "1.2", "resource_changes": [mcp_a], "output_changes": out_mcp},
         "runtime",
@@ -2481,7 +1439,6 @@ def test_workflow_incremental_plan_secondary_mcp(plan_mod: Any) -> None:
     )
     assert ok and res == ["module.retcon.google_cloud_run_v2_service.mcp"], reasons
 
-    # Dual-endpoint smoke runtime plan updating both mcp and mcp_b[0] is valid.
     ok, reasons, res, _ = plan_mod.validate_incremental_plan(
         {"format_version": "1.2", "resource_changes": [mcp_a, mcp_b], "output_changes": out_mcp},
         "runtime",
@@ -2491,7 +1448,6 @@ def test_workflow_incremental_plan_secondary_mcp(plan_mod: Any) -> None:
     )
     assert ok and len(res) == 2, reasons
 
-    # Stale no-op mcp_b[0] when mcp digest changed fails closed.
     stale_b = copy.deepcopy(mcp_b)
     stale_b["change"]["actions"] = ["no-op"]
     stale_b["change"]["after"] = copy.deepcopy(stale_b["change"]["before"])
@@ -2504,7 +1460,6 @@ def test_workflow_incremental_plan_secondary_mcp(plan_mod: Any) -> None:
     )
     assert not ok and any("mcp_b[0]" in r for r in reasons), reasons
 
-    # mcp_b[0] with boolean index False or wrong module address fails closed.
     bad_idx = copy.deepcopy(mcp_b)
     bad_idx["index"] = False
     ok, _, _, _ = plan_mod.validate_incremental_plan(
@@ -2512,18 +1467,6 @@ def test_workflow_incremental_plan_secondary_mcp(plan_mod: Any) -> None:
         "runtime",
         cur_r,
         exp_r,
-        {"mcp"},
-    )
-    assert not ok
-
-    # mcp_b[0] is disallowed on support-portal stack.
-    cur_p = {i: _digest(i, "a") for i in PORTAL_IMAGES}
-    exp_p = {**cur_p, "mcp": _digest("mcp", "b")}
-    ok, _, _, _ = plan_mod.validate_incremental_plan(
-        {"format_version": "1.2", "resource_changes": [mcp_a, mcp_b], "output_changes": out_mcp},
-        "support-portal",
-        cur_p,
-        exp_p,
         {"mcp"},
     )
     assert not ok
@@ -2564,6 +1507,20 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
     )
     assert proc.returncode == 2 and cmds == []
     proc, cmds = harness.run("infra/teardown.sh", "--yes", env=iso_env)
+    assert proc.returncode == 2 and cmds == []
+
+    # Existing support-portal DB exclusion retained until M14.4 ownership checks replace it.
+    proc, cmds = harness.run(
+        "infra/deploy.sh", "--plan-only", env={**iso_env, "RETCON_DATABASE": "support-portal"}
+    )
+    assert proc.returncode == 2 and cmds == []
+    proc, cmds = harness.run(
+        "infra/teardown.sh",
+        "--yes",
+        "--runtime-only",
+        "--delete-database",
+        env={**iso_env, "RETCON_DATABASE": "support-portal"},
+    )
     assert proc.returncode == 2 and cmds == []
 
     # --smoke-fixtures requires distinct RETCON_MCP_DATABASE_ID_B; rejected when smoke disabled.
@@ -2626,7 +1583,7 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
     build_sa = f"retcon-build@{PROJECT}.iam.gserviceaccount.com"
     sb_smoke = {
         **iso_env,
-        **_img_env("runtime", "a"),
+        **_img_env("a"),
         "RETCON_MCP_DATABASE_ID_B": "m13r-a1b2-b",
         "RETCON_DEPLOY_STATE_DIR": "rel-rt",
     }
@@ -2708,60 +1665,30 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
     assert td_destroy["tf_vars"]["TF_VAR_mcp_database_id_b"] == ""
 
 
-def test_workflow_split_layout_and_modes() -> None:
-    """Workflow test: portal deployment files live under demo/infra with no forwarding paths."""
-    for rel in ("demo/infra/portal-deploy.sh", "demo/infra/portal-teardown.sh"):
-        p = REPO_ROOT / rel
-        assert p.is_file() and not p.is_symlink(), rel
-        assert stat.S_IMODE(p.stat().st_mode) & stat.S_IXUSR, f"missing +x on {rel}"
-    for rel in (
-        "demo/infra/support-portal.example.yaml",
-        "demo/infra/terraform/live/support-portal/main.tf",
-        "demo/infra/terraform/live/support-portal/outputs.tf",
-        "demo/infra/terraform/live/support-portal/variables.tf",
-        "demo/infra/terraform/live/support-portal/versions.tf",
-    ):
-        p = REPO_ROOT / rel
-        assert p.is_file() and not p.is_symlink(), rel
-    # Old tracked files are removed; ignored files in old portal TF dir are intentionally allowed.
-    for old_rel in (
-        "infra/portal-deploy.sh",
-        "infra/portal-teardown.sh",
-        "infra/support-portal.example.yaml",
-        "infra/terraform/live/support-portal/main.tf",
-        "infra/terraform/live/support-portal/outputs.tf",
-        "infra/terraform/live/support-portal/variables.tf",
-        "infra/terraform/live/support-portal/versions.tf",
-        "demo/infra/build-images.sh",
-    ):
-        old_p = REPO_ROOT / old_rel
-        assert not old_p.exists() and not old_p.is_symlink(), old_rel
-
-
 def test_i12_standalone_runtime_without_demo_tree(tmp_path: Path, repo_template: Path) -> None:
-    """I12 (preview) + workflow: runtime works without demo/; no portal file or root is read."""
-    h = DeployHarness(tmp_path, repo_template, include_demo=False)
+    """I12 (preview) + workflow: runtime works without demo/; no external stack root is read."""
+    h = DeployHarness(tmp_path, repo_template)
     assert not (h.repo / "demo").exists()
-    # Lingering old portal path (even with a broken symlink) must never be read or touched.
-    stale_dir = h.repo / "infra/terraform/live/support-portal"
+    # Lingering unrelated Terraform dir (even with a broken symlink) must never be read or touched.
+    stale_dir = h.repo / "infra/terraform/live/unrelated-stack"
     (stale_dir / ".terraform").mkdir(parents=True)
     os.symlink("/nonexistent", stale_dir / "stale.tf")
 
-    def _assert_no_portal_refs(cmds: list[dict[str, Any]]) -> None:
+    def _assert_only_platform_roots(cmds: list[dict[str, Any]]) -> None:
         for c in cmds:
             if c["tool"] == "terraform":
                 assert _tf_chdir(c) in {
                     str(h.repo / "infra/terraform/live/build"),
                     str(h.repo / "infra/terraform/live/runtime"),
                 }, c["args"]
-            assert not any("demo" in a or "support-portal" in a for a in c["args"]), c["args"]
+            assert not any("demo" in a or "unrelated-stack" in a for a in c["args"]), c["args"]
 
     # Read-only --plan-only preview (default and explicit --config).
-    h.update(buckets={BUCKET: True}, outputs={"runtime": _rt_outs("a"), "support-portal": {}})
+    h.update(buckets={BUCKET: True}, outputs={"runtime": _rt_outs("a")})
     proc, cmds = h.run("infra/deploy.sh", "--plan-only", env=_rt_env())
     assert proc.returncode == 0, proc.stderr
     _assert_no_mutations(cmds)
-    _assert_no_portal_refs(cmds)
+    _assert_only_platform_roots(cmds)
 
     cfg = h.caller / "runtime.yaml"
     cfg.write_text("apiVersion: retcon.dev/v1\ndatabases: []\n", encoding="utf-8")
@@ -2770,180 +1697,30 @@ def test_i12_standalone_runtime_without_demo_tree(tmp_path: Path, repo_template:
     )
     assert proc.returncode == 0, proc.stderr
     _assert_no_mutations(cmds)
-    _assert_no_portal_refs(cmds)
+    _assert_only_platform_roots(cmds)
 
     # Full deploy builds only the 3 runtime images and applies build + runtime roots.
-    h.update(buckets={}, outputs={"runtime": {}, "support-portal": {}}, build_applied=False)
+    h.update(buckets={}, outputs={"runtime": {}}, build_applied=False)
     proc, cmds = h.run("infra/deploy.sh", env=_rt_env())
     assert proc.returncode == 0, proc.stderr
     assert _builds(cmds) == list(RUNTIME_IMAGES)
     assert len(_tf(cmds, "apply", "build")) == 1 and len(_tf(cmds, "apply", "runtime")) == 1
     assert h.baselines("runtime")
-    _assert_no_portal_refs(cmds)
+    _assert_only_platform_roots(cmds)
 
     # Repeat --incremental is a no-op; editing mcp rebuilds only mcp.
     proc, cmds = h.run("infra/deploy.sh", "--incremental", env=_rt_env())
     assert proc.returncode == 0 and _builds(cmds) == [] and _tf(cmds, "apply") == []
-    _assert_no_portal_refs(cmds)
+    _assert_only_platform_roots(cmds)
 
     h.edit("mcp/src/retcon_mcp/_internal/client.py", "X = 9\n")
     proc, cmds = h.run("infra/deploy.sh", "--incremental", env=_rt_env())
     assert proc.returncode == 0 and _builds(cmds) == ["mcp"]
     assert len(_tf(cmds, "apply", "runtime")) == 1
-    _assert_no_portal_refs(cmds)
+    _assert_only_platform_roots(cmds)
 
     # Teardown works without demo/.
     proc, cmds = h.run("infra/teardown.sh", "--yes", "--runtime-only", env=_rt_env())
     assert proc.returncode == 0, proc.stderr
     assert len(_tf(cmds, "destroy", "runtime")) == 1 and _tf(cmds, "destroy", "build") == []
-    _assert_no_portal_refs(cmds)
-
-
-def test_workflow_portal_outside_cwd_and_spaces(tmp_path: Path, repo_template: Path) -> None:
-    """Workflow test: portal wrapper resolves shared tooling/roots/manifest from outside cwd with spaces."""
-    h = DeployHarness(tmp_path, repo_template, repo_name="repo with spaces")
-    outside = tmp_path / "outside dir" / "nested cwd"
-    outside_alt = tmp_path / "other cwd"
-    outside.mkdir(parents=True)
-    outside_alt.mkdir(parents=True)
-    rel_state = "rel state/deploy"
-    portal_root = str(h.repo / "demo/infra/terraform/live/support-portal")
-    build_root = str(h.repo / "infra/terraform/live/build")
-    manifest_path = str(h.repo / "demo/infra/support-portal.example.yaml")
-
-    assert not (h.repo / "demo/infra/build-images.sh").exists()
-    assert not (h.repo / "infra/portal-deploy.sh").exists()
-    assert not (h.repo / "infra/support-portal.example.yaml").exists()
-
-    # Deletion guard on portal root is still enforced without --allow-deletions.
-    with _SeedServer(h):
-        h.update(
-            plan_queue={"support-portal": [_del_plan("google_cloud_run_v2_service.web")]},
-            retcon_apply_queue=[_apply_resp(True, "1111111111111111")],
-        )
-        proc, cmds = h.run(
-            "demo/infra/portal-deploy.sh",
-            env=_pt_env(RETCON_DEPLOY_STATE_DIR=rel_state),
-            cwd=outside,
-        )
-        assert proc.returncode != 0 and "--allow-deletions" in proc.stderr
-        assert _tf(cmds, "apply", "support-portal") == []
-
-        # Full deploy from outside cwd resolves shared build-images.sh, build root, portal root, manifest.
-        h.update(retcon_apply_queue=[_apply_resp(True, "1111111111111111")])
-        proc, cmds = h.run(
-            "demo/infra/portal-deploy.sh",
-            env=_pt_env(RETCON_DEPLOY_STATE_DIR=rel_state),
-            cwd=outside,
-        )
-        assert proc.returncode == 0, proc.stderr
-        assert _builds(cmds) == list(PORTAL_IMAGES)
-        assert all(
-            not any(f.startswith(("demo/infra/", "infra/")) for f in s["files"])
-            for s in h.read_state()["submitted"]
-        )
-        tf_roots = {_tf_chdir(c) for c in cmds if c["tool"] == "terraform"}
-        assert tf_roots == {portal_root} or tf_roots == {build_root, portal_root}
-        ra = next(c for c in cmds if c["tool"] == "go" and "apply" in c["args"])
-        assert manifest_path in ra["args"]
-
-    # Caller-relative state dir received the baseline (not repo/.retcon or demo/infra).
-    caller_state = outside / rel_state
-    assert sorted(caller_state.glob("support-portal-*.json"))
-    assert h.baselines("support-portal") == []
-
-    # Repeat --incremental from outside cwd with caller-relative state dir is a no-op.
-    proc, cmds = h.run(
-        "demo/infra/portal-deploy.sh",
-        "--incremental",
-        env=_pt_env(RETCON_DEPLOY_STATE_DIR=rel_state),
-        cwd=outside,
-    )
-    assert proc.returncode == 0 and _builds(cmds) == [] and _tf(cmds, "apply") == []
-
-    # Both portal commands agree on backend, portal root, and TF_DATA_DIR with caller-relative state.
-    iso_prefix = "retcon/runs/sp1-a1b2/support-portal"
-    iso_env = _pt_env(
-        RETCON_TFSTATE_PREFIX=iso_prefix,
-        RETCON_PORTAL_PREFIX="sp1-a1b2",
-        RETCON_PORTAL_DATABASE="sp1-a1b2",
-        RETCON_DEPLOY_STATE_DIR=rel_state,
-    )
-    proc, cmds = h.run("demo/infra/portal-deploy.sh", "--plan-only", env=iso_env, cwd=outside)
-    assert proc.returncode == 0, proc.stderr
-    dep_init = _tf(cmds, "init", "support-portal")[0]
-    assert _tf_chdir(dep_init) == portal_root
-    assert f"-backend-config=prefix={iso_prefix}" in dep_init["args"]
-    assert dep_init["tf_data_dir"].startswith(str(caller_state / "tfdata" / "support-portal-"))
-
-    proc, cmds = h.run("demo/infra/portal-teardown.sh", "--pause", env=iso_env, cwd=outside)
-    assert proc.returncode == 0, proc.stderr
-    td_init = _tf(cmds, "init", "support-portal")[0]
-    assert _tf_chdir(td_init) == portal_root
-    assert f"-backend-config=prefix={iso_prefix}" in td_init["args"]
-    assert td_init["tf_data_dir"] == dep_init["tf_data_dir"]
-
-    # Default repo-relative state dir matches across distinct outside working directories.
-    iso_default = {k: v for k, v in iso_env.items() if k != "RETCON_DEPLOY_STATE_DIR"}
-    proc, cmds = h.run("demo/infra/portal-deploy.sh", "--plan-only", env=iso_default, cwd=outside)
-    assert proc.returncode == 0, proc.stderr
-    def_init = _tf(cmds, "init", "support-portal")[0]
-    assert def_init["tf_data_dir"].startswith(
-        str(h.repo / ".retcon" / "deploy-state" / "tfdata" / "support-portal-")
-    )
-    proc, cmds = h.run("demo/infra/portal-teardown.sh", "--pause", env=iso_default, cwd=outside_alt)
-    assert proc.returncode == 0, proc.stderr
-    assert _tf(cmds, "init", "support-portal")[0]["tf_data_dir"] == def_init["tf_data_dir"]
-
-    # --destroy targets only demo/infra/terraform/live/support-portal.
-    proc, cmds = h.run(
-        "demo/infra/portal-teardown.sh", "--destroy", "--yes", env=iso_default, cwd=outside_alt
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert not _STALE_PORTAL_REF_RE.search(proc.stdout)
-    destroy_cmds = _tf(cmds, "destroy")
-    assert len(destroy_cmds) == 1 and _tf_chdir(destroy_cmds[0]) == portal_root
-
-
-def test_workflow_cross_stack_invalidation_isolation(
-    harness: DeployHarness, inputs_mod: Any, tmp_path: Path
-) -> None:
-    """Workflow test: portal-only edits keep runtime eligible; shared edits block both stacks."""
-    harness.update(
-        buckets={BUCKET: True},
-        ar_repos={AR_REPO: True},
-        build_applied=True,
-        outputs={"runtime": _rt_outs("a"), "support-portal": _pt_outs("a")},
-    )
-    _seed_runtime_baseline(harness, inputs_mod, tmp_path / "seed-rt", "a")
-    _seed_portal_baseline(harness, inputs_mod, tmp_path / "seed-pt", "a")
-
-    cases = (
-        ("demo/infra/terraform/live/support-portal/main.tf", "\n# edit\n", True, False),
-        ("demo/infra/portal-deploy.sh", "\n# edit\n", True, False),
-        ("demo/infra/support-portal.example.yaml", "\n# edit\n", True, False),
-        ("infra/deploy.sh", "\n# edit\n", False, True),
-        ("infra/terraform/live/runtime/main.tf", "\n# edit\n", False, True),
-        ("infra/terraform/modules/retcon/main.tf", "\n# edit\n", False, False),
-        ("infra/deploy-common.sh", "\n# edit\n", False, False),
-    )
-    for rel, suffix, rt_ok, pt_ok in cases:
-        orig = harness.edit(rel, suffix)
-        try:
-            pr, cr = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
-            assert (pr.returncode == 0) is rt_ok, (rel, pr.stderr)
-            assert _builds(cr) == [] and _tf(cr, "apply") == [], rel
-            pp, cp = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
-            assert (pp.returncode == 0) is pt_ok, (rel, pp.stderr)
-            assert _builds(cp) == [] and _tf(cp, "apply") == [], rel
-            if not pt_ok:
-                assert not _STALE_PORTAL_REF_RE.search(pp.stderr), (rel, pp.stderr)
-        finally:
-            harness.restore(rel, orig)
-
-    # Image-only portal UI edit still rebuilds only portal-web while runtime stays a no-op.
-    harness.edit("dashboard/web/src/support/supportOnly.ts", "export const s9 = 9;\n")
-    pr, cr = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
-    assert pr.returncode == 0 and _builds(cr) == [] and _tf(cr, "apply") == []
-    pp, cp = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
-    assert pp.returncode == 0 and _builds(cp) == ["portal-web"]
+    _assert_only_platform_roots(cmds)

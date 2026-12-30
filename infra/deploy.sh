@@ -286,8 +286,55 @@ if [[ "${INCREMENTAL}" == true ]]; then
     exit 1
   fi
 
-  deploy_execute_incremental "${RUNTIME_DIR}" "infra/terraform/live/runtime" "runtime" \
-    "./infra/deploy.sh" "${EVAL_FILE}" "${SETTINGS_FILE}" "" "${SCOPE_ARGS[@]}"
+  DIGESTS_FILE="" FINGERPRINTS_FILE=""
+  if [[ -n "${EVAL_BUILD_CSV}" ]]; then
+    DIGESTS_FILE="$(mktemp "${DEPLOY_TMP_DIR}/digests.XXXXXX")"
+    FINGERPRINTS_FILE="$(mktemp "${DEPLOY_TMP_DIR}/fingerprints.XXXXXX")"
+    echo "[incremental] Building changed image(s): ${EVAL_BUILD_CSV} (concurrency=${BUILD_CONCURRENCY})..."
+    deploy_run_build "${BUILD_CONCURRENCY}" "${DIGESTS_FILE}" "${FINGERPRINTS_FILE}" --images "${EVAL_BUILD_CSV}"
+    deploy_load_py merge-images --current-json "${CURRENT_IMAGES_JSON}" --built-file "${DIGESTS_FILE}"
+  else
+    echo "[incremental] All runtime images match verified baseline; skipping Cloud Build (0 builds)."
+    deploy_load_py merge-images --current-json "${CURRENT_IMAGES_JSON}"
+  fi
+
+  deploy_tf_plan_capture "${RUNTIME_DIR}" "infra/terraform/live/runtime"
+  if [[ "${DEPLOY_LAST_PLAN_HAS_CHANGES}" != "true" ]]; then
+    if [[ -n "${CHANGED_CSV}" ]]; then
+      echo "Error: image digest(s) changed (${CHANGED_CSV}) but terraform plan reported no changes." >&2
+      echo "Refusing to update baseline. Run a full deployment to inspect state: ./infra/deploy.sh" >&2
+      exit 1
+    fi
+    if [[ -n "${EVAL_BUILD_CSV}" ]]; then
+      deploy_record_write "${EVAL_FILE}" "${DIGESTS_FILE}" "${FINGERPRINTS_FILE}" "${SETTINGS_FILE}" "${SCOPE_ARGS[@]}"
+      echo "Incremental runtime rollout: no-op (rebuilt ${EVAL_BUILD_CSV} produced identical digest(s); 0 applies)."
+    else
+      echo "Incremental runtime rollout: no-op (0 builds, 0 applies)."
+    fi
+    exit 0
+  fi
+
+  CHECK_ERR=""
+  if ! CHECK_ERR="$(python3 "${DEPLOY_PLAN_PY}" check-incremental "${DEPLOY_LAST_PLAN_JSON}" \
+    --stack runtime \
+    --current-images-json "${CURRENT_IMAGES_JSON}" \
+    --expected-images-json "${EXPECTED_IMAGES_JSON}" \
+    --changed-images-json "${CHANGED_IMAGES_JSON}" 2>&1 >/dev/null)"; then
+    rm -f "${DEPLOY_LAST_PLAN_FILE}" "${DEPLOY_LAST_PLAN_JSON}"
+    echo "Error: incremental rollout aborted — saved Terraform plan for infra/terraform/live/runtime contains disallowed or unexpected changes:" >&2
+    printf '%s\n' "${CHECK_ERR}" >&2
+    echo "No resources were modified. Review the plan above and run a full deployment instead: ./infra/deploy.sh" >&2
+    exit 1
+  fi
+  rm -f "${DEPLOY_LAST_PLAN_JSON}"
+  DEPLOY_LAST_PLAN_JSON=""
+
+  # Mark baseline pending strictly after plan validation succeeds and right before apply.
+  python3 "${DEPLOY_INPUTS_PY}" record-begin "${SCOPE_ARGS[@]}" >/dev/null
+  deploy_tf_apply_saved "${RUNTIME_DIR}" "${DEPLOY_LAST_PLAN_FILE}"
+  deploy_record_write "${EVAL_FILE}" "${DIGESTS_FILE}" "${FINGERPRINTS_FILE}" "${SETTINGS_FILE}" "${SCOPE_ARGS[@]}"
+  echo ""
+  echo "Incremental runtime deployment complete (updated images: ${CHANGED_CSV})."
   exit 0
 fi
 
