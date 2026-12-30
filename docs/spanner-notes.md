@@ -2,13 +2,25 @@
 
 Record verified Cloud Spanner behavior here before building on it. Always note how each fact was checked (real instance or public docs).
 
+## Reading the evidence
+
+These notes describe the schema, clients, and experiments **at the milestone tested**. For current DDL, use the [schema guide](../schema/README.md) and [core migration](../schema/migrations/0001_retcon_core.sql), not the historical SQL examples below.
+
+- **Storage:** The current graph is `retcon.RetconGraph`. The only Retcon queue is `retcon_HandoffQueue`, a top-level, non-interleaved queue paired transactionally with `retcon.Handoffs` (M6.1).
+- **Recovery:** External actions and escrow were retired in M11. The drift detector and Change Stream requirement were removed in M12. The M11.5 and M12.4 probes still matter for legacy object dependencies. Seven-day MVCC version retention is independent of Change Streams.
+- **Tracked access:** Since M13, callers use [retcon-mcp](../mcp/README.md). Python SDK examples record earlier tests of the engine now private to the server, not a supported client API. See [D34–D38](decisions.md) for the cutovers.
+
 ## Checked on a real instance
+
+### Temporary instance setup
+
+The Spanner Admin API requires a display name of 4–30 characters, separate from the instance ID. Verified against the live API during the M13 documentation refresh: `gcloud spanner instances create` rejected a longer `--description` with `INVALID_ARGUMENT` on `instance.display_name`.
 
 ### M0 (Foundation & Schema Validation)
 
 Checked on a regional Cloud Spanner Enterprise instance (`200` processing units, `europe-west1`, `--default-backup-schedule-type=NONE`):
 
-- Both `schema/migrations/0001_retcon_core.sql` and `demo/schema/support_swarm.sql` apply cleanly in a single `CreateDatabase` DDL operation: commit-timestamp columns, `CREATE QUEUE` (`HandoffQueue`, `ActionQueue`) interleaved in parent tables with `JSON` payload, `CREATE PROPERTY GRAPH` (`RetconGraph`, `SupportGraph`), `CREATE CHANGE STREAM` (`RetconChanges` with `retention_period='7d'` and `value_capture_type='NEW_ROW_AND_OLD_VALUES'`), `ARRAY<FLOAT32>(vector_length=>768)`, and `ALTER DATABASE ... SET OPTIONS (version_retention_period = '7d')`.
+- The M0 versions of `schema/migrations/0001_retcon_core.sql` and `demo/schema/support_swarm.sql` applied cleanly in a single `CreateDatabase` DDL operation: commit-timestamp columns, `CREATE QUEUE` (`HandoffQueue`, `ActionQueue`) interleaved in parent tables with `JSON` payload, `CREATE PROPERTY GRAPH` (`RetconGraph`, `SupportGraph`), `CREATE CHANGE STREAM` (`RetconChanges` with `retention_period='7d'` and `value_capture_type='NEW_ROW_AND_OLD_VALUES'`), `ARRAY<FLOAT32>(vector_length=>768)`, and `ALTER DATABASE ... SET OPTIONS (version_retention_period = '7d')`.
 - `GRAPH RetconGraph` and `GRAPH SupportGraph` GQL queries execute and return expected node/edge properties.
 - Queue tables (`HandoffQueue`) accept `INSERT`, `SELECT`, and `DELETE` via SQL.
 - `RECEIVE_<Queue>(...)` must run over `ExecuteStreamingSql` — unary `ExecuteSql` fails with `INVALID_ARGUMENT: Queue receive queries must be executed via ExecuteStreamingSql` (so `gcloud spanner databases execute-sql` cannot invoke `RECEIVE_*`, whereas Go/Python client streaming query APIs can).
@@ -44,7 +56,7 @@ Checked on the real Cloud Spanner Enterprise instance via `withdb` integration t
 - Single-use MVCC historical reads at `spanner.ReadTimestamp(ci.Add(-time.Microsecond))` and `spanner.ReadTimestamp(ci)` return exact pre- and post-commit versions (or `codes.NotFound` when absent before an `INSERT` or after a `DELETE`), allowing 3-way column diffing against `current` read inside the undo `ReadWriteTransaction`.
 - Buffering a `Kind='RETCON'` `AgentSteps` row, new `Handoffs` row (`ReplayOf=<orig>`), and interleaved `spanner.Send("HandoffQueue", ...)` in one `ReadWriteTransaction` works atomically, and the unique null-filtered `HandoffsByReplayOf` index enforces idempotent healing replay.
 
-### M3.4, M4.1 (Escrow Dispatcher & Change Streams)
+### M3.4, M4.1 (Historical: Escrow Dispatcher & Change Streams)
 
 Checked on the real regional Cloud Spanner Enterprise instance (via `withdb` integration tests):
 
@@ -56,8 +68,8 @@ Checked on the real regional Cloud Spanner Enterprise instance (via `withdb` int
 
 Checked on the real regional Cloud Spanner Enterprise instance (`200` processing units, `europe-west1`) via `e2e/` integration and `make check-demo` tests:
 
-- Both race orderings between an agent paused mid-thought (between read and commit) and concurrent containment work as designed under strict serializability (M2.2): when containment quarantines first, `turn.commit()` fails with `QuarantinedError` (I2); when a mid-thought agent commits before quarantine reaches its source row, containment's confirming strong-read sweep catches and quarantines it before marking `CONTAINED` (I5).
-- Under 20 concurrent healthy background agents (~30–40 commits/s on 200 PU, alternating `Customers` reads, `Orders` queries, and `CustomerId`-filtered 768-dim `COSINE_DISTANCE` KNN searches on `AgentMemory`), live containment of a 15-step / 63-row causal cone completes in `< 1s` with zero quarantined healthy steps and healthy throughput >= 80% of the 10s pre-flag baseline.
+- Both race orderings between an agent paused mid-thought (between read and commit) and concurrent containment work as designed under strict serializability (M2.2): when containment quarantines first, `turn.commit()` fails with `QuarantinedError` (I2); when a mid-thought agent commits before quarantine reaches its source row, containment's confirming strong-read sweep catches and quarantines it before marking `CONTAINED` (I5). The [commit race tests](../e2e/tests/test_m2_2_commit_gate_race.py) now exercise `commit_turn` over MCP, where the rejection is `QUARANTINED` with `stop: true`.
+- **Historical pre-M13 throughput:** Under 20 concurrent healthy background agents (~30–40 commits/s on 200 PU, alternating `Customers` reads, `Orders` queries, and `CustomerId`-filtered 768-dim `COSINE_DISTANCE` KNN searches on `AgentMemory`), live containment of a 15-step / 63-row causal cone completes in `< 1s` with zero quarantined healthy steps and healthy throughput >= 80% of the 10s pre-flag baseline. For the MCP path, see the [demo measurements](../demo/README.md#results).
 
 ### Operator Dashboard Read API
 
@@ -77,11 +89,11 @@ Checked on the real regional Cloud Spanner Enterprise instance (`200` processing
 - **Queues (fallback required):**
   - `CREATE QUEUE retcon.HandoffQueue` is **rejected** (both interleaved and non-interleaved): `Unimplemented: queue not yet supported in named schema: retcon.HandoffQueue.`
   - Cross-schema interleaving `CREATE QUEUE retcon_HandoffQueue ... INTERLEAVE IN PARENT retcon.Handoffs ON DELETE CASCADE` is **rejected**: `InvalidArgument: Table/Index/Queue retcon_HandoffQueue cannot INTERLEAVE IN table retcon.Handoffs which is in a different named schema.`
-  - **Fallback decision:** Create queues as **top-level, non-interleaved** objects with the `retcon_` prefix (`CREATE QUEUE retcon_HandoffQueue (...) PRIMARY KEY (HandoffId)` and `retcon_ActionQueue`). Because they are not interleaved in `retcon.Handoffs`/`retcon.Actions`, they do not get automatic `ON DELETE CASCADE` (Retcon writes/cancels them transactionally via `Send`/`Ack`). Verified working with `RECEIVE_retcon_HandoffQueue(max_duration => '2s')`, Go `spanner.Send`/`spanner.Ack`, and Python `txn.send`/`txn.ack` using `"retcon_HandoffQueue"`. In `INFORMATION_SCHEMA.TABLES`, queues appear with `TABLE_SCHEMA = ''`, `TABLE_TYPE = 'QUEUE'`, and `SPANNER_STATE = NULL` (so filtering `TABLE_TYPE = 'BASE TABLE'` excludes them cleanly).
+  - **Fallback decision:** M6 created **top-level, non-interleaved** queues with the `retcon_` prefix (`CREATE QUEUE retcon_HandoffQueue (...) PRIMARY KEY (HandoffId)` and the now-retired `retcon_ActionQueue`). The handoff queue has no automatic `ON DELETE CASCADE` from `retcon.Handoffs`; Retcon sends and cancels messages transactionally via `Send`/`Ack`. Verified working with `RECEIVE_retcon_HandoffQueue(max_duration => '2s')`, Go `spanner.Send`/`spanner.Ack`, and Python `txn.send`/`txn.ack` using `"retcon_HandoffQueue"`. In `INFORMATION_SCHEMA.TABLES`, queues appear with `TABLE_SCHEMA = ''`, `TABLE_TYPE = 'QUEUE'`, and `SPANNER_STATE = NULL` (so filtering `TABLE_TYPE = 'BASE TABLE'` excludes them cleanly).
 - **Property graphs (supported in named schema):** `CREATE PROPERTY GRAPH retcon.RetconGraph` over `retcon.*` tables works directly (including unaliased `retcon.AgentSteps` node declarations referenced via `REFERENCES AgentSteps`), as does `GRAPH retcon.RetconGraph MATCH (...)` (and top-level `CREATE PROPERTY GRAPH RetconGraph` over `retcon.*` also works). `INFORMATION_SCHEMA.PROPERTY_GRAPHS` reports `PROPERTY_GRAPH_SCHEMA = 'retcon'`, `PROPERTY_GRAPH_NAME = 'RetconGraph'`.
-- **Change streams (fallback required):**
+- **Change streams (historical M6 fallback, no longer required):**
   - `CREATE CHANGE STREAM retcon.RetconChanges ...` is **rejected**: `Unimplemented: change stream not yet supported in named schema: retcon.RetconChanges.`
-  - **Fallback decision:** Keep the change stream at the **top level** (`CREATE CHANGE STREAM RetconChanges FOR retcon.Incidents, app.Assets OPTIONS (...)`). Both `CREATE CHANGE STREAM` and `ALTER CHANGE STREAM RetconChanges SET FOR ...` work across default-schema, `retcon.*`, and customer named-schema tables in one stream.
+  - **Fallback decision:** M6 kept the change stream at the **top level** (`CREATE CHANGE STREAM RetconChanges FOR retcon.Incidents, app.Assets OPTIONS (...)`). Both `CREATE CHANGE STREAM` and `ALTER CHANGE STREAM RetconChanges SET FOR ...` work across default-schema, `retcon.*`, and customer named-schema tables in one stream.
   - Reading uses top-level `READ_RetconChanges(...)` (`retcon.READ_RetconChanges(...)` fails with `InvalidArgument: Table-valued function not found: retcon.READ_RetconChanges`).
   - `data_change_record.table_name` emits unqualified names for default-schema tables (e.g. `"Actions"`, `"AllTypes"`) and `schema.table` for named-schema tables (e.g. `"retcon.Incidents"`, `"app.Assets"`), matching Retcon's canonical table-name format.
   - `INFORMATION_SCHEMA.CHANGE_STREAM_TABLES` exposes separate `TABLE_SCHEMA` (`""`, `"app"`, `"retcon"`) and `TABLE_NAME` columns.
@@ -104,7 +116,7 @@ Checked on the real regional Cloud Spanner Enterprise instance (`200` processing
 - Change streams still emit written `HIDDEN` columns in `mods[].new_values`.
 - `INFORMATION_SCHEMA.COLUMNS` exposes `HIDDEN` columns with `IS_GENERATED = 'NEVER'` and a `BOOL` column `IS_HIDDEN` (`true`/`false`, **not** `'YES'`/`'NO'`).
 - `CREATE PROPERTY GRAPH ... PROPERTIES (..., RetconStepId, RetconCommitTs)` and GQL queries referencing those columns (with explicit aliases when selecting the same property from multiple node variables) succeed cleanly when `RetconStepId` and `RetconCommitTs` are `HIDDEN` columns (verified on the live 200 PU Enterprise instance during `support-swarm` brownfield attach).
-- `UpdateDatabaseDdl` executes the full 44-statement `retcon attach` batch and ordered `retcon detach` batches (`DROP CHANGE STREAM`, `DROP PROPERTY GRAPH`, `DROP QUEUE`, `DROP INDEX`, interleaved + standalone `DROP TABLE`, `DROP SCHEMA`, and `ALTER TABLE ... DROP COLUMN`) cleanly on populated databases without recreating the database or losing customer rows (verified via `TestM6_4_AttachInspectDetachLifecycle` and live `support-swarm` rollout).
+- In M6.4, `UpdateDatabaseDdl` executed the then-current 44-statement `retcon attach` batch and ordered `retcon detach` batches (`DROP CHANGE STREAM`, `DROP PROPERTY GRAPH`, `DROP QUEUE`, `DROP INDEX`, interleaved + standalone `DROP TABLE`, `DROP SCHEMA`, and `ALTER TABLE ... DROP COLUMN`) cleanly on populated databases without recreating the database or losing customer rows (verified via `TestM6_4_AttachInspectDetachLifecycle` and live `support-swarm` rollout).
 
 ### M7 Pre-Flight (Core Table `ADD COLUMN` & `CHECK` Violation Error Code)
 
@@ -172,7 +184,7 @@ Checked on the real regional Cloud Spanner Enterprise instance (`200` processing
 
 ### M10 (Cloud Support Portal Layered DDL & Untracked Named Schema)
 
-- **Layered DDL with two `ALTER CHANGE STREAM` statements:** Applying `schema/migrations/0001_retcon_core.sql`, `demo/schema/support_swarm.sql`, and `demo/schema/support_portal.sql` together in a single `CreateDatabase` call (via `withdb --extra-ddl ... --extra-ddl ...` and `retcon-portal-bootstrap`) succeeds cleanly, including `ALTER TABLE` additions on `Tickets`/`Orders`, four new tracked tables, `CREATE SCHEMA portal` with 10 untracked operational tables (and 7-day `ROW DELETION POLICY` on `portal.IdempotencyKeys`), and `ALTER CHANGE STREAM RetconChanges` expanding the watch list to all 10 business + 4 recovery tables. Checked on the real regional Cloud Spanner Enterprise instance (`200` PU, `europe-west1`).
+- **Historical M10 layered DDL with two `ALTER CHANGE STREAM` statements:** Applying the M10 versions of `schema/migrations/0001_retcon_core.sql`, `demo/schema/support_swarm.sql`, and `demo/schema/support_portal.sql` together in a single `CreateDatabase` call (via `withdb --extra-ddl ... --extra-ddl ...` and `retcon-portal-bootstrap`) succeeded, including `ALTER TABLE` additions on `Tickets`/`Orders`, four new tracked tables, `CREATE SCHEMA portal` with 10 untracked operational tables (and 7-day `ROW DELETION POLICY` on `portal.IdempotencyKeys`), and `ALTER CHANGE STREAM RetconChanges` expanding the watch list to all 10 business + 4 recovery tables. Checked on the real regional Cloud Spanner Enterprise instance (`200` PU, `europe-west1`).
 - **Untracked `portal` schema isolation:** `portal.*` tables carry no `RetconStepId` column and are absent from `retcon.TrackedTables`, so `retcon apply` (10 `_Clean` views, 25 metadata changes) and `retcon-mcp` dynamic catalog discovery ignore them automatically without affecting tracked business tables. Checked via `retcon apply -f infra/support-portal.example.yaml --apply` on a real instance.
 - **Python client multi-query snapshots:** `google-cloud-spanner` raises `ValueError: Cannot re-use single-use snapshot` whenever more than one `execute_sql` runs inside `with database.snapshot() as snap:`; multi-query read paths (including helper lookups like `_load_active_quarantines`) must use `database.snapshot(multi_use=True)`. Checked against the real instance during M10 integration testing.
 
@@ -204,7 +216,7 @@ Checked on the real `200` PU regional Cloud Spanner Enterprise instance (`europe
 
 - Queues, Spanner Graph, and vector indexes all need Enterprise or Enterprise Plus edition.
 - Queue delivery is at least once. A message lease lasts 10 seconds; extend it with `RENEWLEASE_<Queue>`. Receiving needs a strong read. Keep payloads under 4 KB.
-- After DML uses `PENDING_COMMIT_TIMESTAMP()` on a table, that table can't be read again in the same transaction. So the commit path must do its quarantine check first and write timestamps last.
+- After DML uses `PENDING_COMMIT_TIMESTAMP()` on a table, that table can't be read again in the same transaction. The MCP commit path uses buffered mutations, not DML. For the write-only timestamp marker exposed to callers, see the [MCP contract](contracts.md#141-write-only-commit-timestamp-marker-d38-m133).
 - `version_retention_period` defaults to 1 hour. The 7-day window in the design has to be set explicitly.
 - Database IDs are 2 to 30 characters.
 - Instances under 1 node allow 10 databases per 100 processing units, and 1 node and larger allow 100.

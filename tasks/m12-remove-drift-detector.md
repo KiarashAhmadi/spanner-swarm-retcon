@@ -1,6 +1,8 @@
 # M12 — Remove the drift detector
 
-Retcon recovers **tracked agent work**, not arbitrary database activity. The SDK and MCP server record lineage at commit time. The Coordinator uses that lineage to find the blast radius and Spanner MVCC to repair affected rows. Neither operation needs a Change Stream consumer.
+Retcon recovers **tracked agent work**, not arbitrary database activity. Since [M13](m13-fold-sdk-into-mcp.md), `retcon-mcp` records turn lineage at commit time. The coordinator uses that lineage to find the blast radius and Spanner MVCC to repair affected rows. Neither operation needs a Change Stream consumer.
+
+The [detector cutover runbook](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook) separates stopping the worker from optional, owner-approved cleanup of legacy streams and drift tables.
 
 **Remove:** `retcon-detector`, external-write classification, drift reporting, external-mutation alerts, detector webhooks, quarantine Pub/Sub notifications, and the requirement for `RetconChanges`. Do not move the watcher into another service. Direct writes outside Retcon will not be monitored; their read dependencies cannot be reconstructed.
 

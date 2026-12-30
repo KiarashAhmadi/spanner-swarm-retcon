@@ -1,6 +1,8 @@
 # M13 — Fold `sdk/` into `mcp/` as private internals
 
-Retcon exposes tracked Cloud Spanner access solely through `retcon-mcp`, not a standalone public Python SDK. Under D29, agents already reach Spanner only through `retcon-mcp`; this milestone extends that boundary to all tracked callers (including trusted `IMPORT` and `HUMAN` writers) and folds the snapshot, lineage, row-key, catalog, and commit-gate engine from `sdk/` into private internals of `retcon_mcp`. No Cloud Spanner schema changes or data migrations are required.
+**Complete through M13.6 ([D38](../docs/decisions.md)).** All tracked callers, including trusted `IMPORT` and `HUMAN` writers, now use [retcon-mcp](../mcp/README.md). The server owns the private Python engine; the standalone SDK is gone. No Cloud Spanner schema change or data migration was required.
+
+See the [tracked-gateway contracts](../docs/contracts.md#16-m13-tracked-gateway-contracts-d38) for the portal, demo and smoke fixtures, and the [M13 cutover runbook](../infra/README.md#folding-the-sdk-into-mcp-m13-cutover-runbook) for rollout and rollback.
 
 **Remove:** the standalone `sdk/` directory, the `retcon-sdk` package (and obsolete untracked local `sdk/uv.lock`), the public `retcon` Python import, the `Turn.commit(in_transaction=...)` external hook (replaced by a narrow, typed, server-private D31 pending-turn completion participant), the repo-root build context and inline `MCP_CLOUDBUILD_YAML` in `infra/deploy_inputs.py` for `mcp/Dockerfile` (note: `write_root_cloudbuild` was already removed prior to M13), `sdk/` installation from `demo/Dockerfile`, and `sdk/` targets and references from `Makefile` and active documentation.
 

@@ -1,12 +1,16 @@
 # Infrastructure & Customer Onboarding
 
-Declarative infrastructure, Terraform modules, and deployment wrappers for running Retcon on Google Cloud Spanner and Cloud Run (D11, D12, D14, D27, D28, D29, D30).
+Deploy the Go control plane, dashboard and [Retcon MCP gateway](../mcp/README.md) to Cloud Run using Terraform and immutable Cloud Build images. The [Cloud Support Portal](#cloud-support-portal-isolated-stack-m10) has its own database and Terraform root.
 
 Never commit real GCP project IDs, instance names, emails, credentials, or internal URLs. Keep local settings in git-ignored `.env`, `retcon.yaml`, and `*.tfvars` files.
 
 ## Prerequisites & Environment Variables
 
-Required tools: `gcloud`, `terraform` (`>= 1.10.0`), `go`, and `python3`.
+Run commands from the repository root with Bash, `gcloud`, Terraform (`>= 1.10.0`), Go, Python 3, and `uv` (portal bootstrap and tests). Both the Cloud CLI and Application Default Credentials need access to the intended project.
+
+**Before any cloud operation**, verify the project and instance in the private `.env` against the Terraform backend configuration and the resolved database manifest. Stop if the target is ambiguous or differs. Load the verified values (`set -a; source .env; set +a`), export `CLOUDSDK_CORE_PROJECT="$RETCON_SPANNER_PROJECT"`, and pass `--project="$RETCON_SPANNER_PROJECT"` to `gcloud`. Never use the CLI default to select a project. For testing, use [isolated run-owned stacks](#isolated-run-owned-verification-stacks-m132m136), not the default production or shared roots.
+
+Example private settings:
 
 ```bash
 export RETCON_SPANNER_PROJECT="<your-gcp-project>"
@@ -32,28 +36,25 @@ Retcon requires a Cloud Spanner **Enterprise** edition instance (for Spanner Que
 > **Quota note:** At 200 processing units, Cloud Spanner permits up to 20 queues per instance (and 20 databases). Because each attached Retcon database creates 1 top-level queue (`retcon_HandoffQueue`), up to 20 Retcon databases fit concurrently on a 200 PU instance.
 
 ```bash
-./infra/spanner-create.sh     # creates a 200 PU Enterprise instance if absent
-./infra/spanner-delete.sh     # deletes the Spanner instance explicitly
+./infra/spanner-create.sh     # first-time provisioning only; creates a 200 PU Enterprise instance if absent
 ```
 
 ## Step 2: Declarative Database Onboarding (`retcon.yaml` & `retcon apply`)
 
 Start from [retcon.example.yaml](retcon.example.yaml), copy it to a git-ignored `retcon.yaml` at the repo root, and declare your target Spanner databases, tracked tables, per-table recovery policies (`MVCC_RESTORE`, `APPEND_REVERSAL`, `DELTA_RECONCILE`, `REVIEW_ALWAYS`, `READ_ONLY_TRACKED`), `_Clean` views, guard SQL rules, and operator-registered named queries (`queries:`, synced to `retcon.NamedQueries` and exposed by `retcon-mcp` as `run_<name>`, D32).
 
-Preview and apply schema + metadata changes without dropping or recreating any customer database:
+The example names two demo databases; replace **both** `id` and `database` for each target and remove unused entries. The databases and business tables must already exist. `deploy.sh` reads the registry but does **not** run `retcon apply`. Preview schema and metadata changes, review the targets and plan, then apply:
 
 ```bash
-cd controlplane
-go run ./cmd/retcon apply -f ../retcon.yaml --dry-run
-go run ./cmd/retcon apply -f ../retcon.yaml --apply
+(cd controlplane && go run ./cmd/retcon apply -f ../retcon.yaml --dry-run)
+(cd controlplane && go run ./cmd/retcon apply -f ../retcon.yaml --apply)
 ```
 
 To upgrade an already-attached Retcon database in place with additive core-schema changes:
 
 ```bash
-cd controlplane
-go run ./cmd/retcon upgrade --database="$RETCON_DATABASE" --dry-run
-go run ./cmd/retcon upgrade --database="$RETCON_DATABASE" --apply
+(cd controlplane && go run ./cmd/retcon upgrade --database="$RETCON_DATABASE" --dry-run)
+(cd controlplane && go run ./cmd/retcon upgrade --database="$RETCON_DATABASE" --apply)
 ```
 
 `retcon registry -f retcon.yaml` emits the resolved database list as a JSON array consumed by both the coordinator (`RETCON_REGISTRY`) and `infra/terraform/live/runtime` (`TF_VAR_databases`), keeping one source of truth.
@@ -79,7 +80,7 @@ Deploys the full Retcon control plane from digest-pinned container images (never
 
 - **`retcon-coordinator`**: Cloud Run service (`min=0`, `max=2`, `/health` probes) configured with `RETCON_REGISTRY`. Has zero direct Spanner IAM; impersonates each per-database runtime service account via the IAM Credentials API (`iamcredentials.googleapis.com`).
 - **`retcon-dashboard`**: IAP-protected Cloud Run service (`iap_enabled = true`, `min=0`, `max=2`, `256Mi`) serving the operator SPA and reverse-proxying `/api/*` to the coordinator with OIDC and server-side identity stamping.
-- **`retcon-mcp`**: Cloud Run service (`min=0`, `max=2`) exposing the Retcon Spanner MCP server over streamable HTTP at `/mcp` (`GET /health`). Always deployed, because it is the only path agents have to Spanner (D29); `mcp_image` is a required input. Runs with `RETCON_MCP_AUTH_MODE=cloud-run` and trusts Cloud Run's IAM-validated ID token (preferring `X-Serverless-Authorization` over `Authorization`), so the module forbids `allUsers` and `allAuthenticatedUsers` in `mcp_invokers` and enforces per-principal `mcp_agent_bindings` (whose keys are automatically granted `roles/run.invoker`, with `RETCON` forbidden in `kinds`).
+- **`retcon-mcp`**: Cloud Run service (`min=0`, `max=2`) exposing the Retcon Spanner MCP server over streamable HTTP at `/mcp` (`GET /health`). Required for every tracked caller, including trusted `IMPORT` and `HUMAN` writers (D38). Supply `mcp_image` and select one registered database with `RETCON_MCP_DATABASE_ID` (defaults to the runtime's default database). The coordinator's multi-database registry does not make MCP a multi-database endpoint. Runs with `RETCON_MCP_AUTH_MODE=cloud-run` and trusts Cloud Run's IAM-validated ID token (preferring `X-Serverless-Authorization` over `Authorization`), so the module forbids `allUsers` and `allAuthenticatedUsers` in `mcp_invokers` and enforces per-principal `mcp_agent_bindings` (whose keys are automatically granted `roles/run.invoker`, with `RETCON` forbidden in `kinds`).
 - **`retcon-guard-<db>` & Cloud Scheduler**: Per-database Cloud Run job (`guard -once`) and per-minute schedule, plus `retcon-coordinator-resume` invoking `POST /v1/resume`. Both obey `schedules_paused`.
 - **Private networking & VPC-SC**: Supports `ingress` (`INGRESS_TRAFFIC_INTERNAL_ONLY` / `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER`), Direct VPC egress (`vpc_egress`), an optional Private Service Connect endpoint for Google APIs (`vpc-sc` or `all-apis`) with a private Cloud DNS zone (`psc_google_apis`), and attachment of the project to an existing VPC Service Controls perimeter (`vpc_sc_perimeter_name`). See [examples/private/main.tf](terraform/examples/private/main.tf).
 
@@ -91,11 +92,13 @@ make check-terraform
 
 Runs `terraform fmt -check -recursive infra/terraform`, `terraform init -backend=false`, and `terraform validate` across both modules, both examples, and all three live roots (requires network access for the HashiCorp provider registry).
 
+Use a clean checkout for validation. A previously initialized root can still refer to its cached GCS backend, even with `-backend=false`. If validation tries to lock remote state, rerun the target with a clean copy of the same [Makefile](../Makefile) and [Terraform sources](terraform/) without cached `.terraform/` directories. Do not recreate a bucket or change live state just to validate the configuration.
+
 ## Step 4: Building Images & Deploying (`deploy.sh` / `teardown.sh`)
 
 > **Standing cloud-only policy ([D38](../docs/decisions.md)):** Do not use local Docker (neither as a prerequisite nor as a fallback). Build all container images in Google Cloud Build via `infra/build-images.sh`, publish them to Artifact Registry, and verify deployments only against live Cloud Run revisions pinned to immutable `@sha256:...` digests. Always source your private `.env` and verify the target GCP project before provisioning, passing `--project="$RETCON_SPANNER_PROJECT"` and exporting `CLOUDSDK_CORE_PROJECT="$RETCON_SPANNER_PROJECT"` (never rely on an arbitrary ambient/default `gcloud` project; stop on mismatch or ambiguity; other projects remain out of scope). Mandatory non-container checks (`make check`, `make check-terraform`, `make check-integration`) still run without local containers and do not substitute for deployed verification.
 
-Because Cloud Run services require pushed images before `live/runtime` can apply, full deployment runs in two Terraform roots separated by `infra/build-images.sh`:
+The default full runtime deployment uses two Terraform roots separated by `infra/build-images.sh`. A non-default `RETCON_TFSTATE_PREFIX` instead checks existing shared infrastructure and skips steps 2–3:
 
 1. Validate configuration and resolve the database registry (`--config` / `RETCON_CONFIG` is resolved relative to the caller's working directory before changing directories, so invalid manifests fail before any paid work).
 2. Ensure the versioned GCS Terraform state bucket (`<project>-retcon-tfstate`, passed via `-backend-config` so no bucket name is committed) and the IAP service identity.
@@ -106,12 +109,14 @@ Because Cloud Run services require pushed images before `live/runtime` can apply
 ```bash
 ./infra/deploy.sh                        # full deployment (reads ./retcon.yaml if present)
 ./infra/deploy.sh --config path/to.yaml  # explicit manifest (resolved relative to caller cwd)
-./infra/deploy.sh --smoke-fixtures       # also deploys smoke SAs (agent/demo/bf) + secondary mcp-b endpoint (requires RETCON_MCP_DATABASE_ID_B)
 ./infra/deploy.sh --plan-only            # read-only preview (no bucket/IAP changes, builds, or apply)
 ./infra/deploy.sh --incremental          # opt-in repeat image-only update against a verified baseline
 ./infra/deploy.sh --concurrency 1        # limit parallel Cloud Build jobs (default: 2)
-./infra/deploy.sh --allow-deletions      # permit terraform apply to destroy or replace resources
 ```
+
+To build just the gateway, run `./infra/build-images.sh --images mcp --env`. [deploy_inputs.py](deploy_inputs.py) stages only the MCP Dockerfile, package metadata, README and source tree from `mcp/`, with [mcp/cloudbuild.yaml](../mcp/cloudbuild.yaml) as the build configuration. The build prints the immutable image reference; it does **not** deploy it or establish an incremental baseline.
+
+**Map build output names before previewing.** `--env` prints `CONTROLPLANE_IMAGE`, `DASHBOARD_IMAGE` and `MCP_IMAGE`; export their values as `RETCON_CONTROLPLANE_IMAGE`, `RETCON_DASHBOARD_IMAGE` and `RETCON_MCP_IMAGE` for the wrappers. `PORTAL_BACKEND_IMAGE` and `PORTAL_WEB_IMAGE` already match. A preview can fill missing values from live outputs. To deploy the reviewed digests without rebuilding, supply the **complete** set (three runtime images or five portal images) and pass `--skip-build`.
 
 Both `live/build` and `live/runtime` use `terraform plan -detailed-exitcode` so no-change plans skip `apply` and plan errors always fail. Before applying either root, `deploy.sh` inspects the saved Terraform plan JSON (`infra/deploy_plan.py`) and aborts without applying if any resource would be deleted or replaced unless `--allow-deletions` (or `RETCON_ALLOW_DELETIONS=true`) is set.
 
@@ -123,7 +128,7 @@ Shared wrapper helpers live in `infra/deploy-common.sh` (validation, Terraform r
 - **Opt-in incremental update (`--incremental`):** for repeat code-only updates against an existing, verified deployment. Keep the default full command for first installs, dependency refreshes (input equality does not prove upstream base images or unpinned packages are unchanged), and configuration changes.
   - Compares working-tree inputs, configuration hashes (raw values are never stored), and live Terraform image outputs against the git-ignored local baseline record under `.retcon/deploy-state/` (override with `RETCON_DEPLOY_STATE_DIR`).
   - Rejects conflicting flags (`--skip-build`, `--allow-deletions`, `--plan-only`, plus `--skip-bootstrap` and `--enable-intake` on the portal) and stops with a reason whenever any non-image input changed (Terraform, schema/migrations, manifest, `retcon` CLI sources, wrapper scripts, IAM/MCP bindings, extra `TF_VAR_*` overrides, or portal bootstrap/seed code). It never silently escalates to a full rollout.
-  - Builds only changed images (zero submissions when unchanged), then validates the saved Terraform plan JSON structurally: only expected in-place container image updates (including `coordinator`/`guard[*]` and `controller`/`worker` fan-out), matching `*_image` outputs, and allowlisted read-only Cloud Run status fields marked `after_unknown` are permitted. Replacements, deletions, creations, IAM edits, moved resources, and unexpected or unknown attribute changes abort before applying. No `-target` flags or direct `gcloud run` updates are used.
+  - Builds only changed images (zero submissions when unchanged), then validates the saved Terraform plan JSON structurally: only expected in-place container image updates (including `coordinator`/`guard[*]`, `mcp`/`mcp-b` on smoke stacks, and `controller`/`worker` fan-out), matching `*_image` outputs, and allowlisted read-only Cloud Run status fields marked `after_unknown` are permitted. Replacements, deletions, creations, IAM edits, moved resources, and unexpected or unknown attribute changes abort before applying. No `-target` flags or direct `gcloud run` updates are used.
   - **Paused runtime stacks:** `live/runtime` does not expose a `schedules_paused` output, so pass `RETCON_SCHEDULES_PAUSED=true` when running `--incremental` against a runtime stack deployed paused (any mismatch fails closed before applying).
 - **Rollback & baseline hygiene:** keep the previous complete set of immutable `@sha256:...` digests and matching configuration. To roll back, run the full wrapper with `--skip-build` and the prior digests and review the plan:
   ```bash
@@ -146,18 +151,11 @@ This applies `schedules_paused = true` on `live/runtime`. Re-run `./infra/deploy
 
 ### Full Teardown
 
-Destroys `live/runtime` and `live/build` via Terraform. Prompts unless `--yes` is passed; leaves Spanner databases, the Spanner instance, and the Terraform state bucket intact unless `--delete-database` is explicitly passed:
-
-```bash
-./infra/teardown.sh
-./infra/teardown.sh --yes
-./infra/teardown.sh --yes --runtime-only  # destroys live/runtime only, keeping shared live/build intact
-./infra/teardown.sh --yes --delete-database
-```
+**Do not use global teardown for verification.** By default `./infra/teardown.sh` destroys both `live/runtime` and `live/build`, including shared build infrastructure. `--runtime-only` keeps `live/build` and is mandatory for non-default state prefixes. The wrapper prompts unless `--yes` is passed and uses auto-approved Terraform destroys. `--delete-database` additionally drops the single database named by `RETCON_DATABASE`; it never drops the instance or state bucket. For test stacks, follow the [reviewed cleanup procedure](#isolated-run-owned-verification-stacks-m132m136).
 
 ## Cloud Support Portal (Isolated Stack, M10)
 
-The interactive all-Gemini Cloud Support Portal (D33) runs in its own Terraform root (`infra/terraform/live/support-portal`, GCS backend prefix `retcon/support-portal`) with `name_prefix = "portal"` and an isolated Spanner database (default `support-portal`). It never modifies `infra/terraform/live/runtime` or existing databases.
+The interactive all-Gemini Cloud Support Portal (D33) runs in its own Terraform root (`infra/terraform/live/support-portal`, GCS backend prefix `retcon/support-portal`) with `name_prefix = "portal"` and an isolated Spanner database (default `support-portal`). It does not apply `live/runtime`. A full rollout creates the portal database if absent or verifies `portal.Meta` ownership before updating an existing one. The defaults are **not** a disposable test stack.
 
 - **Declarative manifest:** [support-portal.example.yaml](support-portal.example.yaml) declares all 10 tracked business tables (`clean_view: true`), `refund-velocity` preview guard, and the `customer_links` named query.
 - **Images:** `./infra/build-images.sh --with-portal` adds `portal-backend` (`demo/cloudbuild.yaml`) and `portal-web` (`dashboard/cloudbuild.support.yaml`); `--portal-only` builds only those two images; `--images <csv>` selects a subset; `--concurrency <n>` bounds parallel Cloud Build jobs (default `2`, option `1`). Default invocations without either flag are unchanged.
@@ -171,10 +169,11 @@ The interactive all-Gemini Cloud Support Portal (D33) runs in its own Terraform 
   ./infra/portal-teardown.sh --destroy     # destroys live/support-portal only; pass --drop-database to also drop the owned DB
   ```
   - Full portal flags: `--skip-build`, `--skip-bootstrap`, `--enable-intake`, `--allow-deletions`, `--concurrency <n>`. Both `live/build` (when initialized) and `live/support-portal` use `-detailed-exitcode` and abort on deletions or replacements unless `--allow-deletions` (or `RETCON_ALLOW_DELETIONS=true`) is set.
+  - **Bootstrap and seed:** `uv run retcon-portal-bootstrap` creates the layered schema and ownership metadata. On existing databases `--seed-only` checks ownership; it does not write tracked seed data. The wrapper calls `POST /internal/seed` on the controller after catalog refresh. `PORTAL_SEED_INVOKERS` defaults to `PORTAL_SEED_IMPERSONATE_SA` or the deployer (`RETCON_INVOKER_EMAIL`); neither web nor worker may seed. `--skip-bootstrap` skips ownership checks and controller seeding, **not** `retcon apply`; use only with a verified, already bootstrapped database. It leaves Terraform intake disabled unless paired with `--enable-intake`.
   - **Terraform-managed MCP catalog refresh:** instead of an out-of-band timestamp update, `portal-deploy.sh` runs `retcon apply -f infra/support-portal.example.yaml --apply --json` and updates `mcp_catalog_revision` (`r<seq>-<digest16>`) only when DDL or MCP-relevant catalog metadata changes (excluding guard rules), applying it **after** metadata changes and strictly **before** seeding/enabling intake. An atomic local marker (`catalog-refresh-*.json` in `.retcon/deploy-state/`) guards interrupted refreshes so the next full rollout retries them (and `--incremental` blocks until cleared). On repeat no-op rollouts, `mcp_catalog_revision` stays stable and MCP is not restarted.
   - **Queue resume safety:** after a full rollout with `PORTAL_SCHEDULES_PAUSED=false`, a `gcloud tasks queues resume` failure aborts the rollout unless `gcloud tasks queues describe` confirms the queue state is `RUNNING`.
   - **Incremental prerequisites:** `portal-deploy.sh --incremental` requires a live stack exposing `mcp_catalog_revision` (non-empty), `intake_enabled`, `schedules_paused`, `queue_name`, and all 5 immutable `*_image` outputs, plus no pending catalog-refresh marker. Older stacks missing those outputs need one reviewed full rollout first. Running a full deploy with `--skip-bootstrap` keeps the baseline only when `bootstrap_seed` and `schema` inputs already match a verified baseline (otherwise it clears the baseline so unexecuted bootstrap/seed edits cannot later use `--incremental`). Omit `PORTAL_SCHEDULES_PAUSED` during `--incremental` to preserve paused or unpaused state; passing an override that differs from live outputs fails closed.
-- **Least-privilege portal service accounts** (all prefixed with `name_prefix`, default `portal`): `portal-web` (`roles/run.invoker` on `portal-controller` only; zero Spanner/coordinator IAM), `portal-controller` (`roles/spanner.databaseUser` on the portal DB only, `roles/cloudtasks.enqueuer` on the portal queue, `roles/iam.serviceAccountUser` on `portal-tasks`), `portal-worker` (zero Spanner IAM; `roles/run.invoker` on `portal-controller` and `portal-mcp` via `mcp_agent_bindings`, plus `roles/aiplatform.user`), `portal-tasks` (`roles/run.invoker` on `portal-worker` only), and `portal-sched` (`roles/run.invoker` on `portal-controller` only).
+- **Least-privilege portal service accounts** (all prefixed with `name_prefix`, default `portal`): `portal-web` (`roles/run.invoker` on `portal-controller` only; zero Spanner/coordinator IAM), `portal-controller` (`roles/run.invoker` on `portal-mcp` for `IMPORT`/`HUMAN` turns, `roles/spanner.databaseUser` on the portal DB only for operational reads and untracked `portal.*` writes, `roles/cloudtasks.enqueuer` on the portal queue, `roles/iam.serviceAccountUser` on `portal-tasks`), `portal-worker` (zero Spanner IAM; `roles/run.invoker` on `portal-controller` and `portal-mcp` via `mcp_agent_bindings`, plus `roles/aiplatform.user`), `portal-tasks` (`roles/run.invoker` on `portal-worker` only), and `portal-sched` (`roles/run.invoker` on `portal-controller` only).
 
 ## Migrating from a Legacy Script-Deployed Stack
 
@@ -200,7 +199,7 @@ Milestone M11 retires external actions, escrow policies, dynamic hold rules, app
 ### Fresh installs vs. upgrades
 
 - **Fresh installs (M11.5+):** `0001_retcon_core.sql` contains no action tables, indexes, queue, graph labels, or change-stream entries for `retcon.Actions`. Skip the upgrade procedure below and follow Steps 1–4 directly.
-- **Demo/disposable stacks (this repository's own GCP project, D35):** Tear down the existing stacks and application databases (`./infra/portal-teardown.sh --destroy --drop-database`, `./infra/teardown.sh --yes --delete-database`, plus any remaining application databases listed in local `retcon.yaml`) using the pre-M11.4 scripts before removing the dispatcher/sink Terraform definitions, keeping the Cloud Spanner instance and Terraform state bucket, then deploy fresh from final M11 code.
+- **Historical demo cutover (D35):** The M11 decision called for rebuilding disposable demo stacks from scratch while retaining the instance and state bucket. It does not authorize tearing down existing stacks or shared infrastructure for current verification.
 - **Existing production/upgraded databases:** Follow the full in-place cutover procedure below on each attached database **before** switching workloads to M11 images.
 
 ### In-place cutover procedure
@@ -240,7 +239,7 @@ Milestone M11 retires external actions, escrow policies, dynamic hold rules, app
    - Remove `escrow:` blocks and any `reversal.mode: ACTION` / `reversal.action_type` fields from `retcon.yaml` (and `support-portal.example.yaml` derivatives). M11 rejects obsolete manifests with migration guidance in both `retcon apply` and `retcon registry`.
    - Deploy the new M11 `controlplane`, `dashboard`, and `mcp` (plus `portal-backend`/`portal-web` if used) images, and review the `terraform plan` separately before applying the removal of dispatcher worker pools, `actions`/`compensations` Pub/Sub topics, publisher IAM grants, and sink/smoke-sink fixtures.
 8. **Run the explicit schema transition (M11.5+).**
-   - `retcon upgrade` stays strictly additive (D20) and never drops action objects; coordinator, SDK, and MCP startup ignore leftover action objects. `retcon attach`, `retcon apply`, and `retcon detach` refuse to modify a database containing legacy action objects until the transition completes.
+   - `retcon upgrade` stays strictly additive (D20) and never drops action objects; coordinator and MCP startup ignore leftover action objects. `retcon attach`, `retcon apply`, and `retcon detach` refuse to modify a database containing legacy action objects until the transition completes.
    - Preview and apply the transition explicitly:
      ```bash
      cd controlplane
@@ -268,7 +267,7 @@ Milestone M12 retires `retcon-detector`, external-write classification, drift re
 | **Workers & runtime paths** | `retcon-detector-<db>` Cloud Run worker pools (`cmd/detector`, `internal/drift`), external-write classification, `retcon.DriftRules` reconciliation, `retcon.DriftEvents` and `retcon.StreamPartitions` writes, and `RetconChanges` watch-list management. | `retcon-coordinator`, `retcon-dashboard`, `retcon-mcp`, `retcon-guard-<db>` (`cmd/guard`), Cloud Scheduler jobs (`resume`, `guard`), quarantine visibility and commit-gate checks (I2), `<Table>_Clean` views (`retcon views`), MVCC diffing and conflict review (I7), internal handoffs (`retcon.Handoffs`, `retcon_HandoffQueue`), healing replay (D6), and `Kind = 'RETCON'` steps (for audit attribution only). |
 | **Alerts & notifications** | New `QUARANTINED_ROW_MUTATED_EXTERNALLY` alert generation, detector webhooks (`-alert-webhook`, `RETCON_ALERT_WEBHOOK`, `alert_webhook_url`), and quarantine Pub/Sub notifications (`-notify-topic`, `RETCON_NOTIFY_TOPIC`, `retcon-quarantine-events`, `portal-quarantine-events`). | Shared `retcon.Alerts` storage and historical alert readability (including pre-M12 `QUARANTINED_ROW_MUTATED_EXTERNALLY` rows), Guard SQL rules (`retcon.GuardRules`), external machine-to-machine triggers (`POST /v1/triggers`, `retcon.GuardTriggers`), and Guard `GUARD_BREACH` alerts and Slack/PagerDuty/webhook delivery. |
 | **HTTP API & dashboard** | `GET /v1/overview` (and `/v1/db/{id}/overview`) drops `total_drift_events`, `recent_drift`, and `partitions` (M12.2). The dashboard removes the drift alert panel, drift-events KPI card, and change-stream partition watermark table. | `GET /v1/alerts`, `open_alerts`, `active_quarantined_rows`, `open_reviews`, `incidents_by_phase`, `total_steps`, `quarantined_steps`, and all remaining coordinator/dashboard routes. |
-| **Manifests, CLI & scripts** | `retcon.yaml` `databases[].drift` is rejected (M12.2) and `databases[].stream` is rejected (M12.4) with migration guidance. `retcon` CLI `--stream` (on `inspect`, `attach`, `detach`) is rejected (M12.4). `RETCON_WORKER_INSTANCES` (`infra/deploy.sh`) and `PORTAL_WORKER_INSTANCES` (`infra/portal-deploy.sh`) are rejected if explicitly set (M12.3). | All other `retcon.yaml` sections (`tables`, `policies`, `guards`, `queries`, etc.), `retcon inspect|attach|detach|upgrade|views|apply|registry`, and `retcon retire-actions` (for pre-M11.5 upgrades). No `retcon retire-drift` subcommand is added, and `retcon attach` / `retcon apply` do not block on leftover drift tables or streams. |
+| **Manifests, CLI & scripts** | `retcon.yaml` `databases[].drift` is rejected (M12.2) and `databases[].stream` is rejected (M12.4) with migration guidance. `retcon` CLI `--stream` (on `inspect`, `attach`, `detach`) is rejected (M12.4). `RETCON_WORKER_INSTANCES` (`infra/deploy.sh`) and `PORTAL_WORKER_INSTANCES` (`infra/portal-deploy.sh`) are rejected if explicitly set (M12.3). | All other `retcon.yaml` sections (`tables`, `policies`, `guards`, `queries`, etc.), the [onboarding and registry commands](../controlplane/README.md), and `retcon retire-actions` (for pre-M11.5 upgrades). No `retcon retire-drift` subcommand is added, and `retcon attach` / `retcon apply` do not block on leftover drift tables or streams. |
 | **Terraform inputs** | `databases[*].detector_args`, `databases[*].detector_env`, `worker_instances`, `worker_cpu`, `worker_memory`, `create_pubsub_topics`, `pubsub_topic_names`, `quarantine_events_topic`, `alert_webhook_url` (M12.3). | All other `modules/retcon` inputs. In `live/support-portal`, `worker_max_instances`, `worker_concurrency`, and the portal AI agent `worker` Cloud Run service are untouched. |
 | **Terraform resources & IAM** | `google_cloud_run_v2_worker_pool.detector`, `google_pubsub_topic.retcon`, `google_pubsub_topic_iam_member.db_runtime_publisher`, and `live/runtime`'s `google_pubsub_subscription.smoke` / `google_pubsub_subscription_iam_member.smoke_subscribers` (M12.3). | `retcon-db-<id>` per-database service accounts and `roles/spanner.databaseUser` (still impersonated by `retcon-coordinator`), `retcon-smoke-agent`, all Cloud Run services/jobs/schedules, and private networking / VPC-SC resources. |
 | **Terraform outputs** | `detector_worker_pool_names`, `pubsub_topics`, and `smoke_subscriptions` (M12.3). | All remaining `modules/retcon` and `live/runtime` outputs (including `database_service_account_emails`, `guard_job_names`, `coordinator_url`, `dashboard_url`, `mcp_url`). |
@@ -278,7 +277,7 @@ Milestone M12 retires `retcon-detector`, external-write classification, drift re
 
 - **Fresh installs (M12.4+):** `0001_retcon_core.sql` contains no `RetconChanges` Change Stream and no `retcon.DriftEvents`, `retcon.DriftRules`, or `retcon.StreamPartitions` tables. `retcon attach` and `retcon apply` create no Change Streams. Skip the rollout below and follow Steps 1–4 directly.
 - **Existing deployments:** Follow the ordered rollout below to stop `*-detector-*` worker pools and update manifests, API clients, images, and Terraform while leaving existing Change Streams and drift tables intact. Treat dropping legacy streams or drift tables as a separate, optional, owner-approved step.
-- **This repository's own GCP project (D37):** Because nothing outside Retcon is deployed there, update `infra/terraform/live/support-portal` in place: stop `portal-detector-support-portal` first, verify zero external subscribers, apply with `--allow-deletions` to destroy the detector worker pool, `portal-quarantine-events` topic, and publisher IAM, and explicitly drop `RetconChanges`, `retcon.DriftEvents`, `retcon.DriftRules`, and `retcon.StreamPartitions` from `support-portal`. Remove `drift:` from local `retcon.yaml`. For verification, run `make check-demo` and a temporary `infra/terraform/live/runtime` stack with `--smoke-fixtures` for `make smoke-deployed`, then destroy `live/runtime` and its two temporary databases.
+- **Historical portal cutover (D37):** The one-time M12 decision to retire the detector, topic, IAM, stream and drift tables in the original portal deployment does not apply to verification runs. Leave existing portal resources untouched and use [isolated fixtures](#isolated-run-owned-verification-stacks-m132m136).
 
 ### Identifying subscribers and shared or custom streams
 
@@ -312,7 +311,7 @@ Before retiring any Pub/Sub topic or altering/dropping any Change Stream, invent
    GROUP BY StreamName
    ORDER BY StreamName;
    ```
-   Because Spanner metadata does not list active readers of a Change Stream, also inspect **Cloud Monitoring** (Spanner change-stream read traffic after stopping the detector), **database IAM** (`gcloud spanner databases get-iam-policy "$RETCON_DATABASE" --instance="$RETCON_SPANNER_INSTANCE"` for principals other than `retcon-db-<id>`), and obtain **explicit owner confirmation** (a paused Dataflow job or batch consumer will not appear in live metrics).
+   Because Spanner metadata does not list active readers of a Change Stream, also inspect **Cloud Monitoring** (Spanner change-stream read traffic after stopping the detector), **database IAM** (`gcloud spanner databases get-iam-policy "$RETCON_DATABASE" --instance="$RETCON_SPANNER_INSTANCE" --project="$RETCON_SPANNER_PROJECT"` for principals other than `retcon-db-<id>`), and obtain **explicit owner confirmation** (a paused Dataflow job or batch consumer will not appear in live metrics).
 
 ### Ordered rollout (stop worker before retiring dependencies)
 
@@ -373,7 +372,7 @@ Milestone M13 makes `retcon-mcp` the sole tracked Cloud Spanner access gateway f
 
 ### Fresh install
 
-1. Verify the target GCP project from private `.env` (`set -a; source .env; set +a; export CLOUDSDK_CORE_PROJECT="$RETCON_SPANNER_PROJECT"`). Provision the required build (`live/build`) and runtime/portal infrastructure in that verified project (using isolated fixtures for verification; see below).
+1. [Verify the project and backend](#prerequisites--environment-variables). For verification, use the existing shared build infrastructure and isolated runtime/portal state as described below.
 2. Bootstrap database ownership and layered DDL (`retcon-portal-bootstrap` without `--seed` for the portal; core + workload DDL for runtime databases).
 3. Register tracked tables, policies, and named queries via `retcon apply` (including `demo_customer_tier` and `demo_support_links` for `support-swarm`, and `customer_links` for `support-portal`).
 4. Build immutable images in Cloud Build (`./infra/build-images.sh --with-portal`) and deploy `retcon-mcp` with the updated `mcp_agent_bindings` (and `PORTAL_MCP_URL` for the portal controller). Verify `mcp_catalog_revision` and exposed MCP tools/bindings before activating consumers.
@@ -386,7 +385,7 @@ Milestone M13 makes `retcon-mcp` the sole tracked Cloud Spanner access gateway f
 1. Capture the current complete set of pinned `@sha256:...` image digests and matching Terraform/manifest configuration for rollback.
 2. Pause intake and drain active work (let in-flight portal operations and open `retcon.PendingTurns` finish or expire).
 3. Stage updated `retcon.NamedQueries` (`retcon apply`) and `mcp_agent_bindings` (including the controller SA's `portal-seed`, `portal-intake`, `portal-rush-seed`, `portal-vip-seed`, and `human-*` bindings with `kinds = ["IMPORT", "HUMAN"]`) **before** activating migrated callers.
-4. Deploy and refresh `retcon-mcp` (preserving `mcp_catalog_revision` and atomic `catalog-refresh-*.json` markers); verify the catalog revision and principal access (`AGENT`/`IMPORT`/`HUMAN`).
+4. MCP discovers tables and named queries at startup. Roll a fresh `retcon-mcp` revision after catalog changes; verify `tools/list` and principal access (`AGENT`/`IMPORT`/`HUMAN`) before switching callers. The portal wrapper manages `mcp_catalog_revision` and atomic `catalog-refresh-*.json` markers; the runtime wrapper does not refresh the catalog automatically.
 5. Review the Terraform plan (`--plan-only`, keeping deletion protections) and switch migrated callers (`portal-controller`, `portal-bootstrap`, and smoke/demo consumers) to the new digest-pinned images.
 6. Verify there are no stuck pending operations in `portal.Meta`, re-enable intake, and resume Cloud Tasks queues and scheduler jobs.
 
@@ -403,10 +402,12 @@ Milestone M13 makes `retcon-mcp` the sole tracked Cloud Spanner access gateway f
 Live verification in the repository's own GCP project runs strictly against **isolated run-owned stacks**, leaving any existing live `portal-*` / `support-portal` stack and shared `retcon/build` infrastructure intact (supported via optional `RETCON_TFSTATE_PREFIX`, `RETCON_NAME_PREFIX` on `deploy.sh`, and `--runtime-only` on `teardown.sh`):
 
 1. **Per-root `TF_DATA_DIR` & skip `live/build`:** Never share one `TF_DATA_DIR` across Terraform roots. Scope `TF_DATA_DIR` per `(root, state_prefix)` under `.retcon/deploy-state/tfdata/` (or `$RETCON_DEPLOY_STATE_DIR`) so workspace `.terraform/` pointers remain untouched. When `RETCON_TFSTATE_PREFIX` is non-default, skip applying `live/build` and fail closed if the shared Artifact Registry repo, build bucket, or `retcon-build` SA are absent.
-2. **State-prefix & name/DB validation:** Reject invalid prefixes (`..`, leading/trailing `/`, `//`), `retcon/build`, and cross-stack defaults (`retcon/support-portal` in `deploy.sh`, `retcon/runtime` in `portal-deploy.sh`). When `RETCON_TFSTATE_PREFIX` is non-default, fail closed unless `name_prefix` is explicitly non-default (`!= retcon` / `!= portal`, matching `^[a-z][a-z0-9-]{0,14}$`), and for `portal-deploy.sh` unless `RETCON_PORTAL_DATABASE != support-portal`. Never reuse a deleted run prefix (avoids Cloud Tasks' 7-day queue-name tombstone and service-account soft-delete quirks).
-3. **Shared project-level resources & ambient `gcloud` guard:** Keep `psc_google_apis.enabled = false`, `vpc_sc_perimeter_name = ""`, and `enable_monitoring_alerts = false` on isolated stacks (unprefixed networking resource names would collide). Serialize isolated runtime and portal `terraform apply`s to avoid transient `ServiceUsage` or project-IAM `etag` contention. On isolated runs, verify the state bucket exists without mutating shared bucket settings or the IAP service identity. Export `CLOUDSDK_CORE_PROJECT="$PROJECT"` alongside `--project` in wrappers and test runs.
-4. **Scoped IAM & 30-char SA limit:** Use short fresh per-run prefixes and DB names (e.g. `m13r-<4hex>` with `m13r-<4hex>-a` / `m13r-<4hex>-b`, and `m13p-<4hex>`) so every service account stays `<= 30` chars (`-db-<id>`, `-mcp-b`, `-smoke-demo`, `-smoke-bf`). The secondary MCP SA (`-mcp-b`) receives `roles/spanner.databaseUser` only on DB B; smoke fixture SAs hold zero Spanner IAM and grant `roles/iam.serviceAccountTokenCreator` only to `var.coordinator_invokers` on smoke stacks. Gate `roles/iam.serviceAccountTokenCreator` on `${name_prefix}-web` SA behind an opt-in default-`false` boolean for isolated portal smoke stacks.
-5. **Manifest & reviewed cleanup:** Pass `--config <run-temp-manifest>` to `deploy.sh` (never repo-root `./retcon.yaml`), and pass `PORTAL_DATABASE_ID` matching the isolated DB to `make smoke-support-portal`. Tear down **only** the run-owned isolated roots via direct reviewed `terraform destroy` with the exact same root-scoped `TF_DATA_DIR` and isolated `-backend-config="prefix=..."` (or `--runtime-only`; never run global `./infra/teardown.sh --yes`, which destroys shared `live/build`). Drop only the run-owned temporary databases (verifying `portal.Meta.owner == 'support-portal'` before dropping the isolated portal DB), and report any resource intentionally left running.
+2. **Separate backend and resource names:** In separate shells, set a fresh `RETCON_TFSTATE_PREFIX` for each stack (e.g. `verify/<run>/runtime` and `verify/<run>/portal`, replacing `<run>`). Never use the defaults, `retcon/build`, `..`, leading/trailing `/` or `//`. Set distinct non-default `RETCON_NAME_PREFIX` (runtime, 1–15 characters) and `RETCON_PORTAL_PREFIX` (portal, 2–15 characters), starting with a lowercase letter and using only lowercase letters, digits and hyphens. Set `RETCON_PORTAL_DATABASE` to a new run-owned database, never `support-portal`. Never reuse a deleted run prefix (Cloud Tasks queue-name tombstones and service-account soft deletion).
+3. **Shared project-level resources & ambient `gcloud` guard:** Keep `psc_google_apis.enabled = false`, `vpc_sc_perimeter_name = ""`, and `enable_monitoring_alerts = false` on isolated stacks (unprefixed networking resource names would collide). Serialize isolated runtime and portal `terraform apply`s to avoid transient `ServiceUsage` or project-IAM `etag` contention. On isolated runs, verify the state bucket exists without mutating shared bucket settings or the IAP service identity. Use `CLOUDSDK_CORE_PROJECT="$RETCON_SPANNER_PROJECT"` alongside the explicit project flag in wrappers and test runs.
+4. **Scoped IAM & 30-char SA limit:** Use short fresh per-run prefixes and DB names (e.g. `m13r-<4hex>` with `m13r-<4hex>-a` / `m13r-<4hex>-b`, and `m13p-<4hex>`) so every service account stays `<= 30` chars (`-db-<id>`, `-mcp-b`, `-smoke-demo`, `-smoke-bf`). The secondary MCP SA (`-mcp-b`) receives `roles/spanner.databaseUser` only on DB B; smoke fixture SAs hold zero Spanner IAM and grant `roles/iam.serviceAccountTokenCreator` only to `var.coordinator_invokers` on smoke stacks. Set `PORTAL_ALLOW_WEB_IMPERSONATION=true` only on the isolated portal smoke stack to grant `extra_invokers` Token Creator on the web service account (default `false`).
+5. **Runtime fixtures:** Prepare two fresh databases: A with [support_swarm.sql](../demo/schema/support_swarm.sql) and B with [brownfield_fixture.sql](../e2e/schemas/brownfield_fixture.sql). In a private run-specific copy of [retcon.example.yaml](retcon.example.yaml), keep A first and set each `id` and `database` to its actual run-owned database name. Preview and run `retcon apply` against that copy, preserving the example queries, guards, views and policies. Set `RETCON_MCP_DATABASE_ID` to A and `RETCON_MCP_DATABASE_ID_B` to B. Use `./infra/deploy.sh --config <run-temp-manifest> --smoke-fixtures` for this stack, never the root manifest. The secondary endpoint is test-only; unset `RETCON_MCP_DATABASE_ID_B` for normal deployments.
+6. **Verify:** Review plans before rollout, keep deletion guards enabled, and check that the serving Cloud Run revisions and guard jobs use the built digests. See [deployed test prerequisites](../e2e/README.md#deployed-smoke-tests) for the required Terraform outputs, identities and paid checks.
+7. **Reviewed cleanup:** Even after a failed test, review a destroy plan for each run-owned root with the original inputs, matching root-scoped `TF_DATA_DIR`, bucket and isolated backend prefix. Apply only the reviewed destroy plan. Never destroy shared `live/build`, pre-existing stacks or the instance. Drop only the run-owned databases (also verify `portal.Meta.owner == 'support-portal'` before dropping the portal DB), and report anything intentionally left running.
 
 ## Identity-Aware Proxy (IAP) & Local Dashboard Dev
 
@@ -423,7 +424,7 @@ Every IAM binding in `modules/retcon` and `modules/retcon-build` is non-authorit
 | Service Account | Permissions |
 | :--- | :--- |
 | `retcon-coordinator` | `roles/iam.serviceAccountTokenCreator` on each `retcon-db-<id>` SA only (zero direct Spanner IAM). |
-| `retcon-db-<id>` (one per DB) | `roles/spanner.databaseUser` on database `<id>` only. |
+| `retcon-db-<id>` (one per DB) | `roles/spanner.databaseUser` only on the physical database mapped to registry ID `<id>`. |
 | `retcon-dashboard` | `roles/run.invoker` on `retcon-coordinator` only (zero Spanner IAM). |
 | `retcon-scheduler` | `roles/run.invoker` on `retcon-coordinator` and each `retcon-guard-<id>` job. |
 | `retcon-guard` | `roles/spanner.databaseUser` on guard-enabled databases; `roles/run.invoker` on `retcon-coordinator`. |
@@ -437,8 +438,8 @@ Every IAM binding in `modules/retcon` and `modules/retcon-build` is non-authorit
 
 ## Expected Running Cost
 
-Approximate ongoing costs in `europe-west1` (verify current regional pricing in the GCP Pricing Calculator):
+Use the [Google Cloud Pricing Calculator](https://cloud.google.com/products/calculator) for your region and workload. Include:
 
-- **Cloud Spanner Enterprise (200 PU regional)**: ~$1.30–$1.50/hr (~$950–$1,100/mo; the only baseline hourly cost — delete with `./infra/spanner-delete.sh` when not needed).
-- **Cloud Run services (`retcon-coordinator`, `retcon-dashboard`, `retcon-mcp`)**: scale to zero when idle (negligible).
-- **Cloud Run guard jobs, Cloud Scheduler, Artifact Registry, GCS buckets**: negligible for PoC/demo volumes.
+- **Spanner:** 200 processing units for the example regional Enterprise instance, plus storage. Pausing schedules does not stop provisioned capacity charges. Never delete a shared instance during cleanup.
+- **Runtime:** Cloud Run requests, guard jobs, scheduled invocations and, for the portal, Cloud Tasks. Services with zero minimum instances can scale to zero between requests.
+- **Builds and tests:** Cloud Build, Artifact Registry, Cloud Storage and any Vertex AI model calls. The [test guide](../e2e/README.md) separates scripted checks from paid Gemini runs.

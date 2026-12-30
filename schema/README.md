@@ -1,15 +1,17 @@
 # Schema
 
-This directory holds the core Cloud Spanner DDL that serves as the sole contract between the Go control plane (`controlplane/`) and the Python engine in `retcon-mcp` (`mcp/src/retcon_mcp/_internal/`, [D38](../docs/decisions.md); D4). Domain schemas live outside `schema/` (for example, the e-commerce demo schema lives in [demo/schema/support_swarm.sql](../demo/schema/support_swarm.sql) and the neutral integration-test fixture lives in `controlplane/internal/testdb/testdata/generic_fixture.sql`).
+This directory holds the core Cloud Spanner DDL that serves as the sole contract between the Go control plane (`controlplane/`) and the Python engine in `retcon-mcp` (`mcp/src/retcon_mcp/_internal/`, [D38](../docs/decisions.md); D4). Domain schemas live outside `schema/`. Load [support_swarm.sql](../demo/schema/support_swarm.sql) after the core migration for the e-commerce demo, then [support_portal.sql](../demo/schema/support_portal.sql) for the Cloud Support Portal. The portal adds four tracked tables and an untracked `portal` schema. Core integration tests use [generic_fixture.sql](../controlplane/internal/testdb/testdata/generic_fixture.sql) instead.
 
 - Core migrations live in `migrations/` (`0001_<name>.sql`, ...) and are applied in lexical order in a single create-database operation (optionally alongside workload DDL passed via `migrate.CreateDatabaseWithExtraDDL` / `withdb --extra-ddl`).
 - Statements are `;`-separated with `--` line comments; `${DATABASE}` is substituted with the target database ID by the migration loader.
 - Shared golden test vectors live in [rowkey_vectors.json](rowkey_vectors.json) (7 PK types) and are verified by both Go and Python unit tests.
-- Any migration added or changed here must update this README and affected Go and Python code in the same commit.
+- Any migration added or changed here must update this README and affected Go and Python code in the same commit. Keep [core_schema.sql](../controlplane/internal/migrate/core_schema.sql) byte-identical to [0001_retcon_core.sql](migrations/0001_retcon_core.sql) for the self-contained control-plane build (`TestEmbeddedCoreSchemaMatchesMigration`).
 
 > **Upgrading pre-M11.5 databases:** Fresh installs omit the retired external-action objects ([D34, D35](../docs/decisions.md)). Existing databases keep them until dropped explicitly via `retcon retire-actions --apply` (see [infra/README.md](../infra/README.md#removing-external-actions-m11-cutover-runbook)); `retcon upgrade` stays additive and never drops them.
 
 > **Upgrading pre-M12.4 databases:** Fresh installs omit `RetconChanges`, `retcon.DriftEvents`, `retcon.DriftRules`, and `retcon.StreamPartitions` ([D36, D37](../docs/decisions.md)), while keeping `retcon.Alerts`, `retcon.RetconGraph`, and `version_retention_period`. `retcon upgrade` stays additive and leaves existing streams and drift tables untouched; operators drop them explicitly via SQL after verifying ownership (see [infra/README.md](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook)).
+
+> **M13 gateway cutover:** Moving tracked callers to `retcon-mcp` requires no new DDL or data migration. Stage named queries and caller bindings before switching callers; see the [M13 cutover runbook](../infra/README.md#folding-the-sdk-into-mcp-m13-cutover-runbook).
 
 ## Row Key Encoding (`rowkey_vectors.json`)
 
@@ -21,7 +23,7 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
 
 - Core Retcon tables, indexes, and the property graph live inside the `retcon` named schema (`CREATE SCHEMA retcon`).
 - The queue (`retcon_HandoffQueue`, non-interleaved) remains at top level because Cloud Spanner does not currently support queues inside named schemas, nor cross-schema interleaving (see [docs/spanner-notes.md](../docs/spanner-notes.md)). No change stream is created on fresh installs.
-- `TableName` columns are `STRING(260) NOT NULL` to store canonical `schema.table` names (`name` for default schema `''`, `schema.name` for named schemas).
+- `TableName` columns are `STRING(260)` to store canonical names (`name` for default schema `''`, `schema.name` for named schemas). Only `retcon.Alerts.TableName` is nullable; `retcon.StepInputs.TableName` is `''` for non-`READ` edges.
 - `FORCE_INDEX` hints targeting named-schema indexes must wrap the entire `schema.index` name in a single pair of backticks: ``@{FORCE_INDEX=`retcon.RowWritesByRow`}``.
 
 ## Migration `0001_retcon_core.sql`
@@ -38,7 +40,7 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
   - `retcon.AgentStepsByIncident` (`NULL_FILTERED` on `(IncidentId)`): Lists steps quarantined by an incident.
 - **`retcon.RowWrites`** (interleaved in `retcon.AgentSteps`, `ON DELETE NO ACTION`): Every business-table row written by a step (`StepId`, `TableName`, `RowKey`, `Op`, `CommitTs`).
   - `retcon.RowWritesByRow` (`(TableName, RowKey, CommitTs) STORING (Op)`): Supports row-carry contamination checks and undo planning.
-- **`retcon.StepInputs`**: Causal edges `SourceStepId -> StepId` (`SourceStepId`, `StepId`, `Kind`, `TableName`, `RowKey`, `SnapshotTs`). `Kind` is `READ`, `TURN`, or `HANDOFF`. `SourceStepId` is `'untracked'` if a read row had no `RetconStepId`. Stores IDs and timestamps only (I10).
+- **`retcon.StepInputs`**: Causal edges `SourceStepId -> StepId` (`SourceStepId`, `StepId`, `Kind`, `TableName`, `RowKey`, `SnapshotTs`). `Kind` is `READ`, `TURN`, or `HANDOFF`. `SourceStepId` is `'untracked'` if a read row has no known writer (`RetconStepId` for `INLINE`, `retcon.RowHeads.LastStepId` for `SIDECAR`). Stores IDs and timestamps only (I10).
   - `retcon.StepInputsByRow` (`(TableName, RowKey, SnapshotTs)`): Finds readers of a poisoned row in `[PoisonTs, RestoredTs)` even after clean partial updates overwrite `RetconStepId`.
   - `retcon.StepInputsByStep` (`(StepId)`): Looks up inputs for a given step.
 - **`retcon.StepScopes`** (interleaved in `retcon.AgentSteps`, `ON DELETE NO ACTION`): Recorded query scopes (`StepId`, `ScopeSeq`, `TableName`, `Kind`, `Filters`, `RowLimit`, `SnapshotTs`) for `GET`, `QUERY`, `AGGREGATE`, `VECTOR`, and `SQL` reads.
@@ -58,7 +60,7 @@ This directory holds the core Cloud Spanner DDL that serves as the sole contract
 - **`retcon.Alerts`**: Idempotent high-priority operational alerts (`AlertId`, `Kind`, `Severity`, `TableName`, `RowKey`, `CommitTs`, `IncidentId`, `StepId`, `TransactionTag`, `Source`, `Detail`, `NotifiedAt`, `CreatedAt`). `AlertId` is a deterministic hash so re-detection is idempotent; `Kind` is `GUARD_BREACH` (plus historical pre-M12 `QUARANTINED_ROW_MUTATED_EXTERNALLY`).
 - **`retcon.GuardRules`**: Scheduled Spanner SQL invariant rules (`RuleName`, `Query`, `IntervalSeconds`, `Mode`, `AlertChannels`, `Enabled`, `LastRunAt`). `Query` returns a `StepId` column; `Mode` is `CONTAIN` or `PREVIEW`.
 - **`retcon.GuardTriggers`**: Deduplication log for guardrail triggers (`Source`, `DedupeKey`, `StepId`, `Mode`, `IncidentId`, `FiredAt`), keyed by `(Source, DedupeKey)`.
-- **`retcon.PendingTurns`**: Durable in-flight MCP turn state (D31; not causal lineage). Stores `TurnId`, `Principal` (`'local'` when auth is disabled), `AgentId`, `RunId`, `TurnSeq`, `Kind`, `PrevStepId`, pre-allocated `StepId` (for idempotent commit), `Status` (`OPEN` | `COMMITTED`, enforced by `PendingTurnStatusCheck`), compact JSON `State` (cleared to `'{}'` on commit), optimistic concurrency `Version`, `CreatedAt`, `UpdatedAt`, and `ExpiresAt`. Uses `ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 1 DAY))` for automatic cleanup.
+- **`retcon.PendingTurns`**: Durable in-flight MCP turn state (D31; not causal lineage). Stores `TurnId`, `Principal` (`'local'` when auth is disabled), `AgentId`, `RunId`, `TurnSeq`, `Kind`, `PrevStepId`, pre-allocated `StepId` (for idempotent commit), `Status` (`OPEN` | `COMMITTED`, enforced by `PendingTurnStatusCheck`), compact JSON `State` (cleared to `'{}'` on commit), optimistic concurrency `Version`, `CreatedAt`, `UpdatedAt`, and `ExpiresAt`. `ExpiresAt` limits use of `OPEN` turns. The owner can retry `commit_turn` on a `COMMITTED` row even after `ExpiresAt`, returning its `StepId` and `UpdatedAt` as the commit timestamp. The separate `ROW DELETION POLICY (OLDER_THAN(CreatedAt, INTERVAL 1 DAY))` makes rows eligible for automatic cleanup.
 - **`retcon.NamedQueries`**: Operator-registered parameterized SQL/GQL queries exposed by `retcon-mcp` as `run_<name>` (`QueryName`, `Description`, `Statement`, `Params`, `Sources`, `MaxRows`, `Enabled`; D32).
 
 ### Property Graph

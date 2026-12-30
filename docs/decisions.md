@@ -1,6 +1,8 @@
 # Decisions
 
-Recorded project decisions. When an item in [open-questions.md](open-questions.md) is answered by the owner, move it here.
+This is a chronological record, not a setup guide. When the owner answers an item in [open-questions.md](open-questions.md), move it here. For the current system, see the [design](design.md) and [upgrade paths](../tasks/README.md#current-scope).
+
+Read earlier decisions in light of **D34–D35** (external actions removed), **D36–D37** (drift detector removed) and **D38** (tracked access through `retcon-mcp` only). Historical rollout instructions describe those cutovers, not permission to modify existing deployments.
 
 | ID | Decision | Decided by | Date |
 | :--- | :--- | :--- | :--- |
@@ -11,12 +13,12 @@ Recorded project decisions. When an item in [open-questions.md](open-questions.m
 | D5 | No Spanner emulator. Tests and verification run on a real Cloud Spanner instance. | Owner | 2026-12-25 |
 | D6 | Healing replay is in v1, as the last task. Forensic replay is deferred past the MVP (see D13). From v1 on, each step records the timestamp of the snapshot it read, so forensic replay can find the original inputs later. | Owner | 2026-12-25 |
 | D7 | Coordinator recovery writes (undo restores and replay handoffs) are recorded as steps authored by a reserved `retcon` agent (`Kind = 'RETCON'`), so the drift detector distinguishes them from rogue writes (Q2). *(Drift-detector rationale superseded by D36; `Kind = 'RETCON'` steps remain for audit attribution only.)* | Owner | 2026-12-25 |
-| D8 | Reading a quarantined row in the SDK fails early with `QuarantinedError`, while keeping the in-transaction commit check as the strict serializable guarantee (Q3). | Owner | 2026-12-25 |
+| D8 | Reading a quarantined row in the SDK fails early with `QuarantinedError`, while keeping the in-transaction commit check as the strict serializable guarantee (Q3). *(Under D38 the exception is private; callers receive the [MCP `QUARANTINED` error](../mcp/README.md#structured-tool-errors).)* | Owner | 2026-12-25 |
 | D9 | When several contaminated steps updated the same row, undo restores from the MVCC pre-image just before the earliest contaminated write, treating any interleaved or subsequent healthy writes as overlapping edits subject to I7 (Q4). | Owner | 2026-12-25 |
 | D10 | Before calling an external API, the escrow dispatcher checks quarantine, marks the action `SENDING`, and acks the queue message in one transaction; anything quarantined after that goes to `COMPENSATION_REQUIRED`, and retries use the action ID as the idempotency key (Q5). *(Superseded by D34.)* | Owner | 2026-12-25 |
 | D11 | Tests and demo run on a regional Cloud Spanner Enterprise edition instance at 200 processing units in `europe-west1`; project and instance names live only in local git-ignored `.env` (Q6). | Owner | 2026-12-25 |
 | D12 | Deploy a BigQuery audit dataset plus the three Go control-plane binaries on Cloud Run (coordinator as a Cloud Run service; dispatcher and detector as Cloud Run worker pools). *(BigQuery part superseded by D28; dispatcher part superseded by D34; detector part superseded by D36.)* | Owner | 2026-12-25 |
-| D13 | MVP scope covers M0–M5 including the five PoC demo checks and healing replay; M0.3 (CI), M2.4 (missing-row scope readers), M4.3 (post-retention archive recovery), and M5.3 (forensic replay) are deferred past the MVP. | Owner | 2026-12-25 |
+| D13 | MVP scope covers M0–M5 including the five PoC demo checks and healing replay; M0.3 (CI), M2.4 (missing-row scope readers), M4.3 (post-retention archive recovery), and M5.3 (forensic replay) are deferred past the MVP. *(D28 subsequently dropped M4.3; the other three remain deferred.)* | Owner | 2026-12-25 |
 | D14 | Deploy the operator dashboard as a standalone Cloud Run service (`retcon-dashboard`, React + Vite + TypeScript SPA served behind a Go reverse proxy in `dashboard/`) protected by native Cloud Run IAP; the proxy verifies `X-Goog-IAP-JWT-Assertion` in-process and calls `retcon-coordinator` via OIDC with zero Spanner or BigQuery IAM. | Owner | 2026-12-26 |
 | D15 | Expose read-only dashboard inspection endpoints under `/v1/*` on the coordinator, backed exclusively by lock-free strong read-only Spanner transactions (`schema/` untouched, no BigQuery queries, and zero new mutation endpoints). | Owner | 2026-12-26 |
 | D16 | Scope the dashboard to five operator views (Overview, Incidents & recovery, Lineage graph, Steps & runs, Dynamic table browser) reusing existing coordinator mutation endpoints, with the dashboard proxy stamping `flagged_by` and `resolved_by` server-side from the verified operator email. | Owner | 2026-12-26 |

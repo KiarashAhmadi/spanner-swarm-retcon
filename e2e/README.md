@@ -1,9 +1,10 @@
 # End-to-End Tests (`retcon-e2e`)
 
-Cross-component verification tests exercising the `retcon-mcp` server, the `retcon-demo` support swarm workload, and the Go control plane binaries (`coordinator`, `guard`, `retcon`) together against real Cloud Spanner instances.
+The integration and deployed suites exercise `retcon-mcp`, the support swarm and the Go control plane against real Cloud Spanner. All tracked turns, including `HUMAN` and `IMPORT`, go through MCP. Direct Spanner access is limited to inspection, fixture/control setup and deliberately untracked edits. Offline tests require no cloud credentials.
 
 ## Test Suites
 
+- [test_import_boundary.py](tests/test_import_boundary.py) — **M13.5** offline checks for forbidden legacy SDK and private engine imports outside `mcp/`, and for private symbols leaking through the package API (**I1**, D38). Runs in `make check`.
 - `tests/test_offline.py` — Offline unit tests for M5.2 metrics reporting. Runs in `make check`.
 - `tests/test_docs.py` — Repository hygiene checks over every Markdown file in the working tree (git-ignored files excluded): relative links and heading anchors must resolve, and backticked repository paths must exist (`tasks/` and `docs/decisions.md` are exempt from the path check). Covers no invariant. Runs in `make check`.
 - `tests/test_deploy_inputs.py` — Offline unit tests for deterministic image input selection, invalidation boundaries, staged contexts, parallel build failures, unique digest resolution, and atomic baseline verification (no cloud calls). Runs in `make check` and `make check-deploy`.
@@ -13,15 +14,15 @@ Cross-component verification tests exercising the `retcon-mcp` server, the `retc
 - `tests/test_m5_2_demo_acceptance.py` (`@pytest.mark.demo`) — **M5.2** automated verification of all five PoC acceptance checks from [docs/design.md](../docs/design.md) §8 using real Vertex AI Gemini (`gemini-3.8-flash` + `gemini-embedding-001`) and real Cloud Spanner. Runs via `make check-demo`.
 - `tests/test_m6_6_brownfield_attach_e2e.py` (`@pytest.mark.integration`) — **M6.6** multi-domain brownfield proof against `schemas/brownfield_fixture.sql` (zero `retcon_demo` imports). Creates and drops its own throwaway Spanner database (`rt_brownfield_*`), runs `retcon inspect` / `retcon attach` (inline `HIDDEN` + additive `SIDECAR` on `ledger.ComplianceTags`), exercises all 7 PK types, colliding default-schema `Actions`, 3-way merge, `OVERLAP` review, `ON DELETE CASCADE` `REFERENTIAL_CONFLICT` protection, handoff cancellation, mid-thought commit gate, and the read-only dashboard API (**I1–I7, I10, I12**). Runs in `make check-integration`.
 - `tests/test_m8_1_mcp_e2e.py` (`@pytest.mark.integration`) — **M8.1** end-to-end proof spawning a live `retcon-mcp --transport http` server and local Go `coordinator` against real Cloud Spanner: verifies multi-turn MCP reads/writes, I11 aggregate enforcement, mid-turn containment rejecting `commit_turn` with a structured `QUARANTINED` tool error (`stop: true`, zero leaked rows), dry-run preview, and surgical undo leaving unrelated MCP traffic untouched (**I1, I2, I3, I6, I10, I11, I12**). Runs in `make check-integration`.
-- `tests/test_m10_portal.py` (`@pytest.mark.portal_deployed`) — **M10** opt-in deployed smoke test against an isolated Cloud Support Portal stack (`PORTAL_CONTROLLER_URL`, `PORTAL_COORDINATOR_URL`, optional `PORTAL_WEB_URL`, and `PORTAL_TEST_ALLOW_PAID=true` for the real-Gemini vertical slice). Verifies unauthenticated rejection, role authorization, and end-to-end case execution through Cloud Tasks, Gemini workers, and `retcon-mcp` without targeting the default stack or creating/dropping databases (**I1–I3, I13**).
+- [test_m10_portal.py](tests/test_m10_portal.py) (`@pytest.mark.portal_deployed`) — **M10/M13.3** isolated portal smoke checks for unauthenticated rejection, controller-owned seed and reconcile authorization, and paid end-to-end case execution through Cloud Tasks, Gemini workers and MCP, including idempotent human resolution (**I1–I3, I8, I13**).
 - `tests/test_m11_6_recovery_without_actions.py` (`@pytest.mark.integration`) — **M11.6** end-to-end recovery lifecycle in an isolated temporary Spanner database (`rt_m11_6_*`) running the `coordinator` and a loopback `retcon-mcp` server against tracked Spanner tables and internal handoffs. Confirms retired external-action storage is absent while `retcon.Handoffs` and `retcon_HandoffQueue` remain, verifies removed `/v1/actions` routes return `404`, and exercises atomic commits, mid-thought commit-gate rejection, read-only preview, containment with atomic handoff cancellation, disjoint merge and deletion of tracked `Refunds` rows, `OVERLAP` review, and idempotent healing replay of only eligible outside incoming handoffs (**I1, I2, I4, I5, I6, I7, I12**). Runs in `make check-integration`.
 - `tests/test_m12_5_recovery_without_detector.py` (`@pytest.mark.integration`) — **M12.5** end-to-end recovery proof without the drift detector or a Change Stream in an isolated temporary Spanner database (`rt_m12_5_*`) running the `coordinator` and a loopback `retcon-mcp` server: verifies inline and sidecar tracking, concurrent healthy traffic, mid-thought commit-gate rejection, dry-run preview, atomic handoff cancellation, direct raw Spanner edits during quarantine under `MVCC_RESTORE` (disjoint merge + overlapping review), coordinator restart and resume, zero alerts, and idempotent healing replay of only eligible outside incoming handoffs (**I1, I2, I4–I8, I12**). Runs in `make check-integration`.
 - `tests/test_deployed_smoke.py` (`@pytest.mark.deployed`) — MVP smoke test against deployed Cloud Run `coordinator`, real Cloud Spanner, and real Vertex AI Gemini. Starts no local binaries and never creates or drops a database. Runs via `make smoke-deployed`.
-- `tests/test_deployed_m7_m8.py` (`@pytest.mark.deployed`) — M7 + M8 deployed verification across `support-swarm` and `brownfield-db`: multi-database isolation, `APPEND_REVERSAL` / `DELTA_RECONCILE` policies, `<Table>_Clean` views & direct edits during quarantine, scheduled `guard` job containment, and live `retcon-mcp` recovery across distinct DB A and DB B endpoints. Runs via `make smoke-deployed`.
+- [test_deployed_m7_m8.py](tests/test_deployed_m7_m8.py) (`@pytest.mark.deployed`) — M7–M9 and M13 verification across distinct MCP endpoints: database isolation, `APPEND_REVERSAL` / `DELTA_RECONCILE`, clean views and direct edits during quarantine, two explicit guard job executions, recovery, named queries and caller isolation (**I13**). Runs via `make smoke-deployed`.
 
 ## Running
 
-Full release gates (mandatory before commit / task completion):
+Run from the repository root with Go, `uv`, Node.js/npm and Terraform. Install frontend dependencies once with `(cd dashboard/web && npm ci)`. Run `make check` before each commit; use all three gates for completion:
 
 ```bash
 # Offline checks (Go + demo + mcp + e2e + dashboard + infra/*.sh syntax)
@@ -29,11 +30,16 @@ make check
 # Or run independent offline groups concurrently (no shared writes):
 make -j2 check
 
-# All three integration phases sequentially in temporary Spanner DBs (stays serial under -j)
+# Validate all seven Terraform configurations (requires provider download access)
+make check-terraform
+
+# After the cloud preflight below: three sequential phases, even under -j
 make check-integration
 ```
 
-Focused iteration targets (reuse the same recipes; never replace `make check` or `make check-integration`; avoid running overlapping targets such as `check-portal` or `check-deploy` concurrently with `check-python` under `-j`):
+**Cloud preflight:** Follow the [project and backend checks](../infra/README.md#prerequisites--environment-variables) first. Integration requires Application Default Credentials and exported `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE` for the verified Enterprise instance. `withdb` supplies temporary databases and drops them on exit; do not point pytest at an existing database. No emulator or local Docker is used.
+
+Focused iteration targets reuse the same recipes but do not replace full gates. Avoid running `check-portal` or `check-deploy` concurrently with `check-python` under `-j`:
 
 ```bash
 make check-web                 # Single typecheck, both Vite bundles (dist/ and dist-support/), Vitest
@@ -44,15 +50,43 @@ make check-integration-demo    # Phase 2: demo/ swarm integration + tests/test_m
 make check-integration-portal  # Phase 3: demo/ portal_integration on layered portal fixture
 ```
 
-Explicit paid / deployed suites:
+For the five M5.2 acceptance checks, `make check-demo` uses a fresh temporary database and **paid** Vertex AI Gemini calls. It requires Vertex AI access in the same verified project, not a deployed stack.
+
+## Deployed smoke tests
+
+Both targets **mutate live data** and neither provisions nor drops databases. Use only [isolated run-owned stacks](../infra/README.md#isolated-run-owned-verification-stacks-m132m136). Verify serving revisions against the built digests before testing. Keep all credentials and tokens private.
+
+After deployment, read outputs with the wrapper's root-specific `TF_DATA_DIR`, not the default workspace. In the same shell with the verified bucket and isolated `RETCON_TFSTATE_PREFIX`, set `root` to `runtime` or `support-portal` as appropriate:
 
 ```bash
-# M5.2 five PoC acceptance checks (real Gemini + real Spanner in a fresh temp DB)
-make check-demo
-
-# Deployed Cloud Run + Spanner smoke tests (MVP + M7/M8)
-make smoke-deployed
-
-# Deployed Cloud Support Portal smoke test (paid Gemini slice requires PORTAL_TEST_ALLOW_PAID=true)
-make smoke-support-portal
+(
+  set -eu
+  REPO_ROOT="$PWD"
+  source infra/deploy-common.sh
+  bucket="${RETCON_TFSTATE_BUCKET:-${RETCON_SPANNER_PROJECT:?}-retcon-tfstate}"
+  TF_DATA_DIR="$(deploy_tf_data_dir "$(deploy_state_dir)" "${root:?}" "${RETCON_TFSTATE_PREFIX:?}" "$bucket")"
+  export TF_DATA_DIR
+  terraform -chdir="infra/terraform/live/$root" output
+)
 ```
+
+### Runtime — `make smoke-deployed`
+
+This paid suite needs Vertex AI, Spanner, guard job execution and smoke service-account impersonation permissions. Keep the operator authorized to invoke both MCP endpoints but **unbound** to agent IDs for the I13 negative tests. Export the project and instance above, `RETCON_REGION`, a fresh `RETCON_ID_TOKEN` for the coordinator, and the following from the isolated runtime [outputs](../infra/terraform/live/runtime/outputs.tf):
+
+| Environment | Source |
+| :--- | :--- |
+| `RETCON_DATABASE`, `RETCON_DATABASE_B` | Run-owned database names A (support swarm) and B (brownfield), also used as registry IDs |
+| `RETCON_COORDINATOR_URL`, `RETCON_MCP_URL`, `RETCON_MCP_URL_B` | `coordinator_url`, `mcp_url`, `mcp_url_b` (distinct MCP services) |
+| `RETCON_GUARD_JOB` | `guard_job_names` entry for B |
+| `RETCON_SMOKE_AGENT_EMAIL`, `RETCON_SMOKE_DEMO_EMAIL`, `RETCON_SMOKE_BF_EMAIL` | `smoke_agent_email`, `smoke_demo_email`, `smoke_bf_email`; defaults would target the wrong prefix |
+
+The tests mint service-account tokens for the respective MCP audiences. If the operator token is audience-specific, supply separate `RETCON_OPERATOR_MCP_ID_TOKEN` and `RETCON_OPERATOR_MCP_ID_TOKEN_B` for the two MCP services.
+
+### Portal — `make smoke-support-portal`
+
+From the isolated portal [outputs](../infra/terraform/live/support-portal/outputs.tf), export `PORTAL_CONTROLLER_URL` (`controller_url`), `PORTAL_COORDINATOR_URL` (`coordinator_url`) and optionally `PORTAL_WEB_URL` (`portal_web_url`) for the IAP check. Set `PORTAL_DATABASE_ID` to the run-owned `RETCON_PORTAL_DATABASE` and check that it matches `spanner_database`. Verify the URLs independently: the test uses them to select services and does not enforce a database ID match.
+
+- Set `PORTAL_IMPERSONATE_SA` to `web_service_account_email` for desk operations and internal-route rejection checks. Use the isolated deployment opt-in `PORTAL_ALLOW_WEB_IMPERSONATION=true` to grant the deployer impersonation rights.
+- To check successful reconcile, supply `PORTAL_SCHEDULER_IMPERSONATE_SA` (`scheduler_service_account_email`) with appropriate impersonation rights. For idempotent seed verification use the allowlisted `PORTAL_SEED_IMPERSONATE_SA` or set `PORTAL_TEST_CHECK_SEED=true` as the authorized deployer. Without any of these identity or seed settings, the internal authorization test skips.
+- With intake enabled and the queue running, use `PORTAL_TEST_ALLOW_PAID=true make smoke-support-portal` for the real-Gemini case. Without this opt-in that test skips; an unpaid run does not verify the full flow.

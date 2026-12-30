@@ -1,7 +1,9 @@
 # M1 — SDK and Lineage
 
+The reader and committer below now live inside [retcon-mcp](../mcp/README.md) as private implementation details ([M13](m13-fold-sdk-into-mcp.md)). The blast radius still covers steps, rows and handoffs, but no longer includes external actions ([M11](m11-remove-external-actions.md)).
+
 - [x] **M1.1 Snapshot reader and query-scope capture**
-  - **Needs:** M0.2, Q3 ([open-questions.md](../docs/open-questions.md))
+  - **Needs:** M0.2, Q3 ([resolved decisions](../docs/decisions.md))
   - **Files:** `sdk/src/retcon/reader.py`
   - **Scope:** Read from one consistent Spanner snapshot, capture the snapshot's read timestamp (D6), record every row's source step ID plus the queried scope, and reject unbounded global aggregates.
   - **Done when:** Tests naming I3, I10, and I11 pass and verify single-snapshot reads, snapshot read-timestamp capture, ID/scope-only lineage capture, and aggregate rejection.

@@ -1,5 +1,7 @@
 # M2 — Containment and Kill Switch
 
+The [containment protocol](../docs/contracts.md#6-containment-protocol) cancels pending internal handoffs (I4). M2.4 remains deferred: recording `StepScopes` does not catch a reader that missed a poisoned-away row. The commit gate now runs inside [retcon-mcp](../mcp/README.md).
+
 - [x] **M2.1 Live containment sweep and queue kill switch**
   - **Needs:** M1.2, M1.4
   - **Files:** `controlplane/internal/contain/`

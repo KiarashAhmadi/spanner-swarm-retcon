@@ -1,6 +1,8 @@
 # M10 — Cloud Support Portal
 
-Deploy a standalone, all-Gemini online-store customer support portal (**Solstice Supply**) backed by an isolated Cloud Spanner database and Terraform root (`infra/terraform/live/support-portal`), where every AI agent turn reaches business data strictly through `retcon-mcp` (D29, D30, D31, D32, D33). Operators jump directly from quarantined portal cases and steps into the companion Retcon dashboard (`?db=`) for containment, MVCC repair, and conflict review.
+M10 introduced the [Solstice Supply portal](../demo/README.md#cloud-support-portal-m10) on an isolated database and Terraform stack. Refunds are tracked rows, not payment deliveries (M11); no drift stream is required (M12).
+
+Under the [M13 controller protocol](../docs/contracts.md#16-m13-tracked-gateway-contracts-d38), workers have no Spanner IAM and use `AGENT` turns. The controller uses `IMPORT` or `HUMAN` turns through MCP for tracked writes and limits direct mutations to untracked `portal.*` tables.
 
 - [x] **M10.1 Schema extension, backend core, metering, and bootstrap**
   - **Needs:** M9.4

@@ -1,8 +1,16 @@
 # Maintenance — Cleanup and faster iteration
 
-Make small changes cheap to test and deploy without weakening full release gates. Remove code only when repository references confirm it is unused, and align active operator documentation, tests, and deployment wrappers with the latest accepted decisions ([D29–D37](../docs/decisions.md)).
+## Documentation after M13
 
-This track is **separate** from [M13](m13-fold-sdk-into-mcp.md), which remains a proposal rather than an accepted replacement for D29. Keep the working Python SDK (`sdk/`) and its callers.
+- [x] **MI.7 Refresh documentation for the MCP-only tracked path**
+  - **Needs:** MI.6, M13.6
+  - **Files:** Repository and component READMEs, `docs/`, `tasks/`
+  - **Scope:** Align setup, operation, verification and milestone status with [D38](../docs/decisions.md). Preserve historical acceptance criteria and results. No invariant changes.
+  - **Done when:** Active guidance matches the current implementation and [the Markdown checks](../e2e/tests/test_docs.py) pass.
+
+## Original maintenance work (MI.1–MI.6, complete)
+
+This work preceded [M13](m13-fold-sdk-into-mcp.md). The SDK references, cloud approval requirements and timings below describe that earlier baseline. For current checks and cloud policy see [AGENTS.md](../AGENTS.md); for deployment modes see the [infrastructure guide](../infra/README.md).
 
 **In scope:** active documentation reconciliation, removing proven unused individual symbols (no whole-file or package deletions), focused `Makefile` and dashboard build targets that reuse the same checks and keep full integration serial, deterministic image input fingerprinting with bounded parallel Cloud Build and verified local baselines, strict separation of preview (`--plan-only`), opt-in `--incremental`, and full deployment flows across `live/runtime` and `live/support-portal`, Terraform-managed MCP catalog revision with safe retry/pause preservation, and offline command-recording deployment tests.
 

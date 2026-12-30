@@ -49,10 +49,12 @@ Binding shared contract across the Go control plane (`controlplane/`), operator 
 - **Namespace & fallback policy (D18, verified in `docs/spanner-notes.md`):**
   - Core tables, indexes, and the property graph live inside the `retcon` named schema (`CREATE SCHEMA retcon`). A customer's default-schema table named `Incidents` coexists cleanly with `retcon.Incidents`.
   - The queue (`retcon_HandoffQueue`, non-interleaved) remains at top level because Cloud Spanner does not currently support queues inside named schemas, nor cross-schema interleaving.
-  - `TableName` columns are `STRING(260) NOT NULL` to fit `schema.table` (`128 + 1 + 128`).
+  - `TableName` columns are `STRING(260)` to fit `schema.table` (`128 + 1 + 128`). All are `NOT NULL` except `retcon.Alerts.TableName`.
   - `FORCE_INDEX` hints for named-schema indexes **must** wrap the entire qualified name in a single pair of backticks: ``@{FORCE_INDEX=`retcon.RowWritesByRow`}`` (keep `<col> IS NOT NULL` predicates on `NULL_FILTERED` indexes).
 
 ### `0001_retcon_core.sql`
+
+The following DDL mirrors the [core migration](../schema/migrations/0001_retcon_core.sql), with comments describing current behavior. For existing databases, use the additive upgrade and explicit legacy cutovers described in [schema/README.md](../schema/README.md).
 
 ```sql
 ALTER DATABASE `${DATABASE}` SET OPTIONS (version_retention_period = '7d');
@@ -87,7 +89,7 @@ CREATE TABLE retcon.RowWrites (
 CREATE INDEX retcon.RowWritesByRow ON retcon.RowWrites(TableName, RowKey, CommitTs) STORING (Op);
 
 CREATE TABLE retcon.StepInputs (       -- causal edges: SourceStepId fed StepId
-  SourceStepId STRING(36) NOT NULL,    -- 'untracked' if the row had no RetconStepId
+  SourceStepId STRING(36) NOT NULL,    -- 'untracked' if no INLINE or SIDECAR writer is known
   StepId STRING(36) NOT NULL,
   Kind STRING(8) NOT NULL,             -- READ | TURN | HANDOFF
   TableName STRING(260) NOT NULL,      -- '' unless READ
@@ -148,11 +150,11 @@ CREATE TABLE retcon.ReviewItems (
   IncidentId STRING(36) NOT NULL,
   TableName STRING(260) NOT NULL,
   RowKey STRING(1024) NOT NULL,
-  Reason STRING(24) NOT NULL,          -- OVERLAP | EDITED_INSERT | RETENTION_EXPIRED | REFERENTIAL_CONFLICT
+  Reason STRING(24) NOT NULL,          -- See §8 for review reasons across all policies
   ConflictColumns ARRAY<STRING(128)>,
   BaseImage JSON, PoisonImage JSON, CurrentImage JSON,
   Status STRING(16) NOT NULL,          -- OPEN | RESOLVED
-  Choice STRING(16),                   -- keep_current | restore_base
+  Choice STRING(16),                   -- keep_current | restore_base | apply_policy
   ResolvedBy STRING(128),
   CreatedAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
   ResolvedAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)
@@ -239,9 +241,9 @@ CREATE TABLE retcon.PendingTurns (     -- in-flight MCP turn state (D31); not li
 CREATE TABLE retcon.NamedQueries (
   QueryName STRING(48) NOT NULL,
   Description STRING(1024),
-  Statement STRING(MAX) NOT NULL,      -- SQL or GQL; aggregates are rejected by the SDK
-  Params JSON NOT NULL,                -- [{"name","type","required"}]
-  Sources JSON NOT NULL,               -- [{"table","key":[...],"step":...}]
+  Statement STRING(MAX) NOT NULL,      -- SQL or GQL; retcon-mcp rejects aggregates
+  Params JSON NOT NULL,                -- [{"name":"cid","type":"STRING","required":true}]
+  Sources JSON NOT NULL,               -- [{"table":"Customers","key":["CustomerId"],"step":"RetconStepId"}]
   MaxRows INT64 NOT NULL,
   Enabled BOOL NOT NULL
 ) PRIMARY KEY (QueryName);
@@ -277,6 +279,7 @@ CREATE PROPERTY GRAPH retcon.RetconGraph
 ### Demo & Test Fixture Schemas (Outside `schema/`)
 
 - **`demo/schema/support_swarm.sql`**: E-commerce demo business tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory` with `ARRAY<FLOAT32>(vector_length=>768)` exact KNN via `COSINE_DISTANCE`), `CustomerId` indexes, and `SupportGraph`.
+- **`demo/schema/support_portal.sql`**: Applied after `support_swarm.sql` for the isolated Cloud Support Portal (§15); adds four tracked business tables and untracked `portal.*` operational tables.
 - **`controlplane/internal/testdb/testdata/generic_fixture.sql`**: Neutral domain-agnostic fixture used by non-demo Go, MCP, and core E2E integration tests (`Entities`, `EntityLinks`, `Records`, `Embeddings`, `EntityGraph`, customer named schema `app.Assets`, untracked default-schema `Actions`, and untracked `UntrackedNotes`).
 
 ## 4. Contamination Semantics
@@ -294,11 +297,13 @@ Blast-radius traversal uses hop-by-hop BFS (not quantified path patterns, which 
 
 ## 5. Commit Gate
 
-Executed first inside the read-write transaction (and therefore re-executed on every Spanner retry), under default serializable isolation. Reject with `QuarantinedError` if any of the following holds:
+Inside each attempt of the serializable read-write transaction, the private pending-turn participant (§14.2) checks ownership and turn state first. It returns the prior result for a committed turn or buffers completion for a valid open turn. The gate then runs before business and lineage writes. A rejection rolls back the buffered completion too. Reject with `QuarantinedError` if any of the following holds:
 
 1. Any read source step (`SourceStepId`), the agent's previous turn (`PrevStepId`), or the consumed handoff's sender step has `Status = 'QUARANTINED'`.
-2. The consumed handoff has `Status = 'CANCELLED'`.
+2. The consumed handoff is missing or has `Status = 'CANCELLED'`.
 3. Any row read has a `retcon.QuarantinedRows` entry with `PoisonTs <= SnapshotTs AND (RestoredTs IS NULL OR SnapshotTs < RestoredTs)`.
+
+An already consumed handoff instead raises `HandoffConsumedError`. The transaction also rechecks `retcon.TablePolicies` and rejects attempted writes to `READ_ONLY_TRACKED` tables with `ReadOnlyTableError`.
 
 The half-open interval `[PoisonTs, RestoredTs)` guarantees that a slow agent that read poisoned data and commits after undo is still rejected, while an agent that read the clean pre-poison or post-restore version is not rejected.
 
@@ -306,7 +311,7 @@ The half-open interval `[PoisonTs, RestoredTs)` guarantees that a slow agent tha
 
 1. Quarantine the flagged step alone first.
 2. Run hop-by-hop BFS (`BlastRadius`) on a fresh strong read-only transaction (running queries of a BFS level concurrently on the same read-only transaction to minimize round trips).
-3. Quarantine everything in the cone not yet `QUARANTINED`, in batches of up to 25 steps, one read-write transaction per batch.
+3. Quarantine pending steps in batches (default 25 steps), one read-write transaction per batch. Include already quarantined steps if their queued handoffs still need cancellation or the incident's row intervals are missing or start too late.
 4. Repeat from step 2; terminate only when a strong-read BFS finds nothing new (I5), then mark the incident `CONTAINED` with `ContainedAt`.
 
 Each batch transaction atomically performs (I4):
@@ -329,15 +334,15 @@ For each `(TableName, RowKey)` written by contaminated steps with contaminated c
 - `healthyCols` = union of column diffs `(row@Ci -> row@(C(i+1) - 1µs))` for $i = 1..n-1$ and `(row@Cn -> current)` (excluding tracking columns). Diffing against `current` also detects rogue writes that bypassed `retcon-mcp`.
 - `cleanWriteAfterPoison` = true when ``retcon.RowWrites@{FORCE_INDEX=`retcon.RowWritesByRow`}`` has any row for `(TableName, RowKey)` with `CommitTs > C1` authored by a `StepId` outside the contaminated cone (read in the same transaction as `current`).
 
-Decision rules (implemented as one pure planner function shared by dry-run preview and resolve):
+The pure `PlanRow` planner is shared by dry-run preview and resolve. Missing history outside version retention routes to `RETENTION_EXPIRED` before policy selection. For the default `MVCC_RESTORE` policy:
 - `base` absent, `current` present, `healthyCols` empty, and `cleanWriteAfterPoison` false → delete the row, **unless** a live referencing child row (interleaved or FK, tracked or untracked) exists outside the current transaction's delete set, in which case route the parent to human review (`REFERENTIAL_CONFLICT`, D19) leaving it untouched and quarantined (demotion propagates transitively upward within the batch).
 - `base` absent, `current` present, and (`healthyCols` non-empty or `cleanWriteAfterPoison` true) → route to human review (`EDITED_INSERT`), row stays untouched and quarantined.
-- Poison deleted the row and it is still absent → re-insert `base`.
-- A healthy write deleted the row after poison → leave it deleted.
+- `base` present and the final poisoned write deleted a then-present row that is still absent → re-insert `base` **only** if `healthyCols` is empty. Otherwise route to `OVERLAP` to preserve intervening healthy edits.
+- Both `base` and `current` absent, or a healthy deletion left the row absent → leave it deleted (`NOOP`).
+- Both `base` and `current` present with no poisoned column changes → `NOOP`.
 - Both `base` and `current` present, `healthyCols` empty, `poisonCols` non-empty, and `cleanWriteAfterPoison` true → route to human review (`OVERLAP` with `ConflictColumns = poisonCols`), row stays untouched and quarantined (prevents silently reverting a clean same-value write).
 - Both `base` and `current` present, `poisonCols ∩ healthyCols == ∅` (and not caught by the `cleanWriteAfterPoison` rule above) → set `poisonCols` to `base` values while keeping `healthyCols`.
 - Both `base` and `current` present, `poisonCols ∩ healthyCols != ∅` → route to human review (`OVERLAP`), row stays untouched and quarantined.
-- Any required historical version is older than version retention → route to human review (`RETENTION_EXPIRED`).
 
 Known limitation: if a clean write after poison repeats a poisoned value in one column while changing a different column, only the changed column is detected in `healthyCols` because `retcon.RowWrites` does not record column names.
 
@@ -360,13 +365,14 @@ Execution:
   - `READ_ONLY_TRACKED`: any recorded write routes to `POLICY_REVIEW`; the resolver never writes to the table.
   - `REVERSE` and `RECONCILE` rows each execute in their own single-row transaction; a `CHECK` constraint violation (`codes.OutOfRange`, see `docs/spanner-notes.md`) opens a `CONSTRAINT_VIOLATION` review item in a follow-up transaction while leaving the row untouched and quarantined.
   - Human review resolution (`POST /v1/incidents/{id}/reviews`) supports `choice` in `keep_current | restore_base | apply_policy`: `apply_policy` runs `APPEND_REVERSAL` or `DELTA_RECONCILE` under human approval, and `restore_base` returns `409 Conflict` on `APPEND_REVERSAL` and `READ_ONLY_TRACKED` tables. On `DELTA_RECONCILE` tables, `apply_policy` re-reads the current row inside the write transaction and invokes the same pure `PlanRow` planner used by preview and resolve: if `PlanRow` returns `RECONCILE`, all delta and non-delta `RestoreValues` are applied together with the `RETCON` step, `RowWrites`, and `RestoredTs` in the same transaction (a `CHECK` constraint violation rolls back and leaves the review `OPEN`); if `PlanRow` returns `REVIEW` (for example a healthy edit overlaps a poisoned non-delta column) or any non-`RECONCILE` action, nothing changes and `409 Conflict` is returned telling the operator to choose `keep_current` or `restore_base` (I7).
+  - For an open `RETENTION_EXPIRED` item, `restore_base` and `DELTA_RECONCILE`'s `apply_policy` cannot use missing history. Repeating an already resolved choice is idempotent; changing the recorded choice returns `409 Conflict`.
 - **Sidecar (`SIDECAR`) undo & restamp semantics:** `ReadRowSnapshot` reads business `dataCols` only and fetches `LastStepId` from `retcon.RowHeads` using the same `RowReader` (historical MVCC `ReadRowAtTimestamp` reads skip `retcon.RowHeads`). `DELETE` deletes both the business row and `retcon.RowHeads`; `REINSERT`/`RESTORE`/`MERGE` write business data columns only and upsert `retcon.RowHeads`. On `NOOP` restamp (when `current` is present and its `LastStepId` is in the contaminated cone) or review `keep_current` restamp, the resolver inserts a `RETCON` step with no `retcon.RowWrites` rows (`writes = nil`), upserts `retcon.RowHeads` to the new `RETCON` step, and closes `RestoredTs` — leaving the customer table completely untouched. Review `restore_base` follows the same `DELETE`/`REINSERT`/`RESTORE` sidecar rules.
 
 ## 9. Healing Replay (D6)
 
 For a `RESOLVED` incident:
 - Find handoffs consumed by contaminated steps whose sender step is outside the contaminated cone, excluding the handoff consumed by `FlaggedStepId` unless `include_root = true`.
-- In one transaction, create a `RETCON` step, insert new `retcon.Handoffs` rows with `ReplayOf = <original HandoffId>`, and send corresponding `retcon_HandoffQueue` messages.
+- Skip originals already replayed. If any candidates remain, create a `RETCON` step, insert new `retcon.Handoffs` rows with `ReplayOf = <original HandoffId>`, and send corresponding `retcon_HandoffQueue` messages in one transaction.
 - The unique index on `ReplayOf` (`retcon.HandoffsByReplayOf`) makes replay idempotent.
 - Replay creates internal handoffs only and never sends or reverses external business requests; applications own deduplication, idempotency, and compensation for any external effects triggered when replayed work executes.
 
@@ -390,7 +396,7 @@ Packages under `controlplane/`:
 - `internal/resolve`, `internal/replay`.
 - `internal/guard` + `cmd/guard` (evaluates enabled `retcon.GuardRules` in single-use read-only transactions, posts triggers to `/v1/triggers` or `/v1/db/<id>/triggers` with Google OIDC auth, and delivers Slack, PagerDuty Events v2, and generic JSON alerts from env/Secret Manager; supports `-once` for scheduled Cloud Run jobs; packaged at `/usr/local/bin/guard`).
 
-Every Go binary (and `infra/deploy.sh` / `infra/teardown.sh`) requires `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE` explicitly (no default database name; e.g. `<your-app-database>` / `support-swarm`); `cmd/coordinator` alternatively accepts `RETCON_REGISTRY` or `RETCON_REGISTRY_FILE` for multi-database operation (D24).
+**Target selection:** There is no default database name. Single-database commands use `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE` (or equivalent flags where supported). `retcon apply` and `retcon registry` read their targets from the manifest; `cmd/coordinator` also accepts `RETCON_REGISTRY` or `RETCON_REGISTRY_FILE` (D24). Both `infra/deploy.sh` and `infra/teardown.sh` require `RETCON_SPANNER_PROJECT`. Deployment can take database targets from `--config` / `RETCON_CONFIG`; teardown requires explicit instance and database variables for `--delete-database`.
 
 Coordinator HTTP API (JSON, listens on `PORT`, default `8080`; `/healthz` is reserved by Cloud Run):
 - `GET /health`
@@ -447,33 +453,35 @@ Internal engine invariants preserved behind `retcon-mcp`:
 
 - Integration tests use Go build tag `integration` and pytest markers `integration` or `portal_integration` (while `demo`, `deployed`, and `portal_deployed` remain explicit opt-in suites).
 - `make check` runs all offline checks plus `go vet -tags integration ./...`, `go mod tidy -diff`, pinned `staticcheck` and `deadcode` in both Go modules (with `-tags integration` in `controlplane/`), the Markdown link and path checks in `e2e/tests/test_docs.py`, the single-typecheck dashboard frontend build and tests (`npm run build:all && npm test`), and individual `bash -n` syntax checks across `infra/*.sh`. Its independent offline groups have no shared writes, so `make -j2 check` is supported alongside serial `make check`.
-- Focused targets (`make check-web`, `make check-portal`, `make check-deploy`, `make check-integration-core`, `make check-integration-demo`, `make check-integration-portal`) reuse the same recipes and report elapsed time and outcome per phase. They are for fast iteration only and never replace `make check` before every commit or `make check-integration` for completion.
-- `go run ./internal/testdb/withdb [--secondary] [--extra-ddl <path>]... -- <cmd>` creates `rt_<random>` (max 30 chars) with core `schema/migrations/` plus any `--extra-ddl` workload/fixture files, sets `RETCON_TEST_DATABASE` (and, with `--secondary`, creates and always drops a second temporary database exported as `RETCON_TEST_DATABASE_B`), runs `<cmd>`, drops all temporary databases on success, failure, `SIGINT`, and `SIGTERM`, and waits/retries if the instance is at its database limit.
+- `make check-terraform` separately checks recursive formatting and runs `terraform init -backend=false` and `terraform validate` in both modules, both examples, and all three live roots. It requires provider download access.
+- Focused targets listed by `make help` are for iteration only. Never substitute them for `make check` before every commit or the full integration and Terraform checks for completion. Do not run overlapping targets such as `check-portal` or `check-deploy` concurrently with `check-python`.
+- Run integration tests on real Cloud Spanner, not an emulator. Verify the approved project and instance before creating temporary databases. From `controlplane/`, `go run ./internal/testdb/withdb [--secondary] [--extra-ddl <path>]... -- <cmd>` creates `rt_<random>` (max 30 chars) with core `schema/migrations/` plus any `--extra-ddl` workload/fixture files, sets `RETCON_TEST_DATABASE` (and, with `--secondary`, creates and always drops a second temporary database exported as `RETCON_TEST_DATABASE_B`), runs `<cmd>`, drops all temporary databases on success, failure, `SIGINT`, and `SIGTERM`, and waits/retries if the instance is at its database limit.
 - `make check-integration` runs three temporary-database passes strictly sequentially (even under parallel `make -j`), reporting elapsed time and outcome per phase: (1) `check-integration-core` — Go `controlplane/`, Python `mcp/`, and core `e2e/` tests (excluding `e2e/tests/test_multi_run_isolation.py`) against two temporary databases (`withdb --secondary --extra-ddl ../controlplane/internal/testdb/testdata/generic_fixture.sql`); (2) `check-integration-demo` — `demo/` swarm integration tests (`-m "integration and not portal_integration"`) and `e2e/tests/test_multi_run_isolation.py` against `demo/schema/support_swarm.sql`; (3) `check-integration-portal` — `demo/` Cloud Support Portal integration tests (`-m portal_integration`) against the layered fixture (`--extra-ddl ../demo/schema/support_swarm.sql --extra-ddl ../demo/schema/support_portal.sql`). `make check-demo` uses `--extra-ddl ../demo/schema/support_swarm.sql`.
+- Deployed verification is separate: use Cloud Build (no local Docker), verify immutable image digests on live Cloud Run revisions, and run `make smoke-deployed` and `make smoke-support-portal` on isolated run-owned stacks (§16.5). The paid portal Gemini slice requires `PORTAL_TEST_ALLOW_PAID=true`.
 - Go integration tests run with `-p 1`. Because tests share one database within a phase, every test uses fresh UUIDs and asserts only on its own IDs.
 - Test names/docstrings explicitly name the invariant IDs they verify (e.g. `TestI4_...`).
 
 ## 14. Retcon Spanner MCP Server (`retcon-mcp`, D25, D29, D30, D31, D32, D38)
 
-Python MCP server package (`mcp/`, embedding the private Python engine under `mcp/src/retcon_mcp/_internal/` per D38) serving stdio (`--transport stdio`) and streamable HTTP (`--transport http`, mounted at `/mcp` with `stateless_http=True` by default, plus `GET /health` returning `200 {"status":"ok"}` on `0.0.0.0:${PORT:-8080}`). Under D38, `retcon-mcp` is the sole tracked Cloud Spanner access gateway for all callers (agents and trusted `IMPORT`/`HUMAN` backends alike). Requires `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE` explicitly; `--turn-ttl-seconds` / `RETCON_MCP_TURN_TTL_SECONDS` configures pending turn TTL (default `1800`).
+Python MCP server package (`mcp/`, embedding the private Python engine under `mcp/src/retcon_mcp/_internal/` per D38) serving stdio (`--transport stdio`) and streamable HTTP (`--transport http`, mounted at `/mcp` with `stateless_http=True` by default, plus `GET /health` returning `200 {"status":"ok"}` on `0.0.0.0:${PORT:-8080}`). Under D38, `retcon-mcp` is the sole tracked Cloud Spanner access gateway for all callers (agents and trusted `IMPORT`/`HUMAN` backends alike). The CLI defaults to HTTP. Specify the target via `--project`, `--instance`, and `--database` or their environment equivalents (`RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, `RETCON_DATABASE`); `--turn-ttl-seconds` / `RETCON_MCP_TURN_TTL_SECONDS` configures pending turn TTL (default `1800`).
 
 - **Caller identity binding & authentication (D30, I13):**
   - `--auth-mode` / `RETCON_MCP_AUTH_MODE` selects `cloud-run` or `none`. When unset (or empty), `--transport http` (and `create_http_app`) defaults to `cloud-run` (fail closed), while `--transport stdio` (and direct in-process `RetconMCPServer(client)` construction) defaults to `none` (principal `'local'`).
   - `--agent-bindings` / `RETCON_MCP_AGENT_BINDINGS` accepts a JSON object mapping bare caller emails (lowercased; `serviceAccount:`/`user:` IAM prefixes, whitespace, `allUsers`/`allAuthenticatedUsers`, and duplicate keys after normalization are rejected; empty/omitted yields `{}` and fails closed) to `{"agents": ["<case-sensitive-glob>", ...], "kinds": ["AGENT" | "HUMAN" | "IMPORT"]}` (`kinds` defaults to `["AGENT"]`; `RETCON` is explicitly forbidden). Malformed configuration causes `retcon-mcp` to exit non-zero at startup before opening a Spanner client.
   - In `cloud-run` mode, each `tools/call` extracts the caller email from the Cloud Run-validated ID token JWT, preferring `X-Serverless-Authorization` over `Authorization` whenever both are present (matching Cloud Run; if `X-Serverless-Authorization` is present but empty or malformed, it fails closed without falling back). Tokens with a present non-`true` `email_verified` claim or missing/empty `email` are rejected, and raw tokens are never included in error messages.
   - `begin_turn` enforces `agent_id`, `kind`, and (when `handoff_id` is supplied) the target `to_agent` of the resolved handoff before creating a `retcon.PendingTurns` row. Every turn-scoped tool enforces `PendingTurns.Principal` ownership (returning `UNKNOWN_TURN` on mismatch). `receive_handoffs` rejects an explicit unauthorized `to_agent` with `FORBIDDEN_AGENT` and filters streamed handoffs so only those addressed to agent IDs the caller is bound to are returned.
-  - `begin_turn` and `commit_turn` each emit one single-line structured JSON log record to the `retcon_mcp.audit` logger containing `event`, `principal`, `agent_id`, `run_id`, `turn_id`, `status`, and `step_id`.
+  - Successful `begin_turn` and `commit_turn` calls each emit one single-line structured JSON log record to the `retcon_mcp.audit` logger containing `event`, `principal`, `agent_id`, `run_id`, `turn_id`, `status`, and `step_id`.
 
 - **Turn lifecycle (durable state in `retcon.PendingTurns`, D31; no in-process turn state or handoff cache):**
   - `begin_turn({agent_id, run_id?, handoff_id?, kind?})` -> `{turn_id, agent_id, run_id, turn_seq, prev_step_id}` (inserts an `OPEN` row owned by the caller `Principal`, defaulting to `'local'`, with pre-allocated `StepId`, `Version = 0`, and `ExpiresAt = CURRENT_TIMESTAMP() + ttl_seconds`; persists only `{handoff_id, step_id, to_agent}` for consumed handoffs, never the payload).
   - `commit_turn({turn_id})` -> `{turn_id, step_id, commit_ts, run_id, turn_seq}` (replays staged ops and marks the row `COMMITTED` with `State = '{}'` inside the engine commit transaction; idempotent across duplicate/concurrent calls; `QuarantinedError` and `HandoffConsumedError` delete the `OPEN` row).
   - `abort_turn({turn_id})` -> `{turn_id, aborted: true}` (deletes the `OPEN`, non-expired row owned by the caller).
-  - Reads and staged writes use optimistic concurrency on `Version` (up to 3 retries on conflict) and enforce a 4 MiB UTF-8 cap on `State`. Expired turns, wrong-principal requests, and unknown IDs return `UNKNOWN_TURN`.
+  - Reads and staged writes use optimistic concurrency on `Version` (up to 3 retries on conflict) and enforce a 4 MiB UTF-8 cap on `State`. Expired `OPEN` turns, wrong-principal requests, and unknown IDs return `UNKNOWN_TURN`. The owner can still retry `commit_turn` for a `COMMITTED` turn after `ExpiresAt` while its row exists. It returns the original `StepId` and `UpdatedAt` as `commit_ts` without reapplying writes. The 1-day cleanup policy uses `CreatedAt`, not `ExpiresAt`.
 - **Per-table tools** generated dynamically from `INFORMATION_SCHEMA`, `retcon.TrackedTables`, and `retcon.TablePolicies` (named-schema tables map `.` to `__`, e.g. `app.Assets` -> `app__Assets`; no raw SQL tool is ever exposed):
   - `get_<S>({turn_id, key: {<pk>: ...}})` -> `{found, row}`
   - `query_<S>({turn_id, where?: {...}, order_by?, limit?})` -> `{rows, count}`
   - `aggregate_<S>({turn_id, op, column?, where: {...}})` -> `{op, column, value}` (non-empty `where` required in JSON Schema with `minProperties: 1` and re-enforced by the engine, I11)
-  - `vector_search_<S>({turn_id, column?, vector, k?, where?})` -> `{rows, count}` (generated only for tables with `ARRAY<FLOAT32>` or `ARRAY<FLOAT64>` columns)
+  - `vector_search_<S>({turn_id, column?, vector, k?, where?})` -> `{rows, count}` (generated only for tables with `ARRAY<FLOAT32>` or `ARRAY<FLOAT64>` columns; `column` required if more than one qualifies)
   - `insert_<S>({turn_id, row})`, `update_<S>({turn_id, row})`, `delete_<S>({turn_id, key})` -> `{staged: true, op, table}` (omitted for `READ_ONLY_TRACKED` tables; engine write rejection still enforces read-only tables on stale caches)
 - **Named queries (`retcon.NamedQueries`, D32):**
   - Operators declare parameterized SQL or GQL queries under `queries:` per database in `retcon.yaml` (`name` matching `^[A-Za-z][A-Za-z0-9_]{0,47}$`, optional `description` up to 1024 chars, `sql`, optional scalar `params` from the 11 Spanner scalar types with `required` defaulting to `true`, non-empty `sources` referencing declared tracked tables with `step` required for `INLINE` and optional for `SIDECAR`, `max_rows` defaulting to `200` within `1..1000`, `enabled` defaulting to `true`), reconciled by `retcon apply` (dry-run, idempotent, and `--prune`).
@@ -481,8 +489,8 @@ Python MCP server package (`mcp/`, embedding the private Python engine under `mc
   - Each `run_<name>` call runs through `TurnStore.run_read` (enforcing `PendingTurns.Principal` ownership) and delegates to `turn.sql(..., sources=..., max_rows=MaxRows)`, recording `READ` edges for every declared source row and `SQL` `StepScopes` with `RowLimit = MaxRows` while checking quarantine (I1, I2). Exceeding `MaxRows` returns `UNBOUNDED_QUERY` without recording lineage or capturing `snapshot_ts` (I11). No raw SQL tool is ever exposed.
 - **Handoffs:**
   - `send_handoff({turn_id, to_agent, payload})` -> `{handoff_id, to_agent}`
-  - `receive_handoffs({to_agent?, max_duration?, limit?})` -> `{handoffs, count}`
-- **Structured errors:** Tool failures return `CallToolResult(is_error=True)` with JSON payload `{error, retryable, stop, message}`. `UnauthenticatedError` maps to `{"error": "UNAUTHENTICATED", "retryable": false, "stop": true, "message": "..."}`, and `ForbiddenAgentError` maps to `{"error": "FORBIDDEN_AGENT", "retryable": false, "stop": true, "message": "..."}`. `QuarantinedError` maps to `{"error": "QUARANTINED", "retryable": false, "stop": true, "message": "..."}` and deletes the `OPEN` turn row so the agent stops rather than retries. `LegacyActionTurnError` maps to `{"error": "LEGACY_ACTION_TURN", "retryable": false, "stop": true, "message": "..."}` (leaving the `OPEN` turn row intact without committing partial writes until `abort_turn` or expiry). `TurnConflictError` maps to `{"error": "TURN_CONFLICT", "retryable": true, "stop": false, "message": "..."}`, `TurnTooLargeError` maps to `{"error": "TURN_TOO_LARGE", "retryable": false, "stop": false, "message": "..."}`, and `UnboundedQueryError` (unfiltered `aggregate_<S>` or `run_<name>` exceeding `MaxRows`) maps to `{"error": "UNBOUNDED_QUERY", "retryable": false, "stop": false, "message": "..."}`. Beginning in M13.3, transient Spanner errors (`Aborted`, `DeadlineExceeded`, `ServiceUnavailable`) map to `{"error": "TRANSIENT_ERROR", "retryable": true, "stop": false, "message": "..."}` rather than non-retryable `INTERNAL_ERROR`, keeping permanent errors (`AlreadyExists`, `NotFound`, `OutOfRange`, `InvalidArgument` -> `INTERNAL_ERROR`, plus validation errors -> `INVALID_ARGUMENT`) `retryable: false` so transient failures during `commit_turn` do not deadlock caller reservations.
+  - `receive_handoffs({to_agent?, max_duration?, limit?})` -> `{handoffs, count}` (defaults: `max_duration: "1s"`, `limit: 10`). Each handoff includes `handoff_id`, `step_id`, `to_agent`, `payload`, `status`, `created_at`, and `replay_of`. Receiving does not consume it: pass `handoff_id` to `begin_turn`; consumption and queue acknowledgment are atomic with `commit_turn`.
+- **Structured errors:** Tool failures return `CallToolResult(is_error=True)` with JSON payload `{error, retryable, stop, message}`. `UnauthenticatedError` maps to `{"error": "UNAUTHENTICATED", "retryable": false, "stop": true, "message": "..."}`, and `ForbiddenAgentError` maps to `{"error": "FORBIDDEN_AGENT", "retryable": false, "stop": true, "message": "..."}`. `QuarantinedError` and `HandoffConsumedError` at commit map to `QUARANTINED` and `HANDOFF_CONSUMED`, respectively (`retryable: false`, `stop: true`), and delete the `OPEN` turn row. A quarantined read also deletes the open turn and returns `QUARANTINED`. `LegacyActionTurnError` maps to `{"error": "LEGACY_ACTION_TURN", "retryable": false, "stop": true, "message": "..."}` (leaving the `OPEN` turn row intact without committing partial writes until `abort_turn` or expiry). `TurnConflictError` maps to `{"error": "TURN_CONFLICT", "retryable": true, "stop": false, "message": "..."}`, `TurnTooLargeError` maps to `{"error": "TURN_TOO_LARGE", "retryable": false, "stop": false, "message": "..."}`, and `UnboundedQueryError` (unfiltered `aggregate_<S>` or `run_<name>` exceeding `MaxRows`) maps to `{"error": "UNBOUNDED_QUERY", "retryable": false, "stop": false, "message": "..."}`. Beginning in M13.3, transient Spanner errors (`Aborted`, `DeadlineExceeded`, `ServiceUnavailable`) map to `{"error": "TRANSIENT_ERROR", "retryable": true, "stop": false, "message": "..."}` rather than non-retryable `INTERNAL_ERROR`, keeping permanent errors (`AlreadyExists`, `NotFound`, `OutOfRange`, `InvalidArgument` -> `INTERNAL_ERROR`, plus validation errors -> `INVALID_ARGUMENT`) `retryable: false` so transient failures during `commit_turn` do not deadlock caller reservations.
 
 ### 14.1 Write-Only Commit-Timestamp Marker (D38, M13.3)
 
@@ -521,7 +529,7 @@ Approved under [D38](decisions.md) before moving any code. No Cloud Spanner sche
 | 1 | `seed_base_store` | Base catalog | `portal-seed` | `IMPORT` | Ordinary commit (no callback, no `step_id`) |
 | 2 | `seed_base_store` | Sample tickets | `portal-seed` | `IMPORT` | `in_transaction` callback (no explicit `step_id`) |
 | 3 | `create_ondemand_case` | Case intake | `portal-intake` | `IMPORT` | `in_transaction` callback + explicit `step_id` |
-| 4 | `_spawn_rush_wave` | Rush waves | `portal-rush-seed` | `IMPORT` | `in_transaction` callback + explicit `step_id` |
+| 4 | `_reserve_rush_wave_ops_in_txn` / `_RushWaveHandler` | Rush waves | `portal-rush-seed` | `IMPORT` | `in_transaction` callback + explicit `step_id` |
 | 5 | `start_run` | VIP start | `portal-vip-seed` | `IMPORT` | `in_transaction` callback + explicit `step_id` |
 | 6 | `trigger_human_overlap` | Human overlap | `human-ops-<suffix>` | `HUMAN` | `in_transaction` callback + explicit `step_id` |
 | 7 | `release_case` (`requeue=True`) | Release & requeue | `human-<slug(actor)>` | `HUMAN` | `in_transaction` callback (no explicit `step_id`) |
@@ -534,10 +542,10 @@ Approved under [D38](decisions.md) before moving any code. No Cloud Spanner sche
 - `portal.IdempotencyKeys` (existing 7-day `ROW DELETION POLICY`) stores **completed** HTTP responses only so TTL never deletes outstanding pending operations or reservations.
 - `AgentSteps.RunId` and `PendingTurns.RunId` are `STRING(64)`. Derive every logical batch `RunId` from a bounded operation/batch ID `<= 64` chars (e.g. `p-<op_hex32>` or `p-<op_hex32>-b<n>`) rather than embedding variable-length `TicketId`s.
 
-**Four-phase protocol:** Business data and lineage stay atomic inside `retcon-mcp`. Portal status, activity, and dispatch may lag briefly until finalization; **no success HTTP response or Cloud Tasks dispatch may occur before finalization commits**, and **no MCP call may ever run inside a retryable Spanner transaction**.
+**Four-phase protocol:** Business data and lineage stay atomic inside `retcon-mcp`. Portal status, activity, and dispatch may lag briefly until finalization. **Do not report a tracked operation as successful or dispatch its Cloud Tasks before finalization commits. Never call MCP inside a retryable Spanner transaction.** Rush run creation is separate from its tracked waves (see step 1).
 
 1. **Reserve.** One Spanner read-write transaction verifies original admission, run exclusivity, `CaseControl.Version`, active reservation locks, and `portal.IdempotencyKeys` preconditions. It persists a stable `op_id`, canonical payload fingerprint, bounded reconstruction inputs, pre-generated resource IDs (ticket, message, work, outbox, event IDs), and monotonic `lease_generation` + `lease_expires_at`.
-   - **`Idempotency-Key` rules (all portal HTTP mutations, adding support to the four previously un-wired endpoints `desk_release_case`, `desk_add_note`, `desk_resolve_case`, and `desk_human_overlap` alongside their `PortalStore` methods):**
+   - **`Idempotency-Key` rules:** These apply to six `POST` routes under `/api/desk`: `/cases`, `/cases/{case_id}/release`, `/cases/{case_id}/notes`, `/cases/{case_id}/resolve`, `/runs`, and `/runs/{run_id}/human-overlap`. Other desk mutations do not implement this replay contract.
      - Keep `portal.IdempotencyKeys.KeyHash` keyed by `(route, actor, key)` and store the payload fingerprint inside `ResponseJson` using a versioned internal envelope (unwrapped transparently on replay; legacy unwrapped rows remain readable) so no new DDL or unbounded `portal.Meta` entry is needed.
      - Completed hit with matching `(route, actor, key)` and matching payload fingerprint → return stored `(status_code, response)` with zero side effects and no dispatch. Mismatched payload fingerprint → `409 Conflict`.
      - In-flight `idem:<b64url43>` with matching payload fingerprint → join/wait while the lease is active, or take over with incremented `lease_generation` once expired. Mismatched payload fingerprint → `409 Conflict`.
@@ -548,7 +556,7 @@ Approved under [D38](decisions.md) before moving any code. No Cloud Spanner sche
 2. **Stage.** Use a unique `(AgentId, RunId)` tuple at `TurnSeq = 0` per logical batch (distinct `RunId`s per split seed batch, e.g. `-b{i}`), keeping every batch safely below the 4 MiB `retcon.PendingTurns.State` cap. Note `begin_turn` does not return the pre-allocated `StepId`. On every `begin_turn` (including after re-staging), assert `turn_seq == 0`; if `turn_seq > 0`, immediately call `abort_turn` and treat the batch as already committed (proceed to read-only verification in step 3). Persist `turn_id`, and **before** calling `commit_turn`, durably write the complete set of returned `handoff_id`s and finalizer inputs and mark the operation `READY` with a conditional `lease_generation` check. **Only a `READY` turn may call `commit_turn`.** On ambiguous staging failures, abandon/best-effort `abort_turn` the partial turn and never re-send handoffs on a `READY` or partial turn; an old lease holder cannot promote a superseded attempt.
 3. **Commit & recover.** Replay **only** `commit_turn` on the recorded `READY` `turn_id` and same principal. While a `COMMITTED` `retcon.PendingTurns` row survives (even past `ExpiresAt`, default `1800s`, until the 1-day `ROW DELETION POLICY`), `commit_turn` returns the prior `CommitResult` (`step_id`, `commit_ts`).
    - On transient transport errors or `retryable: true` MCP errors (`TURN_CONFLICT`, or transient Spanner errors mapped in M13.3: `Aborted`, `DeadlineExceeded`, `ServiceUnavailable`), retry `commit_turn` on the same `turn_id` or hand off to `/internal/reconcile`.
-   - On `UNKNOWN_TURN` (missing/deleted including `_delete_if_open` on `QuarantinedError`/`HandoffConsumedError` or 1-day TTL, expired `OPEN`, or wrong `Principal`) or non-retryable `INTERNAL_ERROR`, run read-only verification: (a) query ``retcon.AgentSteps@{FORCE_INDEX=`retcon.AgentStepsByConversation`}`` for `(AgentId, RunId, TurnSeq = 0)` plus `retcon.HandoffsByStep` and expected `retcon.RowWrites` rows; if present with matching expected effects, finalize using that `StepId` and `CommitTs`; (b) if absent, query `retcon.PendingTurns` metadata (`Status`, `ExpiresAt`, `CURRENT_TIMESTAMP()`, never `State`) matching the server's `expires_at <= now_ts` gate; re-stage a fresh `turn_id` (or release on confirmed terminal error) **only** after proving both no `TurnSeq = 0` step exists and no `OPEN` unexpired (still-committable) turn remains. Otherwise retain the reservation for investigation or subsequent reconciliation. Never accept `turn_seq > 0` as a retry, and never blindly compensate committed business data.
+   - On `UNKNOWN_TURN` (missing/deleted including `_delete_if_open` on `QuarantinedError`/`HandoffConsumedError` or 1-day TTL, expired `OPEN`, or wrong `Principal`) or non-retryable `INTERNAL_ERROR`, run read-only verification: (a) query ``retcon.AgentSteps@{FORCE_INDEX=`retcon.AgentStepsByConversation`}`` for `(AgentId, RunId, TurnSeq = 0)` plus `retcon.HandoffsByStep` and expected `retcon.RowWrites` rows; if present with matching expected effects, finalize using that `StepId` and `CommitTs`; (b) if absent, query `retcon.PendingTurns` metadata (`Status`, `ExpiresAt`, `CURRENT_TIMESTAMP()`, never `State`) matching the server's `expires_at <= now_ts` gate; re-stage a fresh `turn_id` (or release on confirmed terminal error) **only** after proving both no `TurnSeq = 0` step exists and no `OPEN` unexpired (still-committable) turn remains. For `INTERNAL_ERROR` with an unexpired `OPEN` turn, the controller attempts `abort_turn` and repeats verification in a fresh snapshot before deciding. Mismatched effects, unresolved commit state, or exhausted restaging attempts retain the reservation as `NEEDS_INVESTIGATION` (`503 AMBIGUOUS_COMMIT`). Never accept `turn_seq > 0` as a retry, and never blindly compensate committed business data.
    - On terminal `QUARANTINED`, `FORBIDDEN_AGENT`, `UNAUTHENTICATED`, `READ_ONLY_TABLE`, or `INVALID_ARGUMENT`, never blindly retry; release the reservation without writing a `portal.IdempotencyKeys` success entry and return the mapped error (notably `409` `QUARANTINED` on quarantined intake or requeue).
 4. **Finalize & reconcile.** One conditional Spanner read-write transaction checks `lease_generation` (and non-finalized state), writes the original HTTP status/response to `portal.IdempotencyKeys` (when `Idempotency-Key` was supplied), records the actual MCP `StepId`, writes `portal.CaseControl` / `portal.Runs` / `portal.WorkItems`, `portal.ActivityEvents`, and uniquely identified `portal.TaskOutbox` rows (using pre-generated IDs), deletes the reservation and `op:<hex32>` record (clearing transient inputs), and commits. Dispatch outbox rows only after finalization. `/internal/reconcile` runs pending-operation recovery in bounded batches **outside** the existing sweep transaction and **before** dispatch. Split seed runs checkpoint completed batches in `portal.Meta` and publish work, `seed_version`, and `intake_enabled` only after all prerequisite batches commit.
 
@@ -566,24 +574,24 @@ Approved under [D38](decisions.md) before moving any code. No Cloud Spanner sche
 
 ### 16.2 Contract 2 — M5 Demo Named Queries & Shared Sync Client (D32, M13.2)
 
-Register two bounded named queries in `infra/retcon.example.yaml` (`retcon.NamedQueries`, D32) alongside the existing `customer_links` query (retained unchanged), replacing the two raw `turn.sql()` calls in `demo/src/retcon_demo/scenario.py` and removing the raw `support_graph_gql` override:
+[retcon.example.yaml](../infra/retcon.example.yaml) declares two bounded demo queries alongside `customer_links` (`retcon.NamedQueries`, D32). The [demo scenario](../demo/src/retcon_demo/scenario.py) uses their MCP tools instead of supplying SQL or GQL:
 
 | Tool (`run_<name>`) | Parameters & `max_rows` | Required `sources` |
 | :--- | :--- | :--- |
 | `run_demo_customer_tier` | `cid: STRING` (required), `1` row | `Customers(CustomerId)` with `step: RetconStepId` |
 | `run_demo_support_links` | `cid: STRING`, `rel: STRING` (both required), `200` rows | `GRAPH SupportGraph` query returning source/destination customers and `e.RetconStepId AS LinkStepId`: `Customers(SrcCustomerId)` (`SrcStepId`), `CustomerLinks(SrcCustomerId, DstCustomerId)` (`LinkStepId`), and `Customers(DstCustomerId)` (`DstStepId`) |
 
-- No arbitrary SQL or GQL is accepted from clients. Temporary test databases parse only the desired query definitions from `infra/retcon.example.yaml` via a test-only YAML dependency and seed `retcon.NamedQueries` before server startup with parity checks (avoiding running `retcon apply` against any unintended database). Update `controlplane/internal/config/config_test.go` for the expanded example query list.
+- No arbitrary SQL or GQL is accepted from clients. Temporary test databases parse only the desired query definitions from `infra/retcon.example.yaml` via a test-only YAML dependency and seed `retcon.NamedQueries` before server startup with parity checks (avoiding running `retcon apply` against any unintended database). `controlplane/internal/config/config_test.go` verifies the example query list.
 - The shared synchronous facade (`SyncMCPClient` / `SyncStreamableHTTPMCPClient` in `demo/src/retcon_demo/portal/mcp_client.py`) exposes a flat 1:1 MCP tool surface with reusable pooled HTTP connections, thread-safe access for concurrent healthy workers, and deterministic shutdown. It performs no client-side snapshots, `agent()`/`turn()` caching, SQL, lineage, or transaction emulation, and performs **zero** staging retries (retries `TURN_CONFLICT` only on reads and idempotent `commit_turn`). Existing async `StreamableHTTPMCPClient` staging calls may retain `retry_conflicts` only for explicit guaranteed-no-mutation conflicts and must never replay ambiguous staging.
 
 ### 16.3 Contract 3 — Deployed Multi-Database Smoke Strategy (M13.2 & M13.4)
 
-- Default deployments remain single-endpoint (`infra/terraform/modules/retcon/` unchanged).
-- Exclusively inside `infra/terraform/live/runtime/smoke_fixtures.tf` when `smoke_fixtures = true`, deploy a second authenticated Cloud Run `retcon-mcp` service (`${var.name_prefix}-mcp-b`) explicitly pinned to a distinct registered database B (`var.mcp_database_id_b`, rejecting absent or duplicate values matching `mcp_database_id`). It reuses the same immutable `mcp_image`, uses a separate DB-scoped server SA (`${var.name_prefix}-mcp-b`, `<= 30` chars at the 15-char `name_prefix` limit, `roles/spanner.databaseUser` on DB B only), sets `min = 0` and `RETCON_MCP_AUTH_MODE=cloud-run`, restricts invokers, and exports `RETCON_MCP_URL_B` (via Terraform output). Update guarded target-address mapping in `infra/deploy_plan.py` and offline deploy tests for both endpoints.
+- The reusable `retcon` module deploys a single MCP endpoint per enabled deployment.
+- Only when `smoke_fixtures = true`, `infra/terraform/live/runtime/smoke_fixtures.tf` deploys a second authenticated Cloud Run `retcon-mcp` service (`${var.name_prefix}-mcp-b`) explicitly pinned to a distinct registered database B (`var.mcp_database_id_b`, rejecting absent or duplicate values matching `mcp_database_id`). It reuses the same immutable `mcp_image`, uses a separate DB-scoped server SA (`${var.name_prefix}-mcp-b`, `<= 30` chars at the 15-char `name_prefix` limit, `roles/spanner.databaseUser` on DB B only), sets `min = 0` and `RETCON_MCP_AUTH_MODE=cloud-run`, and restricts invokers. Set `RETCON_MCP_URL_B` from Terraform output `mcp_url_b`. `infra/deploy_plan.py` includes both endpoints in its guarded target-address mapping.
 - Smoke fixture principals (all Spanner-less, `<= 30` chars at a 15-char prefix, each granting `roles/iam.serviceAccountTokenCreator` to `var.coordinator_invokers` only when `smoke_fixtures = true`; ID tokens minted for each endpoint URL's audience):
   - `${var.name_prefix}-smoke-agent` (unchanged): `AGENT`-only on `["mcp-smoke-*"]`.
   - `${var.name_prefix}-smoke-demo` (added in M13.2 so `e2e/tests/test_deployed_smoke.py` stays runnable): bound strictly to the demo's agent/importer/human patterns (`demo-importer`, `agent-07`..`agent-21`, `healthy-??`, `human-ops-1`, `human-ops-2`, `c5-importer`, `c5-poison-agent`) with `kinds = ["AGENT", "HUMAN", "IMPORT"]`.
-  - `${var.name_prefix}-smoke-bf` (added in M13.4): bound strictly to the brownfield smoke patterns and required kinds.
+  - `${var.name_prefix}-smoke-bf`: bound to `smoke-multidb-a` (`AGENT` only) on A and the explicit `smoke_bf_agents_b` list (`AGENT`, `HUMAN`, `IMPORT`) on B.
   - The unbound operator remains unbound (preserving I13 negative tests).
 - Direct Spanner access in E2E and deployed smoke tests is restricted to read-only inspection, setup/control metadata, and deliberately untracked edits.
 

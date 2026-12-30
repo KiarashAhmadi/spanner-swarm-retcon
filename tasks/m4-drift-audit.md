@@ -1,5 +1,7 @@
 # M4 — Drift Detection and Audit
 
+**Historical only.** [M12](m12-remove-drift-detector.md) removed the M4.1 detector and Change Stream requirement. Direct writes outside Retcon are not monitored. Neither unchecked archive task below is open for implementation.
+
 - [x] **M4.1 Change Stream drift detector**
   - **Needs:** M1.2
   - **Files:** `controlplane/cmd/detector/`, `controlplane/internal/drift/`

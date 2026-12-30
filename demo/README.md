@@ -2,7 +2,7 @@
 
 This demo is a small online store whose customer support is run by AI agents sharing one Cloud Spanner database. One agent is tricked by an email, other agents build on its mistake, and Retcon cleans up while the rest of the team keeps working.
 
-It runs on real Cloud Spanner, and the affected agents get their answers from real Gemini models.
+[Run the acceptance test](#run-it) for a measured incident on real Cloud Spanner and Vertex AI Gemini, or use the [Cloud Support Portal](#cloud-support-portal-m10) for an interactive deployment. Both use [retcon-mcp](../mcp/README.md) for all tracked access, including imports and human edits.
 
 ## What happens
 
@@ -35,12 +35,14 @@ After `agent-08` commits, an independent human step blind-updates only `ReviewNo
 
 ## Results
 
-`make check-demo` runs the whole story over loopback `retcon-mcp` and checks the outcome (Spanner Enterprise at 200 processing units, `gemini-3.8-flash`, 2026-12-29, M13.2 passing run #5 at `8bd4310`, 121.0 s total; 15 LLM + 2 embedding calls):
+These are measurements from **one passing `make check-demo` run**, not a performance guarantee or a Cloud Run benchmark. M13.2 run #5 at `8bd4310` (2026-12-29) used loopback `retcon-mcp`, Spanner Enterprise at 200 processing units, and `gemini-3.8-flash`. It took 121.0 s total. The affected agents made 15 LLM and 2 embedding calls; the [scenario counters](src/retcon_demo/scenario.py) exclude the separate embedding used to seed healthy traffic.
+
+Containment time is the interval between incident creation and containment in Spanner. The [acceptance test](../e2e/tests/test_m5_2_demo_acceptance.py) compares healthy commits per second in the 10 seconds before the flag with the rate from the flag through 2 seconds after containment. Latency measures the `commit_turn` call, not the whole turn.
 
 | What we check | Measured | Target |
 | :--- | :--- | :--- |
 | Affected work is blocked quickly after the flag | 873.7 ms (2 sweeps) | under 1 second |
-| Unrelated agents keep their pace during that time | 89.0% (11.83 vs 13.30 commits/s; 133 baseline, 34 during) | at least 80% |
+| Unrelated agents keep their pace in the incident window | 89.0% (11.83 vs 13.30 commits/s; 133 baseline, 34 during) | at least 80% |
 | Unrelated commit latency, p50 / p95 (before → during) | 321.4 / 445.6 ms → 339.8 / 652.4 ms | Observed (no threshold) |
 | No unrelated agent is blocked | 0 blocked, 0 / 1260 errors (0.00%) | 0 blocked, at most 1% errors |
 | An agent that read the bad data and is still thinking can't save its work | Rejected | Rejected |
@@ -50,7 +52,7 @@ After `agent-08` commits, an independent human step blind-updates only `ReviewNo
 
 Five of these results need a word of explanation:
 
-- **Throughput and latency over `retcon-mcp`.** Compared with the superseded post-M12 direct in-process client baseline below (`882.2 ms`, `89.2%` ratio at `35.04` vs `39.30` commits/s, `0 / 2771` errors), containment time (`873.7 ms`) and throughput preservation (`89.0%`) are unchanged within noise, while raw healthy throughput is lower (`13.30 → 11.83` commits/s, `p50/p95` `321.4 / 445.6 ms → 339.8 / 652.4 ms`) because every durable `retcon-mcp` turn persists state through `SpannerTurnStore` (five read-write Spanner transactions per turn) instead of running in-process without durable turn persistence. None of the acceptance thresholds (`< 1 s`, `>= 80%`, `0` blocked, `<= 1%` errors) were relaxed. See the historical note below for the prior M13.2 attempts and the deterministic mean-preserving dephasing added in `healthy.py`.
+- **Throughput over `retcon-mcp`.** The 89.0% compares rates within this run, not against the older in-process client. The earlier post-M12 run retained 89.2% but had a higher baseline (39.30 vs 13.30 commits/s). Each healthy turn now makes five MCP calls: begin, two reads, a staged update, and commit. The gateway persists turn state in Spanner between calls. The thresholds stayed the same; see the run history below for failed attempts and scheduling changes.
 - **The merged refund row (`ref-c42-1`).** `agent-08` modified `AmountCents` and `Status`, while a human rep independently wrote `ReviewNote` without reading poisoned state. Because those column sets are disjoint, resolve merges the row: restoring `AmountCents` (`0`) and `Status` (`PENDING_REVIEW`) while preserving `ReviewNote`.
 - **The rows repaired.** The 62 rows are the 60 written by the fourteen agents (including the merged `ref-c42-1` update and deleted `ref-c42-2`/`ref-c42-3` inserts) plus `agent-07`'s memory note and its ticket update. Rows the agents created are deleted, and rows they changed get their earlier values back.
 - **The row left for review.** The 63rd row is the `c42` customer record. A support rep edited `Notes` after `agent-07` did (same column). Retcon won't overwrite a person's overlapping change, so it leaves that row alone, still showing VIP, and opens a review item.
@@ -87,9 +89,9 @@ Containment took two search passes in every run. Retcon keeps searching for affe
 </details>
 
 <details>
-<summary>Deployed-service numbers (<code>make smoke-deployed</code>, 2026-12-29)</summary>
+<summary>Historical deployed-service numbers before M13 (<code>make smoke-deployed</code>, 2026-12-29)</summary>
 
-`make smoke-deployed` runs the same story against a deployed stack: the coordinator on Cloud Run, an existing Spanner database, and `gemini-3.8-flash`.
+These measurements predate the migration of the smoke clients to MCP. The [current smoke test](../e2e/tests/test_deployed_smoke.py) uses the deployed coordinator and `retcon-mcp` on Cloud Run, a dedicated Spanner database, and real Gemini. It does not create or drop databases.
 
 | Metric | Post-M12 (2026-12-29) | Post-M11 (2026-12-29) | Pre-M11 Run 1 | Pre-M11 Run 2 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -104,30 +106,39 @@ Containment took two search passes in every run. Retcon keeps searching for affe
 
 ## Run it
 
-You need Go, [uv](https://docs.astral.sh/uv/), a Cloud Spanner instance, and Google Cloud credentials that can use Spanner and Vertex AI in that project. (The M5 demo, production agents, and Cloud Support Portal workers/controller all connect through `retcon-mcp` per D29–D32 and D38.)
+**This test incurs real Spanner and Vertex AI charges.** You need Go, [uv](https://docs.astral.sh/uv/), Python 3.11+, an existing Spanner instance, and Application Default Credentials with permission to create and drop temporary databases, read and write them, and call Vertex AI. From the repository root, verify the project and instance against your private configuration first:
 
 ```bash
-export RETCON_SPANNER_PROJECT="<your-gcp-project>"
-export RETCON_SPANNER_INSTANCE="<your-spanner-instance>"
-
+export RETCON_SPANNER_PROJECT="<verified-project>"
+export RETCON_SPANNER_INSTANCE="<verified-instance>"
+export CLOUDSDK_CORE_PROJECT="$RETCON_SPANNER_PROJECT"
 make check-demo
 ```
 
-This creates a temporary database, starts the Retcon control plane and a loopback `retcon-mcp` server locally, plays the story, prints the measurements, and drops the database when it finishes, even if a check fails.
+The harness creates a temporary database, installs the core and demo schemas, and loads just the two demo queries from the [example manifest](../infra/retcon.example.yaml). It starts a local coordinator and loopback `retcon-mcp`, verifies the query tools, plays the story, prints the measurements, and drops the database even on failure. You do not need a running deployment or a separate `retcon apply`.
+
+For a scripted integration run without Gemini, use `make check-integration-demo` instead. It still uses real Spanner and does not run the five paid acceptance checks.
 
 ### Run only the agents
 
-The command below seeds the data, runs the 15 affected agents, and runs the unrelated traffic. It stops there: it doesn't flag or undo anything, so you can explore the result yourself.
+Unlike `make check-demo`, the CLI seeds data, runs the 15 affected agents and unrelated traffic, prints the root step ID, and **leaves the data in place**. It does not flag, undo, or clean up. Use a separate database you created for this run, not the temporary database from the acceptance test.
+
+Before starting [the MCP server](../mcp/README.md#running), install the [core schema](../schema/migrations) and [demo tables and graph](schema/support_swarm.sql). Register the following bounded queries from the `support-swarm` entry of the [example manifest](../infra/retcon.example.yaml). Confirm both tools appear in `tools/list`:
+
+| Tool | Required string parameters | Maximum rows | Used by |
+| :--- | :--- | ---: | :--- |
+| `run_demo_customer_tier` | `cid` | 1 | `agent-10` reads the customer's tier. |
+| `run_demo_support_links` | `cid`, `rel` | 200 | `agent-16` through `agent-18` traverse `SupportGraph`. Lineage includes both customers and the link. |
+
+With the local server listening on loopback, run this from the repository root in a second terminal. Use a fresh short `--prefix` for each run to avoid colliding with earlier rows.
 
 ```bash
-export RETCON_MCP_URL="http://127.0.0.1:8081"   # or deployed retcon-mcp URL
-export RETCON_MCP_AUTH_MODE="none"              # omit (defaults to cloud-run) for Cloud Run
-export GOOGLE_CLOUD_PROJECT="<your-gcp-project>"
-
-cd demo && uv run python -m retcon_demo.cli
+(cd demo && uv run python -m retcon_demo.cli \
+  --mcp-url http://127.0.0.1:8082/mcp --auth-mode none \
+  --llm scripted --prefix trial1-)
 ```
 
-The `retcon-mcp` server must point at a database that already has the core Retcon schema ([schema/migrations](../schema/migrations)), the demo tables ([schema/support_swarm.sql](schema/support_swarm.sql)), and the `demo_customer_tier` and `demo_support_links` named queries from [infra/retcon.example.yaml](../infra/retcon.example.yaml). For `cloud-run` auth, the CLI uses Google OIDC tokens (or an optional `RETCON_MCP_ID_TOKEN` environment variable).
+For Gemini, replace `--llm scripted` with `--llm gemini --project "$RETCON_SPANNER_PROJECT"`. For Cloud Run, use the deployed URL and `--auth-mode cloud-run`. The CLI fetches a Google OIDC ID token or accepts `RETCON_MCP_ID_TOKEN` via the environment. Its single demo identity must be allowed to invoke MCP and run the importer (`demo-importer`, `IMPORT`), agents (`agent-07` through `agent-21` and `healthy-??`, `AGENT`), and reps (`human-ops-1` and `human-ops-2`, `HUMAN`). This is a [test-only binding](../infra/terraform/live/runtime/main.tf), not a production worker role.
 
 | Option | Default | What it does |
 | :--- | :--- | :--- |
@@ -176,4 +187,11 @@ For how containment, undo, and review work, see the [design](../docs/design.md).
 
 ## Cloud Support Portal (M10)
 
-An interactive, all-Gemini cloud support portal builds on this schema without changing the M5 benchmark (D33). It layers `demo/schema/support_portal.sql` on top of `demo/schema/support_swarm.sql` in an isolated Spanner database, runs Spanner-less workers and tracked controller writes (`demo/src/retcon_demo/portal/`) through `retcon-mcp`, and deploys behind Cloud Run IAP via `infra/terraform/live/support-portal`. See the [deployment guide](../infra/README.md#cloud-support-portal-isolated-stack-m10) and [M10 backlog](../tasks/m10-cloud-support-portal.md).
+The interactive portal runs behind Cloud Run IAP in an [isolated stack](../infra/terraform/live/support-portal) with its own database. It layers [support_portal.sql](schema/support_portal.sql) after [support_swarm.sql](schema/support_swarm.sql). Its [manifest](../infra/support-portal.example.yaml) registers `customer_links`, exposed as `run_customer_links` (`cid`, up to 200 rows), not the two M5 demo queries.
+
+The [two HTTP clients](src/retcon_demo/portal/mcp_client.py) use separate [caller bindings](../infra/terraform/live/support-portal/main.tf):
+
+- **Workers** use `StreamableHTTPMCPClient` (async), have no Spanner IAM, and can start only `AGENT` turns. They handle Cloud Tasks, call metered Gemini, and read and write business records, including `Refunds` and `WorkReceipts`, through MCP.
+- **The controller** uses `SyncStreamableHTTPMCPClient` (also used by the M5 CLI). It writes tracked imports as `portal-seed`, `portal-intake`, `portal-rush-seed`, or `portal-vip-seed` and human edits as `human-*`. Its MCP binding permits `IMPORT` and `HUMAN`, not `AGENT`. Direct mutations are limited to untracked `portal.*` tables; operational reads such as quarantine masking do not replace tracked inputs.
+
+Bootstrap prepares the database; the controller owns seeding via `POST /internal/seed`. For each [pending operation](src/retcon_demo/portal/pending_ops.py), the controller reserves work in `portal.Meta`, commits one fully staged MCP turn per batch, then finalizes portal state. `/internal/reconcile` resumes interrupted operations. See the [deployment guide](../infra/README.md#cloud-support-portal-isolated-stack-m10) for setup. `make check-integration-portal` tests the layered schema in a temporary database; `make smoke-support-portal` targets a deployed stack and requires `PORTAL_TEST_ALLOW_PAID=true` to include the Gemini scenario.

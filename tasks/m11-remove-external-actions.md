@@ -1,6 +1,8 @@
 # M11 — Remove external actions and the Dispatcher
 
-Retcon recovers **agent state in Spanner**. Applications own external business effects, including delivery, deduplication, and compensation. Retcon will neither send a refund nor guarantee that repairing a refund row reverses a payment. Do not move dispatch into the Coordinator, SDK, MCP server, or demo agents.
+Retcon recovers **agent state in Spanner**. Applications own external business effects, including delivery, deduplication, and compensation. Repairing a refund row does not reverse a payment.
+
+For existing installations, follow the [action cutover runbook](../infra/README.md#removing-external-actions-m11-cutover-runbook). The drift notifications kept during this cutover were retired separately in [M12](m12-remove-drift-detector.md).
 
 **Keep:** tracked business rows (including `Refunds`), internal handoffs and their queue, causal lineage, quarantine and commit checks, preview, policy-driven repair, human review, crash recovery, and healing replay. Keep inbound guard triggers, operational alerts, drift notifications, and portal worker scheduling. These are not agent-requested business actions.
 

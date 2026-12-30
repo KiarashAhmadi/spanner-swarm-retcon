@@ -1,6 +1,6 @@
 # M9 — MCP as the Enforced Agent Path
 
-Make `retcon-mcp` the only way agents reach Cloud Spanner (D29). Agent identities receive `roles/run.invoker` on the MCP service and zero Spanner IAM, so the commit gate (I2), atomic lineage (I1), read-only table policies, and escrow hold rules (I9) are enforced by a server the agent cannot bypass. `retcon-sdk` remains the library embedded inside `retcon-mcp` and used by trusted in-process code (such as the demo and test harnesses).
+M9 required agents to invoke [retcon-mcp](../mcp/README.md) with `roles/run.invoker` and no Spanner IAM. [M13](m13-fold-sdk-into-mcp.md) ended the trusted SDK exception: tracked `IMPORT` and `HUMAN` turns also require MCP. The server enforces caller bindings and turn ownership (I13), not the escrow rules retired in M11.
 
 - [x] **M9.1 Spanner-backed durable turn state**
   - **Needs:** M8.1

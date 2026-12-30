@@ -1,5 +1,7 @@
 # M5 — Replay and Demo
 
+The [current demo checks](../e2e/tests/test_m5_2_demo_acceptance.py) replace the original checks 3 and 5 below with handoff cancellation and refund-row repair (M11), then merge or review of direct edits without drift alerts (M12). The [demo](../demo/README.md) now uses `retcon-mcp` for tracked turns (M13).
+
 - [x] **M5.1 E-commerce support swarm scenario**
   - **Needs:** M1.3, M3.4
   - **Files:** `demo/`
@@ -7,7 +9,7 @@
   - **Done when:** The scenario runs cleanly against Spanner and reproduces the poisoned causal cone alongside healthy background traffic.
 
 - [x] **M5.2 Five PoC demo acceptance checks on real Spanner**
-  - **Needs:** M5.1, M3.3, M4.1, Q6 ([open-questions.md](../docs/open-questions.md))
+  - **Needs:** M5.1, M3.3, M4.1, Q6 ([resolved decisions](../docs/decisions.md))
   - **Files:** `e2e/`, `infra/`
   - **Scope:** Size the instance from M0.0 for the demo load (with owner approval) and automate the five checks from [design.md](../docs/design.md) §8:
     1. Containment finishes in under a second while healthy throughput stays flat.

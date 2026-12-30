@@ -1,6 +1,6 @@
 # M8 — Agent Ecosystem, Packaging, and Multi-Database Operations (Phase 3)
 
-Enable any MCP-compatible agent framework to plug into Retcon, package declarative deployment for customer GCP environments, and manage multiple attached Spanner databases from a single control plane and dashboard.
+M8 introduced the [MCP server](../mcp/README.md), declarative deployment and multi-database operations. The coordinator can serve multiple databases, but each MCP endpoint targets one. Use the [current manifest](../infra/retcon.example.yaml): M11–M12 removed escrow and drift configuration, and M13 made the Python engine private to MCP.
 
 - [x] **M8.1 Retcon Spanner MCP server**
   - **Needs:** M6.4, M7.1

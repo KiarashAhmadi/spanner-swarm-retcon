@@ -1,6 +1,6 @@
 # M6 — Universal Attach Foundation (Phase 1)
 
-Make Retcon plug cleanly into any existing (brownfield retail) or new (greenfield core banking) Cloud Spanner database without naming collisions, primary-key type limits, referential-integrity undo failures, or demo-specific schema assumptions.
+M6 added onboarding for existing and new databases, including inline and sidecar tracking. Today [attach](../controlplane/README.md) does not create or alter `RetconChanges` (M12). The [banking test](../e2e/tests/test_m6_6_brownfield_attach_e2e.py) exercises tracked access through MCP, not a standalone SDK (M13).
 
 - [x] **M6.1 Namespace isolation (`retcon` schema) and multi-schema catalog discovery**
   - **Needs:** M0.1, M1.1, M2.1, M3.2, M4.1

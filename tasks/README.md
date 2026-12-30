@@ -1,38 +1,41 @@
 # Task Backlog
 
-How to work this backlog:
+**M0–M13 are complete through [M13.6](m13-fold-sdk-into-mcp.md).** The [maintenance track](maintenance-iteration.md) is also complete. No unblocked tasks remain.
 
-1. Pick the first unchecked task whose **Needs** are all done and whose referenced open questions (in [docs/open-questions.md](../docs/open-questions.md)) are answered and recorded in [docs/decisions.md](../docs/decisions.md). Skip anything marked as deferred.
-2. Stay inside the task's **Files** scope (unless a shared schema change requires updating both sides per `AGENTS.md`).
-3. Tasks with no shared **Files** and no dependency between them may run in parallel.
-4. Tick the task's checkbox (`- [x]`) in the same commit as the implementation and tests.
-5. If a task turns out wrong, blocked, or too big, edit the backlog in its own commit before writing code.
+Milestone files preserve the original acceptance criteria, paths and verification results. A checked box means the task was delivered at that point, not that every feature still ships. For current behavior, start with the [design](../docs/design.md), [contracts](../docs/contracts.md) and [invariants](../docs/invariants.md).
 
-## Milestones
+## Current scope
 
-### MVP (M0–M5 — complete; see individual files for deferred post-MVP tasks)
+| Milestone | What changed | Upgrade guidance |
+| :--- | :--- | :--- |
+| [M13 · Tracked access](m13-fold-sdk-into-mcp.md) | `retcon-mcp` is the only tracked gateway for `AGENT`, `IMPORT` and `HUMAN` callers. The Python engine is private to the server; there is no standalone SDK (D38). | [Migrate callers and portal writers](../infra/README.md#folding-the-sdk-into-mcp-m13-cutover-runbook) |
+| [M12 · Drift removal](m12-remove-drift-detector.md) | Recovery uses committed lineage and Spanner version history, not a Change Stream. Retcon does not monitor untracked direct writes (D36–D37). | [Retire the detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook) |
+| [M11 · External action removal](m11-remove-external-actions.md) | Retcon repairs tracked rows and manages internal handoffs. Applications own external delivery and compensation. Escrow, the Dispatcher and I9 were retired (D34–D35). | [Reconcile legacy actions](../infra/README.md#removing-external-actions-m11-cutover-runbook) |
 
-- [m0-foundations.md](m0-foundations.md) — Cloud Spanner test instance, schema, integration test setup, and CI (added by scaffold; both Go and Python depend on it)
-- [m1-sdk-lineage.md](m1-sdk-lineage.md) — Python SDK read/commit/turn-linking and Go blast-radius graph query
-- [m2-containment.md](m2-containment.md) — Live quarantine sweep, commit-gate race test, and crash-safe coordinator
-- [m3-resolution-escrow.md](m3-resolution-escrow.md) — Dry-run preview, MVCC undo, 3-way merge/review, and escrow dispatcher
-- [m4-drift-audit.md](m4-drift-audit.md) — Change Stream drift detector (M4.2 BigQuery archive withdrawn and M4.3 archive recovery dropped by D28)
-- [m5-replay-demo.md](m5-replay-demo.md) — Support swarm demo, five real-Spanner acceptance checks, and healing replay (forensic replay is deferred past MVP)
+## Deferred and closed work
 
-### Pluggable Platform Roadmap (M6–M10 complete)
+These three tasks remain **deferred** under [D13](../docs/decisions.md). Do not start them without a scope change.
 
-- [m6-universal-attach.md](m6-universal-attach.md) — Phase 1: Universal attach foundation (`retcon` namespace, multi-schema catalog, universal PKs, FK/interleave undo ordering, `retcon inspect`/`attach` CLI, optional zero-touch sidecar, core-banking multi-domain proof)
-- [m7-domain-policies-escrow.md](m7-domain-policies-escrow.md) — Phase 2: Per-table recovery policies (`APPEND_REVERSAL`, `DELTA_RECONCILE`, `REVIEW_ALWAYS`), legacy traffic coexistence, multi-sink escrow routing, and anomaly triggers
-- [m8-agent-ecosystem-enterprise.md](m8-agent-ecosystem-enterprise.md) — Phase 3: Retcon Spanner MCP server, `retcon.yaml` + Terraform module, and multi-DB control plane/dashboard
-- [m9-mcp-enforced-path.md](m9-mcp-enforced-path.md) — Phase 4: MCP as the enforced agent path (Spanner-backed durable turns, caller identity binding, named queries, IAM rollout)
-- [m10-cloud-support-portal.md](m10-cloud-support-portal.md) — Phase 5: Cloud Support Portal (isolated database and Terraform root, all-Gemini MCP workers, Go IAP proxy, Google Liquid Glass UI)
+- [M0.3 · CI workflow](m0-foundations.md) — requires owner approval for CI access to the cloud project.
+- [M2.4 · Missing-row readers](m2-containment.md) — query scopes are recorded, but containment does not infer a dependency from a row missing from the results.
+- [M5.3 · Forensic replay](m5-replay-demo.md) — historical counterfactual execution is deferred; healing replay against current data shipped in M5.4.
 
-### Completed scope changes
+[M4.2 and M4.3](m4-drift-audit.md) are closed, not deferred: D28 withdrew the BigQuery archive and dropped post-retention archive recovery.
 
-- [m11-remove-external-actions.md](m11-remove-external-actions.md) (complete — D34/D35) — Remove external actions, escrow, and the Dispatcher while preserving database recovery, internal handoffs, and healing replay.
-- [m12-remove-drift-detector.md](m12-remove-drift-detector.md) (complete — D36/D37) — Remove the drift detector and its Change Stream dependency; verify graph-based containment, MVCC repair, and healing replay without them.
-- [m13-fold-sdk-into-mcp.md](m13-fold-sdk-into-mcp.md) (complete — D38) — Fold `sdk/` into `mcp/` as private internals, migrate all remaining tracked callers onto `retcon-mcp`, and make `mcp/` a self-contained Cloud Build container build.
+## Earlier milestones
 
-### Maintenance
+| Recovery foundations | Platform and applications |
+| :--- | :--- |
+| [M0 · Schema and real-Spanner test harness](m0-foundations.md) | [M6 · Brownfield attach, keys and sidecar tracking](m6-universal-attach.md) |
+| [M1 · Snapshot reads, commit gate and lineage graph](m1-sdk-lineage.md) | [M7 · Recovery policies, clean views and guardrails](m7-domain-policies-escrow.md) |
+| [M2 · Live containment and crash recovery](m2-containment.md) | [M8 · MCP server, Terraform and multi-database operations](m8-agent-ecosystem-enterprise.md) |
+| [M3 · Preview, MVCC undo, merge and review](m3-resolution-escrow.md) | [M9 · Durable turns, caller bindings and named queries](m9-mcp-enforced-path.md) |
+| [M4 · Historical drift detector and audit work](m4-drift-audit.md) | [M10 · Cloud Support Portal](m10-cloud-support-portal.md) |
+| [M5 · Support swarm demo and healing replay](m5-replay-demo.md) | [Maintenance · Focused checks, incremental builds, deployment modes and documentation](maintenance-iteration.md) |
 
-- [maintenance-iteration.md](maintenance-iteration.md) — Cleanup and faster iteration: reconcile active docs with D29–D37, remove proven unused symbols, add focused test targets, deterministic incremental image builds, and separate preview/incremental/full deployment flows (separate from M13).
+## Working on a new task
+
+1. Follow [AGENTS.md](../AGENTS.md). Pick the first unchecked, non-deferred task whose **Needs** are met and whose [open questions](../docs/open-questions.md) the owner has resolved in [decisions](../docs/decisions.md).
+2. Stay inside **Files** unless a shared schema change requires updating both sides. Only independent tasks with disjoint files may run in parallel.
+3. If a task is wrong, blocked or too large, revise the backlog in its own commit before writing code.
+4. Meet **Done when** and the repository verification requirements. Tick the checkbox in the same commit as the implementation and tests.

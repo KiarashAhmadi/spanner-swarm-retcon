@@ -4,7 +4,9 @@ Retcon separates **detection** (finding a suspicious agent turn or data anomaly)
 
 ## 1. Coordinator Trigger API (`POST /v1/triggers`)
 
-Send a JSON payload to `POST /v1/triggers` (or `POST /v1/db/<database_id>/triggers` in multi-database deployments):
+Call the **coordinator directly** from a trusted detector. On Cloud Run, use an identity with `roles/run.invoker` on the coordinator and an OIDC ID token for its service URL. The [dashboard proxy](../dashboard/README.md) refuses trigger requests with HTTP `403`. Do not grant coordinator access to agent identities: their tracked turns go through [retcon-mcp](../mcp/README.md).
+
+Send `source`, `mode`, and one locator to `POST /v1/triggers` (first registry entry) or `POST /v1/db/<database_id>/triggers` (explicit logical ID). The example below starts **live containment**; omit `alert_channels` if no destinations are configured.
 
 ```json
 {
@@ -25,21 +27,24 @@ Specify **exactly one** of the following step locators:
 2. **Agent conversation turn:** `{"agent_id": "refund-agent", "run_id": "run-42", "turn_seq": 3}` (resolved via `retcon.AgentStepsByConversation`)
 3. **Affected business row:** `{"table": "Orders", "row_key": "[\"ord-99\"]"}` (resolved to the latest writer in `retcon.RowWritesByRow`; works for both `INLINE` and `SIDECAR` tables)
 
+Use the [canonical row key](contracts.md#1-row-key-encoding) as a JSON **string**, not a nested array. A row locator selects the latest **tracked** write at lookup time, not necessarily the write that prompted the verdict. Direct Spanner edits have no Retcon lineage and do not generate drift alerts. Prefer a committed `step_id` when known. Invalid requests return `400`; a missing step returns `404`.
+
 ### Modes and Idempotency
 
 | Mode | Behavior |
 | :--- | :--- |
-| `"contain"` | Runs the coordinator's synchronous `FlagAndContain` path (`FlaggedBy = "guard:<source>"`), which quarantines the causal cone and cancels pending handoffs atomically (I4, I5). Records one `retcon.GuardTriggers` row keyed by `(source, dedupe_key)` and one `retcon.Alerts` row (`Kind = "GUARD_BREACH"`, `Severity = "HIGH"`). |
+| `"contain"` | Runs the coordinator's synchronous `FlagAndContain` path (`FlaggedBy = "guard:<source>"`), which quarantines each affected step atomically with cancellation of its pending handoffs and sweeps until no new dependents appear (I4, I5). It does not resolve or replay the incident. Records one `retcon.GuardTriggers` row keyed by `(source, dedupe_key)` and one `retcon.Alerts` row (`Kind = "GUARD_BREACH"`, `Severity = "HIGH"`). |
 | `"preview"` | Runs a read-only dry-run blast-radius preview (`resolve.Preview`, I12—zero mutations to business tables, `AgentSteps`, `Incidents`, `QuarantinedRows`, or `Handoffs`). Records one `retcon.GuardTriggers` row keyed by `(source, dedupe_key)` and one `retcon.Alerts` row (`Kind = "GUARD_BREACH"`, `Severity = "MEDIUM"`) with the preview payload. |
 
-- `dedupe_key` is optional and defaults to the resolved `step_id`.
+- For a **zero-write preview**, use `POST /v1/preview` with `{"step_id":"<uuid>"}` instead. A preview **trigger** persists the trigger and alert and can send notifications. Inspect `GET /v1/alerts?kind=GUARD_BREACH` or **Policies & alerts** in the dashboard.
+- `dedupe_key` defaults to the resolved `step_id`. The key is scoped to the database and `source`, **not** to `mode`. Use a new key to escalate a preview to containment; otherwise the coordinator returns the preview again.
 - Repeating a trigger with the same `(source, dedupe_key)` returns HTTP `200` with `"deduplicated": true` and the original incident (in `contain` mode) or original preview (in `preview` mode) without creating duplicate alerts or incidents.
 
 ## 2. Wiring Model Armor Verdicts
 
 When an LLM gateway or agent wrapper evaluates prompts and responses through **Google Cloud Model Armor**, forward non-compliant verdicts (such as `PROMPT_INJECTION`, `JAILBREAK`, or `SENSITIVE_DATA_EXFILTRATION`) to `POST /v1/triggers`.
 
-If your agent records its `step_id` (or `(agent_id, run_id, turn_seq)`) alongside the Model Armor inspection call:
+Have the detector correlate a verdict with a committed `step_id` or `(agent_id, run_id, turn_seq)`. A blocked prompt that never produced a committed step has no causal cone to recover. For example, from a trusted gateway:
 
 ```python
 import httpx
@@ -53,7 +58,7 @@ def forward_model_armor_verdict(
     turn_seq: int,
     verdict_id: str,
     filter_match: str,
-    mode: str = "contain",
+    mode: str = "preview",
 ) -> dict:
     resp = httpx.post(
         f"{coordinator_url.rstrip('/')}/v1/triggers",
@@ -65,7 +70,7 @@ def forward_model_armor_verdict(
             "run_id": run_id,
             "turn_seq": turn_seq,
             "reason": f"Model Armor match: {filter_match}",
-            "dedupe_key": f"model-armor:{verdict_id}",
+            "dedupe_key": f"model-armor:{verdict_id}:{mode}",
             "alert_channels": ["slack-ops"],
         },
         timeout=30.0,
@@ -81,8 +86,9 @@ Use `"mode": "preview"` during initial shadow rollout to inspect blast radius in
 Downstream fraud engines or ledger reconciliation jobs often detect an anomalous **row** (for example, a flagged payout or suspicious account mutation) without knowing which agent turn wrote it. Use the `{table, row_key}` locator so Retcon resolves the last writer automatically:
 
 ```bash
-curl -sS -X POST "${RETCON_COORDINATOR_URL}/v1/triggers" \
-  -H "Authorization: Bearer $(gcloud auth print-identity-token --audiences="${RETCON_COORDINATOR_URL}")" \
+# Supply the detector's coordinator-audience OIDC token as ID_TOKEN.
+curl --fail-with-body -sS -X POST "${RETCON_COORDINATOR_URL}/v1/triggers" \
+  -H "Authorization: Bearer ${ID_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "source": "fraud-detector",
@@ -94,40 +100,29 @@ curl -sS -X POST "${RETCON_COORDINATOR_URL}/v1/triggers" \
   }'
 ```
 
-Because `dedupe_key` is keyed to the fraud case ID (`fraud-case-88412`), webhook retries or duplicate Pub/Sub deliveries return the original incident without side effects.
+The fraud case ID (`fraud-case-88412`) keeps retries tied to the original incident even if the latest tracked writer changes. A retry can resume incomplete containment.
 
 ## 4. Scheduled SQL Invariant Rules (`retcon.GuardRules` & `guard`)
 
-Store domain-specific SQL checks in `retcon.GuardRules` (or declare them under `guards:` in `retcon.yaml` and apply with `retcon apply`). Each rule's `Query` runs inside a single-use read-only Cloud Spanner transaction and **must return a `StepId` column** (optional `Reason` and `DedupeKey` string columns are also picked up when present).
+Declare checks under `databases[].guards` in `retcon.yaml` (see [retcon.example.yaml](../infra/retcon.example.yaml)) and reconcile them with `retcon apply -f retcon.yaml --apply` after reviewing the dry run. Alternatively, insert rules directly as shown below. Each rule's `Query` runs in a single-use read-only Spanner transaction and **must return a `StepId` column**. Optional `Reason` and `DedupeKey` string columns customize each match. The rule name becomes `source`; changing only `Mode` does not reset deduplication.
 
 ### Example Rule 1: Refund Velocity Check
 
-Flags the earliest clean agent step in any conversation run that wrote more than 3 `Refunds` rows within the last 10 minutes:
+This variant of the example manifest rule contains a clean agent turn that inserted more than three `Refunds` rows in the last ten minutes. It targets the actual writer, not the first turn of a run. Test in `PREVIEW` mode before enabling automatic containment.
 
 ```sql
 INSERT INTO retcon.GuardRules (RuleName, Query, IntervalSeconds, Mode, AlertChannels, Enabled)
 VALUES (
-  'refund-velocity',
+  'refund-inserts-per-turn',
   '''
-  SELECT DISTINCT s.StepId,
-         CONCAT('Refund velocity breach: ', CAST(cnt.RefundCount AS STRING), ' refunds in 10m') AS Reason
-  FROM retcon.AgentSteps s
-  JOIN (
-    SELECT rw_step.RunId, COUNT(*) AS RefundCount
-    FROM retcon.RowWrites rw
-    JOIN retcon.AgentSteps rw_step ON rw_step.StepId = rw.StepId
-    WHERE rw.TableName = 'Refunds'
-      AND rw.CommitTs >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 10 MINUTE)
-      AND rw_step.Status = 'CLEAN'
-    GROUP BY rw_step.RunId
-    HAVING COUNT(*) > 3
-  ) cnt ON cnt.RunId = s.RunId
-  WHERE s.Status = 'CLEAN'
-    AND s.TurnSeq = (
-      SELECT MIN(s2.TurnSeq)
-      FROM retcon.AgentSteps s2
-      WHERE s2.RunId = s.RunId AND s2.Status = 'CLEAN'
-    )
+  SELECT rw.StepId, 'More than three refund inserts in one turn' AS Reason
+  FROM retcon.RowWrites AS rw
+  JOIN retcon.AgentSteps AS s ON s.StepId = rw.StepId
+  WHERE rw.TableName = 'Refunds' AND rw.Op = 'INSERT'
+    AND s.Kind = 'AGENT' AND s.Status = 'CLEAN'
+    AND rw.CommitTs >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 10 MINUTE)
+  GROUP BY rw.StepId
+  HAVING COUNT(*) > 3
   ''',
   60,
   'CONTAIN',
@@ -138,7 +133,7 @@ VALUES (
 
 ### Example Rule 2: Ledger Balance / Overdraft Invariant
 
-Flags the last clean writer step for any account whose balance drops below zero (preview mode for operator triage):
+For an `INLINE` table with a string `AccountId`, preview the tracked writer of a negative balance if that step is still clean. `SIDECAR` tables store the writer in `retcon.RowHeads.LastStepId` instead of an inline `RetconStepId`.
 
 ```sql
 INSERT INTO retcon.GuardRules (RuleName, Query, IntervalSeconds, Mode, AlertChannels, Enabled)
@@ -163,7 +158,7 @@ VALUES (
 
 The `guard` binary is packaged in the `controlplane` container at `/usr/local/bin/guard`.
 
-- **Scheduled Cloud Run Job:** run `/usr/local/bin/guard -once` on a per-minute Cloud Scheduler trigger. Due rules (`LastRunAt IS NULL` or `NOW - LastRunAt >= IntervalSeconds`) are evaluated once and the job exits.
+- **Scheduled Cloud Run Job:** the [Terraform module](../infra/terraform/modules/retcon/services.tf) runs `/usr/local/bin/guard -once` per enabled database (`enable_guard`, `guard_schedule`, default every minute). Due rules (`LastRunAt IS NULL` or `NOW - LastRunAt >= IntervalSeconds`) are evaluated once and the job exits.
 - **Continuous loop (local dev / worker):** omit `-once` and tune `-poll-interval` (default `15s`).
 
 ### Environment Variables
@@ -174,18 +169,19 @@ The `guard` binary is packaged in the `controlplane` container at `/usr/local/bi
 | `RETCON_SPANNER_INSTANCE` | Yes | Spanner instance ID. |
 | `RETCON_DATABASE` | Yes | Spanner database ID containing `retcon.GuardRules`. |
 | `RETCON_COORDINATOR_URL` | Yes | Base URL of the Retcon coordinator service. |
-| `RETCON_DATABASE_ID` | No | Optional multi-database registry ID; when set, `guard` posts to `/v1/db/<id>/triggers`. |
+| `RETCON_DATABASE_ID` | No | Logical registry ID for `/v1/db/<id>/triggers`. Match it to the physical database being queried; omitting it targets the first entry. |
+| `RETCON_GUARD_POLL_INTERVAL` | No | Default for `-poll-interval` in continuous mode (`15s`). |
 | `RETCON_COORDINATOR_AUTH` | No | `auto` (default: Google OIDC ID token on `https://` or Cloud Run), `oidc`, or `none`. |
 | `RETCON_COORDINATOR_AUDIENCE` | No | Optional OIDC audience override (defaults to `RETCON_COORDINATOR_URL` origin). |
 
 ### Alert Channels (No Secrets in Spanner)
 
-`retcon.GuardRules.AlertChannels` stores only symbolic channel names (such as `"slack-ops"` or `"pagerduty-oncall"`). No webhook URL or routing key is stored in Spanner. Resolve channel names via environment variables or Google Cloud Secret Manager references:
+`retcon.GuardRules.AlertChannels` stores only symbolic channel names (such as `"slack-ops"` or `"pagerduty-oncall"`). No webhook URL or routing key is stored in Spanner. Configure the **guard job** (`guard_env` in the Terraform module) for scheduled SQL rules, or the **coordinator** for `alert_channels` on direct triggers. Use Secret Manager references rather than putting credentials in configuration or Terraform state. The JSON map takes precedence over individual environment variables:
 
 1. **Per-channel env var** (`RETCON_ALERT_CHANNEL_<UPPER_SNAKE_NAME>`):
    - Slack webhook: `RETCON_ALERT_CHANNEL_SLACK_OPS="slack:https://hooks.slack.com/services/..."` or `slack:projects/<project>/secrets/<secret>/versions/latest`
    - PagerDuty Events v2: `RETCON_ALERT_CHANNEL_PAGERDUTY_ONCALL="pagerduty:projects/<project>/secrets/<secret>/versions/latest"` (secret holds the Events v2 `routing_key`)
-   - Generic JSON webhook: `RETCON_ALERT_CHANNEL_SIEM="webhook:https://siem.example.com/retcon-alerts"` or a Secret Manager resource name
+   - Generic JSON webhook: `RETCON_ALERT_CHANNEL_SIEM="webhook:https://siem.example.com/retcon-alerts"` or `webhook:projects/<project>/secrets/<secret>/versions/latest`
 2. **JSON map env var** (`RETCON_ALERT_CHANNELS_JSON`):
    ```json
    {
@@ -195,4 +191,7 @@ The `guard` binary is packaged in the `controlplane` container at `/usr/local/bi
    }
    ```
 
-Delivery is **at-least-once** with a stable deduplication key (the deterministic `AlertId` SHA-256 hash sent as PagerDuty `dedup_key`, Slack `retcon_dedupe_key`, and HTTP `Idempotency-Key` / `X-Retcon-Dedupe-Key` headers). Once delivery succeeds, `retcon.Alerts.NotifiedAt` is stamped so subsequent guard passes skip re-delivery.
+The notifier retries transport errors, HTTP `429`, and `5xx` responses up to three attempts by default. Deduplicate deliveries with the deterministic `AlertId` (PagerDuty `dedup_key`, Slack `retcon_dedupe_key`, and HTTP `Idempotency-Key` / `X-Retcon-Dedupe-Key`). `retcon.Alerts.NotifiedAt` is stamped only after all requested channels succeed, so partial failures can produce duplicates.
+
+- **Scheduled rules:** a later due pass can retry an unnotified alert if the query still returns the match. A query or trigger failure leaves `LastRunAt` unchanged; notification failure alone does not.
+- **Direct triggers:** HTTP `200` confirms the trigger, not webhook delivery. Check `notified` when channels were requested. Reposting a deduplicated trigger does not retry delivery.

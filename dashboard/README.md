@@ -2,6 +2,14 @@
 
 Standalone operator dashboard for Retcon: a Go HTTP server/reverse proxy in `dashboard/` that serves the built React/Vite SPA from `dashboard/web/dist` and proxies authenticated `/api/*` requests to the Retcon recovery coordinator.
 
+## Operator workflow
+
+1. **Select the database.** A registered `?db=<id>` takes precedence over a saved choice, then the registry default. Confirm the selector before changing anything. Use the logical registry ID, not necessarily the Spanner database name.
+2. **Investigate.** Find the suspect turn in **Steps**, follow dependencies in **Lineage**, and compare row versions in **Tables**. **Policies** opens the read-only **Policies & alerts** view. It shows effective recovery policies (default `MVCC_RESTORE`), guard breaches, and any historical pre-M12 alerts. Configure rules and policies with [retcon apply](../controlplane/README.md), not in the dashboard.
+3. **Preview and contain.** In **Flag & contain step**, run the dry-run preview, enter a reason and confirm **Contain incident**. Preview makes no changes. Containment quarantines affected steps and cancels pending handoffs; it does not yet repair the business rows.
+4. **Repair and review.** Open the incident and select **Resolve incident**. Inspect any open reviews before deciding whether to keep current values, restore the base, or apply a supported reversal or delta policy. The [review contract](../docs/contracts.md) restricts these choices: for example, `APPEND_REVERSAL` and `READ_ONLY_TRACKED` reject base restoration.
+5. **Replay only if needed.** After `RESOLVED`, **Healing replay** requeues eligible incoming handoffs from outside the cone. The flagged step's own input is excluded by default. Applications remain responsible for external effects.
+
 ## Architecture
 
 - **No direct Spanner access**: the dashboard only talks to the coordinator over HTTP using a dedicated least-privilege service account (`roles/run.invoker` on the coordinator).
@@ -32,6 +40,7 @@ All responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: stric
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `RETCON_APP_MODE` | `operator` | Use `support` only for the separate portal below. |
 | `PORT` | `8081` | Listening TCP port (Cloud Run sets `8080`). |
 | `RETCON_COORDINATOR_URL` | *(required)* | Base coordinator URL (trailing slashes are trimmed). |
 | `RETCON_STATIC_DIR` | `./web/dist` if present, else `/srv/web` | Directory containing built SPA assets (`index.html`, `assets/`). |
@@ -40,9 +49,13 @@ All responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: stric
 | `RETCON_DEV_USER` | `dev@localhost` | Operator email used when `RETCON_IAP_DISABLED=true`. |
 | `RETCON_COORDINATOR_AUTH` | `auto` | Outbound coordinator auth: `auto`, `oidc`, or `none`. `auto` chooses `oidc` when `K_SERVICE` is non-empty or `RETCON_COORDINATOR_URL` uses `https://`, otherwise `none`. |
 
+## Cloud Support Portal
+
+The separate [portal image](Dockerfile.support) runs the same Go binary with `RETCON_APP_MODE=support` and the `web/dist-support` SPA. It forwards only allowlisted `/api/desk/*` operations to `RETCON_CONTROLLER_URL`, not to the coordinator. The proxy has no Spanner or coordinator IAM. `RETCON_DASHBOARD_URL` and `RETCON_DATABASE_ID` link staff to the companion operator dashboard; recovery still happens there. The controller and workers use [retcon-mcp](../mcp/README.md) for tracked turns. See the [portal deployment guide](../infra/README.md#cloud-support-portal-isolated-stack-m10).
+
 ## Local Development
 
-Run the three components in separate terminals:
+Run these operator components in separate terminals from the repository root. Use an isolated, already-configured test database and Application Default Credentials. Keep the development services private: local IAP-disabled mode does not authenticate callers, and recovery operations are real.
 
 1. **Coordinator** (on `:8080`):
    ```bash
@@ -63,20 +76,18 @@ Run the three components in separate terminals:
 3. **Vite dev server** (proxies `/api` to `http://localhost:8081`):
    ```bash
    cd dashboard/web
-   npm install
+   npm ci
    npm run dev
    ```
 
-To serve a production frontend build directly from the Go proxy, run `npm run build` in `dashboard/web` first; the proxy will pick up `./web/dist` automatically.
+Open `http://localhost:5173` for Vite. To serve a production frontend build directly from the Go proxy instead, run `npm run build` in `dashboard/web` before starting the proxy, then open `http://localhost:8081`.
 
 ## Verification
 
+From the repository root, after `npm ci` in `dashboard/web`:
+
 ```bash
-cd dashboard
-gofmt -w .
-go vet ./...
-go build ./...
-go test -v ./...
+make check-dashboard  # Go proxy plus both SPAs (typecheck, builds, frontend tests)
 ```
 
 ## Container Build
@@ -88,3 +99,5 @@ go test -v ./...
 # Or for the Cloud Support Portal SPA:
 ./infra/build-images.sh --images portal-web
 ```
+
+These repository-root commands build images only. Use the [infrastructure guide](../infra/README.md) for the runtime or isolated support-portal deployment, then verify the live Cloud Run revisions against the pinned digests.

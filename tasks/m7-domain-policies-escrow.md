@@ -1,6 +1,6 @@
 # M7 — Domain Recovery Policies, Legacy Coexistence, and Multi-Sink Escrow (Phase 2)
 
-Adapt recovery, drift detection, and action dispatch to real retail and core-banking operational semantics: immutable ledgers, high-contention balance/inventory counters, coexistence with existing non-agent traffic, and per-action-type enterprise escrow routing.
+Per-table policies, clean views and [guardrails](../docs/guardrails.md) remain in use. `APPEND_REVERSAL` writes a reversal row only: [M11](m11-remove-external-actions.md) removed action delivery and M7.3 escrow. [M12](m12-remove-drift-detector.md) removed M7.2 drift classification and quarantine notifications.
 
 - [x] **M7.1 Per-table recovery policies (`retcon.TablePolicies`)**
   - **Needs:** M6.4

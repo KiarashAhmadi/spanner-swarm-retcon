@@ -45,8 +45,8 @@
   <rect class="retcon" x="760" y="216" width="580" height="140" rx="14"/>
   <text class="h" x="784" y="260">Coordinator</text>
   <text class="tag" x="1316" y="259" text-anchor="end">Go, Cloud Run service</text>
-  <text class="p" x="784" y="299">Contains, undoes and replays the poisoned</text>
-  <text class="p" x="784" y="330">chain while healthy traffic keeps running</text>
+  <text class="p" x="784" y="299">Contains affected steps, repairs rows and</text>
+  <text class="p" x="784" y="330">can requeue work from unaffected senders</text>
 
   <path class="a" d="M110 356 V458"/>
   <text class="l" x="128" y="400">One transaction: data,</text>
@@ -65,7 +65,7 @@
   <!-- Cloud Spanner -->
   <rect class="spanner" x="60" y="460" width="1280" height="396" rx="14"/>
   <text class="h" x="84" y="506">Cloud Spanner</text>
-  <text class="p" x="1316" y="505" text-anchor="end">One database, one clock, 7 days of row versions</text>
+  <text class="p" x="1316" y="505" text-anchor="end">One database per MCP service · 7-day version history in the core schema</text>
 
   <rect class="part" x="84" y="530" width="397" height="140" rx="10"/>
   <text class="h2" x="104" y="571">Business data</text>
