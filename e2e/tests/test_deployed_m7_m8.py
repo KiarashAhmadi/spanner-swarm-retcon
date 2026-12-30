@@ -46,7 +46,8 @@ from urllib.parse import quote
 
 import httpx
 import pytest
-from retcon_demo.portal.mcp_client import (
+
+from retcon_e2e.mcp_client import (
     AUTH_MODE_CLOUD_RUN,
     MCPAuthError,
     MCPClientError,

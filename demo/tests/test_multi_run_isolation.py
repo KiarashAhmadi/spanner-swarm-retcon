@@ -8,10 +8,12 @@ the second run to resume the quarantined Agent #7 conversation or collide on row
 from __future__ import annotations
 
 import time
+from typing import TYPE_CHECKING
 
 import httpx
 import pytest
-from conftest import SpannerEnv
+from conftest import SpannerEnv, ensure_retcon_e2e
+
 from retcon_demo import (
     DOWNSTREAM_AGENT_COUNT,
     EXPECTED_DERIVED_ROWS,
@@ -24,7 +26,8 @@ from retcon_demo import (
 )
 from retcon_demo.portal.mcp_client import SyncStreamableHTTPMCPClient
 
-from retcon_e2e import ControlPlaneStack, ManagedMCPServer
+if TYPE_CHECKING:
+    from retcon_e2e import ManagedMCPServer
 
 
 @pytest.mark.integration
@@ -34,7 +37,9 @@ def test_multi_run_isolation_after_quarantine(
     demo_mcp_client: SyncStreamableHTTPMCPClient,
 ) -> None:
     """Running the scenario twice in one DB after flagging Run 1 lets Run 2 commit cleanly."""
+    ensure_retcon_e2e()
     from google.cloud import spanner
+    from retcon_e2e import ControlPlaneStack
 
     client = demo_mcp_client
     sp_client = spanner.Client(project=spanner_env.project)

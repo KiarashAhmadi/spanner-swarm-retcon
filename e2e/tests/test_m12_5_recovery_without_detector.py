@@ -4,13 +4,14 @@ Exercises the full post-M12 (D36/D37) recovery lifecycle against a fresh, self-c
 temporary Cloud Spanner database running ONLY ``coordinator`` and a loopback
 ``retcon-mcp`` gateway (no drift detector, no Change Stream, no drift tables; all
 tracked reads/writes/handoffs flow through ``retcon-mcp`` per D38):
-- Fresh `0001_retcon_core.sql` + `demo/schema/support_swarm.sql` + zero-touch
-  `SidecarNotes` table attached via `retcon attach --mode=sidecar --apply`.
+- Fresh `0001_retcon_core.sql` + `controlplane/internal/testdb/testdata/generic_fixture.sql`
+  (including zero-touch `SidecarItems` table attached via
+  `retcon attach --mode=sidecar --apply`).
 - Schema & repository sanity: no `controlplane/cmd/detector`, empty
   `INFORMATION_SCHEMA.CHANGE_STREAMS`, no `retcon.DriftEvents` / `retcon.DriftRules` /
   `retcon.StreamPartitions`, preserved `retcon.Alerts`, `retcon_HandoffQueue`,
   `retcon.RetconGraph`, and `version_retention_period = '7d'`, zero tracking columns on
-  `SidecarNotes`, and `retcon-mcp` exposing `SidecarNotes` with no drift tools
+  `SidecarItems`, and `retcon-mcp` exposing `SidecarItems` with no drift tools
   (private engine constant removals are asserted inside `mcp/tests/`).
 - Atomic handoff and row lineage capture across inline and sidecar tables (I1).
 - Dry-run blast-radius preview with zero mutations (I12).
@@ -49,21 +50,13 @@ from typing import Any
 
 import httpx
 import pytest
-from retcon_demo.portal.mcp_client import (
+
+from retcon_e2e import ControlPlaneStack, ManagedMCPServer
+from retcon_e2e.mcp_client import (
     AUTH_MODE_NONE,
     MCPQuarantinedError,
     SyncStreamableHTTPMCPClient,
 )
-
-from retcon_e2e import ControlPlaneStack, ManagedMCPServer
-
-_SIDECAR_NOTES_DDL = """\
-CREATE TABLE SidecarNotes (
-  NoteId STRING(64) NOT NULL,
-  Body STRING(MAX),
-  Tag STRING(64)
-) PRIMARY KEY (NoteId);
-"""
 
 
 def _repo_root() -> Path:
@@ -149,8 +142,8 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
     base_env["RETCON_SPANNER_INSTANCE"] = instance
 
     # ------------------------------------------------------------------
-    # 1. Create fresh DB (core + support_swarm + zero-touch SidecarNotes)
-    #    and attach SidecarNotes in SIDECAR mode.
+    # 1. Create fresh DB (core + generic_fixture.sql)
+    #    and attach SidecarItems in SIDECAR mode.
     # ------------------------------------------------------------------
     db_created = False
     try:
@@ -161,10 +154,9 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 ddl_path / "0001_retcon_core.sql",
             )
             shutil.copyfile(
-                repo_root / "demo" / "schema" / "support_swarm.sql",
-                ddl_path / "0002_support_swarm.sql",
+                controlplane_dir / "internal" / "testdb" / "testdata" / "generic_fixture.sql",
+                ddl_path / "0002_generic_fixture.sql",
             )
-            (ddl_path / "0003_sidecar_notes.sql").write_text(_SIDECAR_NOTES_DDL, encoding="utf-8")
             _run_cmd(
                 [
                     "go",
@@ -186,7 +178,7 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 "./cmd/retcon",
                 "attach",
                 f"--database={database_id}",
-                "--tables=SidecarNotes",
+                "--tables=SidecarItems",
                 "--mode=sidecar",
                 "--apply",
             ],
@@ -237,7 +229,7 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                         "SELECT COLUMN_NAME "
                         "FROM INFORMATION_SCHEMA.COLUMNS "
                         "WHERE TABLE_SCHEMA = '' "
-                        "  AND TABLE_NAME = 'SidecarNotes' "
+                        "  AND TABLE_NAME = 'SidecarItems' "
                         "  AND COLUMN_NAME IN ('RetconStepId', 'RetconCommitTs')"
                     )
                 )
@@ -252,28 +244,27 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
             assert len(retention_rows) == 1
             assert str(retention_rows[0][0]).strip().strip("'\"") == "7d", retention_rows
             assert sidecar_tracking_cols == [], (
-                f"SidecarNotes should have no inline tracking columns, got {sidecar_tracking_cols}"
+                f"SidecarItems should have no inline tracking columns, got {sidecar_tracking_cols}"
             )
 
             # ------------------------------------------------------------------
             # 3. Start coordinator + loopback retcon-mcp (no detector/stream)
             # ------------------------------------------------------------------
             uid = uuid.uuid4().hex[:12]
-            c_disjoint = f"c-disjoint-{uid}"
-            c_overlap = f"c-overlap-{uid}"
-            c_healthy = f"c-healthy-{uid}"
-            c_restart = f"c-restart-{uid}"
-            o1 = f"o1-{uid}"
+            e_disjoint = f"e-disjoint-{uid}"
+            e_overlap = f"e-overlap-{uid}"
+            e_healthy = f"e-healthy-{uid}"
+            e_restart = f"e-restart-{uid}"
             r_mid = f"r-mid-{uid}"
             r_down = f"r-down-{uid}"
             r_restart = f"r-restart-{uid}"
             r_rejected = f"r-rejected-{uid}"
-            sn_healthy = f"sn-healthy-{uid}"
-            sn_poison = f"sn-poison-{uid}"
+            si_healthy = f"si-healthy-{uid}"
+            si_poison = f"si-poison-{uid}"
 
-            c_overlap_rk = _row_key_str(c_overlap)
-            sn_healthy_rk = _row_key_str(sn_healthy)
-            sn_poison_rk = _row_key_str(sn_poison)
+            e_overlap_rk = _row_key_str(e_overlap)
+            si_healthy_rk = _row_key_str(si_healthy)
+            si_poison_rk = _row_key_str(si_poison)
 
             with (
                 ControlPlaneStack(
@@ -293,7 +284,7 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 ) as mcp,
             ):
                 tool_names = {str(t.get("name") or "") for t in mcp.list_tools()}
-                assert "insert_SidecarNotes" in tool_names, tool_names
+                assert "insert_SidecarItems" in tool_names, tool_names
                 assert not any("drift" in name.lower() for name in tool_names), tool_names
 
                 coord_url = stack.start_coordinator()
@@ -304,38 +295,28 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 t_seed = mcp.begin_turn(
                     agent_id=f"importer-{uid}", run_id=f"run-seed-{uid}", kind="IMPORT"
                 )["turn_id"]
-                for cid in (c_disjoint, c_overlap, c_healthy, c_restart):
+                for eid in (e_disjoint, e_overlap, e_healthy, e_restart):
                     mcp.insert_row(
                         t_seed,
-                        "Customers",
+                        "Entities",
                         {
-                            "CustomerId": cid,
-                            "Tier": "STANDARD",
-                            "Email": "base@example.com",
+                            "EntityId": eid,
+                            "AttrB": "NORMAL",
+                            "AttrA": "base-attr",
                             "Notes": "base",
                         },
                     )
                 mcp.insert_row(
                     t_seed,
-                    "Orders",
-                    {
-                        "OrderId": o1,
-                        "CustomerId": c_disjoint,
-                        "AmountCents": 10000,
-                        "Status": "PAID",
-                    },
-                )
-                mcp.insert_row(
-                    t_seed,
-                    "SidecarNotes",
-                    {"NoteId": sn_healthy, "Body": "healthy note", "Tag": "ok"},
+                    "SidecarItems",
+                    {"ItemId": si_healthy, "Title": "healthy item", "Tag": "ok", "Value": 1},
                 )
                 s_seed = mcp.commit_turn(t_seed)["step_id"]
 
                 # Clean outside step h_outside (HUMAN): sends ho_in_bad & ho_in_downstream
                 # atomically in one turn (I1).
-                payload_in_bad = {"customer_id": c_disjoint, "task": "triage-bad"}
-                payload_in_downstream = {"customer_id": c_disjoint, "task": "triage-downstream"}
+                payload_in_bad = {"entity_id": e_disjoint, "task": "process-bad"}
+                payload_in_downstream = {"entity_id": e_disjoint, "task": "process-downstream"}
                 t_outside = mcp.begin_turn(
                     agent_id=f"human-outside-{uid}", run_id=f"run-outside-{uid}", kind="HUMAN"
                 )["turn_id"]
@@ -350,7 +331,7 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 assert {ho_in_bad_id, ho_in_downstream_id}.issubset(_queued_handoff_ids(database))
 
                 # Bad root step s_bad (AGENT, consumes ho_in_bad).
-                payload_mid = {"customer_id": c_disjoint, "task": "issue-refund"}
+                payload_mid = {"entity_id": e_disjoint, "task": "create-record"}
                 t_bad = mcp.begin_turn(
                     agent_id="agent-bad",
                     run_id=f"run-bad-{uid}",
@@ -359,18 +340,18 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 )["turn_id"]
                 mcp.update_row(
                     t_bad,
-                    "Customers",
-                    {"CustomerId": c_disjoint, "Tier": "VIP", "Notes": "poison"},
+                    "Entities",
+                    {"EntityId": e_disjoint, "AttrB": "ELEVATED", "Notes": "poison"},
                 )
                 mcp.update_row(
                     t_bad,
-                    "Customers",
-                    {"CustomerId": c_overlap, "Tier": "VIP", "Notes": "poison"},
+                    "Entities",
+                    {"EntityId": e_overlap, "AttrB": "ELEVATED", "Notes": "poison"},
                 )
                 mcp.insert_row(
                     t_bad,
-                    "SidecarNotes",
-                    {"NoteId": sn_poison, "Body": "bad note", "Tag": "poison"},
+                    "SidecarItems",
+                    {"ItemId": si_poison, "Title": "bad item", "Tag": "poison", "Value": 2},
                 )
                 ho_mid_id = mcp.send_handoff(t_bad, to_agent="agent-mid", payload=payload_mid)[
                     "handoff_id"
@@ -384,43 +365,43 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                     handoff_id=ho_mid_id,
                     kind="AGENT",
                 )["turn_id"]
-                mid_cust = mcp.get_row(t_mid, "Customers", {"CustomerId": c_disjoint})
-                assert mid_cust is not None and mid_cust["Tier"] == "VIP"
+                mid_entity = mcp.get_row(t_mid, "Entities", {"EntityId": e_disjoint})
+                assert mid_entity is not None and mid_entity["AttrB"] == "ELEVATED"
                 mcp.insert_row(
                     t_mid,
-                    "Refunds",
+                    "Records",
                     {
-                        "RefundId": r_mid,
-                        "OrderId": o1,
-                        "CustomerId": c_disjoint,
-                        "AmountCents": 2500,
-                        "Status": "APPROVED",
+                        "RecordId": r_mid,
+                        "EntityId": e_disjoint,
+                        "Amount": 2500,
+                        "Score": 1,
+                        "State": "APPROVED",
                     },
                 )
                 ho_pending_id = mcp.send_handoff(
-                    t_mid, to_agent="agent-idle", payload={"refund_id": r_mid}
+                    t_mid, to_agent="agent-idle", payload={"record_id": r_mid}
                 )["handoff_id"]
                 s_mid = mcp.commit_turn(t_mid)["step_id"]
 
                 # Downstream s_downstream (AGENT, consumes ho_in_downstream from outside
-                # the cone, contaminated via reading Customers[c_disjoint]).
+                # the cone, contaminated via reading Entities[e_disjoint]).
                 t_downstream = mcp.begin_turn(
                     agent_id="agent-downstream",
                     run_id=f"run-downstream-{uid}",
                     handoff_id=ho_in_downstream_id,
                     kind="AGENT",
                 )["turn_id"]
-                down_cust = mcp.get_row(t_downstream, "Customers", {"CustomerId": c_disjoint})
-                assert down_cust is not None and down_cust["Tier"] == "VIP"
+                down_entity = mcp.get_row(t_downstream, "Entities", {"EntityId": e_disjoint})
+                assert down_entity is not None and down_entity["AttrB"] == "ELEVATED"
                 mcp.insert_row(
                     t_downstream,
-                    "Refunds",
+                    "Records",
                     {
-                        "RefundId": r_down,
-                        "OrderId": o1,
-                        "CustomerId": c_disjoint,
-                        "AmountCents": 1000,
-                        "Status": "PENDING_REVIEW",
+                        "RecordId": r_down,
+                        "EntityId": e_disjoint,
+                        "Amount": 1000,
+                        "Score": 2,
+                        "State": "PENDING",
                     },
                 )
                 s_downstream = mcp.commit_turn(t_downstream)["step_id"]
@@ -429,23 +410,25 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 t_restart_bad = mcp.begin_turn(
                     agent_id="agent-restart-bad", run_id=f"run-rbad-{uid}", kind="AGENT"
                 )["turn_id"]
-                mcp.update_row(t_restart_bad, "Customers", {"CustomerId": c_restart, "Tier": "VIP"})
+                mcp.update_row(
+                    t_restart_bad, "Entities", {"EntityId": e_restart, "AttrB": "ELEVATED"}
+                )
                 s_restart_bad = mcp.commit_turn(t_restart_bad)["step_id"]
 
                 t_restart_child = mcp.begin_turn(
                     agent_id="agent-restart-child", run_id=f"run-rchild-{uid}", kind="AGENT"
                 )["turn_id"]
-                restart_cust = mcp.get_row(t_restart_child, "Customers", {"CustomerId": c_restart})
-                assert restart_cust is not None and restart_cust["Tier"] == "VIP"
+                restart_entity = mcp.get_row(t_restart_child, "Entities", {"EntityId": e_restart})
+                assert restart_entity is not None and restart_entity["AttrB"] == "ELEVATED"
                 mcp.insert_row(
                     t_restart_child,
-                    "Refunds",
+                    "Records",
                     {
-                        "RefundId": r_restart,
-                        "OrderId": o1,
-                        "CustomerId": c_restart,
-                        "AmountCents": 1500,
-                        "Status": "PENDING_REVIEW",
+                        "RecordId": r_restart,
+                        "EntityId": e_restart,
+                        "Amount": 1500,
+                        "Score": 3,
+                        "State": "PENDING",
                     },
                 )
                 s_restart_child = mcp.commit_turn(t_restart_child)["step_id"]
@@ -455,17 +438,17 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                     agent_id="agent-healthy-ho", run_id=f"run-hho-{uid}", kind="AGENT"
                 )["turn_id"]
                 ho_healthy_id = mcp.send_handoff(
-                    t_healthy_ho, to_agent="agent-healthy-2", payload={"customer_id": c_healthy}
+                    t_healthy_ho, to_agent="agent-healthy-2", payload={"entity_id": e_healthy}
                 )["handoff_id"]
                 h_healthy_ho = mcp.commit_turn(t_healthy_ho)["step_id"]
 
-                # Verify both SidecarNotes rows exist in SidecarNotes AND retcon.RowHeads.
+                # Verify both SidecarItems rows exist in SidecarItems AND retcon.RowHeads.
                 with database.snapshot(multi_use=True) as snap:
-                    sn_rows = {
+                    si_rows = {
                         str(r[0])
                         for r in snap.execute_sql(
-                            "SELECT NoteId FROM SidecarNotes WHERE NoteId IN UNNEST(@ids)",
-                            params={"ids": [sn_healthy, sn_poison]},
+                            "SELECT ItemId FROM SidecarItems WHERE ItemId IN UNNEST(@ids)",
+                            params={"ids": [si_healthy, si_poison]},
                             param_types={"ids": param_types.Array(param_types.STRING)},
                         )
                     }
@@ -473,23 +456,23 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                         str(r[0])
                         for r in snap.execute_sql(
                             "SELECT RowKey FROM retcon.RowHeads "
-                            "WHERE TableName = 'SidecarNotes' AND RowKey IN UNNEST(@rks)",
-                            params={"rks": [sn_healthy_rk, sn_poison_rk]},
+                            "WHERE TableName = 'SidecarItems' AND RowKey IN UNNEST(@rks)",
+                            params={"rks": [si_healthy_rk, si_poison_rk]},
                             param_types={"rks": param_types.Array(param_types.STRING)},
                         )
                     }
-                assert sn_rows == {sn_healthy, sn_poison}
-                assert rh_rows == {sn_healthy_rk, sn_poison_rk}
+                assert si_rows == {si_healthy, si_poison}
+                assert rh_rows == {si_healthy_rk, si_poison_rk}
 
-                # Pause a mid-thought turn after reading c_disjoint (do not commit yet; I2).
+                # Pause a mid-thought turn after reading e_disjoint (do not commit yet; I2).
                 t_paused = mcp.begin_turn(
                     agent_id="agent-paused", run_id=f"run-paused-{uid}", kind="AGENT"
                 )["turn_id"]
-                paused_cust = mcp.get_row(t_paused, "Customers", {"CustomerId": c_disjoint})
-                assert paused_cust is not None and paused_cust["Tier"] == "VIP"
+                paused_entity = mcp.get_row(t_paused, "Entities", {"EntityId": e_disjoint})
+                assert paused_entity is not None and paused_entity["AttrB"] == "ELEVATED"
 
                 # Start a background healthy worker thread committing unrelated updates
-                # to c_healthy.Notes while preview and containment run.
+                # to e_healthy.Notes while preview and containment run.
                 healthy_stop = threading.Event()
                 healthy_first_commit = threading.Event()
                 healthy_lock = threading.Lock()
@@ -509,7 +492,7 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                                 kind="AGENT",
                             )["turn_id"]
                             mcp.update_row(
-                                turn_id, "Customers", {"CustomerId": c_healthy, "Notes": note}
+                                turn_id, "Entities", {"EntityId": e_healthy, "Notes": note}
                             )
                             res = mcp.commit_turn(turn_id)
                             with healthy_lock:
@@ -674,13 +657,13 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 # --------------------------------------------------------------
                 mcp.insert_row(
                     t_paused,
-                    "Refunds",
+                    "Records",
                     {
-                        "RefundId": r_rejected,
-                        "OrderId": o1,
-                        "CustomerId": c_disjoint,
-                        "AmountCents": 999,
-                        "Status": "REJECTED",
+                        "RecordId": r_rejected,
+                        "EntityId": e_disjoint,
+                        "Amount": 999,
+                        "Score": 0,
+                        "State": "REJECTED",
                     },
                 )
                 with pytest.raises(MCPQuarantinedError):
@@ -689,7 +672,7 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 assert (
                     _query_one(
                         database,
-                        "SELECT RefundId FROM Refunds WHERE RefundId = @rid",
+                        "SELECT RecordId FROM Records WHERE RecordId = @rid",
                         params={"rid": r_rejected},
                         param_types={"rid": param_types.STRING},
                     )
@@ -702,14 +685,14 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 # --------------------------------------------------------------
                 def _direct_edits(txn: Any) -> None:
                     txn.update(
-                        table="Customers",
-                        columns=("CustomerId", "Tier"),
-                        values=[(c_overlap, "GOLD")],
+                        table="Entities",
+                        columns=("EntityId", "AttrB"),
+                        values=[(e_overlap, "PRIORITY")],
                     )
                     txn.update(
-                        table="Customers",
-                        columns=("CustomerId", "Email"),
-                        values=[(c_disjoint, "direct-fix@example.com")],
+                        table="Entities",
+                        columns=("EntityId", "AttrA"),
+                        values=[(e_disjoint, "direct-fix-attr")],
                     )
 
                 database.run_in_transaction(_direct_edits)
@@ -793,14 +776,14 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 assert resolve_restart_resp.json()["phase"] == "RESOLVED"
                 assert _query_one(
                     database,
-                    "SELECT Tier FROM Customers WHERE CustomerId = @cid",
-                    params={"cid": c_restart},
-                    param_types={"cid": param_types.STRING},
-                ) == ["STANDARD"]
+                    "SELECT AttrB FROM Entities WHERE EntityId = @eid",
+                    params={"eid": e_restart},
+                    param_types={"eid": param_types.STRING},
+                ) == ["NORMAL"]
                 assert (
                     _query_one(
                         database,
-                        "SELECT RefundId FROM Refunds WHERE RefundId = @rid",
+                        "SELECT RecordId FROM Records WHERE RecordId = @rid",
                         params={"rid": r_restart},
                         param_types={"rid": param_types.STRING},
                     )
@@ -822,18 +805,18 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 assert resolve_body["open_reviews"] == 1
 
                 with database.snapshot(multi_use=True) as snap:
-                    remaining_refunds = list(
+                    remaining_records = list(
                         snap.execute_sql(
-                            "SELECT RefundId FROM Refunds WHERE RefundId IN UNNEST(@ids)",
+                            "SELECT RecordId FROM Records WHERE RecordId IN UNNEST(@ids)",
                             params={"ids": [r_mid, r_down]},
                             param_types={"ids": param_types.Array(param_types.STRING)},
                         )
                     )
-                    sn_after = {
+                    si_after = {
                         str(r[0])
                         for r in snap.execute_sql(
-                            "SELECT NoteId FROM SidecarNotes WHERE NoteId IN UNNEST(@ids)",
-                            params={"ids": [sn_healthy, sn_poison]},
+                            "SELECT ItemId FROM SidecarItems WHERE ItemId IN UNNEST(@ids)",
+                            params={"ids": [si_healthy, si_poison]},
                             param_types={"ids": param_types.Array(param_types.STRING)},
                         )
                     }
@@ -841,30 +824,30 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                         str(r[0])
                         for r in snap.execute_sql(
                             "SELECT RowKey FROM retcon.RowHeads "
-                            "WHERE TableName = 'SidecarNotes' AND RowKey IN UNNEST(@rks)",
-                            params={"rks": [sn_healthy_rk, sn_poison_rk]},
+                            "WHERE TableName = 'SidecarItems' AND RowKey IN UNNEST(@rks)",
+                            params={"rks": [si_healthy_rk, si_poison_rk]},
                             param_types={"rks": param_types.Array(param_types.STRING)},
                         )
                     }
                     disjoint_row = list(
                         snap.execute_sql(
-                            "SELECT Tier, Email, Notes FROM Customers WHERE CustomerId = @cid",
-                            params={"cid": c_disjoint},
-                            param_types={"cid": param_types.STRING},
+                            "SELECT AttrB, AttrA, Notes FROM Entities WHERE EntityId = @eid",
+                            params={"eid": e_disjoint},
+                            param_types={"eid": param_types.STRING},
                         )
                     )
                     overlap_row = list(
                         snap.execute_sql(
-                            "SELECT Tier FROM Customers WHERE CustomerId = @cid",
-                            params={"cid": c_overlap},
-                            param_types={"cid": param_types.STRING},
+                            "SELECT AttrB FROM Entities WHERE EntityId = @eid",
+                            params={"eid": e_overlap},
+                            param_types={"eid": param_types.STRING},
                         )
                     )
                     healthy_row = list(
                         snap.execute_sql(
-                            "SELECT Tier, Notes FROM Customers WHERE CustomerId = @cid",
-                            params={"cid": c_healthy},
-                            param_types={"cid": param_types.STRING},
+                            "SELECT AttrB, Notes FROM Entities WHERE EntityId = @eid",
+                            params={"eid": e_healthy},
+                            param_types={"eid": param_types.STRING},
                         )
                     )
                     review_rows = list(
@@ -877,19 +860,19 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                     )
                     alert_count = list(snap.execute_sql("SELECT COUNT(*) FROM retcon.Alerts"))
 
-                assert remaining_refunds == []
-                assert sn_after == {sn_healthy}
-                assert rh_after == {sn_healthy_rk}
-                assert disjoint_row == [["STANDARD", "direct-fix@example.com", "base"]]
-                assert overlap_row == [["GOLD"]]
-                assert healthy_row == [["STANDARD", last_healthy_note]]
+                assert remaining_records == []
+                assert si_after == {si_healthy}
+                assert rh_after == {si_healthy_rk}
+                assert disjoint_row == [["NORMAL", "direct-fix-attr", "base"]]
+                assert overlap_row == [["PRIORITY"]]
+                assert healthy_row == [["NORMAL", last_healthy_note]]
                 assert len(review_rows) == 1, review_rows
                 rev_table, rev_key, rev_reason, rev_cols, rev_status = review_rows[0]
-                assert rev_table == "Customers"
-                assert rev_key == c_overlap_rk
+                assert rev_table == "Entities"
+                assert rev_key == e_overlap_rk
                 assert rev_reason == "OVERLAP"
                 assert rev_status == "OPEN"
-                assert "Tier" in list(rev_cols)
+                assert "AttrB" in list(rev_cols)
                 assert alert_count == [[0]]
 
                 overview_resp = httpx.get(f"{coord_url}/v1/overview", timeout=20.0)
@@ -904,8 +887,8 @@ def test_m12_5_i1_i2_i4_i5_i6_i7_i8_i12_recovery_without_detector() -> None:
                 resolve_review_resp = httpx.post(
                     f"{coord_url}/v1/incidents/{incident_id}/reviews",
                     json={
-                        "table": "Customers",
-                        "row_key": c_overlap_rk,
+                        "table": "Entities",
+                        "row_key": e_overlap_rk,
                         "choice": "keep_current",
                         "resolved_by": "test-m12-5",
                     },

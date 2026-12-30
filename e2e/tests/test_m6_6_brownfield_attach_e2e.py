@@ -29,11 +29,6 @@ from typing import Any
 import httpx
 import pytest
 from google.api_core import datetime_helpers
-from retcon_demo.portal.mcp_client import (
-    AUTH_MODE_NONE,
-    MCPQuarantinedError,
-    SyncStreamableHTTPMCPClient,
-)
 
 from retcon_e2e import (
     ControlPlaneStack,
@@ -42,6 +37,11 @@ from retcon_e2e import (
     encode_row_key,
     encode_row_key_typed,
     format_timestamp_rfc3339_utc,
+)
+from retcon_e2e.mcp_client import (
+    AUTH_MODE_NONE,
+    MCPQuarantinedError,
+    SyncStreamableHTTPMCPClient,
 )
 
 

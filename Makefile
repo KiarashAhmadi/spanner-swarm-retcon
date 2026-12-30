@@ -6,8 +6,9 @@ SHELL := /bin/bash
 STATICCHECK := go run honnef.co/go/tools/cmd/staticcheck@v0.8.2
 DEADCODE := go run golang.org/x/tools/cmd/deadcode@v0.54.0
 
-# Explicit infra Python helpers checked with e2e/'s ruff config (invoked from e2e/).
+# Explicit infra Python helpers and repository-wide checks linted with e2e/'s ruff config (invoked from e2e/).
 INFRA_DEPLOY_PY := ../infra/deploy_inputs.py ../infra/deploy_plan.py
+REPO_CHECKS_DIR := ../repo_checks
 
 # Report phase start, outcome, and elapsed wall seconds without weakening -euo pipefail.
 PHASE_TRAP = start=$$SECONDS; trap 'rc=$$?; elapsed=$$((SECONDS - start)); if [ "$$rc" -eq 0 ]; then echo "==> $$phase: OK ($${elapsed}s)"; else echo "==> $$phase: FAILED (exit $$rc, $${elapsed}s)" >&2; fi' EXIT; echo "==> $$phase"
@@ -24,7 +25,7 @@ help: ## Show available targets
 	@echo ""
 	@echo "Focused iteration targets (do not replace make check or make check-integration):"
 	@echo "  make check-go                  Run gofmt, go mod tidy -diff, go vet (incl. integration tag), go build, staticcheck, deadcode, and go test in controlplane/"
-	@echo "  make check-python              Run ruff check, ruff format --check, and offline pytest in demo/, mcp/, and e2e/ (plus ruff on infra deploy helpers)"
+	@echo "  make check-python              Run ruff check, ruff format --check, and offline pytest in demo/, mcp/, e2e/, and repo_checks/ (plus ruff on infra deploy helpers)"
 	@echo "  make check-dashboard           Run check-dashboard-go and check-web (offline)"
 	@echo "  make check-dashboard-go        Run gofmt/mod tidy/vet/build/staticcheck/deadcode/test in dashboard/"
 	@echo "  make check-web                 Run a single typecheck, build dist/ and dist-support/, and run Vitest in dashboard/web/"
@@ -32,12 +33,12 @@ help: ## Show available targets
 	@echo "  make check-shell               Syntax-check each infra/*.sh and demo/infra/*.sh script separately with bash -n"
 	@echo "  make check-deploy              Run check-shell plus ruff on infra deploy helpers and offline e2e/tests/test_deploy*.py (excl. test_deployed*.py)"
 	@echo "  make check-integration-core    Phase 1: Go (-p 1), mcp/, and core e2e/ on --secondary generic fixture"
-	@echo "  make check-integration-demo    Phase 2: demo/ swarm integration and e2e/tests/test_multi_run_isolation.py"
+	@echo "  make check-integration-demo    Phase 2: demo/ swarm integration tests and multi-run isolation"
 	@echo "  make check-integration-portal  Phase 3: demo/ portal_integration on layered portal fixture"
 	@echo ""
 	@echo "Explicit paid / deployed / rollout targets:"
 	@echo "  make check-demo                Run the M5.2 five PoC acceptance checks with real Gemini and real Spanner"
-	@echo "  make smoke-deployed            Run the deployed Cloud Run + Spanner smoke test"
+	@echo "  make smoke-deployed            Run the deployed Cloud Run + Spanner smoke tests (e2e/ and demo/)"
 	@echo "  make smoke-support-portal      Run the deployed Cloud Support Portal smoke test"
 	@echo "  make portal-deploy             Deploy or update the isolated Cloud Support Portal stack"
 	@echo "  make portal-pause              Pause the Cloud Support Portal schedules, queue, and intake"
@@ -68,12 +69,12 @@ check-go: ## Verify Go formatting, module tidiness, vet, build, staticcheck, dea
 		fi && \
 		go test ./...
 
-check-python: ## Verify Python lint, formatting, and offline tests across demo/, mcp/, and e2e/
+check-python: ## Verify Python lint, formatting, and offline tests across demo/, mcp/, e2e/, and repo_checks/
 	@phase="check-python (demo)"; $(PHASE_TRAP); \
 	cd demo && \
 		uv run ruff check . && \
 		uv run ruff format --check . && \
-		uv run pytest -q -m "not integration and not portal_integration"
+		uv run pytest -q -m "not integration and not portal_integration and not demo and not deployed and not portal_deployed"
 	@phase="check-python (mcp)"; $(PHASE_TRAP); \
 	cd mcp && \
 		uv run ruff check . && \
@@ -83,7 +84,12 @@ check-python: ## Verify Python lint, formatting, and offline tests across demo/,
 	cd e2e && \
 		uv run ruff check . $(INFRA_DEPLOY_PY) && \
 		uv run ruff format --check . $(INFRA_DEPLOY_PY) && \
-		uv run pytest -q -m "not integration and not demo and not deployed and not portal_deployed"
+		uv run pytest -q -m "not integration and not deployed"
+	@phase="check-python (repo)"; $(PHASE_TRAP); \
+	cd e2e && \
+		uv run ruff check $(REPO_CHECKS_DIR) && \
+		uv run ruff format --check $(REPO_CHECKS_DIR) && \
+		uv run pytest -q --noconftest $(REPO_CHECKS_DIR)
 
 check-dashboard: check-dashboard-go check-web ## Verify dashboard Go proxy and React frontend (offline; requires dashboard/web/node_modules)
 
@@ -123,7 +129,7 @@ check-portal: ## Verify Cloud Support Portal Python lint, formatting, and offlin
 	cd demo && \
 		uv run ruff check . && \
 		uv run ruff format --check . && \
-		uv run pytest -q -m "not integration and not portal_integration" tests/test_portal_offline.py
+		uv run pytest -q -m "not integration and not portal_integration and not demo and not deployed and not portal_deployed" tests/test_portal_offline.py
 
 check-shell: ## Syntax-check each infra/*.sh and demo/infra/*.sh script separately with bash -n
 	@phase=check-shell; $(PHASE_TRAP); \
@@ -156,7 +162,7 @@ check-deploy: check-shell ## Syntax-check infra/*.sh and demo/infra/*.sh and run
 		fi && \
 		uv run ruff check "$${files[@]}" $(INFRA_DEPLOY_PY) && \
 		uv run ruff format --check "$${files[@]}" $(INFRA_DEPLOY_PY) && \
-		uv run pytest -q -m "not integration and not demo and not deployed and not portal_deployed" "$${files[@]}"
+		uv run pytest -q -m "not integration and not deployed" "$${files[@]}"
 
 check-terraform: ## Format-check and validate all Terraform modules, examples, and live roots (needs provider download access)
 	terraform fmt -check -recursive infra/terraform
@@ -187,14 +193,13 @@ check-integration-core: ## Phase 1: Go (-p 1), mcp/, and core e2e/ integration t
 		go run ./internal/testdb/withdb --secondary --extra-ddl ../controlplane/internal/testdb/testdata/generic_fixture.sql -- bash -euo pipefail -c ' \
 			go test -v -p 1 -tags integration ./... && \
 			(cd ../mcp && uv run pytest -q -m integration) && \
-			(cd ../e2e && uv run pytest -q -m "integration and not demo and not deployed and not portal_deployed" --ignore=tests/test_multi_run_isolation.py)'
+			(cd ../e2e && uv run pytest -q -m "integration and not deployed")'
 
 check-integration-demo: ## Phase 2: demo/ swarm integration tests and multi-run isolation on support_swarm.sql
 	@phase=check-integration-demo; $(PHASE_TRAP); \
 	cd controlplane && \
 		go run ./internal/testdb/withdb --extra-ddl ../demo/schema/support_swarm.sql -- bash -euo pipefail -c ' \
-			(cd ../demo && uv run pytest -q -m "integration and not portal_integration") && \
-			(cd ../e2e && uv run pytest -q tests/test_multi_run_isolation.py)'
+			cd ../demo && uv run pytest -q -m "integration and not portal_integration and not demo and not deployed and not portal_deployed"'
 
 check-integration-portal: ## Phase 3: demo/ Cloud Support Portal integration tests on layered portal fixture
 	@phase=check-integration-portal; $(PHASE_TRAP); \
@@ -205,13 +210,14 @@ check-integration-portal: ## Phase 3: demo/ Cloud Support Portal integration tes
 check-demo: ## Run M5.2 five PoC acceptance checks (real Gemini + real Spanner) in a fresh temporary DB
 	cd controlplane && \
 		go run ./internal/testdb/withdb --extra-ddl ../demo/schema/support_swarm.sql -- bash -euo pipefail -c ' \
-			cd ../e2e && uv run pytest -s -v -m demo'
+			cd ../demo && uv run pytest -s -v -m demo'
 
-smoke-deployed: ## Run deployed Cloud Run + Spanner smoke test (no local binaries, no DB create/drop)
-	cd e2e && uv run pytest -s -v -m deployed
+smoke-deployed: ## Run deployed Cloud Run + Spanner smoke tests in e2e/ and demo/ (no local binaries, no DB create/drop)
+	(cd e2e && uv run pytest -s -v -m deployed) && \
+	(cd demo && uv run pytest -s -v -m deployed)
 
 smoke-support-portal: ## Run deployed Cloud Support Portal smoke test
-	cd e2e && uv run pytest -s -v -m portal_deployed
+	cd demo && uv run pytest -s -v -m portal_deployed
 
 portal-deploy: ## Deploy or update the isolated Cloud Support Portal stack
 	./demo/infra/portal-deploy.sh

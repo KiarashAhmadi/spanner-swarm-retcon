@@ -26,11 +26,13 @@ import os
 import threading
 import time
 from contextlib import ExitStack
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
-from conftest import SpannerEnv
+from conftest import SpannerEnv, ensure_retcon_e2e
+from metrics import DemoAcceptanceMetrics, format_metrics_report
+
 from retcon_demo import (
     DEFAULT_GEMINI_MODEL,
     DOWNSTREAM_AGENT_COUNT,
@@ -46,12 +48,8 @@ from retcon_demo.portal.mcp_client import MCPQuarantinedError, SyncStreamableHTT
 from retcon_demo.scenario import run_human_refund_note_edit
 from retcon_demo.seed import SEEDED_REFUND_AMOUNT_CENTS, SEEDED_REFUND_STATUS
 
-from retcon_e2e import (
-    ControlPlaneStack,
-    DemoAcceptanceMetrics,
-    ManagedMCPServer,
-    format_metrics_report,
-)
+if TYPE_CHECKING:
+    from retcon_e2e import ManagedMCPServer
 
 
 def _encode_row_key(parts: tuple[str, ...]) -> str:
@@ -97,7 +95,9 @@ def test_m5_2_five_poc_acceptance_checks_real_gemini_real_spanner(
     demo_mcp_client: SyncStreamableHTTPMCPClient,
 ) -> None:
     """M5.2: Automated verification of all five PoC acceptance checks (I2, I4, I5, I6, I7)."""
+    ensure_retcon_e2e()
     from google.cloud import spanner
+    from retcon_e2e import ControlPlaneStack
 
     client = demo_mcp_client
     sp_client = spanner.Client(project=spanner_env.project)

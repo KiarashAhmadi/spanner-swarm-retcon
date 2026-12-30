@@ -2,11 +2,11 @@
 
 Exercises the full post-M11 (D34/D35) and post-M13 (D38) recovery lifecycle against a
 fresh, self-contained temporary Cloud Spanner database running `coordinator` and
-`retcon-mcp` (no dispatcher, no detector, no payment server, no sink configuration,
+`retcon-mcp` (no dispatcher, no detector, no external sink configuration,
 no `retcon-sdk` imports):
-- Fresh `0001_retcon_core.sql` + `demo/schema/support_swarm.sql` schema with no legacy
-  action tables/queue (`retcon.Actions`, `retcon.EscrowPolicies`, `retcon_ActionQueue`)
-  while preserving `retcon.Handoffs` and `retcon_HandoffQueue`.
+- Fresh `0001_retcon_core.sql` + `controlplane/internal/testdb/testdata/generic_fixture.sql`
+  schema with no legacy action tables/queue (`retcon.Actions`, `retcon.EscrowPolicies`,
+  `retcon_ActionQueue`) while preserving `retcon.Handoffs` and `retcon_HandoffQueue`.
 - MCP tool-surface sanity confirming no external-action or escrow tools are exposed.
 - Atomic handoff and row lineage capture (I1).
 - Dry-run blast-radius preview with zero mutations and no action fields (I12).
@@ -37,13 +37,13 @@ from typing import Any
 
 import httpx
 import pytest
-from retcon_demo.portal.mcp_client import (
+
+from retcon_e2e import ControlPlaneStack, ManagedMCPServer
+from retcon_e2e.mcp_client import (
     AUTH_MODE_NONE,
     MCPQuarantinedError,
     SyncStreamableHTTPMCPClient,
 )
-
-from retcon_e2e import ControlPlaneStack, ManagedMCPServer
 
 
 def _repo_root() -> Path:
@@ -127,7 +127,7 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
     base_env["RETCON_SPANNER_PROJECT"] = project
     base_env["RETCON_SPANNER_INSTANCE"] = instance
 
-    # Create fresh temporary DB with 0001_retcon_core.sql + demo/schema/support_swarm.sql
+    # Create fresh temporary DB with 0001_retcon_core.sql + generic_fixture.sql
     # (no escrow policies). cmd/migrate loads *.sql files in lexical order in one RPC.
     db_created = False
     try:
@@ -138,8 +138,8 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                 ddl_path / "0001_retcon_core.sql",
             )
             shutil.copyfile(
-                repo_root / "demo" / "schema" / "support_swarm.sql",
-                ddl_path / "0002_support_swarm.sql",
+                controlplane_dir / "internal" / "testdb" / "testdata" / "generic_fixture.sql",
+                ddl_path / "0002_generic_fixture.sql",
             )
             _run_cmd(
                 [
@@ -181,9 +181,8 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
             # 2. Start coordinator and retcon-mcp (no dispatcher, detector, or sinks)
             # ------------------------------------------------------------------
             uid = uuid.uuid4().hex[:12]
-            c1 = f"c1-{uid}"
-            c_healthy = f"c-healthy-{uid}"
-            o1 = f"o1-{uid}"
+            e1 = f"e1-{uid}"
+            e_healthy = f"e-healthy-{uid}"
             r1 = f"r1-{uid}"
             r2 = f"r2-{uid}"
             r3 = f"r3-{uid}"
@@ -210,9 +209,24 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                 assert not (controlplane_dir / "cmd" / "detector").exists()
 
                 # External MCP tool-surface sanity (D34/D35): no action or escrow tools exposed.
+                # generic_fixture.sql defines untracked default-schema `Actions` (must remain
+                # hidden) and tracked `ZChildrenNoAction` (its 6 standard table tools carry
+                # "Action" in the table name).
                 tool_names = {str(t["name"]) for t in client.list_tools()}
                 assert "request_action" not in tool_names
-                assert not any("action" in n.lower() or "escrow" in n.lower() for n in tool_names)
+                assert not any(n.endswith("_Actions") for n in tool_names), sorted(
+                    n for n in tool_names if n.endswith("_Actions")
+                )
+                expected_no_action_table_tools = {
+                    f"{op}_ZChildrenNoAction"
+                    for op in ("get", "query", "aggregate", "insert", "update", "delete")
+                }
+                non_fixture_tools = tool_names - expected_no_action_table_tools
+                assert not any(
+                    "action" in n.lower() or "escrow" in n.lower() for n in non_fixture_tools
+                ), sorted(
+                    n for n in non_fixture_tools if "action" in n.lower() or "escrow" in n.lower()
+                )
 
                 # Seed via IMPORT turn.
                 t_seed = str(
@@ -223,36 +237,31 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                     )["turn_id"]
                 )
                 client.insert_row(
-                    t_seed, "Customers", {"CustomerId": c1, "Tier": "STANDARD", "Notes": "base"}
+                    t_seed, "Entities", {"EntityId": e1, "AttrB": "NORMAL", "Notes": "base"}
                 )
                 client.insert_row(
                     t_seed,
-                    "Customers",
-                    {"CustomerId": c_healthy, "Tier": "STANDARD", "Notes": "ok"},
+                    "Entities",
+                    {"EntityId": e_healthy, "AttrB": "NORMAL", "Notes": "ok"},
                 )
                 client.insert_row(
                     t_seed,
-                    "Orders",
-                    {"OrderId": o1, "CustomerId": c1, "AmountCents": 10000, "Status": "PAID"},
-                )
-                client.insert_row(
-                    t_seed,
-                    "Refunds",
+                    "Records",
                     {
-                        "RefundId": r1,
-                        "OrderId": o1,
-                        "CustomerId": c1,
-                        "AmountCents": 0,
-                        "Status": "PENDING_REVIEW",
-                        "ReviewNote": None,
+                        "RecordId": r1,
+                        "EntityId": e1,
+                        "Amount": 0,
+                        "Score": 1,
+                        "State": "PENDING",
+                        "Body": None,
                     },
                 )
                 s_seed = str(client.commit_turn(t_seed)["step_id"])
 
                 # Clean outside step h_outside (HUMAN): sends ho_in_bad & ho_in_downstream
                 # atomically in the same turn (I1).
-                payload_in_bad = {"customer_id": c1, "task": "triage-bad"}
-                payload_in_downstream = {"customer_id": c1, "task": "triage-downstream"}
+                payload_in_bad = {"entity_id": e1, "task": "process-bad"}
+                payload_in_downstream = {"entity_id": e1, "task": "process-downstream"}
                 t_outside = str(
                     client.begin_turn(
                         agent_id=f"human-outside-{uid}",
@@ -284,7 +293,7 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                 }
 
                 # Bad root step s_bad (AGENT, consumes ho_in_bad).
-                payload_mid = {"customer_id": c1, "refund_id": r1}
+                payload_mid = {"entity_id": e1, "record_id": r1}
                 t_bad = str(
                     client.begin_turn(
                         agent_id="agent-bad",
@@ -293,7 +302,7 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                         kind="AGENT",
                     )["turn_id"]
                 )
-                client.update_row(t_bad, "Customers", {"CustomerId": c1, "Tier": "VIP"})
+                client.update_row(t_bad, "Entities", {"EntityId": e1, "AttrB": "ELEVATED"})
                 ho_mid_id = str(
                     client.send_handoff(t_bad, to_agent="agent-mid", payload=payload_mid)[
                         "handoff_id"
@@ -310,31 +319,31 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                         kind="AGENT",
                     )["turn_id"]
                 )
-                mid_cust = client.get_row(t_mid, "Customers", {"CustomerId": c1})
-                assert mid_cust is not None and mid_cust["Tier"] == "VIP"
+                mid_entity = client.get_row(t_mid, "Entities", {"EntityId": e1})
+                assert mid_entity is not None and mid_entity["AttrB"] == "ELEVATED"
                 client.update_row(
-                    t_mid, "Refunds", {"RefundId": r1, "AmountCents": 5000, "Status": "APPROVED"}
+                    t_mid, "Records", {"RecordId": r1, "Amount": 5000, "State": "APPROVED"}
                 )
                 client.insert_row(
                     t_mid,
-                    "Refunds",
+                    "Records",
                     {
-                        "RefundId": r2,
-                        "OrderId": o1,
-                        "CustomerId": c1,
-                        "AmountCents": 2500,
-                        "Status": "APPROVED",
+                        "RecordId": r2,
+                        "EntityId": e1,
+                        "Amount": 2500,
+                        "Score": 2,
+                        "State": "APPROVED",
                     },
                 )
                 ho_pending_id = str(
-                    client.send_handoff(t_mid, to_agent="agent-idle", payload={"refund_id": r2})[
+                    client.send_handoff(t_mid, to_agent="agent-idle", payload={"record_id": r2})[
                         "handoff_id"
                     ]
                 )
                 s_mid = str(client.commit_turn(t_mid)["step_id"])
 
                 # Dependent step s_downstream (AGENT, consumes ho_in_downstream from OUTSIDE
-                # the cone, contaminated via reading Customers[c1]).
+                # the cone, contaminated via reading Entities[e1]).
                 t_downstream = str(
                     client.begin_turn(
                         agent_id="agent-downstream",
@@ -343,22 +352,22 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                         kind="AGENT",
                     )["turn_id"]
                 )
-                down_cust = client.get_row(t_downstream, "Customers", {"CustomerId": c1})
-                assert down_cust is not None and down_cust["Tier"] == "VIP"
+                down_entity = client.get_row(t_downstream, "Entities", {"EntityId": e1})
+                assert down_entity is not None and down_entity["AttrB"] == "ELEVATED"
                 client.insert_row(
                     t_downstream,
-                    "Refunds",
+                    "Records",
                     {
-                        "RefundId": r3,
-                        "OrderId": o1,
-                        "CustomerId": c1,
-                        "AmountCents": 1000,
-                        "Status": "PENDING_REVIEW",
+                        "RecordId": r3,
+                        "EntityId": e1,
+                        "Amount": 1000,
+                        "Score": 3,
+                        "State": "PENDING",
                     },
                 )
                 s_downstream = str(client.commit_turn(t_downstream)["step_id"])
 
-                # Healthy independent step h_note (HUMAN, blind update on Refunds[r1]).
+                # Healthy independent step h_note (HUMAN, blind update on Records[r1]).
                 t_note = str(
                     client.begin_turn(
                         agent_id="human-note",
@@ -366,12 +375,10 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                         kind="HUMAN",
                     )["turn_id"]
                 )
-                client.update_row(
-                    t_note, "Refunds", {"RefundId": r1, "ReviewNote": "verified receipt"}
-                )
+                client.update_row(t_note, "Records", {"RecordId": r1, "Body": "verified entry"})
                 h_note = str(client.commit_turn(t_note)["step_id"])
 
-                # Healthy overlapping step h_overlap (HUMAN, blind update on Customers[c1]).
+                # Healthy overlapping step h_overlap (HUMAN, blind update on Entities[e1]).
                 t_overlap = str(
                     client.begin_turn(
                         agent_id="human-overlap",
@@ -379,7 +386,7 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                         kind="HUMAN",
                     )["turn_id"]
                 )
-                client.update_row(t_overlap, "Customers", {"CustomerId": c1, "Tier": "GOLD"})
+                client.update_row(t_overlap, "Entities", {"EntityId": e1, "AttrB": "PRIORITY"})
                 h_overlap = str(client.commit_turn(t_overlap)["step_id"])
 
                 # Healthy unrelated step h_healthy (AGENT).
@@ -391,15 +398,15 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                     )["turn_id"]
                 )
                 client.update_row(
-                    t_healthy, "Customers", {"CustomerId": c_healthy, "Notes": "healthy-edit"}
+                    t_healthy, "Entities", {"EntityId": e_healthy, "Notes": "healthy-edit"}
                 )
                 ho_healthy_res = client.send_handoff(
-                    t_healthy, to_agent="agent-healthy-2", payload={"customer_id": c_healthy}
+                    t_healthy, to_agent="agent-healthy-2", payload={"entity_id": e_healthy}
                 )
                 ho_healthy_id = str(ho_healthy_res["handoff_id"])
                 h_healthy = str(client.commit_turn(t_healthy)["step_id"])
 
-                # Paused mid-thought turn (I2): read Customers[c1] while still CLEAN; do NOT commit.
+                # Paused mid-thought turn (I2): read Entities[e1] while still CLEAN; do NOT commit.
                 t_paused = str(
                     client.begin_turn(
                         agent_id="agent-paused",
@@ -407,8 +414,8 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                         kind="AGENT",
                     )["turn_id"]
                 )
-                paused_cust = client.get_row(t_paused, "Customers", {"CustomerId": c1})
-                assert paused_cust is not None and paused_cust["Tier"] == "GOLD"
+                paused_entity = client.get_row(t_paused, "Entities", {"EntityId": e1})
+                assert paused_entity is not None and paused_entity["AttrB"] == "PRIORITY"
 
                 # --------------------------------------------------------------
                 # 3. Dry-run preview (I12): no action fields, zero mutations
@@ -525,13 +532,13 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                 # --------------------------------------------------------------
                 client.insert_row(
                     t_paused,
-                    "Refunds",
+                    "Records",
                     {
-                        "RefundId": r_rejected,
-                        "OrderId": o1,
-                        "CustomerId": c1,
-                        "AmountCents": 999,
-                        "Status": "REJECTED",
+                        "RecordId": r_rejected,
+                        "EntityId": e1,
+                        "Amount": 999,
+                        "Score": 0,
+                        "State": "REJECTED",
                     },
                 )
                 with pytest.raises(MCPQuarantinedError) as q_exc:
@@ -543,7 +550,7 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                 assert (
                     _query_one(
                         database,
-                        "SELECT RefundId FROM Refunds WHERE RefundId = @rid",
+                        "SELECT RecordId FROM Records WHERE RecordId = @rid",
                         params={"rid": r_rejected},
                         param_types={"rid": param_types.STRING},
                     )
@@ -579,45 +586,44 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                 with database.snapshot(multi_use=True) as snap:
                     r2_row = list(
                         snap.execute_sql(
-                            "SELECT RefundId FROM Refunds WHERE RefundId = @rid",
+                            "SELECT RecordId FROM Records WHERE RecordId = @rid",
                             params={"rid": r2},
                             param_types={"rid": param_types.STRING},
                         )
                     )
                     r3_row = list(
                         snap.execute_sql(
-                            "SELECT RefundId FROM Refunds WHERE RefundId = @rid",
+                            "SELECT RecordId FROM Records WHERE RecordId = @rid",
                             params={"rid": r3},
                             param_types={"rid": param_types.STRING},
                         )
                     )
                     r1_row = list(
                         snap.execute_sql(
-                            "SELECT AmountCents, Status, ReviewNote FROM Refunds "
-                            "WHERE RefundId = @rid",
+                            "SELECT Amount, State, Body FROM Records WHERE RecordId = @rid",
                             params={"rid": r1},
                             param_types={"rid": param_types.STRING},
                         )
                     )
-                    c_healthy_row = list(
+                    e_healthy_row = list(
                         snap.execute_sql(
-                            "SELECT Tier, Notes FROM Customers WHERE CustomerId = @cid",
-                            params={"cid": c_healthy},
-                            param_types={"cid": param_types.STRING},
+                            "SELECT AttrB, Notes FROM Entities WHERE EntityId = @eid",
+                            params={"eid": e_healthy},
+                            param_types={"eid": param_types.STRING},
                         )
                     )
-                    c1_row = list(
+                    e1_row = list(
                         snap.execute_sql(
-                            "SELECT Tier FROM Customers WHERE CustomerId = @cid",
-                            params={"cid": c1},
-                            param_types={"cid": param_types.STRING},
+                            "SELECT AttrB FROM Entities WHERE EntityId = @eid",
+                            params={"eid": e1},
+                            param_types={"eid": param_types.STRING},
                         )
                     )
                 assert r2_row == []
                 assert r3_row == []
-                assert r1_row == [[0, "PENDING_REVIEW", "verified receipt"]]
-                assert c_healthy_row == [["STANDARD", "healthy-edit"]]
-                assert c1_row == [["GOLD"]]
+                assert r1_row == [[0, "PENDING", "verified entry"]]
+                assert e_healthy_row == [["NORMAL", "healthy-edit"]]
+                assert e1_row == [["PRIORITY"]]
 
                 reviews_resp = httpx.get(
                     f"{coord_url}/v1/incidents/{incident_id}/reviews",
@@ -629,8 +635,8 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                 reviews = reviews_resp.json()["reviews"]
                 assert len(reviews) == 1
                 review = reviews[0]
-                assert review["table"] == "Customers"
-                assert review["row_key"] == _encode_row_key([c1])
+                assert review["table"] == "Entities"
+                assert review["row_key"] == _encode_row_key([e1])
                 assert review["reason"] == "OVERLAP"
                 assert review["status"] == "OPEN"
 
@@ -657,10 +663,10 @@ def test_m11_6_i1_i2_i4_i5_i6_i7_i12_recovery_without_external_actions() -> None
                 assert inc_after_resp.json()["phase"] == "RESOLVED"
                 assert _query_one(
                     database,
-                    "SELECT Tier FROM Customers WHERE CustomerId = @cid",
-                    params={"cid": c1},
-                    param_types={"cid": param_types.STRING},
-                ) == ["GOLD"]
+                    "SELECT AttrB FROM Entities WHERE EntityId = @eid",
+                    params={"eid": e1},
+                    param_types={"eid": param_types.STRING},
+                ) == ["PRIORITY"]
 
                 # --------------------------------------------------------------
                 # 8. Healing replay (include_root=false) and idempotency

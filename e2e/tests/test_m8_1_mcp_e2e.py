@@ -24,15 +24,8 @@ from typing import Any
 import httpx
 import pytest
 from conftest import SpannerEnv
-from retcon_demo.portal.mcp_client import (
-    AUTH_MODE_NONE,
-    MCPClientError,
-    MCPQuarantinedError,
-    SyncStreamableHTTPMCPClient,
-)
 
 from retcon_e2e import (
-    DEMO_NAMED_QUERIES,
     ControlPlaneStack,
     ManagedMCPServer,
     load_manifest_named_queries,
@@ -40,6 +33,18 @@ from retcon_e2e import (
     verify_mcp_named_query_tools,
     verify_named_queries_parity,
 )
+from retcon_e2e.mcp_client import (
+    AUTH_MODE_NONE,
+    MCPClientError,
+    MCPQuarantinedError,
+    SyncStreamableHTTPMCPClient,
+)
+
+_FIXTURE_MANIFEST_PATH = (
+    Path(__file__).resolve().parents[1] / "schemas" / "named_queries_fixture.yaml"
+)
+_FIXTURE_DATABASE_ID = "generic-fixture"
+_FIXTURE_QUERY_NAMES: tuple[str, ...] = ("fixture_entity_attr", "fixture_entity_links")
 
 
 def _query_one(
@@ -105,100 +110,152 @@ class _FakeNamedQueriesDB:
 
 
 def test_m13_2_i1_i11_manifest_named_queries_load_seed_and_parity(tmp_path: Path) -> None:
-    """I1, I11: Manifest parser loads bounded demo queries with lineage sources and checks parity."""
-    all_queries = {q.name: q for q in load_manifest_named_queries()}
-    assert "customer_links" in all_queries
-    assert set(DEMO_NAMED_QUERIES).issubset(all_queries)
+    """I1, I11: Manifest parser loads bounded named queries with explicit inputs and checks parity."""
+    assert _FIXTURE_MANIFEST_PATH.is_file()
 
-    selected = load_manifest_named_queries(query_names=DEMO_NAMED_QUERIES)
-    assert [q.name for q in selected] == list(DEMO_NAMED_QUERIES)
-    tier, links = selected
+    all_queries = {
+        q.name: q
+        for q in load_manifest_named_queries(
+            manifest_path=_FIXTURE_MANIFEST_PATH,
+            database_id=_FIXTURE_DATABASE_ID,
+        )
+    }
+    assert "entity_links" in all_queries
+    assert "fixture_sidecar_items" in all_queries
+    assert set(_FIXTURE_QUERY_NAMES).issubset(all_queries)
 
-    assert tier.max_rows == 1
-    assert tier.enabled is True
-    assert tier.params == [{"name": "cid", "type": "STRING", "required": True}]
-    assert tier.sources == [{"table": "Customers", "key": ["CustomerId"], "step": "RetconStepId"}]
+    selected = load_manifest_named_queries(
+        manifest_path=_FIXTURE_MANIFEST_PATH,
+        database_id=_FIXTURE_DATABASE_ID,
+        query_names=_FIXTURE_QUERY_NAMES,
+    )
+    assert [q.name for q in selected] == list(_FIXTURE_QUERY_NAMES)
+    attr, links = selected
+
+    assert attr.max_rows == 1
+    assert attr.enabled is True
+    assert attr.params == [{"name": "eid", "type": "STRING", "required": True}]
+    assert attr.sources == [{"table": "Entities", "key": ["EntityId"], "step": "RetconStepId"}]
 
     assert links.max_rows == 200
     assert links.enabled is True
-    assert "GRAPH SupportGraph" in links.statement
+    assert "GRAPH EntityGraph" in links.statement
     assert "LinkedTo" in links.statement
     assert links.params == [
-        {"name": "cid", "type": "STRING", "required": True},
+        {"name": "eid", "type": "STRING", "required": True},
         {"name": "rel", "type": "STRING", "required": True},
     ]
     assert links.sources == [
-        {"table": "Customers", "key": ["SrcCustomerId"], "step": "SrcStepId"},
-        {"table": "CustomerLinks", "key": ["SrcCustomerId", "DstCustomerId"], "step": "LinkStepId"},
-        {"table": "Customers", "key": ["DstCustomerId"], "step": "DstStepId"},
+        {"table": "Entities", "key": ["SrcEntityId"], "step": "SrcStepId"},
+        {"table": "EntityLinks", "key": ["SrcEntityId", "DstEntityId"], "step": "LinkStepId"},
+        {"table": "Entities", "key": ["DstEntityId"], "step": "DstStepId"},
     ]
 
+    sidecar = all_queries["fixture_sidecar_items"]
+    assert sidecar.max_rows == 50
+    assert sidecar.enabled is True
+    assert sidecar.params == [{"name": "tag", "type": "STRING", "required": False}]
+    assert sidecar.sources == [{"table": "SidecarItems", "key": ["ItemId"]}]
+
+    # Explicit manifest_path and database_id are required (no implicit defaults).
+    with pytest.raises(TypeError):
+        load_manifest_named_queries(database_id=_FIXTURE_DATABASE_ID)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        load_manifest_named_queries(manifest_path=_FIXTURE_MANIFEST_PATH)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        load_manifest_named_queries(
+            manifest_path=None,  # type: ignore[arg-type]
+            database_id=_FIXTURE_DATABASE_ID,
+        )
+    with pytest.raises(ValueError, match="manifest_path"):
+        load_manifest_named_queries(manifest_path=Path("   "), database_id=_FIXTURE_DATABASE_ID)
+    with pytest.raises(ValueError, match="database_id"):
+        load_manifest_named_queries(manifest_path=_FIXTURE_MANIFEST_PATH, database_id=" ")
+
     with pytest.raises(ValueError, match="Missing named query"):
-        load_manifest_named_queries(query_names=("demo_customer_tier", "does_not_exist"))
+        load_manifest_named_queries(
+            manifest_path=_FIXTURE_MANIFEST_PATH,
+            database_id=_FIXTURE_DATABASE_ID,
+            query_names=("fixture_entity_attr", "does_not_exist"),
+        )
     with pytest.raises(ValueError, match="Duplicate requested"):
-        load_manifest_named_queries(query_names=("demo_customer_tier", "demo_customer_tier"))
+        load_manifest_named_queries(
+            manifest_path=_FIXTURE_MANIFEST_PATH,
+            database_id=_FIXTURE_DATABASE_ID,
+            query_names=("fixture_entity_attr", "fixture_entity_attr"),
+        )
     with pytest.raises(ValueError, match="Expected exactly 1 database"):
-        load_manifest_named_queries(database_id="no-such-db")
+        load_manifest_named_queries(
+            manifest_path=_FIXTURE_MANIFEST_PATH,
+            database_id="no-such-db",
+        )
 
     bad_manifest = tmp_path / "bad.yaml"
     bad_manifest.write_text(
         "apiVersion: retcon.dev/v1\n"
         "databases:\n"
-        "  - id: support-swarm\n"
+        "  - id: generic-fixture\n"
         "    queries:\n"
         "      - {name: q_unbounded, sql: 'SELECT 1', max_rows: 1001, "
-        "sources: [{table: Customers, key: [CustomerId], step: RetconStepId}]}\n",
+        "sources: [{table: Entities, key: [EntityId], step: RetconStepId}]}\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="max_rows"):
-        load_manifest_named_queries(manifest_path=bad_manifest)
+        load_manifest_named_queries(manifest_path=bad_manifest, database_id=_FIXTURE_DATABASE_ID)
 
     bad_manifest.write_text(
         "apiVersion: retcon.dev/v1\n"
         "databases:\n"
-        "  - id: support-swarm\n"
+        "  - id: generic-fixture\n"
         "    queries:\n"
         "      - {name: q_no_sources, sql: 'SELECT 1', sources: []}\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="sources must be a non-empty list"):
-        load_manifest_named_queries(manifest_path=bad_manifest)
+        load_manifest_named_queries(manifest_path=bad_manifest, database_id=_FIXTURE_DATABASE_ID)
 
     fake_db = _FakeNamedQueriesDB()
-    seeded = seed_named_queries_from_manifest(fake_db, query_names=DEMO_NAMED_QUERIES)
-    assert [q.name for q in seeded] == list(DEMO_NAMED_QUERIES)
-    assert set(fake_db.rows) == set(DEMO_NAMED_QUERIES)
+    with pytest.raises(TypeError):
+        seed_named_queries_from_manifest(fake_db, query_names=_FIXTURE_QUERY_NAMES)  # type: ignore[call-arg]
+    seeded = seed_named_queries_from_manifest(
+        fake_db,
+        manifest_path=_FIXTURE_MANIFEST_PATH,
+        database_id=_FIXTURE_DATABASE_ID,
+        query_names=_FIXTURE_QUERY_NAMES,
+    )
+    assert [q.name for q in seeded] == list(_FIXTURE_QUERY_NAMES)
+    assert set(fake_db.rows) == set(_FIXTURE_QUERY_NAMES)
 
-    fake_db.rows["demo_customer_tier"][5] = 999
+    fake_db.rows["fixture_entity_attr"][5] = 999
     with pytest.raises(AssertionError, match="MaxRows mismatch"):
         verify_named_queries_parity(fake_db, seeded)
 
     matching_tools = [
         {
-            "name": "run_demo_customer_tier",
+            "name": "run_fixture_entity_attr",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "turn_id": {"type": "string"},
                     "params": {
                         "type": "object",
-                        "properties": {"cid": {"type": "string"}},
-                        "required": ["cid"],
+                        "properties": {"eid": {"type": "string"}},
+                        "required": ["eid"],
                     },
                 },
                 "required": ["turn_id", "params"],
             },
         },
         {
-            "name": "run_demo_support_links",
+            "name": "run_fixture_entity_links",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "turn_id": {"type": "string"},
                     "params": {
                         "type": "object",
-                        "properties": {"cid": {"type": "string"}, "rel": {"type": "string"}},
-                        "required": ["cid", "rel"],
+                        "properties": {"eid": {"type": "string"}, "rel": {"type": "string"}},
+                        "required": ["eid", "rel"],
                     },
                 },
                 "required": ["turn_id", "params"],
@@ -206,8 +263,26 @@ def test_m13_2_i1_i11_manifest_named_queries_load_seed_and_parity(tmp_path: Path
         },
     ]
     verify_mcp_named_query_tools(matching_tools, seeded)
-    with pytest.raises(AssertionError, match="run_demo_support_links"):
+    with pytest.raises(AssertionError, match="run_fixture_entity_links"):
         verify_mcp_named_query_tools(matching_tools[:1], seeded)
+
+    sidecar_tool = [
+        {
+            "name": "run_fixture_sidecar_items",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "turn_id": {"type": "string"},
+                    "params": {
+                        "type": "object",
+                        "properties": {"tag": {"type": "string"}},
+                    },
+                },
+                "required": ["turn_id"],
+            },
+        }
+    ]
+    verify_mcp_named_query_tools(sidecar_tool, [sidecar])
 
 
 def test_m13_2_i13_managed_mcp_server_loopback_and_env_isolation(
@@ -316,7 +391,7 @@ def test_m8_1_i1_i2_i3_i6_i10_i11_i12_mcp_containment_and_surgical_undo(
             mcp_client.update_row(
                 tid_p,
                 "Entities",
-                {"EntityId": poison_eid, "AttrB": "VIP", "Notes": "Poisoned via MCP"},
+                {"EntityId": poison_eid, "AttrB": "ELEVATED", "Notes": "Poisoned via MCP"},
             )
             mcp_client.insert_row(
                 tid_p,
@@ -352,7 +427,7 @@ def test_m8_1_i1_i2_i3_i6_i10_i11_i12_mcp_containment_and_surgical_undo(
             t_down = mcp_client.begin_turn(agent_id=f"mcp-down-{uid}", run_id=f"run-{uid}")
             tid_d = t_down["turn_id"]
             read_p = mcp_client.get_row(tid_d, "Entities", {"EntityId": poison_eid})
-            assert read_p is not None and read_p["AttrB"] == "VIP"
+            assert read_p is not None and read_p["AttrB"] == "ELEVATED"
 
             with ControlPlaneStack(
                 project=spanner_env.project,
@@ -375,7 +450,7 @@ def test_m8_1_i1_i2_i3_i6_i10_i11_i12_mcp_containment_and_surgical_undo(
                     {"eid": poison_eid},
                     {"eid": spanner.param_types.STRING},
                 )
-                assert still_poison == ["VIP"]
+                assert still_poison == ["ELEVATED"]
 
                 # Flag and contain poison_step_id while downstream MCP turn is paused mid-turn
                 flag_resp = httpx.post(

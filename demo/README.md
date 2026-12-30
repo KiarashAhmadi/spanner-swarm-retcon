@@ -37,7 +37,7 @@ After `agent-08` commits, an independent human step blind-updates only `ReviewNo
 
 These are measurements from **one passing `make check-demo` run**, not a performance guarantee or a Cloud Run benchmark. M13.2 run #5 at `8bd4310` (2026-12-29) used loopback `retcon-mcp`, Spanner Enterprise at 200 processing units, and `gemini-3.8-flash`. It took 121.0 s total. The affected agents made 15 LLM and 2 embedding calls; the [scenario counters](src/retcon_demo/scenario.py) exclude the separate embedding used to seed healthy traffic.
 
-Containment time is the interval between incident creation and containment in Spanner. The [acceptance test](../e2e/tests/test_m5_2_demo_acceptance.py) compares healthy commits per second in the 10 seconds before the flag with the rate from the flag through 2 seconds after containment. Latency measures the `commit_turn` call, not the whole turn.
+Containment time is the interval between incident creation and containment in Spanner. The [acceptance test](tests/test_m5_2_demo_acceptance.py) compares healthy commits per second in the 10 seconds before the flag with the rate from the flag through 2 seconds after containment. Latency measures the `commit_turn` call, not the whole turn.
 
 | What we check | Measured | Target |
 | :--- | :--- | :--- |
@@ -91,7 +91,7 @@ Containment took two search passes in every run. Retcon keeps searching for affe
 <details>
 <summary>Historical deployed-service numbers before M13 (<code>make smoke-deployed</code>, 2026-12-29)</summary>
 
-These measurements predate the migration of the smoke clients to MCP. The [current smoke test](../e2e/tests/test_deployed_smoke.py) uses the deployed coordinator and `retcon-mcp` on Cloud Run, a dedicated Spanner database, and real Gemini. It does not create or drop databases.
+These measurements predate the migration of the smoke clients to MCP. The [current smoke test](tests/test_deployed_smoke.py) uses the deployed coordinator and `retcon-mcp` on Cloud Run, a dedicated Spanner database, and real Gemini. It does not create or drop databases.
 
 | Metric | Post-M12 (2026-12-29) | Post-M11 (2026-12-29) | Pre-M11 Run 1 | Pre-M11 Run 2 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -117,7 +117,7 @@ make check-demo
 
 The harness creates a temporary database, installs the core and demo schemas, and loads just the two demo queries from the [demo manifest](infra/support-swarm.example.yaml). It starts a local coordinator and loopback `retcon-mcp`, verifies the query tools, plays the story, prints the measurements, and drops the database even on failure. You do not need a running deployment or a separate `retcon apply`.
 
-For a scripted integration run without Gemini, use `make check-integration-demo` instead. It still uses real Spanner and does not run the five paid acceptance checks.
+For a scripted integration run without Gemini, use `make check-integration-demo` instead. It still uses real Spanner and includes [multi-run isolation](tests/test_multi_run_isolation.py), but does not run the five paid acceptance checks. Offline [metrics](tests/test_metrics_offline.py) and [manifest and named-query checks](tests/test_manifests.py) run under `make check`.
 
 ### Run only the agents
 
@@ -182,7 +182,7 @@ If Gemini reports a tier other than VIP, or declines a refund, the run fails. Th
 - [src/retcon_demo/cli.py](src/retcon_demo/cli.py): the command-line runner.
 - [schema/support_swarm.sql](schema/support_swarm.sql): the store's tables and the customer graph.
 - [infra/README.md](infra/README.md): portal Terraform root, deployment and teardown wrappers, and demo manifests (`support-swarm.example.yaml` and `support-portal.example.yaml`).
-- [../e2e/tests/test_m5_2_demo_acceptance.py](../e2e/tests/test_m5_2_demo_acceptance.py): the checks behind `make check-demo`.
+- [tests/test_m5_2_demo_acceptance.py](tests/test_m5_2_demo_acceptance.py): the checks behind `make check-demo`.
 
 For how containment, undo, and review work, see the [design](../docs/design.md).
 

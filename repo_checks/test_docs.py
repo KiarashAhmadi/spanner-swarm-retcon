@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from functools import cache
 from pathlib import Path, PurePosixPath
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Planned work and historical records may name files that do not exist (yet, or any more).
 PATH_CHECK_EXEMPT = ("tasks/", "docs/decisions.md")

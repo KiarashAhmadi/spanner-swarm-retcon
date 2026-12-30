@@ -1,6 +1,6 @@
 # M14 — Make the demo a one-way consumer of Retcon
 
-**Planned. Start with M14.1.** [MI.8](maintenance-iteration.md#deployment-separation-after-m13) separated deployment ownership. [D41](../docs/decisions.md) still kept the support UI and proxy in the dashboard, portal rules in shared tooling, and workload identities in runtime fixtures. M14 removes that remaining knowledge from Retcon, including its tests.
+**In progress.** Follow the first unchecked task below ([D42](../docs/decisions.md)). [MI.8](maintenance-iteration.md#deployment-separation-after-m13) separated deployment ownership. [D41](../docs/decisions.md) still kept the support UI and proxy in the dashboard, portal rules in shared tooling, and workload identities in runtime fixtures. M14 removes that remaining knowledge from Retcon, including its tests.
 
 **Acceptance test:** In a clean checkout that has never contained `demo/`, install dependencies, build and test Retcon, validate its Terraform, stage its three images and preview a standalone deployment. Then verify the platform live from that checkout. A separate full checkout must still pass all repository gates and run the demo and portal. Removing files from a developer's working tree is not a test strategy.
 
@@ -16,7 +16,7 @@
 
 Every task owns its checkbox in this file, affected guides and contract sections, and any changed [invariant test references](../docs/invariants.md). Follow [AGENTS.md](../AGENTS.md) at each commit. Update callers, tests and commands together; keep full gates working between tasks. Do not add compatibility shims (D39), change recovery semantics or weaken checks. Preserve historical milestones and decision records.
 
-- [ ] **M14.1 Give platform tests independent clients and fixtures**
+- [x] **M14.1 Give platform tests independent clients and fixtures**
   - **Needs:** M13.6 and MI.8.
   - **Files:** `e2e/` (package metadata, harness, schemas and tests), `demo/pyproject.toml`, `demo/tests/`, `repo_checks/` (repository-only checks and tests, including Markdown validation), `Makefile`, `docs/decisions.md`, `docs/contracts.md` §§13–16.
   - **Scope:** Record the owner decisions above as the M14 target, distinguishing planned changes from shipped behavior. Replace core imports of `retcon_demo.portal.mcp_client` with a test-only client for the public Streamable HTTP tools used by the tests. Cover local and authenticated calls, structured errors, concurrency and shutdown. Give core manifest helpers explicit inputs and neutral fixtures. Replace the M11/M12 recovery suites' workload DDL with platform-owned equivalents, preserving inline, sidecar and recovery cases. Keep race, brownfield, MCP and multi-DB tests on the platform side.

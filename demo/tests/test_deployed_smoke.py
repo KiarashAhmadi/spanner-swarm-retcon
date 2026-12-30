@@ -32,6 +32,7 @@ from typing import Any
 
 import httpx
 import pytest
+
 from retcon_demo import (
     DEFAULT_GEMINI_MODEL,
     DOWNSTREAM_AGENT_COUNT,

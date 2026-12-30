@@ -1,0 +1,79 @@
+# Neutral test-only Retcon manifest fixture for offline named-query loader,
+# seeding, and parity tests. References tables from
+# controlplane/internal/testdb/testdata/generic_fixture.sql.
+
+apiVersion: retcon.dev/v1
+databases:
+  - id: generic-fixture
+    project: ${RETCON_SPANNER_PROJECT}
+    instance: ${RETCON_SPANNER_INSTANCE}
+    database: ${RETCON_DATABASE}
+    retention: 7d
+    tables:
+      - name: Entities
+        tracking: inline
+        policy: MVCC_RESTORE
+      - name: EntityLinks
+        tracking: inline
+        policy: MVCC_RESTORE
+      - name: SidecarItems
+        tracking: sidecar
+        policy: MVCC_RESTORE
+    queries:
+      - name: entity_links
+        description: Entities linked to a given entity, with both attributes.
+        sql: >-
+          SELECT e.EntityId AS SrcEntityId, e.AttrB AS SrcAttr, e.RetconStepId AS SrcStepId,
+                 d.EntityId AS DstEntityId, d.AttrB AS DstAttr, d.RetconStepId AS DstStepId,
+                 l.RetconStepId AS LinkStepId
+          FROM Entities AS e
+          JOIN EntityLinks AS l ON l.EntityId = e.EntityId
+          JOIN Entities AS d ON d.EntityId = l.LinkedEntityId
+          WHERE e.EntityId = @eid
+        params:
+          - {name: eid, type: STRING}
+        sources:
+          - {table: Entities, key: [SrcEntityId], step: SrcStepId}
+          - {table: EntityLinks, key: [SrcEntityId, DstEntityId], step: LinkStepId}
+          - {table: Entities, key: [DstEntityId], step: DstStepId}
+        max_rows: 200
+      - name: fixture_entity_attr
+        description: Look up a single entity attribute by primary key.
+        sql: >-
+          SELECT EntityId, AttrB, RetconStepId
+          FROM Entities
+          WHERE EntityId = @eid
+        params:
+          - {name: eid, type: STRING}
+        sources:
+          - {table: Entities, key: [EntityId], step: RetconStepId}
+        max_rows: 1
+      - name: fixture_entity_links
+        description: Traverse EntityGraph links filtered by relation.
+        sql: >-
+          GRAPH EntityGraph
+          MATCH (src:Entity {EntityId: @eid})-[e:LinkedTo]->(dst:Entity)
+          WHERE e.Relation = @rel
+          RETURN src.EntityId AS SrcEntityId, src.AttrB AS SrcAttr,
+                 src.RetconStepId AS SrcStepId,
+                 dst.EntityId AS DstEntityId, dst.RetconStepId AS DstStepId,
+                 e.RetconStepId AS LinkStepId
+        params:
+          - {name: eid, type: STRING}
+          - {name: rel, type: STRING}
+        sources:
+          - {table: Entities, key: [SrcEntityId], step: SrcStepId}
+          - {table: EntityLinks, key: [SrcEntityId, DstEntityId], step: LinkStepId}
+          - {table: Entities, key: [DstEntityId], step: DstStepId}
+        max_rows: 200
+      - name: fixture_sidecar_items
+        description: Look up sidecar-tracked items by optional tag (no inline step column).
+        sql: >-
+          SELECT ItemId, Title, Tag
+          FROM SidecarItems
+          WHERE Tag = @tag
+        params:
+          - {name: tag, type: STRING, required: false}
+        sources:
+          - {table: SidecarItems, key: [ItemId]}
+        max_rows: 50

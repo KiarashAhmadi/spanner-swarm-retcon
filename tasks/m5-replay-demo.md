@@ -1,6 +1,6 @@
 # M5 — Replay and Demo
 
-The [current demo checks](../e2e/tests/test_m5_2_demo_acceptance.py) replace the original checks 3 and 5 below with handoff cancellation and refund-row repair (M11), then merge or review of direct edits without drift alerts (M12). The [demo](../demo/README.md) now uses `retcon-mcp` for tracked turns (M13).
+The [current demo checks](../demo/tests/test_m5_2_demo_acceptance.py) replace the original checks 3 and 5 below with handoff cancellation and refund-row repair (M11), then merge or review of direct edits without drift alerts (M12). The [demo](../demo/README.md) now uses `retcon-mcp` for tracked turns (M13).
 
 - [x] **M5.1 E-commerce support swarm scenario**
   - **Needs:** M1.3, M3.4

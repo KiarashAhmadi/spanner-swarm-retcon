@@ -1,21 +1,20 @@
 """Manifest-backed named query loading, seeding, and parity checks (D32, M13.2).
 
-Parses only the requested ``queries:`` entries from a declarative manifest
-(defaulting to ``demo/infra/support-swarm.example.yaml``) using the dev-only ``pyyaml`` dependency (never interpolating or connecting to
-the manifest's target ``project``/``instance``/``database``) so temporary test
-databases seed ``retcon.NamedQueries`` before starting ``ManagedMCPServer``.
+Parses only the requested ``queries:`` entries from an explicit declarative
+manifest using the dev-only ``pyyaml`` dependency (never interpolating or
+connecting to the manifest's target ``project``/``instance``/``database``) so
+temporary test databases seed ``retcon.NamedQueries`` before starting
+``ManagedMCPServer``.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-DEFAULT_MANIFEST_DATABASE_ID = "support-swarm"
-DEMO_NAMED_QUERIES: tuple[str, ...] = ("demo_customer_tier", "demo_support_links")
 
 _EXPECTED_API_VERSION = "retcon.dev/v1"
 _DEFAULT_MAX_ROWS = 200
@@ -34,11 +33,6 @@ class ManifestNamedQuery:
     sources: list[dict[str, Any]]
     max_rows: int
     enabled: bool
-
-
-def default_manifest_path() -> Path:
-    """Return the repository's ``demo/infra/support-swarm.example.yaml`` manifest path."""
-    return Path(__file__).resolve().parents[3] / "demo" / "infra" / "support-swarm.example.yaml"
 
 
 def _parse_params(query_name: str, raw_params: Any) -> list[dict[str, Any]]:
@@ -150,20 +144,30 @@ def _parse_query_entry(raw: Any, idx: int) -> ManifestNamedQuery:
 
 def load_manifest_named_queries(
     *,
+    manifest_path: Path,
+    database_id: str,
     query_names: Sequence[str] | None = None,
-    database_id: str = DEFAULT_MANIFEST_DATABASE_ID,
-    manifest_path: Path | None = None,
 ) -> list[ManifestNamedQuery]:
     """Load named query definitions for ``database_id`` from a Retcon YAML manifest.
 
     Uses the dev-only ``pyyaml`` dependency lazily and ignores all manifest
-    connection fields (``project``, ``instance``, ``database``). When
+    connection fields (``project``, ``instance``, ``database``). Both
+    ``manifest_path`` and ``database_id`` must be supplied explicitly. When
     ``query_names`` is provided, only those queries are returned in the exact
     requested order; missing or duplicate names raise ``ValueError``.
     """
+    if not isinstance(manifest_path, (str, os.PathLike)):
+        raise TypeError(f"manifest_path must be a Path, got {type(manifest_path).__name__}")
+    raw_path = os.fspath(manifest_path)
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError("manifest_path must be a non-empty path")
+    path = Path(raw_path)
+
+    if not isinstance(database_id, str) or not database_id.strip():
+        raise ValueError("database_id must be a non-empty string")
+
     import yaml
 
-    path = manifest_path or default_manifest_path()
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(doc, Mapping):
         raise TypeError(f"Manifest {path} must contain a YAML mapping")
@@ -298,16 +302,16 @@ def verify_named_queries_parity(
 def seed_named_queries_from_manifest(
     database: Any,
     *,
+    manifest_path: Path,
+    database_id: str,
     query_names: Sequence[str],
-    database_id: str = DEFAULT_MANIFEST_DATABASE_ID,
-    manifest_path: Path | None = None,
     verify: bool = True,
 ) -> list[ManifestNamedQuery]:
     """Idempotently seed selected manifest queries into ``database``'s ``retcon.NamedQueries``."""
     queries = load_manifest_named_queries(
-        query_names=query_names,
-        database_id=database_id,
         manifest_path=manifest_path,
+        database_id=database_id,
+        query_names=query_names,
     )
     if not queries:
         return queries

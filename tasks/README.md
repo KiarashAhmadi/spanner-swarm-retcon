@@ -1,6 +1,6 @@
 # Task Backlog
 
-**Next: [M14 · Make the demo a one-way consumer of Retcon](m14-decouple-demo.md).** Start with M14.1 (independent platform test clients and fixtures). The milestone is planned, not implemented.
+**Next: [M14 · Make the demo a one-way consumer of Retcon](m14-decouple-demo.md).** Follow the first unchecked task in the milestone. Full deployment verification remains open.
 
 M0–M13 are complete through [M13.6](m13-fold-sdk-into-mcp.md). The [maintenance track](maintenance-iteration.md) is also complete.
 

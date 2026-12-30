@@ -1,11 +1,10 @@
-"""AST import-boundary and export-surface checks for M13.5 (D38, docs/contracts.md §14.2).
+"""Platform AST import-boundary and export-surface checks for M13.5 (D38, docs/contracts.md §14.2).
 
-Verifies that:
-- No Python file outside ``mcp/`` imports ``retcon``, ``retcon_sdk``, or
+Verifies within the platform source trees (never enumerating external workloads):
+- No platform Python file outside ``mcp/`` imports ``retcon``, ``retcon_sdk``, or
   ``retcon_mcp._internal`` (including ``from ... import ...`` and aliases).
 - The standalone ``sdk/`` package is gone (no tracked/unignored files remain).
-- ``mcp/``, ``demo/``, and ``e2e/`` drop ``retcon-sdk`` and declare
-  ``google-cloud-spanner`` explicitly.
+- ``mcp/`` and ``e2e/`` drop ``retcon-sdk`` and declare ``google-cloud-spanner`` explicitly.
 - ``mcp/src/retcon_mcp/__init__.py`` neither imports nor re-exports private
   engine internals in ``__all__``.
 """
@@ -19,6 +18,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+_PLATFORM_DIRS = ("controlplane", "dashboard", "e2e", "infra", "schema")
 _FORBIDDEN_EXACT = frozenset({"retcon", "retcon_sdk", "retcon_mcp._internal"})
 _FORBIDDEN_PREFIXES = ("retcon.", "retcon_sdk.", "retcon_mcp._internal.")
 _PRIVATE_ENGINE_EXPORTS = frozenset(
@@ -73,9 +73,12 @@ def _find_forbidden_imports(source: str, filename: str) -> list[str]:
     return violations
 
 
-def _tracked_or_unignored_files() -> list[str]:
+def _tracked_or_unignored_files(*paths: str) -> list[str]:
+    cmd = ["git", "ls-files", "--cached", "--others", "--exclude-standard"]
+    if paths:
+        cmd.extend(["--", *paths])
     result = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        cmd,
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
@@ -86,7 +89,7 @@ def _tracked_or_unignored_files() -> list[str]:
 
 
 def test_m13_5_i1_no_sdk_or_private_engine_imports_outside_mcp() -> None:
-    """I1/D38: No Python file outside mcp/ imports retcon, retcon_sdk, or retcon_mcp._internal."""
+    """I1/D38: No platform Python file outside mcp/ imports retcon, retcon_sdk, or retcon_mcp._internal."""
     # Self-check AST detector on aliases, from-imports, wildcards, and allowed imports.
     for bad in (
         "import retcon as r\n",
@@ -100,26 +103,27 @@ def test_m13_5_i1_no_sdk_or_private_engine_imports_outside_mcp() -> None:
     ):
         assert _find_forbidden_imports(bad, "<snippet>"), f"Detector missed: {bad!r}"
     for ok in (
-        "from retcon_demo.portal.mcp_client import SyncMCPClient\n",
+        "from retcon_e2e.mcp_client import SyncStreamableHTTPMCPClient\n",
         "from retcon_e2e import ManagedMCPServer\n",
         "from retcon_mcp import RetconMCPServer\n",
     ):
         assert not _find_forbidden_imports(ok, "<snippet>"), f"False positive: {ok!r}"
 
-    files = _tracked_or_unignored_files()
-    sdk_files = [f for f in files if f == "sdk" or f.startswith("sdk/")]
+    sdk_files = _tracked_or_unignored_files("sdk")
     assert not sdk_files, f"Standalone sdk/ files remain in repo: {sdk_files}"
 
+    files = _tracked_or_unignored_files(*_PLATFORM_DIRS)
+    py_files = [rel for rel in sorted(files) if rel.endswith(".py")]
+    assert any(rel.startswith("e2e/") for rel in py_files), "No Python files found under e2e/"
+
     violations: list[str] = []
-    for rel in sorted(files):
-        if not rel.endswith(".py") or rel.startswith("mcp/"):
-            continue
+    for rel in py_files:
         source = (REPO_ROOT / rel).read_text(encoding="utf-8")
         violations.extend(_find_forbidden_imports(source, rel))
     joined = "\n".join(violations)
     assert not violations, f"Forbidden SDK/private-engine imports outside mcp/:\n{joined}"
 
-    for pkg_dir in ("mcp", "demo", "e2e"):
+    for pkg_dir in ("mcp", "e2e"):
         raw = (REPO_ROOT / pkg_dir / "pyproject.toml").read_text(encoding="utf-8")
         assert "retcon-sdk" not in raw, f"{pkg_dir}/pyproject.toml still references retcon-sdk"
         parsed = tomllib.loads(raw)

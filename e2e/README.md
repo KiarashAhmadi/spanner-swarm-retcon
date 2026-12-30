@@ -4,29 +4,40 @@ The integration and deployed suites exercise `retcon-mcp`, the support swarm and
 
 ## Test Suites
 
-- [test_import_boundary.py](tests/test_import_boundary.py) — **M13.5** offline checks for forbidden legacy SDK and private engine imports outside `mcp/`, and for private symbols leaking through the package API (**I1**, D38). Runs in `make check`.
-- `tests/test_offline.py` — Offline unit tests for M5.2 metrics reporting. Runs in `make check`.
-- `tests/test_manifests.py` — Offline cross-component checks verifying `infra/retcon.example.yaml` (required placeholders and registry JSON), `demo/infra/support-swarm.example.yaml` (two-database registry output and three named queries), and `demo/infra/support-portal.example.yaml` (`customer_links`) via the compiled `retcon registry` CLI and `load_manifest_named_queries`. Covers no recovery invariant directly (manifest-query seeding parity stays under `test_m8_1_mcp_e2e.py`). Runs in `make check`.
-- `tests/test_docs.py` — Repository hygiene checks over every Markdown file in the working tree (git-ignored files excluded): relative links and heading anchors must resolve, and backticked repository paths must exist (`tasks/` and `docs/decisions.md` are exempt from the path check). Covers no invariant. Runs in `make check`.
+`retcon-e2e` installs and collects tests without the demo package. Its [test-only HTTP client](src/retcon_e2e/mcp_client.py) uses public MCP tools on loopback and Cloud Run. Demo tests use [their own client](../demo/src/retcon_demo/portal/mcp_client.py) and may reuse the generic test harness. Running **all** offline checks still requires a full checkout: the deployment wrapper tests still include portal cases.
+
+### Offline checks (`make check`)
+
+- [Client tests](tests/test_mcp_client_offline.py) cover wire encoding, structured errors, retries, concurrent calls, token audiences, session handling and shutdown (**I1, I2, I11, I13**).
+- [Platform import checks](tests/test_import_boundary.py) enforce the private MCP engine boundary and check package exports (**I1**, D38). [Repository checks](../repo_checks/test_import_boundary.py) extend import coverage to the entire checkout and reject reverse imports of the demo.
+- [Platform manifest checks](tests/test_manifests.py) verify registry JSON and placeholders for `infra/retcon.example.yaml`. [M8.1](tests/test_m8_1_mcp_e2e.py) checks query selection, seeding and tool parity using the [neutral manifest](schemas/named_queries_fixture.yaml). Supply the manifest path, database ID and expected queries explicitly.
+- [Demo manifest checks](../demo/tests/test_manifests.py) verify both workload registries and their named queries, including swarm seeding parity (**I1, I11**). [Metrics tests](../demo/tests/test_metrics_offline.py) cover M5.2 reporting.
+- [Markdown checks](../repo_checks/test_docs.py) validate relative links and heading anchors across the working tree (ignored files excluded). Backticked repository paths must exist except in historical records under `tasks/` and `docs/decisions.md`.
 - `tests/test_deploy_inputs.py` — Offline unit tests for deterministic image input selection, scoped stack hashing, invalidation boundaries, standalone/no-demo safety, `demo/infra/` exclusion from staged contexts, parallel build failures, unique digest resolution, and atomic baseline verification (no cloud calls). Runs in `make check` and `make check-deploy`.
 - `tests/test_deploy.py` — Offline command-recording wrapper tests exercising `infra/deploy.sh`, `demo/infra/portal-deploy.sh`, and `demo/infra/portal-teardown.sh` across preview, opt-in incremental, full, and standalone no-demo flows (including caller-relative paths and invocation outside the repository root) without cloud credentials (**I12**, **I13**, and workflow checks). Runs in `make check` and `make check-deploy`.
+
+### Platform scenarios
+
 - `tests/test_m2_2_commit_gate_race.py` (`@pytest.mark.integration`) — **M2.2** mid-thought commit-gate race tests covering **I2** (Ordering A: agent paused between read and commit gets `MCPQuarantinedError` (`QUARANTINED`) when quarantine lands first) and **I5** (Ordering B: staggered mid-thought agents committing just before quarantine reaches their source row are caught by containment's strong-read sweep before `CONTAINED`). Runs in `make check-integration`.
-- `tests/test_multi_run_isolation.py` (`@pytest.mark.integration`) — Runs the scripted scenario twice in the same database with Run 1's `agent-07` flagged/quarantined in between, verifying Run 2 starts fresh conversations and commits cleanly. Runs in `make check-integration`.
-- `tests/test_m5_2_demo_acceptance.py` (`@pytest.mark.demo`) — **M5.2** automated verification of all five PoC acceptance checks from [docs/design.md](../docs/design.md) §8 using real Vertex AI Gemini (`gemini-3.8-flash` + `gemini-embedding-001`) and real Cloud Spanner. Runs via `make check-demo`.
 - `tests/test_m6_6_brownfield_attach_e2e.py` (`@pytest.mark.integration`) — **M6.6** multi-domain brownfield proof against `schemas/brownfield_fixture.sql` (zero `retcon_demo` imports). Creates and drops its own throwaway Spanner database (`rt_brownfield_*`), runs `retcon inspect` / `retcon attach` (inline `HIDDEN` + additive `SIDECAR` on `ledger.ComplianceTags`), exercises all 7 PK types, colliding default-schema `Actions`, 3-way merge, `OVERLAP` review, `ON DELETE CASCADE` `REFERENTIAL_CONFLICT` protection, handoff cancellation, mid-thought commit gate, and the read-only dashboard API (**I1–I7, I10, I12**). Runs in `make check-integration`.
 - `tests/test_m8_1_mcp_e2e.py` (`@pytest.mark.integration`) — **M8.1** end-to-end proof spawning a live `retcon-mcp --transport http` server and local Go `coordinator` against real Cloud Spanner: verifies multi-turn MCP reads/writes, I11 aggregate enforcement, mid-turn containment rejecting `commit_turn` with a structured `QUARANTINED` tool error (`stop: true`, zero leaked rows), dry-run preview, and surgical undo leaving unrelated MCP traffic untouched (**I1, I2, I3, I6, I10, I11, I12**). Runs in `make check-integration`.
-- [test_m10_portal.py](tests/test_m10_portal.py) (`@pytest.mark.portal_deployed`) — **M10/M13.3** isolated portal smoke checks for unauthenticated rejection, controller-owned seed and reconcile authorization, and paid end-to-end case execution through Cloud Tasks, Gemini workers and MCP, including idempotent human resolution (**I1–I3, I8, I13**).
-- `tests/test_m11_6_recovery_without_actions.py` (`@pytest.mark.integration`) — **M11.6** end-to-end recovery lifecycle in an isolated temporary Spanner database (`rt_m11_6_*`) running the `coordinator` and a loopback `retcon-mcp` server against tracked Spanner tables and internal handoffs. Confirms retired external-action storage is absent while `retcon.Handoffs` and `retcon_HandoffQueue` remain, verifies removed `/v1/actions` routes return `404`, and exercises atomic commits, mid-thought commit-gate rejection, read-only preview, containment with atomic handoff cancellation, disjoint merge and deletion of tracked `Refunds` rows, `OVERLAP` review, and idempotent healing replay of only eligible outside incoming handoffs (**I1, I2, I4, I5, I6, I7, I12**). Runs in `make check-integration`.
-- `tests/test_m12_5_recovery_without_detector.py` (`@pytest.mark.integration`) — **M12.5** end-to-end recovery proof without the drift detector or a Change Stream in an isolated temporary Spanner database (`rt_m12_5_*`) running the `coordinator` and a loopback `retcon-mcp` server: verifies inline and sidecar tracking, concurrent healthy traffic, mid-thought commit-gate rejection, dry-run preview, atomic handoff cancellation, direct raw Spanner edits during quarantine under `MVCC_RESTORE` (disjoint merge + overlapping review), coordinator restart and resume, zero alerts, and idempotent healing replay of only eligible outside incoming handoffs (**I1, I2, I4–I8, I12**). Runs in `make check-integration`.
-- `tests/test_deployed_smoke.py` (`@pytest.mark.deployed`) — MVP smoke test against deployed Cloud Run `coordinator`, real Cloud Spanner, and real Vertex AI Gemini. Starts no local binaries and never creates or drops a database. Runs via `make smoke-deployed`.
+- `tests/test_m11_6_recovery_without_actions.py` (`@pytest.mark.integration`) — **M11.6** end-to-end recovery lifecycle in an isolated temporary Spanner database (`rt_m11_6_*`) running the `coordinator` and a loopback `retcon-mcp` server against tracked Spanner tables and internal handoffs. Confirms retired external-action storage is absent while `retcon.Handoffs` and `retcon_HandoffQueue` remain, verifies removed `/v1/actions` routes return `404`, and exercises atomic commits, mid-thought commit-gate rejection, read-only preview, containment with atomic handoff cancellation, disjoint merge and deletion of tracked `Records` rows, `OVERLAP` review, and idempotent healing replay of only eligible outside incoming handoffs (**I1, I2, I4, I5, I6, I7, I12**). Runs in `make check-integration`.
+- `tests/test_m12_5_recovery_without_detector.py` (`@pytest.mark.integration`) — **M12.5** end-to-end recovery proof without the drift detector or a Change Stream in an isolated temporary Spanner database (`rt_m12_5_*`) running the `coordinator` and a loopback `retcon-mcp` server: verifies inline tracking and sidecar attachment of `SidecarItems`, concurrent healthy traffic, mid-thought commit-gate rejection, dry-run preview, atomic handoff cancellation, direct raw Spanner edits during quarantine under `MVCC_RESTORE` (disjoint merge + overlapping review), coordinator restart and resume, zero alerts, and idempotent healing replay of only eligible outside incoming handoffs (**I1, I2, I4–I8, I12**). Runs in `make check-integration`.
 - [test_deployed_m7_m8.py](tests/test_deployed_m7_m8.py) (`@pytest.mark.deployed`) — M7–M9 and M13 verification across distinct MCP endpoints: database isolation, `APPEND_REVERSAL` / `DELTA_RECONCILE`, clean views and direct edits during quarantine, two explicit guard job executions, recovery, named queries and caller isolation (**I13**). Runs via `make smoke-deployed`.
+
+### Workload scenarios (`demo/tests/`)
+
+- [test_multi_run_isolation.py](../demo/tests/test_multi_run_isolation.py) (`@pytest.mark.integration`) — Runs the scripted scenario twice in the same database with Run 1's `agent-07` flagged/quarantined in between, verifying Run 2 starts fresh conversations and commits cleanly. Runs in `make check-integration`.
+- [test_m5_2_demo_acceptance.py](../demo/tests/test_m5_2_demo_acceptance.py) (`@pytest.mark.demo`) — **M5.2** automated verification of all five PoC acceptance checks from [docs/design.md](../docs/design.md) §8 using real Vertex AI Gemini (`gemini-3.8-flash` + `gemini-embedding-001`) and real Cloud Spanner. Runs via `make check-demo`.
+- [test_deployed_smoke.py](../demo/tests/test_deployed_smoke.py) (`@pytest.mark.deployed`) — MVP smoke test against deployed Cloud Run `coordinator`, real Cloud Spanner, and real Vertex AI Gemini. Starts no local binaries and never creates or drops a database. Runs via `make smoke-deployed`.
+- [test_m10_portal.py](../demo/tests/test_m10_portal.py) (`@pytest.mark.portal_deployed`) — **M10/M13.3** isolated portal smoke checks for unauthenticated rejection, controller-owned seed and reconcile authorization, and paid end-to-end case execution through Cloud Tasks, Gemini workers and MCP, including idempotent human resolution (**I1–I3, I8, I13**).
 
 ## Running
 
 Run from the repository root with Go, `uv`, Node.js/npm and Terraform. Install frontend dependencies once with `(cd dashboard/web && npm ci)`. Run `make check` before each commit; use all three gates for completion:
 
 ```bash
-# Offline checks (Go + demo + mcp + e2e + dashboard + infra/*.sh and demo/infra/*.sh syntax)
+# Offline checks (Go + demo + mcp + e2e + repo_checks + dashboard + infra/*.sh and demo/infra/*.sh syntax)
 make check
 # Or run independent offline groups concurrently (no shared writes):
 make -j2 check
@@ -44,10 +55,10 @@ Focused iteration targets reuse the same recipes but do not replace full gates. 
 
 ```bash
 make check-web                 # Single typecheck, both Vite bundles (dist/ and dist-support/), Vitest
-make check-portal              # Portal Python ruff + offline tests in demo/
+make check-portal              # Demo Python ruff + offline tests in demo/
 make check-deploy              # Individual bash -n on infra/*.sh and demo/infra/*.sh, ruff on infra/deploy_*.py, offline tests/test_deploy*.py (excl. test_deployed*.py)
 make check-integration-core    # Phase 1: Go (-p 1), mcp/, core e2e/ on --secondary generic fixture
-make check-integration-demo    # Phase 2: demo/ swarm integration + tests/test_multi_run_isolation.py
+make check-integration-demo    # Phase 2: demo/ swarm integration including multi-run isolation
 make check-integration-portal  # Phase 3: demo/ portal_integration on layered portal fixture
 ```
 
@@ -78,7 +89,7 @@ After deployment, read outputs with the wrapper's root-specific `TF_DATA_DIR`, n
 
 ### Runtime — `make smoke-deployed`
 
-This paid suite needs Vertex AI, Spanner, guard job execution and smoke service-account impersonation permissions. Keep the operator authorized to invoke both MCP endpoints but **unbound** to agent IDs for the I13 negative tests. Export the project and instance above, `RETCON_REGION`, a fresh `RETCON_ID_TOKEN` for the coordinator, and the following from the isolated runtime [outputs](../infra/terraform/live/runtime/outputs.tf):
+This target runs the `deployed` tests in `e2e/` first, then the paid swarm test in `demo/`. It needs Vertex AI, Spanner, guard job execution and smoke service-account impersonation permissions. Keep the operator authorized to invoke both MCP endpoints but **unbound** to agent IDs for the I13 negative tests. Export the project and instance above, `RETCON_REGION`, a fresh `RETCON_ID_TOKEN` for the coordinator, and the following from the isolated runtime [outputs](../infra/terraform/live/runtime/outputs.tf):
 
 | Environment | Source |
 | :--- | :--- |

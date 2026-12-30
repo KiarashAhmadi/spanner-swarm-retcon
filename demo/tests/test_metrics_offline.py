@@ -1,8 +1,8 @@
-"""Offline unit tests for retcon_e2e (metrics formatting)."""
+"""Offline unit tests for M5.2 PoC demo metrics formatting."""
 
 from __future__ import annotations
 
-from retcon_e2e import DemoAcceptanceMetrics, format_metrics_report
+from metrics import DemoAcceptanceMetrics, format_metrics_report
 
 
 def test_format_metrics_report_contains_all_checks() -> None:

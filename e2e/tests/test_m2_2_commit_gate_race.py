@@ -21,9 +21,9 @@ from typing import Any
 import httpx
 import pytest
 from conftest import SpannerEnv
-from retcon_demo.portal.mcp_client import MCPQuarantinedError, SyncStreamableHTTPMCPClient
 
 from retcon_e2e import ControlPlaneStack, ManagedMCPServer
+from retcon_e2e.mcp_client import MCPQuarantinedError, SyncStreamableHTTPMCPClient
 
 
 def _query_one(database: Any, sql: str, params: dict[str, Any], param_types: dict[str, Any]) -> Any:

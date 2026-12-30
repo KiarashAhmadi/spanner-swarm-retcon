@@ -121,7 +121,7 @@ See the [milestone index](../tasks/README.md) for current scope and deferred wor
 
 The [support swarm demo](../demo/README.md) exercises the VIP incident through a loopback `retcon-mcp` server on real Cloud Spanner with Gemini on the affected path. Fourteen downstream agents produce 60 derived rows (including three tracked `Refunds` rows) using the named query tools `run_demo_customer_tier` (SQL) and `run_demo_support_links` (GQL), vector memory, and handoffs. Twenty simulated agents generate unrelated traffic.
 
-`make check-demo` runs the [five end-to-end checks](../e2e/tests/test_m5_2_demo_acceptance.py):
+`make check-demo` runs the [five end-to-end checks](../demo/tests/test_m5_2_demo_acceptance.py):
 
 1. Containment finishes in under one second, healthy throughput stays at or above 80% of baseline, no healthy work is blocked by quarantine, and other healthy-worker errors stay at or below 1%.
 2. An agent paused after reading the bad data cannot commit once quarantine takes effect.
