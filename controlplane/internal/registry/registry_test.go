@@ -72,17 +72,17 @@ func TestLoadFromLookup_SingleDBFallback(t *testing.T) {
 	env := map[string]string{
 		EnvSpannerProject:  "p1",
 		EnvSpannerInstance: "i1",
-		EnvDatabase:        "support-swarm",
+		EnvDatabase:        "primary-db",
 	}
 	entries, err := LoadFromLookup(func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatalf("LoadFromLookup fallback: %v", err)
 	}
 	want := []Entry{{
-		ID:       "support-swarm",
+		ID:       "primary-db",
 		Project:  "p1",
 		Instance: "i1",
-		Database: "support-swarm",
+		Database: "primary-db",
 	}}
 	if !reflect.DeepEqual(entries, want) {
 		t.Fatalf("entries = %+v, want %+v", entries, want)

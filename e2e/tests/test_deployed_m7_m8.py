@@ -1,6 +1,6 @@
 """Deployed Cloud Run + Cloud Spanner M7 & M8 end-to-end smoke test suite.
 
-Excluded from `make check`, `make check-integration`, and `make check-demo`.
+Excluded from `make check` and `make check-integration`.
 Run via `make smoke-deployed` against the Terraform-deployed stack. Starts NO
 local binaries and NEVER creates or drops a Spanner database. Every test uses
 unique per-run ID prefixes so repeated executions remain isolated.
@@ -11,7 +11,7 @@ Agreed environment variables (with Terraform live/runtime outputs):
   - RETCON_SPANNER_PROJECT
   - RETCON_SPANNER_INSTANCE
   - RETCON_REGION
-  - RETCON_DATABASE                         (default DB, e.g. support-swarm)
+  - RETCON_DATABASE                         (default DB, e.g. primary-db)
   - RETCON_DATABASE_B                       (secondary DB, e.g. brownfield-db)
   - RETCON_MCP_URL                          (primary Cloud Run retcon-mcp URL for DB A)
   - RETCON_MCP_URL_B                        (secondary Cloud Run retcon-mcp URL for DB B)
@@ -375,7 +375,7 @@ def test_deployed_m8_3_i6_i12_multi_database_isolation() -> None:
     assert unknown_resp.status_code == 404
 
     run_id = _unique_run_id("m8-3-iso")
-    cust_id = f"c-{run_id}"
+    entity_id = f"e-{run_id}"
     acct_id = str(uuid.uuid4())
 
     with (
@@ -394,8 +394,8 @@ def test_deployed_m8_3_i6_i12_multi_database_isolation() -> None:
     ):
         tools_a = {t["name"] for t in mcp_a.list_tools()}
         tools_b = {t["name"] for t in mcp_b.list_tools()}
-        assert "insert_Customers" in tools_a and "insert_Accounts" not in tools_a, sorted(tools_a)
-        assert "insert_Accounts" in tools_b and "insert_Customers" not in tools_b, sorted(tools_b)
+        assert "insert_Entities" in tools_a and "insert_Accounts" not in tools_a, sorted(tools_a)
+        assert "insert_Accounts" in tools_b and "insert_Entities" not in tools_b, sorted(tools_b)
 
         # Seed one isolated step on each database via its dedicated MCP service.
         step_a = _run_mcp_turn(
@@ -404,12 +404,12 @@ def test_deployed_m8_3_i6_i12_multi_database_isolation() -> None:
             run_id=run_id,
             body=lambda tid: mcp_a.insert_row(
                 tid,
-                "Customers",
+                "Entities",
                 {
-                    "CustomerId": cust_id,
-                    "Name": "MultiDB Smoke A",
-                    "Email": f"{cust_id}@example.com",
-                    "Tier": "STANDARD",
+                    "EntityId": entity_id,
+                    "Label": "MultiDB Smoke A",
+                    "AttrA": f"{entity_id}@example.test",
+                    "AttrB": "ALPHA",
                     "Notes": "smoke",
                 },
             ),
@@ -1091,20 +1091,20 @@ def test_deployed_m8_1_i1_i2_i6_mcp_multi_turn_quarantine_and_undo() -> None:
             tools = {t["name"] for t in mcp.list_tools()}
 
             # Adapt cleanly to whichever database retcon-mcp is attached to.
-            if "insert_Customers" in tools:
+            if "insert_Entities" in tools:
                 mcp_db_id = db_a
-                table = "Customers"
-                row_id = f"c-{run_id}"
-                pk_key = {"CustomerId": row_id}
+                table = "Entities"
+                row_id = f"e-{run_id}"
+                pk_key = {"EntityId": row_id}
                 insert_row = {
-                    "CustomerId": row_id,
-                    "Name": f"MCP Smoke {run_id}",
-                    "Email": f"{row_id}@example.com",
-                    "Tier": "STANDARD",
+                    "EntityId": row_id,
+                    "Label": f"MCP Smoke {run_id}",
+                    "AttrA": f"{row_id}@example.test",
+                    "AttrB": "ALPHA",
                     "Notes": "mcp-initial",
                 }
-                update_row = {"CustomerId": row_id, "Notes": "mcp-should-be-rejected"}
-                select_sql = "SELECT CustomerId FROM Customers WHERE CustomerId = @id"
+                update_row = {"EntityId": row_id, "Notes": "mcp-should-be-rejected"}
+                select_sql = "SELECT EntityId FROM Entities WHERE EntityId = @id"
             elif "insert_Accounts" in tools:
                 mcp_db_id = db_b
                 table = "Accounts"
@@ -1121,7 +1121,7 @@ def test_deployed_m8_1_i1_i2_i6_mcp_multi_turn_quarantine_and_undo() -> None:
                 select_sql = "SELECT AccountId FROM Accounts WHERE AccountId = CAST(@id AS UUID)"
             else:
                 pytest.fail(
-                    f"Unexpected MCP tool set (neither Customers nor Accounts): {sorted(tools)}"
+                    f"Unexpected MCP tool set (neither Entities nor Accounts): {sorted(tools)}"
                 )
 
             database = sp_client.instance(instance).database(mcp_db_id)
@@ -1255,7 +1255,7 @@ def test_deployed_m9_4_i13_i1_i2_mcp_identity_isolation_and_named_queries() -> N
     ):
         smoke_mcp.initialize()
         tools = {t["name"] for t in smoke_mcp.list_tools()}
-        mcp_db_id = db_a if "insert_Customers" in tools else db_b
+        mcp_db_id = db_a if "insert_Entities" in tools else db_b
 
         # 1. Out-of-binding agent ID and non-AGENT kind refused (I13).
         with pytest.raises(MCPAuthError) as unauth_exc:
@@ -1319,44 +1319,45 @@ def test_deployed_m9_4_i13_i1_i2_mcp_identity_isolation_and_named_queries() -> N
                 sa_sp_client.close()
 
         # 5. Named query returns rows and records lineage (I1, I2, D32).
-        assert "run_customer_links" in tools, (
-            "Expected named query tool 'run_customer_links' in MCP tools "
-            f"(apply retcon.yaml queries: to {mcp_db_id}); got {sorted(tools)}"
+        assert "run_entity_links" in tools, (
+            "Expected named query tool 'run_entity_links' in MCP tools "
+            f"(apply e2e/schemas/runtime_smoke.example.yaml queries: to {mcp_db_id}); "
+            f"got {sorted(tools)}"
         )
-        assert "insert_Customers" in tools and "insert_CustomerLinks" in tools, (
-            f"Expected Customers and CustomerLinks insert tools on {mcp_db_id}; got {sorted(tools)}"
+        assert "insert_Entities" in tools and "insert_EntityLinks" in tools, (
+            f"Expected Entities and EntityLinks insert tools on {mcp_db_id}; got {sorted(tools)}"
         )
 
         sp_client = spanner.Client(project=project)
         database = sp_client.instance(instance).database(mcp_db_id)
-        src_cust_id = f"c-{run_id}-src"
-        dst_cust_id = f"c-{run_id}-dst"
-        src_rk = _encode_row_key((src_cust_id,))
-        dst_rk = _encode_row_key((dst_cust_id,))
-        link_rk = _encode_row_key((src_cust_id, dst_cust_id))
+        src_entity_id = f"e-{run_id}-src"
+        dst_entity_id = f"e-{run_id}-dst"
+        src_rk = _encode_row_key((src_entity_id,))
+        dst_rk = _encode_row_key((dst_entity_id,))
+        link_rk = _encode_row_key((src_entity_id, dst_entity_id))
 
         try:
 
             def _seed_links(tid: str) -> None:
-                for cid, tier in ((src_cust_id, "GOLD"), (dst_cust_id, "STANDARD")):
+                for eid, attr_b in ((src_entity_id, "PRIMARY"), (dst_entity_id, "SECONDARY")):
                     smoke_mcp.insert_row(
                         tid,
-                        "Customers",
+                        "Entities",
                         {
-                            "CustomerId": cid,
-                            "Name": f"MCP Query Smoke {cid}",
-                            "Email": f"{cid}@example.com",
-                            "Tier": tier,
+                            "EntityId": eid,
+                            "Label": f"MCP Query Smoke {eid}",
+                            "AttrA": f"{eid}@example.test",
+                            "AttrB": attr_b,
                             "Notes": "m9.4 smoke",
                         },
                     )
                 smoke_mcp.insert_row(
                     tid,
-                    "CustomerLinks",
+                    "EntityLinks",
                     {
-                        "CustomerId": src_cust_id,
-                        "LinkedCustomerId": dst_cust_id,
-                        "Relation": "household",
+                        "EntityId": src_entity_id,
+                        "LinkedEntityId": dst_entity_id,
+                        "Relation": "peer",
                     },
                 )
 
@@ -1371,7 +1372,7 @@ def test_deployed_m9_4_i13_i1_i2_mcp_identity_isolation_and_named_queries() -> N
 
             def _run_query(tid: str) -> None:
                 rows_box.append(
-                    smoke_mcp.run_named_query(tid, "customer_links", params={"cid": src_cust_id})
+                    smoke_mcp.run_named_query(tid, "entity_links", params={"eid": src_entity_id})
                 )
 
             q_step_id = _run_mcp_turn(
@@ -1382,13 +1383,13 @@ def test_deployed_m9_4_i13_i1_i2_mcp_identity_isolation_and_named_queries() -> N
             )["step_id"]
 
             rows = rows_box[0]
-            assert len(rows) == 1, f"Expected 1 linked customer row for {src_cust_id}, got {rows}"
+            assert len(rows) == 1, f"Expected 1 linked entity row for {src_entity_id}, got {rows}"
             row = rows[0]
             assert (
                 isinstance(row, dict)
-                and src_cust_id in row.values()
-                and dst_cust_id in row.values()
-            ), f"Expected returned row to contain {src_cust_id} and {dst_cust_id}, got {row}"
+                and src_entity_id in row.values()
+                and dst_entity_id in row.values()
+            ), f"Expected returned row to contain {src_entity_id} and {dst_entity_id}, got {row}"
 
             with database.snapshot(multi_use=True) as snap:
                 inputs = list(
@@ -1408,15 +1409,15 @@ def test_deployed_m9_4_i13_i1_i2_mcp_identity_isolation_and_named_queries() -> N
                 )
 
             input_tuples = {(str(r[0]), str(r[1]), str(r[2])) for r in inputs}
-            assert (seed_step_id, "Customers", src_rk) in input_tuples, (
-                f"Expected READ StepInput for source customer {src_rk}, got {input_tuples}"
+            assert (seed_step_id, "Entities", src_rk) in input_tuples, (
+                f"Expected READ StepInput for source entity {src_rk}, got {input_tuples}"
             )
-            assert (seed_step_id, "Customers", dst_rk) in input_tuples, (
-                f"Expected READ StepInput for destination customer {dst_rk}, got {input_tuples}"
+            assert (seed_step_id, "Entities", dst_rk) in input_tuples, (
+                f"Expected READ StepInput for destination entity {dst_rk}, got {input_tuples}"
             )
-            if any(tbl == "CustomerLinks" for _sid, tbl, _rk in input_tuples):
-                assert (seed_step_id, "CustomerLinks", link_rk) in input_tuples, (
-                    f"Expected READ StepInput for CustomerLinks {link_rk}, got {input_tuples}"
+            if any(tbl == "EntityLinks" for _sid, tbl, _rk in input_tuples):
+                assert (seed_step_id, "EntityLinks", link_rk) in input_tuples, (
+                    f"Expected READ StepInput for EntityLinks {link_rk}, got {input_tuples}"
                 )
             scope_kinds = {str(r[0]) for r in scopes}
             assert "SQL" in scope_kinds, (
@@ -1425,8 +1426,8 @@ def test_deployed_m9_4_i13_i1_i2_mcp_identity_isolation_and_named_queries() -> N
         finally:
 
             def _cleanup(txn: Any) -> None:
-                txn.delete("CustomerLinks", spanner.KeySet(keys=[[src_cust_id, dst_cust_id]]))
-                txn.delete("Customers", spanner.KeySet(keys=[[src_cust_id], [dst_cust_id]]))
+                txn.delete("EntityLinks", spanner.KeySet(keys=[[src_entity_id, dst_entity_id]]))
+                txn.delete("Entities", spanner.KeySet(keys=[[src_entity_id], [dst_entity_id]]))
 
             database.run_in_transaction(_cleanup)
             sp_client.close()

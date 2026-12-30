@@ -209,7 +209,7 @@ variable "vpc_sc_perimeter_name" {
 
 # Smoke-test-only fixtures (disabled by default for customer deployments).
 variable "smoke_fixtures" {
-  description = "When true, creates the test-only Spanner-less smoke-agent, smoke-demo, and smoke-bf service accounts plus the secondary mcp-b service pinned to mcp_database_id_b."
+  description = "When true, creates the test-only Spanner-less smoke-agent and smoke-bf service accounts plus the secondary mcp-b service pinned to mcp_database_id_b."
   type        = bool
   default     = false
 }

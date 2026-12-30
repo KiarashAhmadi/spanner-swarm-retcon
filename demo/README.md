@@ -91,7 +91,7 @@ Containment took two search passes in every run. Retcon keeps searching for affe
 <details>
 <summary>Historical deployed-service numbers before M13 (<code>make smoke-deployed</code>, 2026-12-29)</summary>
 
-These measurements predate the migration of the smoke clients to MCP. The [current smoke test](tests/test_deployed_smoke.py) uses the deployed coordinator and `retcon-mcp` on Cloud Run, a dedicated Spanner database, and real Gemini. It does not create or drop databases.
+These measurements predate the migration of the smoke clients to MCP. The [current swarm tests](tests/test_deployed_smoke.py) use the deployed coordinator and `retcon-mcp` on Cloud Run and a dedicated Spanner database. They do not create or drop databases. The required test uses scripted decisions; only the opt-in test uses real Gemini.
 
 | Metric | Post-M12 (2026-12-29) | Post-M11 (2026-12-29) | Pre-M11 Run 1 | Pre-M11 Run 2 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -119,6 +119,12 @@ The harness creates a temporary database, installs the core and demo schemas, an
 
 For a scripted integration run without Gemini, use `make check-integration-demo` instead. It still uses real Spanner and includes [multi-run isolation](tests/test_multi_run_isolation.py), but does not run the five paid acceptance checks. Offline [metrics](tests/test_metrics_offline.py) and [manifest and named-query checks](tests/test_manifests.py) run under `make check`.
 
+### Verify a deployed swarm
+
+Use the [isolated swarm fixture](infra/README.md#isolated-swarm-smoke-fixture) and export its [smoke inputs](../e2e/README.md#deployed-swarm), including `RETCON_SMOKE_DEMO_EMAIL`. `make smoke-demo-scripted` runs the incident on real authenticated Cloud Run and Spanner with `ScriptedLLMClient`. It blocks Gemini calls and still checks containment under 1,000 ms, healthy traffic, handoff cancellation, undo, merge and human review. This verifies deployment behavior, not model quality.
+
+Only with explicit approval, `RETCON_DEMO_ALLOW_PAID=true make smoke-demo-gemini` runs the same checks with real generation and embedding calls. Model failures never fall back to scripted decisions. `make smoke-deployed` is the separate generic platform suite; it does not run this workload.
+
 ### Run only the agents
 
 Unlike `make check-demo`, the CLI seeds data, runs the 15 affected agents and unrelated traffic, prints the root step ID, and **leaves the data in place**. It does not flag, undo, or clean up. Use a separate database you created for this run, not the temporary database from the acceptance test.
@@ -138,7 +144,7 @@ With the local server listening on loopback, run this from the repository root i
   --llm scripted --prefix trial1-)
 ```
 
-For Gemini, replace `--llm scripted` with `--llm gemini --project "$RETCON_SPANNER_PROJECT"`. For Cloud Run, use the deployed URL and `--auth-mode cloud-run`. The CLI fetches a Google OIDC ID token or accepts `RETCON_MCP_ID_TOKEN` via the environment. Its single demo identity must be allowed to invoke MCP and run the importer (`demo-importer`, `IMPORT`), agents (`agent-07` through `agent-21` and `healthy-??`, `AGENT`), and reps (`human-ops-1` and `human-ops-2`, `HUMAN`). This is a [test-only binding](../infra/terraform/live/runtime/smoke_fixtures.tf), not a production worker role.
+For Gemini, replace `--llm scripted` with `--llm gemini --project "$RETCON_SPANNER_PROJECT"`. For Cloud Run, use the deployed URL and `--auth-mode cloud-run`. The CLI fetches a Google OIDC ID token or accepts `RETCON_MCP_ID_TOKEN` via the environment. Its single demo identity must be allowed to invoke MCP and run the importer (`demo-importer`, `IMPORT`), agents (`agent-07` through `agent-21` and `healthy-??`, `AGENT`), and reps (`human-ops-1` and `human-ops-2`, `HUMAN`). This is a [test-only binding](infra/terraform/live/swarm-smoke/main.tf), not a production worker role.
 
 | Option | Default | What it does |
 | :--- | :--- | :--- |
@@ -181,7 +187,7 @@ If Gemini reports a tier other than VIP, or declines a refund, the run fails. Th
 - [src/retcon_demo/llm.py](src/retcon_demo/llm.py): the Gemini client and its scripted stand-in.
 - [src/retcon_demo/cli.py](src/retcon_demo/cli.py): the command-line runner.
 - [schema/support_swarm.sql](schema/support_swarm.sql): the store's tables and the customer graph.
-- [infra/README.md](infra/README.md): portal Terraform root, build, deployment and teardown commands, and demo manifests (`support-swarm.example.yaml` and `support-portal.example.yaml`).
+- [infra/README.md](infra/README.md): portal Terraform root, build, deployment and teardown commands, and demo manifests (`support-swarm.example.yaml`, `swarm-smoke.example.yaml` and `support-portal.example.yaml`).
 - [tests/test_m5_2_demo_acceptance.py](tests/test_m5_2_demo_acceptance.py): the checks behind `make check-demo`.
 
 For how containment, undo, and review work, see the [design](../docs/design.md).

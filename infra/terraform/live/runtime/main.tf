@@ -41,7 +41,6 @@ module "retcon" {
 
   depends_on = [
     google_service_account.smoke_agent,
-    google_service_account.smoke_demo,
     google_service_account.smoke_bf,
   ]
 }

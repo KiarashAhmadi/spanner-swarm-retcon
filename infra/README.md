@@ -43,7 +43,7 @@ Retcon requires a Cloud Spanner **Enterprise** edition instance (for Spanner Que
 
 Start from [retcon.example.yaml](retcon.example.yaml), copy it to a git-ignored `retcon.yaml` at the repo root, and declare your target Spanner databases, tracked tables, per-table recovery policies (`MVCC_RESTORE`, `APPEND_REVERSAL`, `DELTA_RECONCILE`, `REVIEW_ALWAYS`, `READ_ONLY_TRACKED`), `_Clean` views, guard SQL rules, and operator-registered named queries (`queries:`, synced to `retcon.NamedQueries` and exposed by `retcon-mcp` as `run_<name>`, D32).
 
-The example is a single-database, application-neutral onboarding sample using required environment placeholders with no defaults (`RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE`, failing closed when unset), one placeholder table (`ExampleItems`), and commented optional `guards:` and `queries:` examples. Replace `ExampleItems` with your own tables (and use distinct logical `id` values for multi-database setups). (For the two-database demo and brownfield fixture, see [support-swarm.example.yaml](../demo/infra/support-swarm.example.yaml).) Existing private `retcon.yaml` files are never overwritten. The databases and business tables must already exist. `deploy.sh` reads the registry but does **not** run `retcon apply`. Preview schema and metadata changes, review the targets and plan, then apply:
+The example is a single-database, application-neutral onboarding sample using required environment placeholders with no defaults (`RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, and `RETCON_DATABASE`, failing closed when unset), one placeholder table (`ExampleItems`), and commented optional `guards:` and `queries:` examples. Replace `ExampleItems` with your own tables (and use distinct logical `id` values for multi-database setups). (For the two-database runtime test fixture, see [runtime_smoke.example.yaml](../e2e/schemas/runtime_smoke.example.yaml).) Existing private `retcon.yaml` files are never overwritten. The databases and business tables must already exist. `deploy.sh` reads the registry but does **not** run `retcon apply`. Preview schema and metadata changes, review the targets and plan, then apply:
 
 ```bash
 (cd controlplane && go run ./cmd/retcon apply -f ../retcon.yaml --dry-run)
@@ -73,7 +73,7 @@ infra/terraform/
   live/runtime/           Root config wrapping modules/retcon + optional smoke fixtures (prefix: retcon/runtime)
 ```
 
-The isolated Cloud Support Portal live root (`demo/infra/terraform/live/support-portal`, GCS backend prefix `retcon/support-portal`) also wraps `modules/retcon` directly without deploying `live/runtime` first; see [demo/infra/README.md](../demo/infra/README.md).
+The [separate demo roots](../demo/infra/README.md) also call `modules/retcon` directly. Neither depends on a running standalone stack or its state.
 
 ### Reusable Runtime Module (`modules/retcon`)
 
@@ -91,13 +91,15 @@ Deploys the full Retcon control plane from digest-pinned container images (never
 make check-terraform
 ```
 
-Runs `terraform fmt -check -recursive` across `infra/terraform` and `demo/infra/terraform`, `terraform init -backend=false`, and `terraform validate` across all seven configurations (both modules, both examples, `infra/terraform/live/build`, `infra/terraform/live/runtime`, and `demo/infra/terraform/live/support-portal`; requires network access for the HashiCorp provider registry).
+Runs `terraform fmt -check -recursive` across `infra/terraform` and `demo/infra/terraform`, `terraform init -backend=false`, and `terraform validate` across all eight configurations (both modules, both examples, `infra/terraform/live/build`, `infra/terraform/live/runtime`, `demo/infra/terraform/live/swarm-smoke` and `demo/infra/terraform/live/support-portal`; requires network access for the HashiCorp provider registry).
 
 Use a clean checkout for validation. A previously initialized root can still refer to its cached GCS backend, even with `-backend=false`. If validation tries to lock remote state, rerun the target with a clean copy of the same [Makefile](../Makefile) and tracked Terraform trees ([infra/terraform](terraform/) and [demo/infra/terraform](../demo/infra/terraform/), preserving relative paths) without cached `.terraform/` directories. Do not recreate a bucket or change live state just to validate the configuration.
 
 ## Step 4: Building Images & Deploying (`deploy.sh` / `teardown.sh`)
 
 > **Standing cloud-only policy ([D38](../docs/decisions.md)):** Do not use local Docker (neither as a prerequisite nor as a fallback). Build the three core images in Google Cloud Build via `infra/build-images.sh`, publish them to Artifact Registry, and verify deployments only against live Cloud Run revisions pinned to immutable `@sha256:...` digests. Always source your private `.env` and verify the target GCP project before provisioning, passing `--project="$RETCON_SPANNER_PROJECT"` and exporting `CLOUDSDK_CORE_PROJECT="$RETCON_SPANNER_PROJECT"` (never rely on an arbitrary ambient/default `gcloud` project; stop on mismatch or ambiguity; other projects remain out of scope). Mandatory non-container checks (`make check`, `make check-terraform`, `make check-integration`) still run without local containers and do not substitute for deployed verification.
+
+For verification, use the [isolated runtime procedure](#isolated-run-owned-verification-stacks-m132m136), not the default targets below. On an isolated stack `--reserve-ownership` starts a **full deployment**, not a preview or a standalone reservation.
 
 The default full runtime deployment uses two Terraform roots separated by `infra/build-images.sh`. A non-default `RETCON_TFSTATE_PREFIX` instead checks existing shared infrastructure and skips steps 2–3:
 
@@ -150,11 +152,11 @@ To pause Cloud Scheduler jobs while keeping coordinator, dashboard, MCP, images,
 ./infra/teardown.sh --pause
 ```
 
-This applies `schedules_paused = true` on `live/runtime`. Re-run `./infra/deploy.sh` to resume.
+This applies `schedules_paused = true` on `live/runtime`. Re-run the matching full deployment to resume. For isolated stacks provide the original `--config` and environment, preview with `--pause --plan-only`, and review the scheduler-only changes. The wrapper checks the saved plan against the active ownership record before applying it.
 
 ### Full Teardown
 
-**Do not use global teardown for verification.** By default `./infra/teardown.sh` destroys both `live/runtime` and `live/build`, including shared build infrastructure. `--runtime-only` keeps `live/build` and is mandatory for non-default state prefixes. The wrapper prompts unless `--yes` is passed and uses auto-approved Terraform destroys. `--delete-database` additionally drops the single database named by `RETCON_DATABASE`; it never drops the instance or state bucket. For test stacks, follow the [reviewed cleanup procedure](#isolated-run-owned-verification-stacks-m132m136).
+**Do not use global teardown for verification.** By default `./infra/teardown.sh` destroys both `live/runtime` and `live/build`, including shared build infrastructure. For isolated destruction `--runtime-only` is mandatory. Preview with `--runtime-only --plan-only` and the original configuration. The isolated wrapper validates a saved destroy plan and requests confirmation unless `--yes` is set. Do not suppress review. `--delete-database` targets **only** `RETCON_DATABASE` and requires the matching instance and physical database in the ownership record. It does not clean up a second database. Follow the [reviewed cleanup procedure](#isolated-run-owned-verification-stacks-m132m136).
 
 ## Cloud Support Portal
 
@@ -359,11 +361,11 @@ Milestone M13 makes `retcon-mcp` the sole tracked Cloud Spanner access gateway f
 
 1. [Verify the project and backend](#prerequisites--environment-variables). For verification, use the existing shared build infrastructure and isolated runtime/portal state as described below.
 2. Bootstrap database ownership and layered DDL (`retcon-portal-bootstrap` without `--seed` for the portal; core + workload DDL for runtime databases).
-3. Register tracked tables, policies, and named queries via `retcon apply` (including `demo_customer_tier` and `demo_support_links` for `support-swarm` from [support-swarm.example.yaml](../demo/infra/support-swarm.example.yaml), and `customer_links` for `support-portal` from [support-portal.example.yaml](../demo/infra/support-portal.example.yaml)).
+3. Register tracked tables, policies and named queries via `retcon apply` using the manifest for the intended deployment. Use the [runtime fixture](../e2e/schemas/runtime_smoke.example.yaml) for multi-database verification; [demo deployments](../demo/infra/README.md#declarative-manifests) have their own manifests.
 4. Build immutable images in Cloud Build (`./demo/infra/build-images.sh --with-portal` for the portal, `./infra/build-images.sh` for a standalone runtime) and deploy `retcon-mcp` with the updated `mcp_agent_bindings` (and `PORTAL_MCP_URL` for the portal controller). Verify `mcp_catalog_revision` and exposed MCP tools/bindings before activating consumers.
 5. Activate `retcon-portal-controller` and trigger controller-owned seeding (`POST /internal/seed`, permitted while `intake_enabled = false`) via the authenticated, deployment-restricted caller allowlist so seeding runs over `retcon-mcp` under the same principal as `/internal/reconcile`.
 6. Verify seed completion (`seed_version` set, no unresolved `portal.Meta` seed operation). Only then flip `portal.Meta.intake_enabled = 'true'` and enable/resume the Cloud Tasks queue (refuse to enable intake on seed failure).
-7. Confirm deployed Cloud Run revisions match the built `@sha256:...` digests and run the authenticated smoke tests (`make smoke-deployed` and `PORTAL_TEST_ALLOW_PAID=true make smoke-support-portal`).
+7. Confirm deployed Cloud Run revisions match the built `@sha256:...` digests and run the [authenticated smoke tests](../e2e/README.md#deployed-smoke-tests) on their respective stacks. Gemini runs require separate opt-in.
 
 ### Upgrade (existing deployments)
 
@@ -384,15 +386,41 @@ Milestone M13 makes `retcon-mcp` the sole tracked Cloud Spanner access gateway f
 
 ### Isolated run-owned verification stacks (M13.2–M13.6)
 
-Live verification in the repository's own GCP project runs strictly against **isolated run-owned stacks**, leaving any existing live `portal-*` / `support-portal` stack and shared `retcon/build` infrastructure intact (supported via optional `RETCON_TFSTATE_PREFIX`, `RETCON_NAME_PREFIX` on `deploy.sh`, and `--runtime-only` on `teardown.sh`; see [demo/infra/README.md](../demo/infra/README.md) for the portal wrapper's isolated flags):
+M14.4 updates this procedure for the standalone runtime. For isolated deploys, `--reserve-ownership` is required on first use.
 
-1. **Per-root `TF_DATA_DIR` & skip `live/build`:** Never share one `TF_DATA_DIR` across Terraform roots. Scope `TF_DATA_DIR` per `(root, state_prefix)` under `.retcon/deploy-state/tfdata/` (or `$RETCON_DEPLOY_STATE_DIR`) so workspace `.terraform/` pointers remain untouched. When `RETCON_TFSTATE_PREFIX` is non-default, skip applying `live/build` and fail closed if the shared Artifact Registry repo, build bucket, or `retcon-build` SA are absent.
-2. **Separate backend and resource names:** In separate shells, set a fresh `RETCON_TFSTATE_PREFIX` for each stack (e.g. `verify/<run>/runtime` and `verify/<run>/portal`, replacing `<run>`). Never use the defaults, `retcon/build`, `..`, leading/trailing `/` or `//`. Set distinct non-default `RETCON_NAME_PREFIX` (runtime, 1–15 characters) and `RETCON_PORTAL_PREFIX` (portal, 2–15 characters), starting with a lowercase letter and using only lowercase letters, digits and hyphens. Set `RETCON_PORTAL_DATABASE` to a new run-owned database, never `support-portal`. Never reuse a deleted run prefix (Cloud Tasks queue-name tombstones and service-account soft deletion).
-3. **Shared project-level resources & ambient `gcloud` guard:** Keep `psc_google_apis.enabled = false`, `vpc_sc_perimeter_name = ""`, and `enable_monitoring_alerts = false` on isolated stacks (unprefixed networking resource names would collide). Serialize isolated runtime and portal `terraform apply`s to avoid transient `ServiceUsage` or project-IAM `etag` contention. On isolated runs, verify the state bucket exists without mutating shared bucket settings or the IAP service identity. Use `CLOUDSDK_CORE_PROJECT="$RETCON_SPANNER_PROJECT"` alongside the explicit project flag in wrappers and test runs.
-4. **Scoped IAM & 30-char SA limit:** Use short fresh per-run prefixes and DB names (e.g. `m13r-<4hex>` with `m13r-<4hex>-a` / `m13r-<4hex>-b`, and `m13p-<4hex>`) so every service account stays `<= 30` chars (`-db-<id>`, `-mcp-b`, `-smoke-demo`, `-smoke-bf`). The secondary MCP SA (`-mcp-b`) receives `roles/spanner.databaseUser` only on DB B; smoke fixture SAs hold zero Spanner IAM and grant `roles/iam.serviceAccountTokenCreator` only to `var.coordinator_invokers` on smoke stacks. Set `PORTAL_ALLOW_WEB_IMPERSONATION=true` only on the isolated portal smoke stack to grant `extra_invokers` Token Creator on the web service account (default `false`).
-5. **Runtime fixtures:** Prepare two fresh databases: A with [support_swarm.sql](../demo/schema/support_swarm.sql) and B with [brownfield_fixture.sql](../e2e/schemas/brownfield_fixture.sql). In a private run-specific copy of [support-swarm.example.yaml](../demo/infra/support-swarm.example.yaml), keep A first and set each `id` and `database` to its actual run-owned database name. Preview and run `retcon apply` against that copy, preserving the example queries, guards, views and policies. Set `RETCON_MCP_DATABASE_ID` to A and `RETCON_MCP_DATABASE_ID_B` to B. Use `./infra/deploy.sh --config <run-temp-manifest> --smoke-fixtures` for this stack, never the root manifest. The secondary endpoint is test-only; unset `RETCON_MCP_DATABASE_ID_B` for normal deployments.
-6. **Verify:** Review plans before rollout, keep deletion guards enabled, and check that the serving Cloud Run revisions and guard jobs use the built digests. See [deployed test prerequisites](../e2e/README.md#deployed-smoke-tests) for the required Terraform outputs, identities and paid checks.
-7. **Reviewed cleanup:** Even after a failed test, review a destroy plan for each run-owned root (`infra/terraform/live/runtime` and `demo/infra/terraform/live/support-portal`) with the original inputs, matching root-scoped `TF_DATA_DIR`, bucket and isolated backend prefix. Apply only the reviewed destroy plan. Never destroy shared `live/build`, pre-existing stacks or the instance. Drop only the run-owned databases (also verify `portal.Meta.owner == 'support-portal'` before dropping the portal DB), and report anything intentionally left running.
+Use **only resources created for this run** in the verified project. Keep a private inventory of reserved names, verified absences and actual creations, including partial failures. A name, state prefix or local file alone does not prove a database belongs to this run. The [demo deployments](../demo/infra/README.md) use separate state, databases and principals. Use separate shells and serialize applies.
+
+1. **Verify the target.** Follow the [project preflight](#prerequisites--environment-variables). Confirm the state bucket and existing Artifact Registry repository, build bucket and build service account. Do not change shared build resources, bucket settings or IAP service identity. Keep `psc_google_apis.enabled = false`, `vpc_sc_perimeter_name = ""` and `enable_monitoring_alerts = false` to avoid project-level collisions.
+2. **Choose fresh names.** Export `RETCON_TFSTATE_BUCKET` and a fresh `RETCON_TFSTATE_PREFIX` such as `verify/<run>/runtime`. Never use or overlap the shared `retcon/build`, default `retcon/runtime` or any existing stack. Avoid `..`, leading/trailing `/` and `//`. Set a unique `RETCON_NAME_PREFIX` (1–15 lowercase letters, digits or hyphens, starting with a letter, not `retcon`). Keep generated account IDs such as `<prefix>-db-<id>` within 30 characters. Never recycle deleted names. The wrapper selects a dedicated `TF_DATA_DIR` per root and backend, and skips the build root.
+3. **Prepare two run-owned databases.** Export `RETCON_DATABASE` (A) and `RETCON_DATABASE_B` (B) alongside the verified project and instance. Use core migrations plus [generic_fixture.sql](../controlplane/internal/testdb/testdata/generic_fixture.sql) on A and core migrations plus [brownfield_fixture.sql](../e2e/schemas/brownfield_fixture.sql) on B. Review `retcon registry` and `retcon apply --dry-run` for [runtime_smoke.example.yaml](../e2e/schemas/runtime_smoke.example.yaml) before `retcon apply --apply`. Confirm logical IDs match the intended physical databases. A tracks `Entities`, `EntityLinks` and `Records`, with `run_entity_links` on MCP. B exercises brownfield policies and the guard. Do not use a root manifest.
+4. **Preview with real digests.** Build in Cloud Build and [map the three digests](#step-4-building-images--deploying-deploysh--teardownsh). Set both MCP IDs explicitly and review the plan. `--plan-only` can preview a fresh target without creating an ownership record. It does not authorize mutation.
+
+```bash
+manifest=e2e/schemas/runtime_smoke.example.yaml
+export RETCON_MCP_DATABASE_ID="$RETCON_DATABASE" RETCON_MCP_DATABASE_ID_B="$RETCON_DATABASE_B"
+./infra/deploy.sh --config "$manifest" --smoke-fixtures --plan-only
+```
+
+5. **Reserve and deploy once.** After review, clear preview-only digest overrides and run `./infra/deploy.sh --config "$manifest" --smoke-fixtures --reserve-ownership`. This option is isolated-only and conflicts with `--plan-only` and `--incremental`. The wrapper checks the GCS prefix for absence, rejects collisions with sibling records, writes a `reserved` record and checks empty Terraform state before building. Review the actual plan and final digests; the full build may differ from the preview. The record becomes `active` before applying the first changes. It is not a success receipt.
+6. **Verify and repeat.** Check the serving Cloud Run revisions, traffic and executed guard image against immutable digests. Run [the runtime smoke suite](../e2e/README.md#runtime--make-smoke-deployed) with only this stack's outputs. The secondary MCP identity has database access only on B; both fixture callers have no Spanner roles. Preserve the operator's unbound negative test. Repeat the preview, then use `--incremental` instead of `--reserve-ownership` to confirm no changes, builds or applies. Keep the same `--config`, `--smoke-fixtures` and MCP IDs. Normal deployments use one MCP endpoint: omit the fixture flag and unset the secondary ID.
+
+#### Private ownership and cleanup
+
+The runtime and portal wrappers keep private, atomic `0600` JSON records in `ownership/` under `RETCON_DEPLOY_STATE_DIR` (default `.retcon/deploy-state/`). Keep this directory stable and private across operations, including teardown. `RETCON_OWNERSHIP_FILE` overrides the record path relative to the caller's working directory; it is not a substitute for the state directory or an inventory of other runs. Prefer the default record location so sibling checks see all reservations. Never commit, hand-edit or manufacture a record. It is separate from Terraform state and the incremental build baseline.
+
+The record binds project, instance, region, root, backend bucket and prefix, resource prefix, logical-to-physical database mappings and stack-specific settings (runtime MCP IDs and fixtures, or portal queue). The wrappers compare resolved targets, caller overrides, live outputs and saved plans. Stop on conflicting `TF_VAR_*` settings, ambiguous aliases, foreign resources or missing, damaged or mismatched evidence. Do not re-reserve an existing stack. Retry an interrupted deployment only after reconciling actual resources against its original scope. Incremental updates and pauses require `active` status.
+
+Even on failure, preview cleanup with `./infra/teardown.sh --runtime-only --config "$manifest" --plan-only`. Keep the same environment, root and inputs. Review every target, then repeat without `--plan-only` to validate and apply a freshly saved destroy plan. Never destroy shared `live/build`, pre-existing stacks, the bucket or the instance. The wrapper retains the `destroying` record for cleanup retries. Verify removal of all run-created resources, including **both** databases; drop only databases whose creation you independently confirmed. Report any leftovers.
+
+After verified cleanup only, release the private record. `ownership release` deletes a local record, not cloud resources. It refuses `active` records. Release an unused `reserved` record only after proving no resources remain. From the repository root, with the same exported bucket and prefix:
+
+```bash
+python3 infra/deploy_plan.py ownership release --stack runtime \
+  --project "$RETCON_SPANNER_PROJECT" --bucket "$RETCON_TFSTATE_BUCKET" \
+  --state-prefix "$RETCON_TFSTATE_PREFIX" \
+  --state-dir "${RETCON_DEPLOY_STATE_DIR:-$PWD/.retcon/deploy-state}" \
+  --ownership-file "${RETCON_OWNERSHIP_FILE:-}"
+```
 
 ## Identity-Aware Proxy (IAP) & Local Dashboard Dev
 
@@ -416,7 +444,6 @@ Every IAM binding in `modules/retcon` and `modules/retcon-build` is non-authorit
 | `retcon-mcp` | `roles/spanner.databaseUser` on its single configured target database only. |
 | Agent service accounts (`mcp_agent_bindings`) | Zero Spanner IAM; `roles/run.invoker` on `retcon-mcp` only, scoped to the bound agent ID patterns and step kinds (D29, D30). |
 | `retcon-smoke-agent` (`smoke_fixtures = true`) | Zero Spanner IAM; `roles/run.invoker` on `retcon-mcp` bound to `mcp-smoke-*` (`AGENT` only). `coordinator_invokers` receive `roles/iam.serviceAccountTokenCreator` on this SA for deployed smoke tests. |
-| `retcon-smoke-demo` (`smoke_fixtures = true`) | Zero Spanner IAM; `roles/run.invoker` on `retcon-mcp` bound to the 21 M5 demo smoke patterns (`AGENT`/`HUMAN`/`IMPORT`). `coordinator_invokers` receive `roles/iam.serviceAccountTokenCreator`. |
 | `retcon-smoke-bf` (`smoke_fixtures = true`) | Zero Spanner IAM; `roles/run.invoker` on `retcon-mcp` (`smoke-multidb-a`, `AGENT`) and `retcon-mcp-b` (brownfield/multi-DB patterns, `AGENT`/`HUMAN`/`IMPORT`). `coordinator_invokers` receive `roles/iam.serviceAccountTokenCreator`. |
 | `retcon-mcp-b` (`smoke_fixtures = true`) | `roles/spanner.databaseUser` on the configured secondary smoke database (`mcp_database_id_b`) only. |
 | `retcon-build` | `roles/artifactregistry.writer` on the Retcon AR repo; `roles/storage.objectViewer` on the build source bucket; `roles/logging.logWriter`. |

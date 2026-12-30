@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import textwrap
@@ -164,19 +165,48 @@ _SHIM_BODY = textwrap.dedent(
             o["index"] = idx
         return o
 
-    def synth(st, root, tfv):
+    def synth(st, root, tfv, *, destroy=False):
         cur = st["outputs"].get(root, {})
         no = json.loads(json.dumps(cur))
         rcs = [{"address": "data.google_project.current", "mode": "data", "type": "google_project", "name": "current",
                 "change": {"actions": ["read"], "before": None, "after": None, "after_unknown": {}}}]
         oc, chg = {}, False
+        proj = tfv.get("TF_VAR_project_id", "test-proj")
+        reg = tfv.get("TF_VAR_region", "europe-west1")
+        pfx = tfv.get("TF_VAR_name_prefix", "retcon")
+        plan_vars = {}
+        for vk, vv in tfv.items():
+            short = vk.removeprefix("TF_VAR_")
+            if short == "databases":
+                try:
+                    plan_vars[short] = {"value": json.loads(vv)}
+                except ValueError:
+                    plan_vars[short] = {"value": vv}
+            else:
+                plan_vars[short] = {"value": vv}
+        if destroy:
+            if root == "build":
+                if st.get("build_applied"):
+                    chg = True
+                    rcs.append({"address": "module.build.google_artifact_registry_repository.repo", "mode": "managed",
+                                "type": "google_artifact_registry_repository", "name": "repo",
+                                "change": {"actions": ["delete"], "before": {"project": proj, "location": reg}, "after": None, "after_unknown": {}}})
+                return (2 if chg else 0), {"format_version": "1.2", "variables": plan_vars, "resource_changes": rcs, "output_changes": {}}, {}
+            if cur:
+                chg = True
+                for img in IMGS_R:
+                    svc = "coordinator" if img == "controlplane" else img
+                    rcs.append({"address": f"module.retcon.google_cloud_run_v2_service.{svc}", "mode": "managed",
+                                "type": "google_cloud_run_v2_service", "name": svc,
+                                "change": {"actions": ["delete"], "before": {"project": proj, "location": reg, "name": f"{pfx}-{svc}"}, "after": None, "after_unknown": {}}})
+            return (2 if chg else 0), {"format_version": "1.2", "variables": plan_vars, "resource_changes": rcs, "output_changes": {}}, {}
         if root == "build":
             if not st.get("build_applied"):
                 chg = True
                 rcs.append({"address": "module.build.google_artifact_registry_repository.repo", "mode": "managed",
                             "type": "google_artifact_registry_repository", "name": "repo",
-                            "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}})
-            return (2 if chg else 0), {"format_version": "1.2", "resource_changes": rcs}, no
+                            "change": {"actions": ["create"], "before": None, "after": {"project": proj, "location": reg}, "after_unknown": {}}})
+            return (2 if chg else 0), {"format_version": "1.2", "variables": plan_vars, "resource_changes": rcs}, no
         for img in IMGS_R:
             k = img.replace("-", "_") + "_image"
             ov, nv = tv(cur, k), tfv.get("TF_VAR_" + k, tv(cur, k))
@@ -184,10 +214,11 @@ _SHIM_BODY = textwrap.dedent(
                 no[k] = {"value": nv}
             if ov != nv:
                 chg = True
+                svc = "coordinator" if img == "controlplane" else img
                 if ov is None:
-                    rcs.append({"address": f"module.retcon.google_cloud_run_v2_service.{img}", "mode": "managed",
-                                "type": "google_cloud_run_v2_service", "name": img,
-                                "change": {"actions": ["create"], "before": None, "after": {}, "after_unknown": {}}})
+                    rcs.append({"address": f"module.retcon.google_cloud_run_v2_service.{svc}", "mode": "managed",
+                                "type": "google_cloud_run_v2_service", "name": svc,
+                                "change": {"actions": ["create"], "before": None, "after": {"project": proj, "location": reg, "name": f"{pfx}-{svc}"}, "after_unknown": {}}})
                 elif img == "controlplane":
                     rcs.append(rc_obj("module.retcon.google_cloud_run_v2_service.coordinator", "module.retcon", "google_cloud_run_v2_service", "coordinator", ov, nv))
                     rcs.append(rc_obj('module.retcon.google_cloud_run_v2_job.guard["test-db"]', "module.retcon", "google_cloud_run_v2_job", "guard", ov, nv, job=True, idx="test-db"))
@@ -198,8 +229,19 @@ _SHIM_BODY = textwrap.dedent(
                 oc[k] = {"actions": ["update" if ov is not None else "create"], "before": ov, "after": nv, "after_unknown": False}
             elif ov is not None:
                 oc[k] = {"actions": ["no-op"], "before": ov, "after": ov, "after_unknown": False}
+        if tfv.get("TF_VAR_schedules_paused") == "true" and cur and tv(cur, "schedules_paused") is not True:
+            chg = True
+            no["schedules_paused"] = {"value": True}
+            rcs.append({"address": "module.retcon.google_cloud_scheduler_job.resume", "mode": "managed",
+                        "type": "google_cloud_scheduler_job", "name": "resume",
+                        "change": {"actions": ["update"], "before": {"project": proj, "region": reg, "name": f"{pfx}-resume", "paused": False}, "after": {"project": proj, "region": reg, "name": f"{pfx}-resume", "paused": True}, "after_unknown": {}}})
+        if "TF_VAR_databases" in tfv:
+            no["registry_json"] = {"value": tfv["TF_VAR_databases"]}
+        if tfv.get("TF_VAR_smoke_fixtures") == "true":
+            no["smoke_agent_email"] = {"value": f"{pfx}-smoke-agent@{proj}.iam.gserviceaccount.com"}
+            no["mcp_url_b"] = {"value": "https://mcp-b.example.test"}
         no.setdefault("coordinator_url", {"value": "https://coord.example.test"})
-        return (2 if chg else 0), {"format_version": "1.2", "resource_changes": rcs, "output_changes": oc}, no
+        return (2 if chg else 0), {"format_version": "1.2", "variables": plan_vars, "resource_changes": rcs, "output_changes": oc}, no
 
     def gcloud(a):
         if a[:3] == ["config", "get-value", "account"]:
@@ -246,6 +288,18 @@ _SHIM_BODY = textwrap.dedent(
             return 0
         if a[:3] == ["spanner", "databases", "describe"]:
             return 0 if tx(lambda s: bool(s["spanner_dbs"].get(a[3]))) else 1
+        if a[:2] == ["storage", "ls"]:
+            err = tx(lambda s: s.get("gcs_ls_error", ""))
+            if err:
+                print(err, file=sys.stderr); return 1
+            pat = a[2].removesuffix("/**").removesuffix("/*").rstrip("/")
+            objs = tx(lambda s: [o for o in s.get("gcs_objects", []) if o == pat or o.startswith(pat + "/")])
+            if objs:
+                for o in sorted(objs):
+                    print(o)
+                return 0
+            print("ERROR: (gcloud.storage.ls) One or more URLs matched no objects.", file=sys.stderr)
+            return 1
         print(f"unexpected gcloud: {a}", file=sys.stderr); return 98
 
     def terraform(a):
@@ -257,6 +311,23 @@ _SHIM_BODY = textwrap.dedent(
             root = os.path.basename(chdir)
         sub = rest[0] if rest else ""
         if sub == "init":
+            bkt, pfx = "", ""
+            for x in rest[1:]:
+                if x.startswith("-backend-config=bucket="):
+                    bkt = x.split("=", 2)[2]
+                elif x.startswith("-backend-config=prefix="):
+                    pfx = x.split("=", 2)[2]
+            if bkt or pfx:
+                tx(lambda s: s.setdefault("backends", {}).__setitem__(root, {"bucket": bkt, "prefix": pfx}))
+            return 0
+        if sub == "state" and rest[1:] == ["list"]:
+            def _sl(s):
+                explicit = s.get("state_resources", {})
+                if root in explicit:
+                    return list(explicit[root])
+                return ["module.retcon.google_cloud_run_v2_service.coordinator"] if s["outputs"].get(root) else []
+            for item in tx(_sl):
+                print(item)
             return 0
         if sub == "output":
             outs = tx(lambda s: s["outputs"].get(root, {}))
@@ -268,10 +339,11 @@ _SHIM_BODY = textwrap.dedent(
             print(json.dumps(outs)); return 0
         if sub == "plan":
             pf = next((x.split("=", 1)[1] for x in rest if x.startswith("-out=")), None)
+            is_destroy = "-destroy" in rest
             tfv = {k: v for k, v in os.environ.items() if k.startswith("TF_VAR_")}
             def _p(s):
                 q = s["plan_queue"].get(root)
-                rc, pj, no = synth(s, root, tfv)
+                rc, pj, no = synth(s, root, tfv, destroy=is_destroy)
                 if q:
                     sp = q.pop(0)
                     return int(sp.get("exit_code", 2)), sp.get("plan_json", pj), sp.get("new_outputs", no), sp.get("stderr", "")
@@ -303,6 +375,12 @@ _SHIM_BODY = textwrap.dedent(
                     s["build_applied"] = True
                 else:
                     s["outputs"][root] = no
+                bk = s.get("backends", {}).get(root)
+                if bk and bk.get("bucket") and bk.get("prefix"):
+                    obj = f"gs://{bk['bucket']}/{bk['prefix']}/default.tfstate"
+                    objs = s.setdefault("gcs_objects", [])
+                    if obj not in objs:
+                        objs.append(obj)
             tx(_a); return 0
         if sub == "destroy":
             def _d(s):
@@ -324,6 +402,10 @@ _SHIM_BODY = textwrap.dedent(
             if sp.get("exit_code", 0) == 0:
                 print(sp["stdout"])
             return int(sp.get("exit_code", 0))
+        if a[:3] == ["run", "./cmd/migrate", "drop"]:
+            db = os.environ.get("RETCON_DATABASE", "")
+            tx(lambda s: s["spanner_dbs"].pop(db, None))
+            return 0
         print(f"unexpected go: {a}", file=sys.stderr); return 98
 
     tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
@@ -639,25 +721,32 @@ def _builds(cmds: list[dict[str, Any]]) -> list[str]:
     return sorted(names)
 
 
-def _assert_no_mutations(cmds: list[dict[str, Any]]) -> None:
+def _assert_no_mutations(
+    cmds: list[dict[str, Any]], *, allow_placeholder_destroy: bool = False
+) -> None:
     for c in cmds:
         t, a = c["tool"], c["args"]
         assert t not in ("gsutil", "curl", "wget", "uv"), t
         if t == "terraform":
             rest = a[1:] if a and a[0].startswith("-chdir=") else a
-            assert rest[0] != "apply", a
+            assert rest[0] not in ("apply", "destroy"), a
             assert not any(x.startswith("-target") for x in a), a
-            assert "placeholder" not in c["tf_vars"].values(), c["tf_vars"]
+            if not allow_placeholder_destroy:
+                assert "placeholder" not in c["tf_vars"].values(), c["tf_vars"]
         if t == "gcloud":
             assert a[:3] not in (
                 ["storage", "buckets", "create"],
                 ["storage", "buckets", "update"],
                 ["run", "services", "update"],
+                ["spanner", "databases", "delete"],
             ), a
             assert a[:2] != ["builds", "submit"], a
             assert a[:4] != ["beta", "services", "identity", "create"], a
         if t == "go":
-            assert a[:3] != ["run", "./cmd/retcon", "apply"], a
+            assert a[:3] not in (
+                ["run", "./cmd/retcon", "apply"],
+                ["run", "./cmd/migrate", "drop"],
+            ), a
 
 
 def _del_plan(addr: str, *, actions: list[str] | None = None) -> dict[str, Any]:
@@ -825,9 +914,9 @@ def test_workflow_validators_and_hardening(plan_mod: Any, tmp_path: Path) -> Non
         ["catalog-marker", "read"],
         ["catalog-decide"],
         ["invoke-seed"],
-        ["inspect-live", "--stack", "support-portal", "--outputs-file", str(of)],
-        ["resolve-preview", "--stack", "support-portal", "--outputs-file", str(of)],
-        ["validate-images", "--stack", "support-portal"],
+        ["inspect-live", "--stack", "foreign-stack", "--outputs-file", str(of)],
+        ["resolve-preview", "--stack", "foreign-stack", "--outputs-file", str(of)],
+        ["validate-images", "--stack", "foreign-stack"],
     ):
         res = subprocess.run(
             [sys.executable, plan_py, *argv],
@@ -959,7 +1048,7 @@ def test_workflow_incremental_plan_allowlist_valid(plan_mod: Any) -> None:
     assert ok and len(res) == 2 and outs == ["controlplane_image"], reasons
 
     # Non-runtime stacks are rejected when no explicit target spec is supplied.
-    for bad_stack in ("support-portal", "bogus"):
+    for bad_stack in ("foreign-stack", "bogus"):
         ok_b, reasons_b, _, _ = plan_mod.validate_incremental_plan(
             plan_r, bad_stack, cur_r, exp_r, {"controlplane"}
         )
@@ -1473,7 +1562,16 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
         RETCON_DATABASE="m13r-a1b2-a",
     )
 
-    for bad_prefix in ("", "../x", "/abs", "a/", "a//b", "retcon/build", "retcon/support-portal"):
+    for bad_prefix in (
+        "",
+        "../x",
+        "/abs",
+        "a/",
+        "a//b",
+        "retcon",
+        "retcon/build",
+        "retcon/build/sub",
+    ):
         proc, cmds = harness.run(
             "infra/deploy.sh", "--plan-only", env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix}
         )
@@ -1501,19 +1599,14 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
     proc, cmds = harness.run("infra/teardown.sh", "--yes", env=iso_env)
     assert proc.returncode == 2 and cmds == []
 
-    # Existing support-portal DB exclusion retained until M14.4 ownership checks replace it.
-    proc, cmds = harness.run(
-        "infra/deploy.sh", "--plan-only", env={**iso_env, "RETCON_DATABASE": "support-portal"}
-    )
-    assert proc.returncode == 2 and cmds == []
-    proc, cmds = harness.run(
-        "infra/teardown.sh",
-        "--yes",
-        "--runtime-only",
-        "--delete-database",
-        env={**iso_env, "RETCON_DATABASE": "support-portal"},
-    )
-    assert proc.returncode == 2 and cmds == []
+    # --reserve-ownership is rejected on default prefix and conflicts with --plan-only / --incremental.
+    for bad_args, bad_env in (
+        (("--reserve-ownership",), _rt_env()),
+        (("--reserve-ownership", "--plan-only"), iso_env),
+        (("--reserve-ownership", "--incremental"), iso_env),
+    ):
+        proc, cmds = harness.run("infra/deploy.sh", *bad_args, env=bad_env)
+        assert proc.returncode == 2 and cmds == [], (bad_args, proc.stderr)
 
     # --smoke-fixtures requires distinct RETCON_MCP_DATABASE_ID_B; rejected when smoke disabled.
     proc, cmds = harness.run("infra/deploy.sh", "--plan-only", "--smoke-fixtures", env=iso_env)
@@ -1597,7 +1690,7 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
     assert proc.returncode != 0 and _tf(cmds, "apply") == []
     _assert_no_mutations(cmds)
 
-    # Full isolated deploy with --smoke-fixtures & relative state dir skips live/build & shared writes.
+    # Full isolated deploy without ownership record fails closed with zero mutations.
     harness.update(
         buckets={BUCKET: True, build_bucket: True},
         ar_repos={AR_REPO: True},
@@ -1606,6 +1699,22 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
     )
     proc, cmds = harness.run(
         "infra/deploy.sh",
+        "--skip-build",
+        "--smoke-fixtures",
+        "--config",
+        "run.yaml",
+        env=sb_smoke,
+        cwd=harness.caller,
+    )
+    assert proc.returncode != 0
+    _assert_no_mutations(cmds)
+    assert not (harness.caller / "rel-rt" / "ownership").exists()
+
+    # Full isolated deploy with --reserve-ownership & --smoke-fixtures skips live/build & shared writes.
+    harness.update(registry_queue=[{"exit_code": 0, "stdout": reg_two}])
+    proc, cmds = harness.run(
+        "infra/deploy.sh",
+        "--reserve-ownership",
         "--skip-build",
         "--smoke-fixtures",
         "--config",
@@ -1634,27 +1743,46 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
     assert rt_apply["tf_vars"]["TF_VAR_smoke_fixtures"] == "true"
     assert rt_apply["tf_vars"]["TF_VAR_mcp_database_id_b"] == "m13r-a1b2-b"
 
-    # teardown.sh --yes --runtime-only destroys only runtime with matching prefix & TF_DATA_DIR.
+    # Ownership record written with 0600 permissions inside 0700 dir and status=active.
+    own_dir = harness.caller / "rel-rt" / "ownership"
+    assert own_dir.is_dir() and stat.S_IMODE(own_dir.stat().st_mode) == 0o700
+    own_files = sorted(own_dir.glob("runtime-*.json"))
+    assert len(own_files) == 1
+    assert stat.S_IMODE(own_files[0].stat().st_mode) == 0o600
+    own_rec = json.loads(own_files[0].read_text(encoding="utf-8"))
+    assert own_rec["status"] == "active"
+    assert own_rec["state_prefix"] == iso_prefix
+    assert own_rec["name_prefix"] == "m13r-a1b2"
+    assert [d["id"] for d in own_rec["databases"]] == ["m13r-a1b2-a", "m13r-a1b2-b"]
+
+    # Isolated teardown.sh --yes --runtime-only uses saved plan -destroy -> apply (no bare destroy).
     td_env = {
         **iso_env,
         "RETCON_DEPLOY_STATE_DIR": "rel-rt",
         "RETCON_MCP_DATABASE_ID_B": "m13r-a1b2-b",
     }
+    harness.update(registry_queue=[{"exit_code": 0, "stdout": reg_two}])
     proc, cmds = harness.run(
         "infra/teardown.sh",
         "--yes",
         "--runtime-only",
+        "--config",
+        "run.yaml",
         env=td_env,
         cwd=harness.caller,
     )
     assert proc.returncode == 0, proc.stderr
-    assert _tf(cmds, "init", "build") == [] and _tf(cmds, "destroy", "build") == []
+    assert _tf(cmds, "init", "build") == [] and _tf(cmds, "destroy") == []
     td_init = _tf(cmds, "init", "runtime")[0]
     assert f"-backend-config=prefix={iso_prefix}" in td_init["args"]
     assert td_init["tf_data_dir"] == tf_data
-    td_destroy = _tf(cmds, "destroy", "runtime")[0]
-    assert td_destroy["tf_vars"]["TF_VAR_smoke_fixtures"] == "false"
-    assert td_destroy["tf_vars"]["TF_VAR_mcp_database_id_b"] == ""
+    td_plans = _tf(cmds, "plan", "runtime")
+    assert td_plans and "-destroy" in td_plans[0]["args"]
+    assert _tf(cmds, "show", "runtime")
+    td_applies = _tf(cmds, "apply", "runtime")
+    assert len(td_applies) == 1
+    own_after = json.loads(own_files[0].read_text(encoding="utf-8"))
+    assert own_after["status"] == "destroying"
 
 
 def test_i12_standalone_runtime_without_demo_tree(tmp_path: Path, repo_template: Path) -> None:
@@ -1716,3 +1844,370 @@ def test_i12_standalone_runtime_without_demo_tree(tmp_path: Path, repo_template:
     assert proc.returncode == 0, proc.stderr
     assert len(_tf(cmds, "destroy", "runtime")) == 1 and _tf(cmds, "destroy", "build") == []
     _assert_only_platform_roots(cmds)
+
+
+def test_i12_runtime_ownership_and_saved_plan_teardown(
+    harness: DeployHarness, plan_mod: Any
+) -> None:
+    """I12 (preview) + workflow: positive ownership verification & saved-plan isolated teardown."""
+    build_bucket = f"{PROJECT}-retcon-build-sources"
+    build_sa = f"retcon-build@{PROJECT}.iam.gserviceaccount.com"
+    harness.update(
+        buckets={BUCKET: True, build_bucket: True},
+        ar_repos={AR_REPO: True},
+        service_accounts={build_sa: True},
+        spanner_dbs={"m14r-db": True, "foreign-db": True},
+    )
+    iso_prefix = "retcon/runs/m14r/runtime"
+    iso_env = _rt_env(
+        RETCON_TFSTATE_PREFIX=iso_prefix,
+        RETCON_NAME_PREFIX="m14r",
+        RETCON_DATABASE="m14r-db",
+        RETCON_DEPLOY_STATE_DIR="own state",
+        **_img_env("a"),
+    )
+    own_dir = harness.caller / "own state" / "ownership"
+
+    # --plan-only with missing ownership record stays read-only and never creates ownership dir (I12).
+    proc, cmds = harness.run("infra/deploy.sh", "--plan-only", env=iso_env, cwd=harness.caller)
+    assert proc.returncode == 0, proc.stderr
+    _assert_no_mutations(cmds)
+    assert not own_dir.exists()
+
+    # --reserve-ownership rejects pre-existing GCS state object and GCS ls error with zero mutations.
+    harness.update(gcs_objects=[f"gs://{BUCKET}/{iso_prefix}/default.tfstate"])
+    proc, cmds = harness.run(
+        "infra/deploy.sh", "--reserve-ownership", "--skip-build", env=iso_env, cwd=harness.caller
+    )
+    assert proc.returncode != 0
+    _assert_no_mutations(cmds)
+    assert not own_dir.exists()
+
+    harness.update(gcs_objects=[], gcs_ls_error="ERROR: PERMISSION_DENIED")
+    proc, cmds = harness.run(
+        "infra/deploy.sh", "--reserve-ownership", "--skip-build", env=iso_env, cwd=harness.caller
+    )
+    assert proc.returncode != 0
+    _assert_no_mutations(cmds)
+    assert not own_dir.exists()
+    harness.update(gcs_ls_error="")
+
+    # Missing ownership record blocks isolated pause, destroy, and delete-database with zero mutations.
+    for args, extra in (
+        (("--pause",), {}),
+        (("--yes", "--runtime-only"), {}),
+        (("--yes", "--runtime-only", "--delete-database"), {"RETCON_DATABASE": "foreign-db"}),
+    ):
+        proc, cmds = harness.run(
+            "infra/teardown.sh", *args, env={**iso_env, **extra}, cwd=harness.caller
+        )
+        assert proc.returncode != 0, (args, extra)
+        _assert_no_mutations(cmds, allow_placeholder_destroy=True)
+    assert harness.read_state()["spanner_dbs"]["foreign-db"] is True
+
+    # Corrupt and symlink ownership files via RETCON_OWNERSHIP_FILE (relative to caller cwd) are rejected even on --plan-only.
+    rel_own = "custom own/rec.json"
+    abs_own = harness.caller / rel_own
+    abs_own.parent.mkdir(parents=True)
+    abs_own.write_text("{not-json\n", encoding="utf-8")
+    proc, cmds = harness.run(
+        "infra/deploy.sh",
+        "--plan-only",
+        env={**iso_env, "RETCON_OWNERSHIP_FILE": rel_own},
+        cwd=harness.caller,
+    )
+    assert proc.returncode != 0
+    _assert_no_mutations(cmds)
+    abs_own.unlink()
+    abs_own.symlink_to("/etc/hosts")
+    proc, cmds = harness.run(
+        "infra/deploy.sh",
+        "--plan-only",
+        env={**iso_env, "RETCON_OWNERSHIP_FILE": rel_own},
+        cwd=harness.caller,
+    )
+    assert proc.returncode != 0
+    _assert_no_mutations(cmds)
+    abs_own.unlink()
+
+    # Conflicting TF_VAR_* overrides are rejected before any mutation.
+    for bad_tfv in (
+        {"TF_VAR_project_id": "other-proj"},
+        {"TF_VAR_region": "us-central1"},
+        {"TF_VAR_name_prefix": "other"},
+        {
+            "TF_VAR_databases": json.dumps(
+                [
+                    {
+                        "id": "foreign-db",
+                        "project": PROJECT,
+                        "instance": INSTANCE,
+                        "database": "foreign-db",
+                    }
+                ]
+            )
+        },
+    ):
+        proc, cmds = harness.run(
+            "infra/deploy.sh",
+            "--reserve-ownership",
+            "--skip-build",
+            env={**iso_env, **bad_tfv},
+            cwd=harness.caller,
+        )
+        assert proc.returncode == 2, (bad_tfv, proc.stderr)
+        _assert_no_mutations(cmds)
+
+    # Reserve and deploy using explicit RETCON_OWNERSHIP_FILE relative to caller cwd.
+    proc, cmds = harness.run(
+        "infra/deploy.sh",
+        "--reserve-ownership",
+        "--skip-build",
+        env=iso_env,
+        cwd=harness.caller,
+    )
+    assert proc.returncode == 0, proc.stderr
+    own_files = sorted(own_dir.glob("runtime-*.json"))
+    assert len(own_files) == 1
+    own_file = own_files[0]
+    assert json.loads(own_file.read_text(encoding="utf-8"))["status"] == "active"
+
+    # Sibling collisions (child prefix, parent prefix, same name_prefix, same DB) fail closed.
+    for label, col_env in (
+        (
+            "child-prefix",
+            {
+                **iso_env,
+                "RETCON_TFSTATE_PREFIX": f"{iso_prefix}/nested",
+                "RETCON_NAME_PREFIX": "m14r2",
+                "RETCON_DATABASE": "m14r2-db",
+            },
+        ),
+        (
+            "same-name",
+            {
+                **iso_env,
+                "RETCON_TFSTATE_PREFIX": "retcon/runs/m14r2/runtime",
+                "RETCON_NAME_PREFIX": "m14r",
+                "RETCON_DATABASE": "m14r2-db",
+            },
+        ),
+        (
+            "same-db",
+            {
+                **iso_env,
+                "RETCON_TFSTATE_PREFIX": "retcon/runs/m14r3/runtime",
+                "RETCON_NAME_PREFIX": "m14r3",
+                "RETCON_DATABASE": "m14r-db",
+            },
+        ),
+    ):
+        proc, cmds = harness.run(
+            "infra/deploy.sh",
+            "--reserve-ownership",
+            "--skip-build",
+            env=col_env,
+            cwd=harness.caller,
+        )
+        assert proc.returncode != 0, (label, proc.stderr)
+        _assert_no_mutations(cmds)
+
+    # Isolated teardown --pause --plan-only is strictly read-only (I12).
+    proc, cmds = harness.run(
+        "infra/teardown.sh", "--pause", "--plan-only", env=iso_env, cwd=harness.caller
+    )
+    assert proc.returncode == 0, proc.stderr
+    _assert_no_mutations(cmds)
+    assert _tf(cmds, "plan", "runtime") and _tf(cmds, "show", "runtime")
+    assert json.loads(own_file.read_text(encoding="utf-8"))["status"] == "active"
+
+    # Isolated teardown --pause rejects plan updating a disallowed resource type.
+    bad_pause_plan = {
+        "format_version": "1.2",
+        "resource_changes": [
+            {
+                "address": "module.retcon.google_cloud_run_v2_service.coordinator",
+                "mode": "managed",
+                "type": "google_cloud_run_v2_service",
+                "name": "coordinator",
+                "change": {
+                    "actions": ["update"],
+                    "before": {"project": PROJECT, "location": REGION, "name": "m14r-coordinator"},
+                    "after": {"project": PROJECT, "location": REGION, "name": "m14r-coordinator"},
+                    "after_unknown": {},
+                },
+            }
+        ],
+    }
+    harness.update(plan_queue={"runtime": [{"exit_code": 2, "plan_json": bad_pause_plan}]})
+    proc, cmds = harness.run("infra/teardown.sh", "--pause", env=iso_env, cwd=harness.caller)
+    assert proc.returncode != 0
+    _assert_no_mutations(cmds)
+
+    # Isolated teardown --pause succeeds via saved plan.
+    proc, cmds = harness.run("infra/teardown.sh", "--pause", env=iso_env, cwd=harness.caller)
+    assert proc.returncode == 0, proc.stderr
+    assert _tf(cmds, "plan", "runtime") and _tf(cmds, "show", "runtime")
+    assert len(_tf(cmds, "apply", "runtime")) == 1
+
+    # Isolated teardown --runtime-only --plan-only is strictly read-only (I12).
+    proc, cmds = harness.run(
+        "infra/teardown.sh", "--runtime-only", "--plan-only", env=iso_env, cwd=harness.caller
+    )
+    assert proc.returncode == 0, proc.stderr
+    _assert_no_mutations(cmds)
+    assert "-destroy" in _tf(cmds, "plan", "runtime")[0]["args"]
+    assert json.loads(own_file.read_text(encoding="utf-8"))["status"] == "active"
+
+    # Foreign database target in --delete-database is rejected before any TF mutation.
+    proc, cmds = harness.run(
+        "infra/teardown.sh",
+        "--yes",
+        "--runtime-only",
+        "--delete-database",
+        env={**iso_env, "RETCON_DATABASE": "foreign-db"},
+        cwd=harness.caller,
+    )
+    assert proc.returncode != 0
+    _assert_no_mutations(cmds, allow_placeholder_destroy=True)
+    assert harness.read_state()["spanner_dbs"]["foreign-db"] is True
+
+    # Destroy plan touching forbidden/foreign resources is rejected with zero mutations.
+    for addr, rtype, before in (
+        (
+            "module.build.google_artifact_registry_repository.repo",
+            "google_artifact_registry_repository",
+            {"project": PROJECT},
+        ),
+        (
+            "google_spanner_database.foreign",
+            "google_spanner_database",
+            {"project": PROJECT, "name": "foreign-db"},
+        ),
+        (
+            "module.retcon.google_cloud_run_v2_service.mcp",
+            "google_cloud_run_v2_service",
+            {"project": PROJECT, "location": REGION, "name": "other-mcp"},
+        ),
+    ):
+        bad_destroy = {
+            "format_version": "1.2",
+            "resource_changes": [
+                {
+                    "address": addr,
+                    "mode": "managed",
+                    "type": rtype,
+                    "name": "x",
+                    "change": {
+                        "actions": ["delete"],
+                        "before": before,
+                        "after": None,
+                        "after_unknown": {},
+                    },
+                }
+            ],
+        }
+        harness.update(plan_queue={"runtime": [{"exit_code": 2, "plan_json": bad_destroy}]})
+        proc, cmds = harness.run(
+            "infra/teardown.sh", "--yes", "--runtime-only", env=iso_env, cwd=harness.caller
+        )
+        assert proc.returncode != 0, addr
+        _assert_no_mutations(cmds)
+
+    # ownership release refuses active status.
+    rc_rel = plan_mod.main(
+        [
+            "ownership",
+            "release",
+            "--state-dir",
+            str(harness.caller / "own state"),
+            "--stack",
+            "runtime",
+            "--bucket",
+            BUCKET,
+            "--state-prefix",
+            iso_prefix,
+        ]
+    )
+    assert rc_rel != 0 and own_file.is_file()
+
+    # Destroy + --delete-database for owned DB succeeds via saved plan, keeps status=destroying.
+    proc, cmds = harness.run(
+        "infra/teardown.sh",
+        "--yes",
+        "--runtime-only",
+        "--delete-database",
+        env=iso_env,
+        cwd=harness.caller,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert _tf(cmds, "destroy") == []
+    assert len(_tf(cmds, "apply", "runtime")) == 1
+    assert any(
+        c["tool"] == "go" and c["args"][:3] == ["run", "./cmd/migrate", "drop"] for c in cmds
+    )
+    assert "m14r-db" not in harness.read_state()["spanner_dbs"]
+    assert harness.read_state()["spanner_dbs"]["foreign-db"] is True
+    assert json.loads(own_file.read_text(encoding="utf-8"))["status"] == "destroying"
+
+    # Retry on empty destroy plan still allows --delete-database when status=destroying.
+    harness.update(spanner_dbs={"m14r-db": True, "foreign-db": True})
+    proc, cmds = harness.run(
+        "infra/teardown.sh",
+        "--yes",
+        "--runtime-only",
+        "--delete-database",
+        env=iso_env,
+        cwd=harness.caller,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "m14r-db" not in harness.read_state()["spanner_dbs"]
+
+    # ownership release succeeds on destroying and removes record.
+    rc_rel = plan_mod.main(
+        [
+            "ownership",
+            "release",
+            "--state-dir",
+            str(harness.caller / "own state"),
+            "--stack",
+            "runtime",
+            "--bucket",
+            BUCKET,
+            "--state-prefix",
+            iso_prefix,
+        ]
+    )
+    assert rc_rel == 0 and not own_file.exists()
+
+    # Caller-supplied RETCON_OWNERSHIP_FILE in an existing 0755 dir preserves parent mode (0600 file).
+    abs_own.parent.chmod(0o755)
+    harness.update(
+        outputs={"runtime": {}},
+        gcs_objects=[],
+        spanner_dbs={"m14r-custom-db": True},
+    )
+    custom_env = {
+        **iso_env,
+        "RETCON_TFSTATE_PREFIX": "retcon/runs/m14r-c/runtime",
+        "RETCON_NAME_PREFIX": "m14r-c",
+        "RETCON_DATABASE": "m14r-custom-db",
+        "RETCON_OWNERSHIP_FILE": rel_own,
+    }
+    proc, cmds = harness.run(
+        "infra/deploy.sh", "--reserve-ownership", "--skip-build", env=custom_env, cwd=harness.caller
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert stat.S_IMODE(abs_own.parent.stat().st_mode) == 0o755
+    assert abs_own.is_file() and stat.S_IMODE(abs_own.stat().st_mode) == 0o600
+
+
+def test_workflow_runtime_smoke_fixtures_retains_generic_identities() -> None:
+    """Workflow test: live/runtime retains generic smoke fixture resources."""
+    runtime_tf = REPO_ROOT / "infra" / "terraform" / "live" / "runtime"
+    combined = "\n".join(
+        (runtime_tf / name).read_text(encoding="utf-8")
+        for name in ("smoke_fixtures.tf", "main.tf", "outputs.tf", "variables.tf")
+    )
+    for kept in ("smoke_agent", "smoke_bf", "mcp_b", "smoke_fixtures"):
+        assert kept in combined, f"live/runtime missing {kept!r}"

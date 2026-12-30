@@ -1,6 +1,6 @@
 # Demo & Cloud Support Portal Infrastructure
 
-This directory owns the deployment stack for the interactive Cloud Support Portal and the two demo workload manifests ([D33, D41, D42](../../docs/decisions.md)). The portal deploys its own isolated Retcon services by calling the reusable [Retcon Terraform module](../../infra/terraform/modules/retcon) directly. It does **not** deploy `infra/terraform/live/runtime` first or consume its state.
+This directory owns two independent deployments: the interactive Cloud Support Portal and the [swarm smoke fixture](#isolated-swarm-smoke-fixture) ([D33, D41, D42](../../docs/decisions.md)). The portal deploys its own isolated Retcon services by calling the reusable [Retcon Terraform module](../../infra/terraform/modules/retcon) directly. It does **not** deploy `infra/terraform/live/runtime` first or consume its state.
 
 Never commit real GCP project IDs, instance names, emails, credentials, or internal URLs. Keep local settings in git-ignored `.env`, `retcon.yaml`, and `*.tfvars` files.
 
@@ -19,7 +19,9 @@ demo/infra/
   portal-deploy.sh                Full, preview, and incremental portal deployment wrapper
   portal-teardown.sh              Pause and destroy wrapper (with optional verified DB drop)
   support-portal.example.yaml     Declarative manifest for the 10 portal tables + customer_links
-  support-swarm.example.yaml      Two-database fixture (support-swarm + brownfield-db) for M5/smoke
+  support-swarm.example.yaml      Two-database demo fixture for M5 and manifest checks
+  swarm-smoke.example.yaml        Single run-owned database for deployed swarm tests
+  terraform/live/swarm-smoke/     Standalone swarm fixture with a dedicated MCP caller
 ```
 
 For standalone customer onboarding, use the generic [infra/retcon.example.yaml](../../infra/retcon.example.yaml) and [infra/README.md](../../infra/README.md) instead of the demo manifests here.
@@ -57,14 +59,31 @@ When pre-building with `--env` before `--skip-build`, export `CONTROLPLANE_IMAGE
 ## Declarative Manifests
 
 - **[support-portal.example.yaml](support-portal.example.yaml):** Used directly by `portal-deploy.sh`. Declares all 10 tracked portal tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory`, `OrderItems`, `ShipmentEvents`, `CaseMessages`, `WorkReceipts`) with `tracking: inline`, `policy: MVCC_RESTORE`, and `clean_view: true`; the `refund-velocity` preview guard; and the `customer_links` named query (`run_customer_links`, `max_rows: 200`).
-- **[support-swarm.example.yaml](support-swarm.example.yaml):** Two-database fixture (`support-swarm` and `brownfield-db`) preserved for the M5 demo, integration tests, and [isolated runtime smoke stacks](../../infra/README.md#isolated-run-owned-verification-stacks-m132m136). Includes `customer_links`, `demo_customer_tier`, and `demo_support_links`.
+- **[support-swarm.example.yaml](support-swarm.example.yaml):** Two-database fixture (`support-swarm` and `brownfield-db`) for the M5 demo, integration and manifest checks. Not the deployed runtime smoke manifest.
+- **[swarm-smoke.example.yaml](swarm-smoke.example.yaml):** Single run-owned database for the deployed swarm, with six tracked tables, the `refund-velocity` guard and `customer_links`, `demo_customer_tier` and `demo_support_links`.
+
+## Isolated swarm smoke fixture
+
+The [swarm-smoke root](terraform/live/swarm-smoke/) calls the reusable Retcon module directly. It does **not** use the portal or runtime wrappers, manage databases or share either stack's state. Use a fresh shell with the verified project and an independent private inventory of ownership and actual creations. Never use the standalone A/B databases or the portal database.
+
+1. Reserve a fresh short `name_prefix` (at most 15 characters, neither `portal` nor `retcon`), a separate database, a unique backend prefix and a root-specific `TF_DATA_DIR`. Prove absence first. Keep generated account IDs under the 30-character limit. Never reuse a deleted stack's names.
+2. Create the run-owned database with core migrations and [support_swarm.sql](../schema/support_swarm.sql). Set `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE` and `RETCON_DATABASE` to its verified scope. Inspect `retcon registry` and `retcon apply --dry-run` with `-f demo/infra/swarm-smoke.example.yaml`, review the resolved database, then apply that manifest before MCP startup.
+3. Initialize the root with the verified GCS bucket and isolated prefix via `-backend-config`. Supply [variables](terraform/live/swarm-smoke/variables.tf) explicitly: `project_id`, `region`, `name_prefix`, `spanner_instance`, `spanner_database`, and verified `controlplane_image`, `dashboard_image`, `mcp_image` digests. Keep IAP enabled and scope `dashboard_iap_members` and `coordinator_invokers` to authorized operators. The latter can mint tokens for `<prefix>-smoke-demo`, which has no Spanner IAM and only the 21 demo agent patterns on MCP.
+4. Review and apply only a saved plan for this root. Confirm live revisions match the pinned images, inspect the [outputs](terraform/live/swarm-smoke/outputs.tf) and run [the scripted smoke test](../../e2e/README.md#deployed-swarm). Set `RETCON_SMOKE_DEMO_EMAIL` from `smoke_demo_email`. `make smoke-demo-scripted` uses real Cloud Run and Spanner, but makes no Gemini calls. `RETCON_DEMO_ALLOW_PAID=true make smoke-demo-gemini` is a separate paid opt-in.
+5. On success or failure reconcile the run inventory, review a saved destroy plan using the same root, state and inputs, and remove only proven run-owned resources. Verify teardown, then drop only this fixture's database. Do not use either deployment wrapper to destroy the fixture.
+
+## Isolated portal ownership
+
+Use the [private ownership procedure](../../infra/README.md#private-ownership-and-cleanup) with a separate `RETCON_TFSTATE_PREFIX`, `RETCON_PORTAL_PREFIX`, `RETCON_PORTAL_DATABASE` and explicit `RETCON_SPANNER_INSTANCE`. Reject default or overlapping backend prefixes, including `retcon/build`, `retcon/runtime` and `retcon/support-portal`, and never target the default `support-portal` database. Set the seed invoker list explicitly and keep it identical across pause and resume. If a custom queue is needed, set `TF_VAR_work_queue_name` at reservation; later runs can omit it to retain the live queue. A conflicting value must stop the operation.
+
+Preview with `./demo/infra/portal-deploy.sh --plan-only` and five immutable digests. After review, clear preview-only overrides and run `./demo/infra/portal-deploy.sh --reserve-ownership` for the first full isolated rollout. It checks for an unused GCS prefix, records `reserved` and verifies empty state. With bootstrap enabled, reservation and reserved retries also require `gcloud spanner databases describe` to confirm `NOT_FOUND` before proceeding. An existing database, a 403 or an uncertain result stops the deployment. The record becomes `active` before bootstrap or the first apply, not after success. Never use `--skip-bootstrap` to adopt an unowned database. Do not combine reservation with `--plan-only` or `--incremental` or repeat it for an active stack. Keep the same state directory and, if supplied, `RETCON_OWNERSHIP_FILE` for reruns and cleanup. Preview never writes an ownership record.
 
 ## Commands
 
 Run from the repository root (or invoke the scripts directly from any working directory):
 
 ```bash
-./demo/infra/portal-deploy.sh                 # full rollout (or: make portal-deploy)
+./demo/infra/portal-deploy.sh                 # repeat full rollout of the owned stack (or: make portal-deploy)
 ./demo/infra/portal-deploy.sh --plan-only     # read-only preview (preserves custom queue, shows pending builds/refresh & staged intake transitions)
 ./demo/infra/portal-deploy.sh --incremental   # opt-in repeat image-only update (preserves live intake, schedule, catalog revision & custom queue)
 ./demo/infra/portal-deploy.sh --skip-build --skip-bootstrap --enable-intake  # explicit 5 immutable digests (clears local baseline)
@@ -72,14 +91,14 @@ Run from the repository root (or invoke the scripts directly from any working di
 ./demo/infra/portal-teardown.sh --destroy     # destroys demo/infra/terraform/live/support-portal only; pass --drop-database to also drop the owned DB
 ```
 
-Full `portal-deploy.sh` flags: `--skip-build`, `--skip-bootstrap`, `--enable-intake`, `--allow-deletions`, `--concurrency <n>`. Both `infra/terraform/live/build` (when initialized on non-isolated runs) and `demo/infra/terraform/live/support-portal` run with `-detailed-exitcode` and abort on deletions or replacements unless `--allow-deletions` (or `RETCON_ALLOW_DELETIONS=true`) is set.
+Full `portal-deploy.sh` flags: `--reserve-ownership` (isolated only), `--skip-build`, `--skip-bootstrap`, `--enable-intake`, `--allow-deletions`, `--concurrency <n>`. Both `infra/terraform/live/build` (when initialized on non-isolated runs) and `demo/infra/terraform/live/support-portal` run with `-detailed-exitcode` and abort on deletions or replacements unless `--allow-deletions` (or `RETCON_ALLOW_DELETIONS=true`) is set.
 
 Both `portal-deploy.sh` and `portal-teardown.sh` share the repository-relative default state directory (`.retcon/deploy-state/`), caller-relative `RETCON_DEPLOY_STATE_DIR` override, catalog-refresh marker keys, and per-root `TF_DATA_DIR` derivation.
 
 ## Full Deployment Sequence
 
 1. **State bucket & build root:** Ensure (or, for a non-default `RETCON_TFSTATE_PREFIX`, verify without modifying) the GCS state bucket, IAP service identity, and `infra/terraform/live/build`.
-2. **Image digests:** Build missing images via Cloud Build or validate the five supplied `@sha256:...` digests.
+2. **Image digests:** Build via Cloud Build or validate the five supplied `@sha256:...` digests.
 3. **Bootstrap database:** Run `uv run retcon-portal-bootstrap`. If the database is absent, bootstrap creates it with `schema/migrations/0001_retcon_core.sql`, `demo/schema/support_swarm.sql`, and `demo/schema/support_portal.sql`, plus `portal.Meta` ownership metadata. On existing databases, `--seed-only` checks ownership without writing tracked seed data.
 4. **Apply Terraform (intake restricted):** Guard-apply `demo/infra/terraform/live/support-portal` with `intake_enabled = false` until catalog refresh and seeding succeed.
 5. **Apply catalog manifest:** Run `retcon apply -f demo/infra/support-portal.example.yaml --apply --json`.
@@ -132,13 +151,15 @@ All portal service accounts are prefixed with `name_prefix` (default `portal`). 
 
 ## Pause, Resume & Teardown
 
+For an isolated target, preview first with `./demo/infra/portal-teardown.sh --pause --plan-only` or `./demo/infra/portal-teardown.sh --destroy --plan-only` (include `--drop-database` in the preview if intended). Neither preview applies changes, pauses the queue, drops data or changes ownership. Review the plan and original targets. Without `--plan-only` the wrapper checks a freshly saved plan against ownership before applying. Pause permits scheduler and controller intake changes, not unrelated service or IAM updates.
+
 - **Pause:** Run `./demo/infra/portal-teardown.sh --pause` (or `make portal-pause`). It applies `schedules_paused = true` and `intake_enabled = false`, pauses the Cloud Tasks queue, and retains the deployed `mcp_catalog_revision` so pausing and resuming do not trigger an unrelated MCP restart. Pausing does not stop Cloud Spanner provisioned capacity charges.
 - **Resume:** Re-run `./demo/infra/portal-deploy.sh` (or `./demo/infra/portal-deploy.sh --skip-bootstrap --enable-intake` on a verified, already-seeded database) to restore schedules, intake, and the Cloud Tasks queue.
-- **Destroy:** Run `./demo/infra/portal-teardown.sh --destroy`. It destroys only `demo/infra/terraform/live/support-portal` and never touches `infra/terraform/live/runtime`, `infra/terraform/live/build`, the state bucket, or the Spanner instance. Pass `--drop-database` to also drop the portal database after verifying `portal.Meta` has `owner = 'support-portal'`. Pass `--yes` / `-y` to skip the confirmation prompt. For isolated verification stacks, prefer the [reviewed destroy-plan cleanup](../../infra/README.md#isolated-run-owned-verification-stacks-m132m136) over auto-approved destroy.
+- **Destroy:** Run `./demo/infra/portal-teardown.sh --destroy`. It destroys only `demo/infra/terraform/live/support-portal` and never touches `infra/terraform/live/runtime`, `infra/terraform/live/build`, the state bucket, or the Spanner instance. Pass `--drop-database` to also drop the portal database after verifying `portal.Meta` has `owner = 'support-portal'`. Do not skip confirmation during verification. The database must match the record before Terraform destruction; `portal.Meta` must confirm the owner before dropping. The `destroying` record remains for retries. Only after reconciling all run-owned resources, use [ownership release](../../infra/README.md#private-ownership-and-cleanup) with `--stack support-portal` and this stack’s bucket, prefix and private state paths.
 
 ## Verification
 
 - **Architecture & local integration:** See [demo/README.md](../README.md#cloud-support-portal-m10) (`make check-integration-portal`).
 - **Web applications:** After both frontend installs, `make check-dashboard check-portal-app` checks the operator and portal separately, including a disposable build isolation test. See the [test guide](../../e2e/README.md#running).
-- **Offline wrapper & Terraform checks:** `make check-deploy` syntax-checks both `infra/*.sh` and `demo/infra/*.sh`, checks both sets of Python helpers and tests with `ruff`, and runs offline deployment tests in `e2e/` and `demo/`; `make check-terraform` format-checks both `infra/terraform` and `demo/infra/terraform` and validates all seven configurations.
+- **Offline wrapper & Terraform checks:** `make check-deploy` syntax-checks both `infra/*.sh` and `demo/infra/*.sh`, checks both sets of Python helpers and tests with `ruff`, and runs offline deployment tests in `e2e/` and `demo/`; `make check-terraform` format-checks both `infra/terraform` and `demo/infra/terraform` and validates all eight configurations, including `swarm-smoke`.
 - **Deployed smoke tests:** See [e2e/README.md](../../e2e/README.md#portal--make-smoke-support-portal) for reading isolated portal outputs with `TF_DATA_DIR` and running `make smoke-support-portal` (add `PORTAL_TEST_ALLOW_PAID=true` for the Gemini scenario).

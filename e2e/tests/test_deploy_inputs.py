@@ -534,7 +534,7 @@ def test_missing_required_selected_inputs_fail_clearly(
 
 def test_invalid_stack_and_missing_config_rejected(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path / "repo")
-    for bad_stack in ("bogus", "support-portal", "all"):
+    for bad_stack in ("bogus", "foreign-stack", "all"):
         with pytest.raises(DI.InputError, match="invalid stack"):
             DI.compute_non_image_fingerprints(repo, bad_stack)
         proc = subprocess.run(

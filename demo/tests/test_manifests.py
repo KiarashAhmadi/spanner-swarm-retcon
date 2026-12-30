@@ -33,6 +33,7 @@ from conftest import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLATFORM_MANIFEST = REPO_ROOT / "infra" / "retcon.example.yaml"
+SWARM_SMOKE_MANIFEST = REPO_ROOT / "demo" / "infra" / "swarm-smoke.example.yaml"
 
 EXPECTED_PORTAL_TABLES = (
     "Customers",
@@ -276,6 +277,24 @@ def test_generic_platform_manifest_omits_demo_fixtures() -> None:
     ):
         assert forbidden not in raw_text, f"generic manifest mentions demo token {forbidden!r}"
 
+    smoke_manifest = REPO_ROOT / "e2e" / "schemas" / "runtime_smoke.example.yaml"
+    assert smoke_manifest.is_file()
+    smoke_text = smoke_manifest.read_text(encoding="utf-8")
+    for forbidden in (
+        "support-swarm",
+        "support-portal",
+        "smoke-demo",
+        "smoke_demo",
+        "Customers",
+        "CustomerLinks",
+        "customer_links",
+        "demo_customer_tier",
+        "demo_support_links",
+    ):
+        assert forbidden not in smoke_text, (
+            f"runtime smoke manifest mentions demo token {forbidden!r}"
+        )
+
 
 def test_m13_2_i1_i11_demo_manifest_named_queries_load_seed_and_parity() -> None:
     """I1, I11: Support-swarm manifest defines bounded demo queries with lineage sources and parity."""
@@ -373,3 +392,53 @@ def test_m13_2_i1_i11_demo_manifest_named_queries_load_seed_and_parity() -> None
     verify_mcp_named_query_tools(matching_tools, seeded)
     with pytest.raises(AssertionError, match="run_demo_support_links"):
         verify_mcp_named_query_tools(matching_tools[:1], seeded)
+
+
+def test_swarm_smoke_manifest_registry_and_queries(retcon_cli: Path) -> None:
+    """Contract test: single-DB swarm smoke manifest requires explicit DB and keeps 6 tables + 3 queries."""
+    assert SWARM_SMOKE_MANIFEST.is_file() and not SWARM_SMOKE_MANIFEST.is_symlink()
+
+    base_env = {
+        "RETCON_SPANNER_PROJECT": "demo-proj",
+        "RETCON_SPANNER_INSTANCE": "demo-inst",
+        "RETCON_DATABASE": "swarm-run-db",
+    }
+    res = _run_registry(retcon_cli, SWARM_SMOKE_MANIFEST, base_env)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout) == [
+        {
+            "id": "swarm-run-db",
+            "project": "demo-proj",
+            "instance": "demo-inst",
+            "database": "swarm-run-db",
+        }
+    ]
+
+    for missing in base_env:
+        partial = {k: v for k, v in base_env.items() if k != missing}
+        failed = _run_registry(retcon_cli, SWARM_SMOKE_MANIFEST, partial)
+        assert failed.returncode != 0, missing
+        assert missing in failed.stderr
+
+    doc = yaml.safe_load(SWARM_SMOKE_MANIFEST.read_text(encoding="utf-8"))
+    assert len(doc["databases"]) == 1
+    db = doc["databases"][0]
+    assert db["id"] == "${RETCON_DATABASE}"
+    assert [(t["name"], t["tracking"], t["policy"]) for t in db["tables"]] == [
+        (name, "inline", "MVCC_RESTORE") for name in EXPECTED_PORTAL_TABLES[:6]
+    ]
+    assert [(g["name"], g["mode"]) for g in db["guards"]] == [("refund-velocity", "preview")]
+
+    ensure_retcon_e2e()
+    from retcon_e2e import load_manifest_named_queries
+
+    queries = load_manifest_named_queries(
+        manifest_path=SWARM_SMOKE_MANIFEST,
+        database_id=db["id"],
+    )
+    assert [q.name for q in queries] == [
+        "customer_links",
+        "demo_customer_tier",
+        "demo_support_links",
+    ]
+    assert all(q.enabled for q in queries)

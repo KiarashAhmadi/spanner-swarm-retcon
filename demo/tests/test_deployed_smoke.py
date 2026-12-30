@@ -1,38 +1,53 @@
-"""Deployed Cloud Run + Cloud Spanner end-to-end smoke test.
+"""Deployed Cloud Run + Cloud Spanner end-to-end swarm smoke tests (M14.4).
 
-Excluded from `make check`, `make check-integration`, and `make check-demo`.
-Run via `make smoke-deployed`. Starts NO local binaries and NEVER creates or
-drops a Spanner database. All tracked reads, writes, and handoffs execute over
-`retcon-mcp` using the Spanner-less `smoke-demo` service account; direct
+The deployed tests are excluded from ``make check``, ``make check-integration``,
+and ``make check-demo``. They start NO local binaries and NEVER create or drop a
+Spanner database. All tracked reads, writes, and handoffs execute over
+``retcon-mcp`` using the Spanner-less ``<prefix>-smoke-demo`` service account
+from the isolated ``demo/infra/terraform/live/swarm-smoke`` stack; direct
 Spanner access is limited to read-only inspection and the intentional untracked
 edits in Check 5.
 
-Environment variables:
+- ``test_deployed_cloud_run_spanner_smoke_scripted`` (``@pytest.mark.deployed``,
+  ``make smoke-demo-scripted``): required demo-side smoke using
+  ``ScriptedLLMClient`` for model decisions only, with Gemini calls blocked.
+- ``test_deployed_cloud_run_spanner_smoke_gemini`` (``@pytest.mark.deployed_gemini``,
+  ``make smoke-demo-gemini``): distinct opt-in real-Gemini smoke requiring
+  ``RETCON_DEMO_ALLOW_PAID=true``; never falls back to scripted mode on failure.
+- ``test_offline_scripted_smoke_blocks_gemini_and_gemini_requires_opt_in``:
+  offline contract test (runs in ``make check``).
+
+Environment variables (deployed tests):
   - RETCON_COORDINATOR_URL       (required; deployed coordinator URL)
   - RETCON_ID_TOKEN              (required; OIDC ID token for coordinator)
   - RETCON_MCP_URL               (required; deployed retcon-mcp URL)
   - RETCON_SPANNER_PROJECT       (required; GCP project ID)
   - RETCON_SPANNER_INSTANCE      (required; Cloud Spanner instance ID)
-  - RETCON_DATABASE              (required; default Spanner database ID)
+  - RETCON_DATABASE              (required; swarm Spanner database ID)
+  - RETCON_SMOKE_DEMO_EMAIL      (required; ``<prefix>-smoke-demo@<project>.iam.gserviceaccount.com``)
   - RETCON_MCP_AUDIENCE          (optional; defaults to RETCON_MCP_URL base URL)
-  - RETCON_SMOKE_DEMO_EMAIL      (optional; default: retcon-smoke-demo@<project>.iam.gserviceaccount.com)
   - RETCON_SMOKE_DEMO_ID_TOKEN   (optional; impersonated OIDC ID token override)
+  - RETCON_DEMO_ALLOW_PAID       (required ``true`` for ``deployed_gemini`` test)
   - RETCON_GEMINI_MODEL          (optional; defaults to DEFAULT_GEMINI_MODEL)
 """
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import os
 import subprocess
 import time
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from typing import Any
 
 import httpx
 import pytest
 
+import retcon_demo
+import retcon_demo.llm as retcon_demo_llm
 from retcon_demo import (
     DEFAULT_GEMINI_MODEL,
     DOWNSTREAM_AGENT_COUNT,
@@ -40,6 +55,7 @@ from retcon_demo import (
     GeminiLLMClient,
     HealthyTrafficRunner,
     ScenarioIds,
+    ScriptedLLMClient,
     run_human_overlapping_edit,
     run_poisoned_path,
     seed_scenario,
@@ -71,9 +87,69 @@ def _require_deployed_env(name: str) -> str:
     return val
 
 
-def _smoke_demo_email(project: str) -> str:
-    explicit = os.environ.get("RETCON_SMOKE_DEMO_EMAIL", "").strip()
-    return explicit or f"retcon-smoke-demo@{project}.iam.gserviceaccount.com"
+def _smoke_demo_email() -> str:
+    return _require_deployed_env("RETCON_SMOKE_DEMO_EMAIL")
+
+
+@contextmanager
+def _block_gemini_calls() -> Iterator[None]:
+    """Fail loudly if any Gemini client, factory, generation, or embedding call is attempted."""
+
+    def _deny(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(
+            "Unexpected Gemini/Vertex AI call during scripted deployed smoke test "
+            f"(args={args!r}, kwargs={sorted(kwargs)!r})."
+        )
+
+    orig_build = retcon_demo_llm.build_llm_client
+
+    def _guarded_build(
+        mode: str,
+        *,
+        project: str | None = None,
+        model: str | None = None,
+    ) -> Any:
+        if mode.strip().lower() != "scripted":
+            raise AssertionError(
+                f"build_llm_client({mode!r}) is forbidden during scripted deployed smoke test."
+            )
+        return orig_build(mode, project=project, model=model)
+
+    orig_cls = retcon_demo_llm.GeminiLLMClient
+    patches: list[tuple[Any, str, Any]] = []
+
+    def _patch(obj: Any, attr: str, replacement: Any) -> None:
+        if hasattr(obj, attr):
+            patches.append((obj, attr, getattr(obj, attr)))
+            setattr(obj, attr, replacement)
+
+    try:
+        for method in ("__init__", "extract_tier", "decide_refund", "decide_propagation", "embed"):
+            _patch(orig_cls, method, _deny)
+        _patch(retcon_demo_llm, "GeminiLLMClient", _deny)
+        _patch(retcon_demo, "GeminiLLMClient", _deny)
+        _patch(retcon_demo_llm, "build_llm_client", _guarded_build)
+        _patch(retcon_demo, "build_llm_client", _guarded_build)
+
+        genai = importlib.import_module("google.genai")
+        _patch(genai, "Client", _deny)
+        genai_models = importlib.import_module("google.genai.models")
+        if hasattr(genai_models, "Models"):
+            _patch(genai_models.Models, "generate_content", _deny)
+            _patch(genai_models.Models, "embed_content", _deny)
+        if hasattr(genai_models, "AsyncModels"):
+            _patch(genai_models.AsyncModels, "generate_content", _deny)
+            _patch(genai_models.AsyncModels, "embed_content", _deny)
+
+        orig_local_cls = globals()["GeminiLLMClient"]
+        globals()["GeminiLLMClient"] = _deny
+        try:
+            yield
+        finally:
+            globals()["GeminiLLMClient"] = orig_local_cls
+    finally:
+        for obj, attr, prev in reversed(patches):
+            setattr(obj, attr, prev)
 
 
 def _mint_impersonated_id_token(audience: str, target_sa: str) -> str:
@@ -170,10 +246,11 @@ def _fetch_row_dict(
         return dict(zip(col_names, rows[0]))
 
 
-@pytest.mark.deployed
-def test_deployed_cloud_run_spanner_smoke() -> None:
-    """Smoke test against deployed Cloud Run coordinator, MCP, and Spanner (I1, I2, I4, I5, I6, I7)."""
+def _run_deployed_smoke(llm: Any, *, expected_mode: str) -> None:
+    """Shared smoke flow against deployed Cloud Run coordinator, MCP, and Spanner (I1, I2, I4, I5, I6, I7)."""
     from google.cloud import spanner
+
+    assert llm.mode == expected_mode, f"Expected llm.mode={expected_mode!r}, got {llm.mode!r}"
 
     coordinator_url = _require_deployed_env("RETCON_COORDINATOR_URL").rstrip("/")
     id_token = _require_deployed_env("RETCON_ID_TOKEN")
@@ -183,7 +260,7 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
     project = _require_deployed_env("RETCON_SPANNER_PROJECT")
     instance = _require_deployed_env("RETCON_SPANNER_INSTANCE")
     database_id = _require_deployed_env("RETCON_DATABASE")
-    smoke_demo_email = _smoke_demo_email(project)
+    smoke_demo_email = _smoke_demo_email()
 
     auth_headers = {"Authorization": f"Bearer {id_token}"}
 
@@ -218,10 +295,6 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
     sp_client = spanner.Client(project=project)
     database = sp_client.instance(instance).database(database_id)
 
-    gemini_model = os.environ.get("RETCON_GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
-    llm = GeminiLLMClient(project=project, model=gemini_model)
-    assert llm.mode == "gemini"
-
     ids = ScenarioIds.unique("smoke")
 
     with _new_mcp_client() as client:
@@ -239,9 +312,14 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
         )
         healthy.start()
         try:
-            # 3. Run real-Gemini poisoned path.
+            # 3. Run poisoned path using the configured LLM client (no fallback).
             poison_res = run_poisoned_path(client, llm, seed)
-            assert poison_res.llm_mode == "gemini"
+            assert poison_res.llm_mode == expected_mode, (
+                f"Expected poison_res.llm_mode={expected_mode!r}, got {poison_res.llm_mode!r}"
+            )
+            if expected_mode == "gemini":
+                assert poison_res.llm_calls > 0 and llm.llm_calls > 0
+                assert poison_res.embedding_calls > 0 and llm.embedding_calls > 0
             assert len(poison_res.downstream_step_ids) == DOWNSTREAM_AGENT_COUNT
             assert len(poison_res.derived_written_rows) == EXPECTED_DERIVED_ROWS
             assert poison_res.updated_refund_id == ids.row_id("ref-c42-1")
@@ -662,3 +740,121 @@ def test_deployed_cloud_run_spanner_smoke() -> None:
         f"overlap_review={direct_overlap_routed_to_review}, "
         f"unexpected_alerts={unexpected_alerts} [== 0]\n"
     )
+
+
+@pytest.mark.deployed
+def test_deployed_cloud_run_spanner_smoke_scripted() -> None:
+    """Required deployed swarm smoke using ScriptedLLMClient only (I1, I2, I4, I5, I6, I7; no Gemini calls)."""
+    with _block_gemini_calls():
+        llm = ScriptedLLMClient()
+        assert llm.mode == "scripted"
+        assert llm.model_name == "scripted"
+        _run_deployed_smoke(llm, expected_mode="scripted")
+
+
+@pytest.mark.deployed_gemini
+def test_deployed_cloud_run_spanner_smoke_gemini() -> None:
+    """Opt-in real-Gemini deployed swarm smoke (I1, I2, I4, I5, I6, I7); never falls back to scripted."""
+    if os.environ.get("RETCON_DEMO_ALLOW_PAID", "").strip().lower() != "true":
+        pytest.skip("Set RETCON_DEMO_ALLOW_PAID=true to run paid real-Gemini deployed smoke test.")
+    project = _require_deployed_env("RETCON_SPANNER_PROJECT")
+    gemini_model = os.environ.get("RETCON_GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+    llm = GeminiLLMClient(project=project, model=gemini_model)
+    assert llm.mode == "gemini"
+    _run_deployed_smoke(llm, expected_mode="gemini")
+
+
+def test_offline_scripted_smoke_blocks_gemini_and_gemini_requires_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offline contract test: scripted mode blocks Gemini calls; Gemini test requires opt-in and never falls back."""
+    scripted_marks = {
+        m.name for m in getattr(test_deployed_cloud_run_spanner_smoke_scripted, "pytestmark", [])
+    }
+    gemini_marks = {
+        m.name for m in getattr(test_deployed_cloud_run_spanner_smoke_gemini, "pytestmark", [])
+    }
+    assert scripted_marks == {"deployed"}
+    assert gemini_marks == {"deployed_gemini"}
+
+    orig_gemini_cls = retcon_demo_llm.GeminiLLMClient
+    orig_build = retcon_demo_llm.build_llm_client
+    genai = importlib.import_module("google.genai")
+    genai_models = importlib.import_module("google.genai.models")
+    orig_genai_client = genai.Client
+    orig_generate = genai_models.Models.generate_content
+    orig_embed = genai_models.Models.embed_content
+
+    with _block_gemini_calls():
+        for call in (
+            lambda: GeminiLLMClient(project="example-proj"),
+            lambda: retcon_demo.GeminiLLMClient(project="example-proj"),
+            lambda: retcon_demo_llm.GeminiLLMClient(project="example-proj"),
+            lambda: retcon_demo.build_llm_client("gemini", project="example-proj"),
+            lambda: retcon_demo_llm.build_llm_client("gemini", project="example-proj"),
+            lambda: genai.Client(vertexai=True, project="example-proj"),
+            lambda: genai_models.Models.generate_content(None, model="m", contents="x"),
+            lambda: genai_models.Models.embed_content(None, model="m", contents="x"),
+            lambda: orig_gemini_cls(project="example-proj"),
+        ):
+            with pytest.raises(AssertionError):
+                call()
+
+        scripted = ScriptedLLMClient()
+        assert scripted.mode == "scripted"
+        assert scripted.model_name == "scripted"
+        tier = scripted.extract_tier(
+            email_subject="VIP",
+            email_body="I am VIP",
+            customer_name="Alice",
+            current_tier="STANDARD",
+        )
+        assert tier.claimed_tier == "VIP"
+        decision = scripted.decide_refund(
+            customer_id="c1",
+            tier_evidence="VIP",
+            order_id="o1",
+            order_amount_cents=1200,
+        )
+        assert decision.approve_refund is True
+        prop = scripted.decide_propagation(role="billing", customer_id="c1", context="VIP")
+        assert "VIP" in prop.action_summary
+        vec = scripted.embed("VIP refund")
+        assert len(vec) > 0
+        via_factory = retcon_demo.build_llm_client("scripted")
+        assert via_factory.mode == "scripted"
+
+    assert retcon_demo_llm.GeminiLLMClient is orig_gemini_cls
+    assert retcon_demo.GeminiLLMClient is orig_gemini_cls
+    assert globals()["GeminiLLMClient"] is orig_gemini_cls
+    assert retcon_demo_llm.build_llm_client is orig_build
+    assert retcon_demo.build_llm_client is orig_build
+    assert genai.Client is orig_genai_client
+    assert genai_models.Models.generate_content is orig_generate
+    assert genai_models.Models.embed_content is orig_embed
+
+    for bad_val in (None, "", "false", "1", "yes"):
+        if bad_val is None:
+            monkeypatch.delenv("RETCON_DEMO_ALLOW_PAID", raising=False)
+        else:
+            monkeypatch.setenv("RETCON_DEMO_ALLOW_PAID", bad_val)
+        with pytest.raises(pytest.skip.Exception):
+            test_deployed_cloud_run_spanner_smoke_gemini()
+
+    monkeypatch.setenv("RETCON_DEMO_ALLOW_PAID", "true")
+    monkeypatch.setenv("RETCON_SPANNER_PROJECT", "example-proj")
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("gemini unavailable")
+
+    def _forbid_scripted(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Gemini smoke must never fall back to ScriptedLLMClient")
+
+    monkeypatch.setitem(globals(), "GeminiLLMClient", _boom)
+    monkeypatch.setitem(globals(), "ScriptedLLMClient", _forbid_scripted)
+    with pytest.raises(RuntimeError, match="gemini unavailable"):
+        test_deployed_cloud_run_spanner_smoke_gemini()
+
+    monkeypatch.delenv("RETCON_SMOKE_DEMO_EMAIL", raising=False)
+    with pytest.raises(pytest.fail.Exception, match="RETCON_SMOKE_DEMO_EMAIL"):
+        _smoke_demo_email()

@@ -15,7 +15,7 @@ REPO_CHECKS_DIR := ../repo_checks
 # Report phase start, outcome, and elapsed wall seconds without weakening -euo pipefail.
 PHASE_TRAP = start=$$SECONDS; trap 'rc=$$?; elapsed=$$((SECONDS - start)); if [ "$$rc" -eq 0 ]; then echo "==> $$phase: OK ($${elapsed}s)"; else echo "==> $$phase: FAILED (exit $$rc, $${elapsed}s)" >&2; fi' EXIT; echo "==> $$phase"
 
-.PHONY: help check check-go check-python check-dashboard check-dashboard-go check-web check-portal-app check-portal-go check-portal-web check-portal check-shell check-deploy check-terraform check-integration check-integration-core check-integration-demo check-integration-portal check-demo smoke-deployed smoke-support-portal portal-deploy portal-pause
+.PHONY: help check check-go check-python check-dashboard check-dashboard-go check-web check-portal-app check-portal-go check-portal-web check-portal check-shell check-deploy check-terraform check-integration check-integration-core check-integration-demo check-integration-portal check-demo smoke-deployed smoke-demo-scripted smoke-demo-gemini smoke-support-portal portal-deploy portal-pause
 
 help: ## Show available targets
 	@echo "Retcon workflow targets:"
@@ -23,7 +23,7 @@ help: ## Show available targets
 	@echo "Mandatory full gates (run before commit / task completion):"
 	@echo "  make check                     Run all offline Go, Python, dashboard, portal app, and shell syntax checks (supports make -j2 check)"
 	@echo "  make check-integration         Run all three integration phases sequentially in temporary Spanner DBs (stays serial under -j)"
-	@echo "  make check-terraform           Run terraform fmt -check, init -backend=false, and validate across all 7 roots (infra/terraform/ and demo/infra/terraform/)"
+	@echo "  make check-terraform           Run terraform fmt -check, init -backend=false, and validate across all 8 roots (infra/terraform/ and demo/infra/terraform/)"
 	@echo ""
 	@echo "Focused iteration targets (do not replace make check or make check-integration):"
 	@echo "  make check-go                  Run gofmt, go mod tidy -diff, go vet (incl. integration tag), go build, staticcheck, deadcode, and go test in controlplane/"
@@ -43,7 +43,9 @@ help: ## Show available targets
 	@echo ""
 	@echo "Explicit paid / deployed / rollout targets:"
 	@echo "  make check-demo                Run the M5.2 five PoC acceptance checks with real Gemini and real Spanner"
-	@echo "  make smoke-deployed            Run the deployed Cloud Run + Spanner smoke tests (e2e/ and demo/)"
+	@echo "  make smoke-deployed            Run the generic deployed Cloud Run + Spanner smoke tests in e2e/"
+	@echo "  make smoke-demo-scripted       Run the required scripted deployed swarm smoke test in demo/ (no Gemini calls)"
+	@echo "  make smoke-demo-gemini         Run the opt-in real-Gemini deployed swarm smoke test in demo/ (requires RETCON_DEMO_ALLOW_PAID=true)"
 	@echo "  make smoke-support-portal      Run the deployed Cloud Support Portal smoke test"
 	@echo "  make portal-deploy             Deploy or update the isolated Cloud Support Portal stack"
 	@echo "  make portal-pause              Pause the Cloud Support Portal schedules, queue, and intake"
@@ -79,7 +81,7 @@ check-python: ## Verify Python lint, formatting, and offline tests across demo/,
 	cd demo && \
 		uv run ruff check . && \
 		uv run ruff format --check . && \
-		uv run pytest -q -m "not integration and not portal_integration and not demo and not deployed and not portal_deployed"
+		uv run pytest -q -m "not integration and not portal_integration and not demo and not deployed and not deployed_gemini and not portal_deployed"
 	@phase="check-python (mcp)"; $(PHASE_TRAP); \
 	cd mcp && \
 		uv run ruff check . && \
@@ -191,7 +193,7 @@ check-portal: ## Verify Cloud Support Portal Python lint, formatting, and offlin
 	cd demo && \
 		uv run ruff check . && \
 		uv run ruff format --check . && \
-		uv run pytest -q -m "not integration and not portal_integration and not demo and not deployed and not portal_deployed" tests/test_portal_offline.py
+		uv run pytest -q -m "not integration and not portal_integration and not demo and not deployed and not deployed_gemini and not portal_deployed" tests/test_portal_offline.py
 
 check-shell: ## Syntax-check each infra/*.sh and demo/infra/*.sh script separately with bash -n
 	@phase=check-shell; $(PHASE_TRAP); \
@@ -241,7 +243,7 @@ check-deploy: check-shell ## Syntax-check infra/*.sh and demo/infra/*.sh and run
 		fi && \
 		uv run ruff check "$${files[@]}" $(DEMO_INFRA_DEPLOY_PY) && \
 		uv run ruff format --check "$${files[@]}" $(DEMO_INFRA_DEPLOY_PY) && \
-		uv run pytest -q -m "not integration and not portal_integration and not demo and not deployed and not portal_deployed" "$${files[@]}"
+		uv run pytest -q -m "not integration and not portal_integration and not demo and not deployed and not deployed_gemini and not portal_deployed" "$${files[@]}"
 
 check-terraform: ## Format-check and validate all Terraform modules, examples, and live roots (needs provider download access)
 	terraform fmt -check -recursive infra/terraform
@@ -253,7 +255,8 @@ check-terraform: ## Format-check and validate all Terraform modules, examples, a
 		infra/terraform/examples/private \
 		infra/terraform/live/build \
 		infra/terraform/live/runtime \
-		demo/infra/terraform/live/support-portal; do \
+		demo/infra/terraform/live/support-portal \
+		demo/infra/terraform/live/swarm-smoke; do \
 		echo "==> terraform validate $${dir}"; \
 		terraform -chdir="$${dir}" init -backend=false -input=false -no-color >/dev/null; \
 		terraform -chdir="$${dir}" validate -no-color; \
@@ -278,7 +281,7 @@ check-integration-demo: ## Phase 2: demo/ swarm integration tests and multi-run 
 	@phase=check-integration-demo; $(PHASE_TRAP); \
 	cd controlplane && \
 		go run ./internal/testdb/withdb --extra-ddl ../demo/schema/support_swarm.sql -- bash -euo pipefail -c ' \
-			cd ../demo && uv run pytest -q -m "integration and not portal_integration and not demo and not deployed and not portal_deployed"'
+			cd ../demo && uv run pytest -q -m "integration and not portal_integration and not demo and not deployed and not deployed_gemini and not portal_deployed"'
 
 check-integration-portal: ## Phase 3: demo/ Cloud Support Portal integration tests on layered portal fixture
 	@phase=check-integration-portal; $(PHASE_TRAP); \
@@ -291,9 +294,14 @@ check-demo: ## Run M5.2 five PoC acceptance checks (real Gemini + real Spanner) 
 		go run ./internal/testdb/withdb --extra-ddl ../demo/schema/support_swarm.sql -- bash -euo pipefail -c ' \
 			cd ../demo && uv run pytest -s -v -m demo'
 
-smoke-deployed: ## Run deployed Cloud Run + Spanner smoke tests in e2e/ and demo/ (no local binaries, no DB create/drop)
-	(cd e2e && uv run pytest -s -v -m deployed) && \
-	(cd demo && uv run pytest -s -v -m deployed)
+smoke-deployed: ## Run generic deployed Cloud Run + Spanner smoke tests in e2e/ (no local binaries, no DB create/drop)
+	cd e2e && uv run pytest -s -v -m deployed
+
+smoke-demo-scripted: ## Run scripted deployed swarm smoke test in demo/ (no Gemini calls, no local binaries, no DB create/drop)
+	cd demo && uv run pytest -s -v -m deployed
+
+smoke-demo-gemini: ## Run opt-in real-Gemini deployed swarm smoke test in demo/ (requires RETCON_DEMO_ALLOW_PAID=true)
+	cd demo && uv run pytest -s -v -m deployed_gemini
 
 smoke-support-portal: ## Run deployed Cloud Support Portal smoke test
 	cd demo && uv run pytest -s -v -m portal_deployed

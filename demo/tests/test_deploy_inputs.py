@@ -873,6 +873,24 @@ def test_portal_fails_without_demo_tree_while_runtime_succeeds(
     )
     assert proc.returncode == 2, (proc.returncode, proc.stderr)
 
+    # Platform deploy_inputs.py rejects real protected portal stack name with exit 2.
+    proc_di = subprocess.run(
+        [
+            sys.executable,
+            str(DEPLOY_INPUTS_SRC),
+            "fingerprint",
+            "--repo-root",
+            str(repo),
+            "--stack",
+            "support-portal",
+        ],
+        env=_clean_env(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_di.returncode == 2, (proc_di.returncode, proc_di.stderr)
+
 
 @pytest.mark.parametrize(
     ("target", "kind", "fail_portal", "fail_runtime", "match"),

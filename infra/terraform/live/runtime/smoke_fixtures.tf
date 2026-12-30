@@ -1,6 +1,5 @@
 # Optional smoke-test fixtures (gated by var.smoke_fixtures = true):
 # - Spanner-less service account <prefix>-smoke-agent (bound to mcp-smoke-* on DB A)
-# - Spanner-less service account <prefix>-smoke-demo (bound to M5 demo smoke agents on DB A)
 # - Spanner-less service account <prefix>-smoke-bf (bound to smoke-multidb-a on DB A and
 #   brownfield/multi-DB agents on DB B)
 # - Secondary authenticated Cloud Run service <prefix>-mcp-b pinned to var.mcp_database_id_b
@@ -8,39 +7,12 @@
 locals {
   # Deterministic plan-time emails so for_each on mcp_invokers is known during plan.
   smoke_agent_email = "${var.name_prefix}-smoke-agent@${var.project_id}.iam.gserviceaccount.com"
-  smoke_demo_email  = "${var.name_prefix}-smoke-demo@${var.project_id}.iam.gserviceaccount.com"
   smoke_bf_email    = "${var.name_prefix}-smoke-bf@${var.project_id}.iam.gserviceaccount.com"
 
   smoke_agent_bindings = var.smoke_fixtures ? {
     "serviceAccount:${local.smoke_agent_email}" = {
       agents = ["mcp-smoke-*"]
       kinds  = ["AGENT"]
-    }
-    "serviceAccount:${local.smoke_demo_email}" = {
-      agents = [
-        "demo-importer",
-        "agent-07",
-        "agent-08",
-        "agent-09",
-        "agent-10",
-        "agent-11",
-        "agent-12",
-        "agent-13",
-        "agent-14",
-        "agent-15",
-        "agent-16",
-        "agent-17",
-        "agent-18",
-        "agent-19",
-        "agent-20",
-        "agent-21",
-        "healthy-??",
-        "human-ops-1",
-        "human-ops-2",
-        "c5-importer",
-        "c5-poison-agent",
-      ]
-      kinds = ["AGENT", "HUMAN", "IMPORT"]
     }
     "serviceAccount:${local.smoke_bf_email}" = {
       agents = ["smoke-multidb-a"]
@@ -90,23 +62,6 @@ resource "google_service_account_iam_member" "smoke_agent_token_creator" {
   for_each = var.smoke_fixtures ? toset(var.coordinator_invokers) : toset([])
 
   service_account_id = google_service_account.smoke_agent[0].name
-  role               = "roles/iam.serviceAccountTokenCreator"
-  member             = each.value
-}
-
-# Spanner-less demo smoke-test service account (bound to M5 demo agents above; zero Spanner IAM).
-resource "google_service_account" "smoke_demo" {
-  count = var.smoke_fixtures ? 1 : 0
-
-  project      = var.project_id
-  account_id   = "${var.name_prefix}-smoke-demo"
-  display_name = "Retcon Smoke Demo Agent (No Spanner IAM)"
-}
-
-resource "google_service_account_iam_member" "smoke_demo_token_creator" {
-  for_each = var.smoke_fixtures ? toset(var.coordinator_invokers) : toset([])
-
-  service_account_id = google_service_account.smoke_demo[0].name
   role               = "roles/iam.serviceAccountTokenCreator"
   member             = each.value
 }

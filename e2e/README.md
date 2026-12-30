@@ -29,7 +29,7 @@ The integration and deployed suites exercise `retcon-mcp`, the support swarm and
 
 - [test_multi_run_isolation.py](../demo/tests/test_multi_run_isolation.py) (`@pytest.mark.integration`) — Runs the scripted scenario twice in the same database with Run 1's `agent-07` flagged/quarantined in between, verifying Run 2 starts fresh conversations and commits cleanly. Runs in `make check-integration`.
 - [test_m5_2_demo_acceptance.py](../demo/tests/test_m5_2_demo_acceptance.py) (`@pytest.mark.demo`) — **M5.2** automated verification of all five PoC acceptance checks from [docs/design.md](../docs/design.md) §8 using real Vertex AI Gemini (`gemini-3.8-flash` + `gemini-embedding-001`) and real Cloud Spanner. Runs via `make check-demo`.
-- [test_deployed_smoke.py](../demo/tests/test_deployed_smoke.py) (`@pytest.mark.deployed`) — MVP smoke test against deployed Cloud Run `coordinator`, real Cloud Spanner, and real Vertex AI Gemini. Starts no local binaries and never creates or drops a database. Runs via `make smoke-deployed`.
+- [test_deployed_smoke.py](../demo/tests/test_deployed_smoke.py) — deployed swarm tests against real authenticated Cloud Run and Spanner. `make smoke-demo-scripted` uses `deployed`; the distinct opt-in `make smoke-demo-gemini` uses `deployed_gemini`.
 - [test_m10_portal.py](../demo/tests/test_m10_portal.py) (`@pytest.mark.portal_deployed`) — **M10/M13.3** isolated portal smoke checks for unauthenticated rejection, controller-owned seed and reconcile authorization, and paid end-to-end case execution through Cloud Tasks, Gemini workers and MCP, including idempotent human resolution (**I1–I3, I8, I13**).
 
 ## Running
@@ -45,7 +45,7 @@ make check
 # Or run independent offline groups concurrently (no shared writes):
 make -j2 check
 
-# Validate all seven Terraform configurations (requires provider download access)
+# Validate all eight Terraform configurations (requires provider download access)
 make check-terraform
 
 # After the cloud preflight below: three sequential phases, even under -j
@@ -76,9 +76,9 @@ For the five M5.2 acceptance checks, `make check-demo` uses a fresh temporary da
 
 ## Deployed smoke tests
 
-Both targets **mutate live data** and neither provisions nor drops databases. Use only [isolated run-owned stacks](../infra/README.md#isolated-run-owned-verification-stacks-m132m136). Verify serving revisions against the built digests before testing. Keep all credentials and tokens private.
+These targets **mutate live data** but do not provision or drop databases. Use separate shells for the standalone runtime, swarm fixture and portal. A skipped check is not a pass. Use only [isolated run-owned stacks](../infra/README.md#isolated-run-owned-verification-stacks-m132m136). Verify serving revisions against the built digests before testing. Keep all credentials and tokens private.
 
-After deployment, read outputs with the wrapper's root-specific `TF_DATA_DIR`, not the default workspace. The runtime and portal roots live in separate trees (`infra/terraform/live/runtime` and `demo/infra/terraform/live/support-portal`), while `deploy_tf_data_dir` still keys on the root name (`runtime` or `support-portal`). In the same shell with the verified bucket and isolated `RETCON_TFSTATE_PREFIX`, set `root` to `runtime` or `support-portal` as appropriate:
+For the runtime and portal, read outputs with the wrapper's root-specific `TF_DATA_DIR`, not the default workspace. The runtime and portal roots live in separate trees (`infra/terraform/live/runtime` and `demo/infra/terraform/live/support-portal`), while `deploy_tf_data_dir` still keys on the root name (`runtime` or `support-portal`). In the same shell with the verified bucket and isolated `RETCON_TFSTATE_PREFIX`, set `root` to `runtime` or `support-portal` as appropriate:
 
 ```bash
 (
@@ -99,16 +99,23 @@ After deployment, read outputs with the wrapper's root-specific `TF_DATA_DIR`, n
 
 ### Runtime — `make smoke-deployed`
 
-This target runs the `deployed` tests in `e2e/` first, then the paid swarm test in `demo/`. It needs Vertex AI, Spanner, guard job execution and smoke service-account impersonation permissions. Keep the operator authorized to invoke both MCP endpoints but **unbound** to agent IDs for the I13 negative tests. Export the project and instance above, `RETCON_REGION`, a fresh `RETCON_ID_TOKEN` for the coordinator, and the following from the isolated runtime [outputs](../infra/terraform/live/runtime/outputs.tf):
+This target runs only the `deployed` tests in `e2e/` on the [neutral runtime fixture](schemas/runtime_smoke.example.yaml). It needs Spanner, guard job execution and smoke service-account impersonation permissions, not Vertex AI. Keep the operator authorized to invoke both MCP endpoints but **unbound** to agent IDs for the I13 negative tests. Export the project and instance above, `RETCON_REGION`, a fresh `RETCON_ID_TOKEN` for the coordinator, and the following from the isolated runtime [outputs](../infra/terraform/live/runtime/outputs.tf):
 
 | Environment | Source |
 | :--- | :--- |
-| `RETCON_DATABASE`, `RETCON_DATABASE_B` | Run-owned database names A (support swarm) and B (brownfield), also used as registry IDs |
+| `RETCON_DATABASE`, `RETCON_DATABASE_B` | Run-owned database names A (`Entities`, `EntityLinks`, `Records`) and B (brownfield), also used as registry IDs |
 | `RETCON_COORDINATOR_URL`, `RETCON_MCP_URL`, `RETCON_MCP_URL_B` | `coordinator_url`, `mcp_url`, `mcp_url_b` (distinct MCP services) |
 | `RETCON_GUARD_JOB` | `guard_job_names` entry for B |
-| `RETCON_SMOKE_AGENT_EMAIL`, `RETCON_SMOKE_DEMO_EMAIL`, `RETCON_SMOKE_BF_EMAIL` | `smoke_agent_email`, `smoke_demo_email`, `smoke_bf_email`; defaults would target the wrong prefix |
+| `RETCON_SMOKE_AGENT_EMAIL`, `RETCON_SMOKE_BF_EMAIL` | `smoke_agent_email`, `smoke_bf_email`; defaults would target the wrong prefix |
 
 The tests mint service-account tokens for the respective MCP audiences. If the operator token is audience-specific, supply separate `RETCON_OPERATOR_MCP_ID_TOKEN` and `RETCON_OPERATOR_MCP_ID_TOKEN_B` for the two MCP services.
+
+### Deployed swarm
+
+Use the [single-database swarm fixture](../demo/infra/README.md#isolated-swarm-smoke-fixture), not the runtime above. Read its [outputs](../demo/infra/terraform/live/swarm-smoke/outputs.tf) with the same backend and root-specific `TF_DATA_DIR` used for its reviewed apply. Export the verified `RETCON_SPANNER_PROJECT`. Map this stack's `spanner_instance`, `spanner_database`, `coordinator_url` and `mcp_url` outputs to `RETCON_SPANNER_INSTANCE`, `RETCON_DATABASE`, `RETCON_COORDINATOR_URL` and `RETCON_MCP_URL` respectively. Supply a fresh coordinator `RETCON_ID_TOKEN`. Set **`RETCON_SMOKE_DEMO_EMAIL`** from `smoke_demo_email` (required; no fallback). Use an authorized invoker with permission to mint an ID token for that caller and MCP audience.
+
+- `make smoke-demo-scripted` is required for deployment verification. Only model decisions are scripted; Gemini generation and embedding calls are blocked. The test still checks containment under 1,000 ms, healthy traffic, queued handoff cancellation, surgical undo, merge and review.
+- `RETCON_DEMO_ALLOW_PAID=true make smoke-demo-gemini` is a separate paid opt-in, requiring Vertex AI. Without opt-in it skips. It requires real generation and embedding calls and never substitutes the scripted client.
 
 ### Portal — `make smoke-support-portal`
 

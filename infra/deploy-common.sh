@@ -8,7 +8,7 @@
 DEPLOY_COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPLOY_PLAN_PY="${DEPLOY_COMMON_DIR}/deploy_plan.py"
 DEPLOY_INPUTS_PY="${DEPLOY_COMMON_DIR}/deploy_inputs.py"
-DEPLOY_CORE_KV_REGEX='^(EXPECTED_IMAGES_JSON|(PREVIEW|CURRENT|LIVE|CHANGED|EVAL|OUT)_[A-Z0-9_]+|TF_VAR_[a-z][a-z0-9_]*)$'
+DEPLOY_CORE_KV_REGEX='^(EXPECTED_IMAGES_JSON|(PREVIEW|CURRENT|LIVE|CHANGED|EVAL|OUT|OWNERSHIP)_[A-Z0-9_]+|TF_VAR_[a-z][a-z0-9_]*)$'
 DEPLOY_TMP_DIR=""
 DEPLOY_LAST_APPLY_CHANGED=false
 DEPLOY_LAST_PLAN_FILE=""
@@ -27,6 +27,20 @@ deploy_cleanup() {
 
 deploy_state_dir() {
   printf '%s\n' "${RETCON_DEPLOY_STATE_DIR:-${REPO_ROOT}/.retcon/deploy-state}"
+}
+
+deploy_resolve_path() {
+  local caller_pwd="$1" raw="$2"
+  [[ "${raw}" == /* ]] || raw="${caller_pwd}/${raw}"
+  python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "${raw}"
+}
+
+deploy_check_tf_var_conflict() {
+  local var_name="$1" was_set="$2" actual="$3" expected="$4"
+  if [[ "${was_set}" == true && "${actual}" != "${expected}" ]]; then
+    echo "Error: conflicting TF_VAR_${var_name} ('${actual}') does not match resolved value ('${expected}')." >&2
+    return 2
+  fi
 }
 
 # Reads strictly NUL-delimited KEY\0VALUE\0 pairs from a file without eval.
@@ -89,12 +103,12 @@ deploy_validate_state_prefix() {
     echo "Error: ${label} must match ^[A-Za-z0-9][A-Za-z0-9/_-]{0,254}$ with no leading/trailing slash, '//', or '..' (got '${prefix}')." >&2
     return 2
   fi
-  if [[ "${prefix}" == "retcon/build" ]]; then
-    echo "Error: ${label} must not target the shared 'retcon/build' state prefix." >&2
+  if [[ "${prefix}" == "retcon/build" || "${prefix}" == retcon/build/* || "retcon/build" == "${prefix}/"* ]]; then
+    echo "Error: ${label} must not target or overlap the shared 'retcon/build' state prefix (got '${prefix}')." >&2
     return 2
   fi
-  if [[ -n "${forbidden}" && "${prefix}" == "${forbidden}" ]]; then
-    echo "Error: ${label} must not target cross-stack state prefix '${forbidden}'." >&2
+  if [[ -n "${forbidden}" && ( "${prefix}" == "${forbidden}" || "${prefix}" == "${forbidden}/"* || "${forbidden}" == "${prefix}/"* ) ]]; then
+    echo "Error: ${label} must not target or overlap cross-stack state prefix '${forbidden}' (got '${prefix}')." >&2
     return 2
   fi
 }
@@ -141,6 +155,52 @@ deploy_check_state_bucket_exists() {
     echo "Run a full deployment first to initialize the backend: ${init_hint}" >&2
     return 1
   fi
+}
+
+deploy_check_state_prefix_absent() {
+  local project="$1" bucket="$2" prefix="$3" out_file err_file rc=0
+  out_file="$(mktemp "${DEPLOY_TMP_DIR}/gcs-ls-out.XXXXXX")"
+  err_file="$(mktemp "${DEPLOY_TMP_DIR}/gcs-ls-err.XXXXXX")"
+  gcloud storage ls "gs://${bucket}/${prefix%/}/**" --project="${project}" --quiet \
+    >"${out_file}" 2>"${err_file}" || rc=$?
+  if [[ "${rc}" -eq 0 ]]; then
+    if grep -q '[^[:space:]]' "${out_file}"; then
+      echo "Error: refusing to claim unowned backend 'gs://${bucket}/${prefix%/}/' — existing object(s) found:" >&2
+      head -n 10 "${out_file}" >&2
+      rm -f "${out_file}" "${err_file}"
+      return 1
+    fi
+    rm -f "${out_file}" "${err_file}"
+    return 0
+  fi
+  if ! grep -q '[^[:space:]]' "${out_file}" && grep -qi 'matched no objects' "${err_file}"; then
+    rm -f "${out_file}" "${err_file}"
+    return 0
+  fi
+  echo "Error: unable to verify absence of existing state under 'gs://${bucket}/${prefix%/}/' (gcloud exit ${rc}):" >&2
+  cat "${err_file}" >&2
+  rm -f "${out_file}" "${err_file}"
+  return 1
+}
+
+deploy_check_tf_state_empty() {
+  local dir="$1" label="$2" out_file err_file rc=0
+  out_file="$(mktemp "${DEPLOY_TMP_DIR}/tf-state-out.XXXXXX")"
+  err_file="$(mktemp "${DEPLOY_TMP_DIR}/tf-state-err.XXXXXX")"
+  terraform -chdir="${dir}" state list >"${out_file}" 2>"${err_file}" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "Error: terraform state list failed for ${label} (exit ${rc}):" >&2
+    cat "${err_file}" >&2
+    rm -f "${out_file}" "${err_file}"
+    return 1
+  fi
+  if grep -q '[^[:space:]]' "${out_file}"; then
+    echo "Error: refusing to apply reserved stack ${label} — Terraform state already contains resource(s):" >&2
+    head -n 10 "${out_file}" >&2
+    rm -f "${out_file}" "${err_file}"
+    return 1
+  fi
+  rm -f "${out_file}" "${err_file}"
 }
 
 deploy_ensure_state_bucket_and_iap() {
@@ -192,7 +252,8 @@ deploy_tf_read_outputs_file() {
 
 deploy_tf_plan_preview() {
   local dir="$1" label="$2" rc=0
-  terraform -chdir="${dir}" plan -detailed-exitcode -input=false || rc=$?
+  shift 2
+  terraform -chdir="${dir}" plan "$@" -detailed-exitcode -input=false || rc=$?
   if [[ "${rc}" -eq 0 ]]; then
     echo "Preview (${label}): no infrastructure changes."
   elif [[ "${rc}" -eq 2 ]]; then
@@ -203,18 +264,19 @@ deploy_tf_plan_preview() {
   fi
 }
 
-# Runs `terraform plan -detailed-exitcode` and `show -json` (when rc=2).
+# Runs `terraform plan [extra_args...] -detailed-exitcode` and `show -json` (when rc=2).
 # Sets DEPLOY_LAST_PLAN_HAS_CHANGES, DEPLOY_LAST_PLAN_FILE, DEPLOY_LAST_PLAN_JSON.
 # Returns 0 on rc 0 or 2; nonzero on plan/show error (cleaning temp files).
 deploy_tf_plan_capture() {
   local dir="$1" label="$2" plan_file plan_json rc=0
+  shift 2
   DEPLOY_LAST_PLAN_HAS_CHANGES=false
   DEPLOY_LAST_PLAN_FILE=""
   DEPLOY_LAST_PLAN_JSON=""
   plan_file="$(mktemp "${DEPLOY_TMP_DIR}/tfplan.XXXXXX")"
   plan_json="$(mktemp "${DEPLOY_TMP_DIR}/tfplan.json.XXXXXX")"
 
-  terraform -chdir="${dir}" plan -detailed-exitcode -out="${plan_file}" -input=false || rc=$?
+  terraform -chdir="${dir}" plan "$@" -detailed-exitcode -out="${plan_file}" -input=false || rc=$?
   if [[ "${rc}" -eq 0 ]]; then
     rm -f "${plan_file}" "${plan_json}"
     return 0
@@ -252,16 +314,15 @@ deploy_tf_plan_guarded() {
     DEPLOY_LAST_PLAN_JSON=""
     return 1
   fi
-  rm -f "${DEPLOY_LAST_PLAN_JSON}"
-  DEPLOY_LAST_PLAN_JSON=""
 
   if [[ -n "${deletions}" && "${allow_deletions}" != "true" ]]; then
     echo "Error: Terraform plan for ${label} includes resource deletion(s) or replacement(s):" >&2
     while IFS= read -r addr; do [[ -n "${addr}" ]] && echo "  - ${addr}" >&2; done <<< "${deletions}"
     echo "Review the plan above and re-run with --allow-deletions (or RETCON_ALLOW_DELETIONS=true) to proceed." >&2
-    rm -f "${DEPLOY_LAST_PLAN_FILE}"
+    rm -f "${DEPLOY_LAST_PLAN_FILE}" "${DEPLOY_LAST_PLAN_JSON}"
     DEPLOY_LAST_PLAN_HAS_CHANGES=false
     DEPLOY_LAST_PLAN_FILE=""
+    DEPLOY_LAST_PLAN_JSON=""
     return 1
   fi
 }
@@ -269,6 +330,8 @@ deploy_tf_plan_guarded() {
 deploy_tf_apply_saved() {
   local dir="$1" plan_file="$2"
   DEPLOY_LAST_APPLY_CHANGED=false
+  [[ -n "${DEPLOY_LAST_PLAN_JSON}" ]] && rm -f "${DEPLOY_LAST_PLAN_JSON}"
+  DEPLOY_LAST_PLAN_JSON=""
   [[ -n "${plan_file}" ]] || return 0
   if ! terraform -chdir="${dir}" apply -auto-approve -input=false "${plan_file}"; then
     rm -f "${plan_file}"

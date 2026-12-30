@@ -25,6 +25,7 @@ from retcon_e2e import load_manifest_named_queries
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLATFORM_MANIFEST = REPO_ROOT / "infra" / "retcon.example.yaml"
+RUNTIME_SMOKE_MANIFEST = REPO_ROOT / "e2e" / "schemas" / "runtime_smoke.example.yaml"
 
 
 @pytest.fixture(scope="module")
@@ -90,6 +91,83 @@ def test_generic_platform_manifest_registry_and_placeholders(retcon_cli: Path) -
         load_manifest_named_queries(
             database_id=doc["databases"][0]["id"],
             manifest_path=PLATFORM_MANIFEST,
+        )
+        == []
+    )
+
+
+def test_runtime_smoke_manifest_registry_and_queries(retcon_cli: Path) -> None:
+    """Contract test: neutral 2-DB runtime smoke manifest resolves placeholders with no workload tokens."""
+    assert RUNTIME_SMOKE_MANIFEST.is_file() and not RUNTIME_SMOKE_MANIFEST.is_symlink()
+    raw_text = RUNTIME_SMOKE_MANIFEST.read_text(encoding="utf-8")
+
+    base_env = {
+        "RETCON_SPANNER_PROJECT": "example-proj",
+        "RETCON_SPANNER_INSTANCE": "example-inst",
+        "RETCON_DATABASE": "primary-db",
+        "RETCON_DATABASE_B": "secondary-db",
+    }
+    res = _run_registry(retcon_cli, RUNTIME_SMOKE_MANIFEST, base_env)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout) == [
+        {
+            "id": "primary-db",
+            "project": "example-proj",
+            "instance": "example-inst",
+            "database": "primary-db",
+        },
+        {
+            "id": "secondary-db",
+            "project": "example-proj",
+            "instance": "example-inst",
+            "database": "secondary-db",
+        },
+    ]
+
+    for missing in base_env:
+        partial = {k: v for k, v in base_env.items() if k != missing}
+        failed = _run_registry(retcon_cli, RUNTIME_SMOKE_MANIFEST, partial)
+        assert failed.returncode != 0, missing
+        assert missing in failed.stderr
+
+    doc = yaml.safe_load(raw_text)
+    assert len(doc["databases"]) == 2
+    db_a, db_b = doc["databases"]
+    assert db_a["id"] == "${RETCON_DATABASE}"
+    assert [(t["name"], t["tracking"], t["policy"]) for t in db_a["tables"]] == [
+        ("Entities", "inline", "MVCC_RESTORE"),
+        ("EntityLinks", "inline", "MVCC_RESTORE"),
+        ("Records", "inline", "MVCC_RESTORE"),
+    ]
+    assert [(g["name"], g["mode"]) for g in db_a["guards"]] == [("record-velocity", "preview")]
+
+    queries_a = load_manifest_named_queries(
+        database_id=db_a["id"],
+        manifest_path=RUNTIME_SMOKE_MANIFEST,
+    )
+    assert [q.name for q in queries_a] == ["entity_links"]
+    q_links = queries_a[0]
+    assert q_links.enabled is True
+    assert q_links.max_rows == 200
+    assert [p["name"] for p in q_links.params] == ["eid"]
+    assert [s["table"] for s in q_links.sources] == ["Entities", "EntityLinks", "Entities"]
+
+    assert db_b["id"] == "${RETCON_DATABASE_B}"
+    assert [(t["name"], t["tracking"], t["policy"]) for t in db_b["tables"]] == [
+        ("Accounts", "inline", "DELTA_RECONCILE"),
+        ("AccountHolds", "inline", "MVCC_RESTORE"),
+        ("Transfers", "inline", "REVIEW_ALWAYS"),
+        ("ledger.LedgerEntries", "sidecar", "APPEND_REVERSAL"),
+        ("ledger.ComplianceTags", "sidecar", "READ_ONLY_TRACKED"),
+    ]
+    assert db_b["tables"][0]["clean_view"] is True
+    assert [(g["name"], g["mode"]) for g in db_b["guards"]] == [
+        ("negative-balance-guard", "contain")
+    ]
+    assert (
+        load_manifest_named_queries(
+            database_id=db_b["id"],
+            manifest_path=RUNTIME_SMOKE_MANIFEST,
         )
         == []
     )

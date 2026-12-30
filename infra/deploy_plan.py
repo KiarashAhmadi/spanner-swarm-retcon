@@ -11,6 +11,8 @@ primitives with explicit validated specs.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -40,6 +42,9 @@ CORE_ALLOWED_OUTPUT_KEYS = frozenset(
         "EVAL_BUILD_CSV",
         "EVAL_REASONS",
         "OUT_DASHBOARD_URL",
+        "OWNERSHIP_EXISTS",
+        "OWNERSHIP_PATH",
+        "OWNERSHIP_STATUS",
         "TF_VAR_controlplane_image",
         "TF_VAR_dashboard_image",
         "TF_VAR_mcp_image",
@@ -141,9 +146,19 @@ def load_json(path: str) -> Any:
         raise ValueError(f"cannot load JSON from {path}: {exc}") from exc
 
 
-def atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
+def atomic_write_json(
+    path: Path, payload: Any, mode: int = 0o600, *, dir_mode: int | None = None
+) -> None:
     """Atomically write compact JSON to ``path`` with ``fsync`` and ``mode``."""
+    if path.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {path}")
+    if path.parent.is_symlink():
+        raise ValueError(f"refusing to write inside symlink directory: {path.parent}")
+    if path.parent.exists() and not path.parent.is_dir():
+        raise ValueError(f"parent path is not a directory: {path.parent}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    if dir_mode is not None:
+        os.chmod(path.parent, dir_mode)
     data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -871,6 +886,1058 @@ def run_check_incremental(
     return 0 if ok else 1
 
 
+OWNERSHIP_SCHEMA_VERSION = 1
+OWNERSHIP_STATUSES = frozenset({"reserved", "active", "destroying"})
+_OWNERSHIP_TOP_KEYS = frozenset(
+    {
+        "schema_version",
+        "stack",
+        "project",
+        "instance",
+        "region",
+        "root",
+        "bucket",
+        "state_prefix",
+        "name_prefix",
+        "databases",
+        "extras",
+        "status",
+        "timestamps",
+    }
+)
+_OWNERSHIP_DB_KEYS = frozenset({"id", "project", "instance", "database"})
+_OWNERSHIP_TS_KEYS = frozenset({"created_at", "updated_at", "activated_at", "destroying_at"})
+_STACK_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+_STATE_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_-]{0,254}$")
+_NAME_PREFIX_RE = re.compile(r"^[a-z][a-z0-9-]{0,14}$")
+_TOKEN_RE = re.compile(r"^[^\s\x00-\x1f\x7f]+$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_SA_PATH_RE = re.compile(
+    r"^projects/([^/]+)/serviceAccounts/([^/@]+)@([^/]+)\.iam\.gserviceaccount\.com$"
+)
+_SA_EMAIL_RE = re.compile(r"^([^/@]+)@([^/]+)\.iam\.gserviceaccount\.com$")
+_LOC_PATH_RE = re.compile(r"^projects/([^/]+)/locations/([^/]+)/(services|jobs|queues)/([^/]+)$")
+_FORBIDDEN_ISOLATED_RESOURCE_TYPES = frozenset(
+    {
+        "google_spanner_database",
+        "google_spanner_instance",
+        "google_storage_bucket",
+        "google_artifact_registry_repository",
+    }
+)
+_REGIONAL_RESOURCE_TYPES = frozenset(
+    {
+        "google_cloud_run_v2_service",
+        "google_cloud_run_v2_job",
+        "google_cloud_run_v2_service_iam_member",
+        "google_cloud_run_v2_service_iam_binding",
+        "google_cloud_run_v2_job_iam_member",
+        "google_cloud_run_v2_job_iam_binding",
+        "google_iap_web_cloud_run_service_iam_member",
+        "google_iap_web_cloud_run_service_iam_binding",
+        "google_cloud_tasks_queue",
+        "google_cloud_tasks_queue_iam_member",
+        "google_cloud_tasks_queue_iam_binding",
+        "google_cloud_scheduler_job",
+    }
+)
+_PREFIXED_NAME_RESOURCE_TYPES = frozenset(
+    {
+        "google_cloud_run_v2_service",
+        "google_cloud_run_v2_job",
+        "google_cloud_run_v2_service_iam_member",
+        "google_cloud_run_v2_service_iam_binding",
+        "google_cloud_run_v2_job_iam_member",
+        "google_cloud_run_v2_job_iam_binding",
+        "google_cloud_scheduler_job",
+    }
+)
+_QUEUE_RESOURCE_TYPES = frozenset(
+    {
+        "google_cloud_tasks_queue",
+        "google_cloud_tasks_queue_iam_member",
+        "google_cloud_tasks_queue_iam_binding",
+    }
+)
+_PROJECT_ONLY_RESOURCE_TYPES = frozenset(
+    {
+        "google_monitoring_alert_policy",
+        "google_project_service",
+        "google_project_iam_member",
+        "google_project_iam_binding",
+    }
+)
+_PLAN_ALLOWED_STATUSES = {
+    "deploy": frozenset({"reserved", "active"}),
+    "pause": frozenset({"active"}),
+    "destroy": frozenset({"active", "destroying"}),
+}
+
+
+def _utc_now() -> str:
+    return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _validate_token(raw: Any, label: str, *, allow_slash: bool = False) -> str:
+    if not isinstance(raw, str) or not _TOKEN_RE.fullmatch(raw):
+        raise ValueError(f"{label} must be a non-empty string without whitespace/control chars.")
+    if not allow_slash and "/" in raw:
+        raise ValueError(f"{label} must not contain '/': {raw!r}.")
+    return raw
+
+
+def _validate_rel_posix_root(raw: Any) -> str:
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or _CTRL_RE.search(raw)
+        or "\\" in raw
+        or raw.startswith("/")
+        or raw.endswith("/")
+        or "//" in raw
+        or any(seg in ("", ".", "..") for seg in raw.split("/"))
+    ):
+        raise ValueError(f"root must be a normalized repo-relative POSIX path, got {raw!r}.")
+    return raw
+
+
+def _prefixes_overlap(a: str, b: str) -> bool:
+    return a == b or a.startswith(f"{b}/") or b.startswith(f"{a}/")
+
+
+def _validate_state_prefix(raw: Any, label: str = "state_prefix") -> str:
+    if (
+        not isinstance(raw, str)
+        or not _STATE_PREFIX_RE.fullmatch(raw)
+        or raw.endswith("/")
+        or "//" in raw
+        or ".." in raw.split("/")
+    ):
+        raise ValueError(f"{label} is invalid: {raw!r}.")
+    if _prefixes_overlap(raw, "retcon/build"):
+        raise ValueError(
+            f"{label} must not target or overlap the shared 'retcon/build' state prefix."
+        )
+    return raw
+
+
+def normalize_ownership_databases(
+    raw: Any, default_project: str, *, strict_keys: bool = False
+) -> list[dict[str, str]]:
+    """Normalize and validate registry database entries sorted by logical ``id``."""
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("databases must be a non-empty JSON array.")
+    seen_ids: set[str] = set()
+    seen_phys: set[tuple[str, str, str]] = set()
+    out: list[dict[str, str]] = []
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            raise TypeError(f"databases[{idx}] must be an object.")
+        if strict_keys:
+            if set(entry) != _OWNERSHIP_DB_KEYS:
+                raise ValueError(
+                    f"databases[{idx}] keys must be {sorted(_OWNERSHIP_DB_KEYS)}, "
+                    f"got {sorted(entry)}."
+                )
+            proj_raw = entry["project"]
+        else:
+            proj_raw = entry.get("project")
+            if proj_raw is None or proj_raw == "":
+                proj_raw = default_project
+        db_id = _validate_token(entry.get("id"), f"databases[{idx}].id")
+        proj = _validate_token(proj_raw, f"databases[{idx}].project")
+        inst = _validate_token(entry.get("instance"), f"databases[{idx}].instance")
+        db_name = _validate_token(entry.get("database"), f"databases[{idx}].database")
+        if db_id in seen_ids:
+            raise ValueError(f"duplicate logical database id {db_id!r} in databases.")
+        phys = (proj, inst, db_name)
+        if phys in seen_phys:
+            raise ValueError(
+                f"duplicate physical database {proj}/{inst}/{db_name} in databases "
+                "(ambiguous logical alias)."
+            )
+        seen_ids.add(db_id)
+        seen_phys.add(phys)
+        out.append({"id": db_id, "project": proj, "instance": inst, "database": db_name})
+    out.sort(key=lambda d: d["id"])
+    return out
+
+
+def _normalize_extras(raw: Any, label: str = "extras") -> dict[str, str | int | bool | None]:
+    if not isinstance(raw, dict):
+        raise TypeError(f"{label} must be a JSON object.")
+    out: dict[str, str | int | bool | None] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k or _CTRL_RE.search(k):
+            raise ValueError(f"{label} key must be a non-empty string without control chars.")
+        if v is not None and not isinstance(v, (str, int, bool)):
+            raise ValueError(
+                f"{label}[{k!r}] must be a string, int, bool, or null, got {type(v).__name__}."
+            )
+        out[k] = v
+    return out
+
+
+def _strict_val_eq(a: Any, b: Any) -> bool:
+    return type(a) is type(b) and bool(a == b)
+
+
+def _validate_forbids(
+    state_prefix: str,
+    name_prefix: str,
+    databases: Sequence[Mapping[str, str]],
+    forbid_prefixes: Collection[str],
+    forbid_name_prefixes: Collection[str],
+    forbid_databases: Collection[str],
+) -> None:
+    for fp in ("retcon/build", *forbid_prefixes):
+        if _prefixes_overlap(state_prefix, fp):
+            raise ValueError(f"state_prefix {state_prefix!r} overlaps forbidden prefix {fp!r}.")
+    if name_prefix in set(forbid_name_prefixes):
+        raise ValueError(f"name_prefix {name_prefix!r} is forbidden.")
+    bad_dbs = set(forbid_databases)
+    for d in databases:
+        if d["id"] in bad_dbs or d["database"] in bad_dbs:
+            raise ValueError(f"database target {d['id']!r} ({d['database']!r}) is forbidden.")
+
+
+def ownership_record_path(
+    state_dir: str, stack: str, bucket: str, state_prefix: str, ownership_file: str = ""
+) -> Path:
+    """Compute the absolute ownership record path without creating directories."""
+    if not isinstance(stack, str) or not _STACK_RE.fullmatch(stack):
+        raise ValueError(f"stack must match {_STACK_RE.pattern}, got {stack!r}.")
+    _validate_token(bucket, "bucket")
+    _validate_state_prefix(state_prefix)
+    if ownership_file:
+        return Path(os.path.abspath(ownership_file))
+    digest = hashlib.sha256(f"{bucket}\x00{state_prefix}".encode()).hexdigest()[:16]
+    return Path(os.path.abspath(state_dir)) / "ownership" / f"{stack}-{digest}.json"
+
+
+def _ownership_dir(state_dir: str) -> Path:
+    return Path(os.path.abspath(state_dir)) / "ownership"
+
+
+def validate_ownership_record(data: Any, label: str) -> dict[str, Any]:
+    """Strictly validate a parsed ownership record JSON object."""
+    if not isinstance(data, dict):
+        raise TypeError(f"{label}: ownership record must be a JSON object.")
+    if set(data) != _OWNERSHIP_TOP_KEYS:
+        raise ValueError(
+            f"{label}: ownership record keys must be {sorted(_OWNERSHIP_TOP_KEYS)}, "
+            f"got {sorted(data)}."
+        )
+    sv = data["schema_version"]
+    if type(sv) is not int or sv != OWNERSHIP_SCHEMA_VERSION:
+        raise ValueError(f"{label}: unsupported schema_version {sv!r}.")
+    stack = data["stack"]
+    if not isinstance(stack, str) or not _STACK_RE.fullmatch(stack):
+        raise ValueError(f"{label}: invalid stack {stack!r}.")
+    project = _validate_token(data["project"], f"{label}.project")
+    inst_raw = data["instance"]
+    if not isinstance(inst_raw, str):
+        raise TypeError(f"{label}: instance must be a string.")
+    instance = "" if inst_raw == "" else _validate_token(inst_raw, f"{label}.instance")
+    region = _validate_token(data["region"], f"{label}.region")
+    root = _validate_rel_posix_root(data["root"])
+    bucket = _validate_token(data["bucket"], f"{label}.bucket")
+    state_prefix = _validate_state_prefix(data["state_prefix"], f"{label}.state_prefix")
+    name_prefix = data["name_prefix"]
+    if not isinstance(name_prefix, str) or not _NAME_PREFIX_RE.fullmatch(name_prefix):
+        raise ValueError(f"{label}: invalid name_prefix {name_prefix!r}.")
+    databases = normalize_ownership_databases(data["databases"], project, strict_keys=True)
+    if instance and instance not in {d["instance"] for d in databases}:
+        raise ValueError(
+            f"{label}: instance {instance!r} does not match any recorded database instance."
+        )
+    extras = _normalize_extras(data["extras"], f"{label}.extras")
+    status = data["status"]
+    if not isinstance(status, str) or status not in OWNERSHIP_STATUSES:
+        raise ValueError(f"{label}: invalid status {status!r}.")
+    ts = data["timestamps"]
+    if not isinstance(ts, dict) or set(ts) != _OWNERSHIP_TS_KEYS:
+        raise ValueError(f"{label}: timestamps must have keys {sorted(_OWNERSHIP_TS_KEYS)}.")
+    for k in ("created_at", "updated_at"):
+        if not isinstance(ts[k], str) or not _ISO_UTC_RE.fullmatch(ts[k]):
+            raise ValueError(f"{label}: timestamps.{k} must be ISO-8601 UTC.")
+    act, dest = ts["activated_at"], ts["destroying_at"]
+    if status == "reserved" and act is not None:
+        raise ValueError(f"{label}: reserved record must have activated_at=null.")
+    if status == "active" and (not isinstance(act, str) or not _ISO_UTC_RE.fullmatch(act)):
+        raise ValueError(f"{label}: active record must have ISO-8601 UTC activated_at.")
+    if (
+        status == "destroying"
+        and act is not None
+        and (not isinstance(act, str) or not _ISO_UTC_RE.fullmatch(act))
+    ):
+        raise ValueError(f"{label}: destroying record activated_at must be ISO-8601 UTC or null.")
+    if status in ("reserved", "active") and dest is not None:
+        raise ValueError(f"{label}: {status} record must have destroying_at=null.")
+    if status == "destroying" and (not isinstance(dest, str) or not _ISO_UTC_RE.fullmatch(dest)):
+        raise ValueError(f"{label}: destroying record must have ISO-8601 UTC destroying_at.")
+    return {
+        "schema_version": sv,
+        "stack": stack,
+        "project": project,
+        "instance": instance,
+        "region": region,
+        "root": root,
+        "bucket": bucket,
+        "state_prefix": state_prefix,
+        "name_prefix": name_prefix,
+        "databases": databases,
+        "extras": extras,
+        "status": status,
+        "timestamps": dict(ts),
+    }
+
+
+def _read_ownership_file(path: Path, *, allow_missing: bool = False) -> dict[str, Any] | None:
+    if path.is_symlink():
+        raise ValueError(f"ownership record must not be a symlink: {path}")
+    if path.parent.is_symlink():
+        raise ValueError(f"ownership parent directory must not be a symlink: {path.parent}")
+    if not path.exists():
+        if allow_missing:
+            return None
+        raise FileNotFoundError(
+            f"ownership record not found: {path} "
+            "(pass --reserve-ownership on a new isolated stack or run "
+            "'deploy_plan.py ownership reserve')."
+        )
+    if not path.is_file():
+        raise ValueError(f"ownership record is not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read ownership record {path}: {exc}") from exc
+    return validate_ownership_record(raw, str(path))
+
+
+def _scan_sibling_collisions(
+    ownership_dir: Path,
+    *,
+    bucket: str,
+    state_prefix: str,
+    project: str,
+    region: str,
+    name_prefix: str,
+    databases: Sequence[Mapping[str, str]],
+    skip_path: Path | None = None,
+) -> None:
+    if ownership_dir.is_symlink():
+        raise ValueError(f"ownership directory must not be a symlink: {ownership_dir}")
+    if not ownership_dir.exists():
+        return
+    if not ownership_dir.is_dir():
+        raise ValueError(f"ownership path is not a directory: {ownership_dir}")
+    my_dbs = {(d["project"], d["instance"], d["database"]) for d in databases}
+    skip_exists = skip_path is not None and not skip_path.is_symlink() and skip_path.exists()
+    for entry in sorted(ownership_dir.iterdir(), key=lambda p: p.name):
+        if not entry.name.endswith(".json"):
+            continue
+        if skip_exists and skip_path is not None and not entry.is_symlink():
+            try:
+                if os.path.samefile(entry, skip_path):
+                    continue
+            except OSError:
+                pass
+        sib = _read_ownership_file(entry)
+        assert sib is not None
+        if sib["bucket"] == bucket and _prefixes_overlap(sib["state_prefix"], state_prefix):
+            raise ValueError(
+                f"ownership collision with {entry.name}: backend gs://{bucket}/{state_prefix} "
+                f"overlaps gs://{sib['bucket']}/{sib['state_prefix']}."
+            )
+        if (
+            sib["project"] == project
+            and sib["region"] == region
+            and sib["name_prefix"] == name_prefix
+        ):
+            raise ValueError(
+                f"ownership collision with {entry.name}: ({project}, {region}, {name_prefix}) "
+                "is already claimed."
+            )
+        sib_dbs = {(d["project"], d["instance"], d["database"]) for d in sib["databases"]}
+        overlap = sorted(my_dbs & sib_dbs)
+        if overlap:
+            joined = ", ".join(f"{p}/{i}/{d}" for p, i, d in overlap)
+            raise ValueError(
+                f"ownership collision with {entry.name}: database(s) already claimed: {joined}."
+            )
+
+
+def _resolve_ownership_scope(args: argparse.Namespace) -> dict[str, Any]:
+    stack = args.stack
+    if not isinstance(stack, str) or not _STACK_RE.fullmatch(stack):
+        raise ValueError(f"stack must match {_STACK_RE.pattern}, got {stack!r}.")
+    project = _validate_token(args.project, "project")
+    region = _validate_token(args.region, "region")
+    root = _validate_rel_posix_root(args.root)
+    bucket = _validate_token(args.bucket, "bucket")
+    state_prefix = _validate_state_prefix(args.state_prefix)
+    name_prefix = args.name_prefix
+    if not isinstance(name_prefix, str) or not _NAME_PREFIX_RE.fullmatch(name_prefix):
+        raise ValueError(f"name_prefix must match {_NAME_PREFIX_RE.pattern}, got {name_prefix!r}.")
+    try:
+        dbs_raw = json.loads(args.databases_json)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"--databases-json is not valid JSON: {exc}") from exc
+    databases = normalize_ownership_databases(dbs_raw, project)
+    instances = sorted({d["instance"] for d in databases})
+    if args.instance:
+        instance = _validate_token(args.instance, "instance")
+        if instance not in instances:
+            raise ValueError(
+                f"instance {instance!r} does not match any resolved database instance {instances!r}."
+            )
+    else:
+        instance = instances[0] if len(instances) == 1 else ""
+    try:
+        extras_raw = json.loads(args.extras_json)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"--extras-json is not valid JSON: {exc}") from exc
+    extras = _normalize_extras(extras_raw)
+    _validate_forbids(
+        state_prefix,
+        name_prefix,
+        databases,
+        args.forbid_prefix,
+        args.forbid_name_prefix,
+        args.forbid_database,
+    )
+    return {
+        "stack": stack,
+        "project": project,
+        "instance": instance,
+        "region": region,
+        "root": root,
+        "bucket": bucket,
+        "state_prefix": state_prefix,
+        "name_prefix": name_prefix,
+        "databases": databases,
+        "extras": extras,
+    }
+
+
+def _verify_live_outputs(record: Mapping[str, Any], outputs: Mapping[str, Any]) -> None:
+    if record["status"] == "reserved":
+        if outputs:
+            raise ValueError("reserved stack must have empty Terraform outputs.")
+        return
+    if not outputs:
+        return
+    proj, pfx = record["project"], record["name_prefix"]
+    has_reg, reg_val = tf_out_value(outputs, "registry_json")
+    if has_reg:
+        if isinstance(reg_val, str):
+            try:
+                parsed = json.loads(reg_val)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"live registry_json is not valid JSON: {exc}") from exc
+        elif isinstance(reg_val, list):
+            parsed = reg_val
+        else:
+            raise ValueError("live registry_json output must be a JSON string or array.")
+        live_dbs = normalize_ownership_databases(parsed, proj)
+        if live_dbs != record["databases"]:
+            raise ValueError("live registry_json output does not match ownership record databases.")
+    has_si, si_val = tf_out_value(outputs, "spanner_instance")
+    has_sd, sd_val = tf_out_value(outputs, "spanner_database")
+    if has_si or has_sd:
+        if len(record["databases"]) != 1:
+            raise ValueError(
+                "live spanner_instance/spanner_database output cannot match multi-DB ownership record."
+            )
+        only = record["databases"][0]
+        if has_si and si_val != only["instance"]:
+            raise ValueError(
+                f"live spanner_instance {si_val!r} != ownership record {only['instance']!r}."
+            )
+        if has_sd and sd_val != only["database"]:
+            raise ValueError(
+                f"live spanner_database {sd_val!r} != ownership record {only['database']!r}."
+            )
+    has_q, q_val = tf_out_value(outputs, "queue_name")
+    if has_q and "queue_name" in record["extras"] and q_val != record["extras"]["queue_name"]:
+        raise ValueError(
+            f"live queue_name {q_val!r} != ownership record {record['extras']['queue_name']!r}."
+        )
+    has_dbae, dbae_val = tf_out_value(outputs, "database_service_account_emails")
+    if has_dbae:
+        if not isinstance(dbae_val, dict):
+            raise ValueError("live database_service_account_emails output must be an object.")
+        exp_ids = {d["id"] for d in record["databases"]}
+        if set(dbae_val) != exp_ids:
+            raise ValueError(
+                f"live database_service_account_emails keys {sorted(dbae_val)} != {sorted(exp_ids)}."
+            )
+        for email in dbae_val.values():
+            if (
+                isinstance(email, str)
+                and (m := _SA_EMAIL_RE.fullmatch(email))
+                and (m.group(2) != proj or not m.group(1).startswith(f"{pfx}-"))
+            ):
+                raise ValueError(
+                    f"live database service account {email!r} is outside {proj}/{pfx}-*."
+                )
+    if "smoke_fixtures" in record["extras"]:
+        exp_smoke = bool(record["extras"]["smoke_fixtures"])
+        if "smoke_agent_email" in outputs:
+            hs, sv = tf_out_value(outputs, "smoke_agent_email")
+            if hs and sv and not exp_smoke:
+                raise ValueError("live smoke_agent_email present when smoke_fixtures=false.")
+            if (not hs or not sv) and exp_smoke and record["status"] == "active":
+                raise ValueError("live smoke_agent_email missing when smoke_fixtures=true.")
+        if "mcp_url_b" in outputs:
+            hm, mv = tf_out_value(outputs, "mcp_url_b")
+            if hm and mv and not exp_smoke:
+                raise ValueError("live mcp_url_b present when smoke_fixtures=false.")
+    for key in outputs:
+        if key.endswith("_service_account_email") or (
+            key.startswith("smoke_") and key.endswith("_email")
+        ):
+            hv, val = tf_out_value(outputs, key)
+            if (
+                hv
+                and isinstance(val, str)
+                and (m := _SA_EMAIL_RE.fullmatch(val))
+                and (m.group(2) != proj or not m.group(1).startswith(f"{pfx}-"))
+            ):
+                raise ValueError(f"live output {key} ({val!r}) is outside {proj}/{pfx}-*.")
+
+
+def _check_loc_path(
+    raw: str, proj: str, reg: str, *, prefix: str | None = None, exact: str | None = None
+) -> str | None:
+    if "/" in raw:
+        m = _LOC_PATH_RE.fullmatch(raw)
+        if not m:
+            return f"unexpected resource path {raw!r}"
+        if m.group(1) != proj:
+            return f"path project {m.group(1)!r} != {proj!r}"
+        if m.group(2) != reg:
+            return f"path location {m.group(2)!r} != {reg!r}"
+        short = m.group(4)
+    else:
+        short = raw
+    if exact is not None and short != exact:
+        return f"name {short!r} != expected {exact!r}"
+    if prefix is not None and not short.startswith(prefix):
+        return f"name {short!r} does not start with {prefix!r}"
+    return None
+
+
+def _check_sa_path(raw: str, proj: str, pfx: str) -> str | None:
+    m = _SA_PATH_RE.fullmatch(raw)
+    if not m:
+        return f"unexpected service account path {raw!r}"
+    if m.group(1) != proj or m.group(3) != proj:
+        return f"service account path {raw!r} project != {proj!r}"
+    if not m.group(2).startswith(f"{pfx}-"):
+        return f"service account {m.group(2)!r} does not start with '{pfx}-'"
+    return None
+
+
+def _check_plan_variables(plan: Mapping[str, Any], record: Mapping[str, Any]) -> list[str]:
+    errs: list[str] = []
+    variables = plan.get("variables")
+    if not isinstance(variables, dict):
+        return errs
+
+    def _var(name: str) -> tuple[bool, Any]:
+        entry = variables.get(name)
+        if isinstance(entry, dict) and "value" in entry:
+            return True, entry["value"]
+        return False, None
+
+    for vname, rkey in (
+        ("project_id", "project"),
+        ("region", "region"),
+        ("name_prefix", "name_prefix"),
+    ):
+        ok, val = _var(vname)
+        if ok and val is not None and val != record[rkey]:
+            errs.append(f"plan variable {vname}={val!r} != ownership {record[rkey]!r}.")
+    ok_si, si = _var("spanner_instance")
+    ok_sd, sd = _var("spanner_database")
+    if (ok_si and si not in (None, "")) or (ok_sd and sd not in (None, "")):
+        if len(record["databases"]) != 1:
+            errs.append(
+                "plan variable spanner_instance/spanner_database conflicts with multi-DB record."
+            )
+        else:
+            only = record["databases"][0]
+            if ok_si and si not in (None, "") and si != only["instance"]:
+                errs.append(
+                    f"plan variable spanner_instance={si!r} != ownership {only['instance']!r}."
+                )
+            if ok_sd and sd not in (None, "") and sd != only["database"]:
+                errs.append(
+                    f"plan variable spanner_database={sd!r} != ownership {only['database']!r}."
+                )
+    ok_dbs, dbs_val = _var("databases")
+    if ok_dbs and isinstance(dbs_val, list):
+        try:
+            norm = normalize_ownership_databases(dbs_val, record["project"])
+        except (ValueError, TypeError) as exc:
+            errs.append(f"plan variable databases invalid: {exc}")
+        else:
+            if norm != record["databases"]:
+                errs.append("plan variable databases does not match ownership record databases.")
+    if "queue_name" in record["extras"]:
+        ok_q, q_val = _var("work_queue_name")
+        if ok_q:
+            eff_q = q_val if isinstance(q_val, str) and q_val else f"{record['name_prefix']}-work"
+            if eff_q != record["extras"]["queue_name"]:
+                errs.append(
+                    f"plan variable work_queue_name resolves to {eff_q!r} "
+                    f"!= ownership {record['extras']['queue_name']!r}."
+                )
+    return errs
+
+
+def _check_plan_resource_obj(
+    addr: str,
+    rtype: str,
+    side: str,
+    obj: Mapping[str, Any],
+    record: Mapping[str, Any],
+    db_triples: set[tuple[str, str, str]],
+) -> list[str]:
+    errs: list[str] = []
+    proj, reg, pfx = record["project"], record["region"], record["name_prefix"]
+    pfx_u = pfx.replace("-", "_")
+
+    if rtype.startswith("google_spanner_database_iam_"):
+        rp = obj.get("project")
+        eff_p = rp if isinstance(rp, str) and rp else proj
+        inst = obj.get("instance")
+        db = obj.get("database")
+        if isinstance(inst, str) and inst and isinstance(db, str) and db:
+            if (eff_p, inst, db) not in db_triples:
+                errs.append(
+                    f"{addr} ({side}): Spanner DB IAM target {eff_p}/{inst}/{db} is not owned."
+                )
+        elif isinstance(rp, str) and rp and rp not in {p for p, _, _ in db_triples}:
+            errs.append(f"{addr} ({side}): Spanner DB IAM project {rp!r} is not owned.")
+        return errs
+
+    rp = obj.get("project")
+    if isinstance(rp, str) and rp and rp != proj:
+        errs.append(f"{addr} ({side}): project {rp!r} != ownership {proj!r}.")
+
+    if rtype in _REGIONAL_RESOURCE_TYPES:
+        for lk in ("location", "region"):
+            lv = obj.get(lk)
+            if isinstance(lv, str) and lv and lv != reg:
+                errs.append(f"{addr} ({side}): {lk} {lv!r} != ownership {reg!r}.")
+
+    if rtype == "google_service_account":
+        aid = obj.get("account_id")
+        if isinstance(aid, str) and aid and not aid.startswith(f"{pfx}-"):
+            errs.append(f"{addr} ({side}): account_id {aid!r} does not start with '{pfx}-'.")
+        nm = obj.get("name")
+        if isinstance(nm, str) and nm and (err := _check_sa_path(nm, proj, pfx)):
+            errs.append(f"{addr} ({side}): {err}.")
+    elif rtype.startswith("google_service_account_iam_"):
+        said = obj.get("service_account_id")
+        if isinstance(said, str) and said and (err := _check_sa_path(said, proj, pfx)):
+            errs.append(f"{addr} ({side}): {err}.")
+    elif rtype in _PREFIXED_NAME_RESOURCE_TYPES:
+        nm = obj.get("name")
+        if isinstance(nm, str) and nm and (err := _check_loc_path(nm, proj, reg, prefix=f"{pfx}-")):
+            errs.append(f"{addr} ({side}): {err}.")
+    elif rtype.startswith("google_iap_web_cloud_run_service_iam_"):
+        sn = obj.get("cloud_run_service_name")
+        if isinstance(sn, str) and sn and (err := _check_loc_path(sn, proj, reg, prefix=f"{pfx}-")):
+            errs.append(f"{addr} ({side}): {err}.")
+    elif rtype in _QUEUE_RESOURCE_TYPES:
+        nm = obj.get("name")
+        if isinstance(nm, str) and nm:
+            exp_q = record["extras"].get("queue_name") if "queue_name" in record["extras"] else None
+            if isinstance(exp_q, str) and exp_q:
+                err = _check_loc_path(nm, proj, reg, exact=exp_q)
+            else:
+                err = _check_loc_path(nm, proj, reg, prefix=f"{pfx}-")
+            if err:
+                errs.append(f"{addr} ({side}): {err}.")
+    elif rtype == "google_logging_metric":
+        nm = obj.get("name")
+        if isinstance(nm, str) and nm and not nm.startswith((f"{pfx_u}_", f"{pfx}-")):
+            errs.append(
+                f"{addr} ({side}): metric name {nm!r} does not start with '{pfx_u}_' or '{pfx}-'."
+            )
+    elif rtype not in _PROJECT_ONLY_RESOURCE_TYPES:
+        rv = obj.get("region")
+        if isinstance(rv, str) and rv and rv != reg:
+            errs.append(f"{addr} ({side}): region {rv!r} != ownership {reg!r}.")
+    return errs
+
+
+def validate_ownership_plan(
+    plan: Any,
+    record: Mapping[str, Any] | None,
+    *,
+    mode: str,
+    allow_update_types: Collection[str] = (),
+    allow_update_addresses: Collection[str] = (),
+) -> list[str]:
+    """Validate saved Terraform plan JSON against an ownership record and ``mode``."""
+    if mode not in _PLAN_ALLOWED_STATUSES:
+        return [f"unsupported check-plan mode {mode!r}."]
+    if not isinstance(plan, dict):
+        return ["Terraform plan JSON root must be an object."]
+    errs: list[str] = []
+    if plan.get("errored"):
+        errs.append("Terraform plan reports errored=true.")
+    if plan.get("deferred_changes"):
+        errs.append("Terraform plan contains deferred_changes.")
+    if record is not None and record["status"] not in _PLAN_ALLOWED_STATUSES[mode]:
+        errs.append(
+            f"ownership status {record['status']!r} is not allowed for mode {mode!r} "
+            f"(expected {sorted(_PLAN_ALLOWED_STATUSES[mode])})."
+        )
+    if record is not None:
+        errs.extend(_check_plan_variables(plan, record))
+    rcs = plan.get("resource_changes")
+    if rcs is None:
+        return errs
+    if not isinstance(rcs, list):
+        errs.append("Terraform plan resource_changes must be a list.")
+        return errs
+
+    allowed_types = set(allow_update_types)
+    allowed_addrs = set(allow_update_addresses)
+    db_triples = (
+        {(d["project"], d["instance"], d["database"]) for d in record["databases"]}
+        if record is not None
+        else set()
+    )
+    seen: set[str] = set()
+    for idx, rc in enumerate(rcs):
+        if not isinstance(rc, dict) or not isinstance(rc.get("address"), str) or not rc["address"]:
+            errs.append(f"resource_changes[{idx}] must be an object with a valid address.")
+            continue
+        addr = rc["address"]
+        rmode = rc.get("mode")
+        rtype = rc.get("type") if isinstance(rc.get("type"), str) else ""
+        change = rc.get("change")
+        actions = change.get("actions") if isinstance(change, dict) else None
+        if (
+            rmode not in ("managed", "data")
+            or not isinstance(change, dict)
+            or not isinstance(actions, list)
+            or not all(isinstance(a, str) for a in actions)
+        ):
+            errs.append(f"{addr}: invalid mode, change, or actions.")
+            continue
+        if rmode == "data":
+            if actions not in (["no-op"], ["read"]):
+                errs.append(f"{addr}: data source has disallowed action(s) {actions}.")
+            continue
+        if not rc.get("deposed"):
+            if addr in seen:
+                errs.append(f"{addr}: duplicate managed resource entry in plan.")
+                continue
+            seen.add(addr)
+        if addr.startswith("module.build.") or rtype in _FORBIDDEN_ISOLATED_RESOURCE_TYPES:
+            errs.append(f"{addr}: forbidden shared/external resource type in isolated plan.")
+            continue
+        if actions == ["no-op"]:
+            continue
+        rp = change.get("replace_paths") or []
+        moved = bool(rc.get("previous_address") and rc["previous_address"] != addr)
+        if mode == "pause":
+            if actions != ["update"] or rp or change.get("importing") or moved or rc.get("deposed"):
+                errs.append(f"{addr}: pause plan allows only in-place updates (got {actions}).")
+            elif rtype not in allowed_types and addr not in allowed_addrs:
+                errs.append(f"{addr}: resource is not allowlisted for pause update (type={rtype}).")
+        elif mode == "destroy" and (
+            actions != ["delete"] or rp or change.get("importing") or moved
+        ):
+            errs.append(f"{addr}: destroy plan allows only deletes (got {actions}).")
+        if record is not None:
+            for side in ("before", "after"):
+                obj = change.get(side)
+                if isinstance(obj, dict):
+                    errs.extend(
+                        _check_plan_resource_obj(addr, rtype, side, obj, record, db_triples)
+                    )
+    return errs
+
+
+def _emit_ownership(path: Path, *, exists: bool, status: str, as_kv: bool) -> None:
+    if as_kv:
+        emit_kv(
+            {
+                "OWNERSHIP_EXISTS": "true" if exists else "false",
+                "OWNERSHIP_PATH": str(path),
+                "OWNERSHIP_STATUS": status,
+            }
+        )
+    else:
+        print(
+            json.dumps(
+                {"exists": exists, "path": str(path), "status": status},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+
+
+def _cmd_ownership_path(args: argparse.Namespace) -> int:
+    try:
+        path = ownership_record_path(
+            args.state_dir, args.stack, args.bucket, args.state_prefix, args.ownership_file
+        )
+    except ValueError as exc:
+        return die(str(exc), 2)
+    print(path)
+    return 0
+
+
+def _cmd_ownership_reserve(args: argparse.Namespace) -> int:
+    try:
+        scope = _resolve_ownership_scope(args)
+        path = ownership_record_path(
+            args.state_dir,
+            scope["stack"],
+            scope["bucket"],
+            scope["state_prefix"],
+            args.ownership_file,
+        )
+    except (ValueError, TypeError) as exc:
+        return die(str(exc), 2)
+    try:
+        if path.is_symlink():
+            return die(f"ownership record must not be a symlink: {path}")
+        if path.exists():
+            return die(f"ownership record already exists: {path}")
+        _scan_sibling_collisions(
+            _ownership_dir(args.state_dir),
+            bucket=scope["bucket"],
+            state_prefix=scope["state_prefix"],
+            project=scope["project"],
+            region=scope["region"],
+            name_prefix=scope["name_prefix"],
+            databases=scope["databases"],
+        )
+        now = _utc_now()
+        record = {
+            "schema_version": OWNERSHIP_SCHEMA_VERSION,
+            **scope,
+            "status": "reserved",
+            "timestamps": {
+                "created_at": now,
+                "updated_at": now,
+                "activated_at": None,
+                "destroying_at": None,
+            },
+        }
+        is_default_dir = path.parent == _ownership_dir(args.state_dir)
+        atomic_write_json(
+            path,
+            record,
+            mode=0o600,
+            dir_mode=0o700 if (is_default_dir or not path.parent.exists()) else None,
+        )
+    except (ValueError, TypeError, OSError) as exc:
+        return die(str(exc))
+    _emit_ownership(path, exists=True, status="reserved", as_kv=args.kv)
+    return 0
+
+
+def _cmd_ownership_verify(args: argparse.Namespace) -> int:
+    try:
+        scope = _resolve_ownership_scope(args)
+        allowed_statuses = {s.strip() for s in args.expect_status.split(",") if s.strip()}
+        if not allowed_statuses or allowed_statuses - OWNERSHIP_STATUSES:
+            return die(f"invalid --expect-status {args.expect_status!r}.", 2)
+        path = ownership_record_path(
+            args.state_dir,
+            scope["stack"],
+            scope["bucket"],
+            scope["state_prefix"],
+            args.ownership_file,
+        )
+    except (ValueError, TypeError) as exc:
+        return die(str(exc), 2)
+    try:
+        record = _read_ownership_file(path, allow_missing=args.allow_missing)
+        _scan_sibling_collisions(
+            _ownership_dir(args.state_dir),
+            bucket=scope["bucket"],
+            state_prefix=scope["state_prefix"],
+            project=scope["project"],
+            region=scope["region"],
+            name_prefix=scope["name_prefix"],
+            databases=scope["databases"],
+            skip_path=path if record is not None else None,
+        )
+        if record is None:
+            _emit_ownership(path, exists=False, status="", as_kv=args.kv)
+            return 0
+        if record["status"] not in allowed_statuses:
+            return die(
+                f"ownership status {record['status']!r} not in {sorted(allowed_statuses)} ({path})."
+            )
+        for field in (
+            "stack",
+            "project",
+            "instance",
+            "region",
+            "root",
+            "bucket",
+            "state_prefix",
+            "name_prefix",
+            "databases",
+        ):
+            if record[field] != scope[field]:
+                return die(
+                    f"ownership mismatch on '{field}': expected {record[field]!r}, "
+                    f"got {scope[field]!r} ({path})."
+                )
+        rec_extras = record["extras"]
+        got_extras = scope["extras"]
+        if args.allow_partial_extras:
+            for k, v in got_extras.items():
+                if k not in rec_extras or not _strict_val_eq(rec_extras[k], v):
+                    return die(
+                        f"ownership mismatch on extras[{k!r}]: expected "
+                        f"{rec_extras.get(k)!r}, got {v!r} ({path})."
+                    )
+        elif set(rec_extras) != set(got_extras) or any(
+            not _strict_val_eq(rec_extras[k], got_extras[k]) for k in rec_extras
+        ):
+            return die(
+                f"ownership mismatch on 'extras': expected {rec_extras!r}, "
+                f"got {got_extras!r} ({path})."
+            )
+        if args.outputs_file:
+            _verify_live_outputs(record, read_outputs_dict(args.outputs_file))
+        if args.target_database:
+            owned = {(d["project"], d["instance"], d["database"]) for d in record["databases"]}
+            for raw_target in args.target_database:
+                parts = raw_target.split("/")
+                if len(parts) != 3 or not all(parts):
+                    return die(
+                        f"--target-database must be <project>/<instance>/<database>, "
+                        f"got {raw_target!r}.",
+                        2,
+                    )
+                if tuple(parts) not in owned:
+                    return die(
+                        f"target database {raw_target!r} is not in ownership record ({path})."
+                    )
+    except (FileNotFoundError, ValueError, TypeError) as exc:
+        return die(str(exc))
+    _emit_ownership(path, exists=True, status=record["status"], as_kv=args.kv)
+    return 0
+
+
+def _cmd_ownership_check_plan(args: argparse.Namespace) -> int:
+    try:
+        path = ownership_record_path(
+            args.state_dir, args.stack, args.bucket, args.state_prefix, args.ownership_file
+        )
+        record = _read_ownership_file(path, allow_missing=args.allow_missing)
+        if record is not None and (
+            record["stack"] != args.stack
+            or record["bucket"] != args.bucket
+            or record["state_prefix"] != args.state_prefix
+        ):
+            return die(f"ownership record {path} does not match requested stack/bucket/prefix.")
+        plan = load_json(args.plan_json)
+    except (FileNotFoundError, ValueError, TypeError) as exc:
+        return die(str(exc))
+    errs = validate_ownership_plan(
+        plan,
+        record,
+        mode=args.mode,
+        allow_update_types=args.allow_update_type,
+        allow_update_addresses=args.allow_update_address,
+    )
+    if errs:
+        for err in errs:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_ownership_transition(args: argparse.Namespace) -> int:
+    try:
+        path = ownership_record_path(
+            args.state_dir, args.stack, args.bucket, args.state_prefix, args.ownership_file
+        )
+        record = _read_ownership_file(path)
+        assert record is not None
+        if (
+            record["stack"] != args.stack
+            or record["bucket"] != args.bucket
+            or record["state_prefix"] != args.state_prefix
+        ):
+            return die(f"ownership record {path} does not match requested stack/bucket/prefix.")
+        cur = record["status"]
+        nxt = args.to
+        allowed = (cur == "reserved" and nxt == "active") or (
+            cur == "active" and nxt == "destroying"
+        )
+        if not allowed:
+            return die(f"invalid ownership transition {cur!r} -> {nxt!r} ({path}).")
+        now = _utc_now()
+        record["status"] = nxt
+        record["timestamps"]["updated_at"] = now
+        if nxt == "active":
+            record["timestamps"]["activated_at"] = now
+        else:
+            record["timestamps"]["destroying_at"] = now
+        atomic_write_json(path, record, mode=0o600)
+    except (FileNotFoundError, ValueError, TypeError, OSError) as exc:
+        return die(str(exc))
+    _emit_ownership(path, exists=True, status=nxt, as_kv=args.kv)
+    return 0
+
+
+def _cmd_ownership_release(args: argparse.Namespace) -> int:
+    try:
+        path = ownership_record_path(
+            args.state_dir, args.stack, args.bucket, args.state_prefix, args.ownership_file
+        )
+        record = _read_ownership_file(path)
+        assert record is not None
+        if (
+            record["stack"] != args.stack
+            or record["bucket"] != args.bucket
+            or record["state_prefix"] != args.state_prefix
+            or (args.project and record["project"] != args.project)
+        ):
+            return die(f"ownership record {path} does not match requested stack/bucket/prefix.")
+        if record["status"] == "active":
+            return die(f"cannot release active ownership record ({path}); destroy stack first.")
+        path.unlink()
+    except (FileNotFoundError, ValueError, TypeError, OSError) as exc:
+        return die(str(exc))
+    return 0
+
+
+def _cmd_compare_databases(args: argparse.Namespace) -> int:
+    try:
+        proj = _validate_token(args.project, "project")
+        a = normalize_ownership_databases(json.loads(args.first_json), proj)
+        b = normalize_ownership_databases(json.loads(args.second_json), proj)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        return die(str(exc), 2)
+    if a != b:
+        return die("conflicting TF_VAR_databases: does not match resolved database registry.", 2)
+    return 0
+
+
 def _cmd_csv(args: argparse.Namespace) -> int:
     fn = normalize_principals_csv if args.kind == "principals" else normalize_emails_csv
     print(json.dumps(fn(args.csv)))
@@ -1058,6 +2125,75 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--kv", action="append", default=[])
     sp.add_argument("--exclude-tf-var", action="append", default=[])
     sp.set_defaults(func=_cmd_write_settings)
+
+    sp = sub.add_parser("compare-databases")
+    sp.add_argument("--project", required=True)
+    sp.add_argument("first_json")
+    sp.add_argument("second_json")
+    sp.set_defaults(func=_cmd_compare_databases)
+
+    def _add_locator(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--stack", required=True)
+        parser.add_argument("--bucket", required=True)
+        parser.add_argument("--state-prefix", required=True)
+        parser.add_argument("--state-dir", required=True)
+        parser.add_argument("--ownership-file", default="")
+
+    def _add_scope(parser: argparse.ArgumentParser) -> None:
+        _add_locator(parser)
+        parser.add_argument("--project", required=True)
+        parser.add_argument("--instance", default="")
+        parser.add_argument("--region", required=True)
+        parser.add_argument("--root", required=True)
+        parser.add_argument("--name-prefix", required=True)
+        parser.add_argument("--databases-json", required=True)
+        parser.add_argument("--extras-json", default="{}")
+        parser.add_argument("--forbid-prefix", action="append", default=[])
+        parser.add_argument("--forbid-name-prefix", action="append", default=[])
+        parser.add_argument("--forbid-database", action="append", default=[])
+
+    own = sub.add_parser("ownership")
+    own_sub = own.add_subparsers(dest="ownership_cmd", required=True)
+
+    op = own_sub.add_parser("path")
+    _add_locator(op)
+    op.set_defaults(func=_cmd_ownership_path)
+
+    op = own_sub.add_parser("reserve")
+    _add_scope(op)
+    op.add_argument("--kv", action="store_true")
+    op.set_defaults(func=_cmd_ownership_reserve)
+
+    op = own_sub.add_parser("verify")
+    _add_scope(op)
+    op.add_argument("--expect-status", required=True)
+    op.add_argument("--allow-missing", action="store_true")
+    op.add_argument("--allow-partial-extras", action="store_true")
+    op.add_argument("--outputs-file", default="")
+    op.add_argument("--target-database", action="append", default=[])
+    op.add_argument("--kv", action="store_true")
+    op.set_defaults(func=_cmd_ownership_verify)
+
+    op = own_sub.add_parser("check-plan")
+    _add_locator(op)
+    op.add_argument("--plan-json", required=True)
+    op.add_argument("--mode", required=True, choices=("deploy", "pause", "destroy"))
+    op.add_argument("--allow-missing", action="store_true")
+    op.add_argument("--allow-update-type", action="append", default=[])
+    op.add_argument("--allow-update-address", action="append", default=[])
+    op.set_defaults(func=_cmd_ownership_check_plan)
+
+    op = own_sub.add_parser("transition")
+    _add_locator(op)
+    op.add_argument("--to", required=True, choices=("active", "destroying"))
+    op.add_argument("--kv", action="store_true")
+    op.set_defaults(func=_cmd_ownership_transition)
+
+    op = own_sub.add_parser("release")
+    _add_locator(op)
+    op.add_argument("--project", default="")
+    op.set_defaults(func=_cmd_ownership_release)
+
     return p
 
 

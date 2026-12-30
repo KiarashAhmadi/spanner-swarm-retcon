@@ -10,14 +10,15 @@ usage() {
 Usage: ./demo/infra/portal-deploy.sh [OPTIONS]
 
 Options:
-  --skip-build        Skip building container images (uses RETCON_*_IMAGE / PORTAL_*_IMAGE env vars, or existing TF outputs in --plan-only).
-  --skip-bootstrap    Skip DB creation/verification and seeding (steps 3 and 6 seed).
-  --incremental       Opt-in repeat image-only update against a verified baseline (conflicts with --skip-build, --skip-bootstrap, --enable-intake, --allow-deletions, --plan-only).
-  --plan-only         Read-only preview of demo/infra/terraform/live/support-portal using real digests without provisioning, building, bootstrapping, or applying.
-  --allow-deletions   Allow terraform apply to destroy or replace existing resources (applies to infra/terraform/live/build and demo/infra/terraform/live/support-portal).
-  --enable-intake     Ensure intake_enabled=true after apply (default: enabled after bootstrap/seed succeeds).
-  --concurrency <n>   Max parallel Cloud Build submissions (default: RETCON_BUILD_CONCURRENCY or 2).
-  -h, --help          Show this help message.
+  --skip-build          Skip building container images (uses RETCON_*_IMAGE / PORTAL_*_IMAGE env vars, or existing TF outputs in --plan-only).
+  --skip-bootstrap      Skip DB creation/verification and seeding (steps 3 and 6 seed).
+  --incremental         Opt-in repeat image-only update against a verified baseline (conflicts with --skip-build, --skip-bootstrap, --enable-intake, --allow-deletions, --plan-only, --reserve-ownership).
+  --plan-only           Read-only preview of demo/infra/terraform/live/support-portal using real digests without provisioning, building, bootstrapping, applying, or mutating ownership records.
+  --reserve-ownership   Isolated mode only: prove GCS state prefix absence, create the private ownership record (status=reserved), and deploy (conflicts with --plan-only and --incremental).
+  --allow-deletions     Allow terraform apply to destroy or replace existing resources (applies to infra/terraform/live/build and demo/infra/terraform/live/support-portal).
+  --enable-intake       Ensure intake_enabled=true after apply (default: enabled after bootstrap/seed succeeds).
+  --concurrency <n>     Max parallel Cloud Build submissions (default: RETCON_BUILD_CONCURRENCY or 2).
+  -h, --help            Show this help message.
 
 Environment:
   RETCON_SPANNER_PROJECT     GCP project ID (required)
@@ -28,11 +29,13 @@ Environment:
   RETCON_TFSTATE_BUCKET          GCS bucket for Terraform state (default: <project>-retcon-tfstate)
   RETCON_TFSTATE_PREFIX          GCS backend prefix (default: retcon/support-portal; non-default requires
                                  non-default RETCON_PORTAL_PREFIX and RETCON_PORTAL_DATABASE, uses a
-                                 root-scoped TF_DATA_DIR, and leaves shared build/bucket/IAP untouched)
+                                 root-scoped TF_DATA_DIR, requires a matching ownership record, and
+                                 leaves shared build/bucket/IAP untouched)
   RETCON_AR_REPO                 Artifact Registry repo ID (default: retcon)
   RETCON_BUILD_BUCKET            Cloud Build source bucket (default: <project>-retcon-build-sources)
   RETCON_BUILD_CONCURRENCY       Max parallel Cloud Build jobs (default: 2)
   RETCON_DEPLOY_STATE_DIR        Override local deploy-state directory (default: <repo>/.retcon/deploy-state)
+  RETCON_OWNERSHIP_FILE          Override private ownership record path for isolated state (resolved relative to caller cwd)
   RETCON_INVOKER_EMAIL           Default principal for IAP/coordinator/supervisor (default: active gcloud account)
   PORTAL_SEED_INVOKERS           Comma-separated user/SA principals allowed to invoke POST /internal/seed
                                  (default: PORTAL_SEED_IMPERSONATE_SA or RETCON_INVOKER_EMAIL; empty fails closed)
@@ -52,6 +55,7 @@ Environment:
 EOF
 }
 
+CALLER_PWD="$(pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 source "${REPO_ROOT}/infra/deploy-common.sh"
@@ -59,7 +63,7 @@ source "${REPO_ROOT}/infra/deploy-common.sh"
 PORTAL_BUILD_SH="${SCRIPT_DIR}/build-images.sh"
 PORTAL_INPUTS_PY="${SCRIPT_DIR}/portal_inputs.py"
 PORTAL_PLAN_PY="${SCRIPT_DIR}/portal_plan.py"
-PORTAL_KV_ALLOW_REGEX='^(LEGACY_MISSING_CSV|EXISTING_QUEUE|EXPECTED_IMAGES_JSON|REFRESH_NEEDED|TARGET_REV|(PREVIEW|CURRENT|LIVE|CHANGED|EVAL|MARKER|OUT)_[A-Z0-9_]+|TF_VAR_[a-z][a-z0-9_]*)$'
+PORTAL_KV_ALLOW_REGEX='^(LEGACY_MISSING_CSV|EXISTING_QUEUE|EXPECTED_IMAGES_JSON|REFRESH_NEEDED|TARGET_REV|(PREVIEW|CURRENT|LIVE|CHANGED|EVAL|MARKER|OUT|OWNERSHIP)_[A-Z0-9_]+|TF_VAR_[a-z][a-z0-9_]*)$'
 
 portal_load_py() {
   local _plp_tmp _plp_rc=0
@@ -72,6 +76,14 @@ portal_load_py() {
   deploy_read_kv_file "${_plp_tmp}" "${PORTAL_KV_ALLOW_REGEX}" || _plp_rc=$?
   rm -f "${_plp_tmp}"
   return "${_plp_rc}"
+}
+
+portal_extras_json() {
+  python3 - "$1" <<'PY'
+import json, sys
+q = sys.argv[1]
+print(json.dumps({"queue_name": q} if q else {}, sort_keys=True, separators=(",", ":")))
+PY
 }
 
 portal_run_build() {
@@ -110,6 +122,7 @@ SKIP_BUILD=false
 SKIP_BOOTSTRAP=false
 INCREMENTAL=false
 PLAN_ONLY=false
+RESERVE_OWNERSHIP=false
 ALLOW_DELETIONS="${RETCON_ALLOW_DELETIONS:-false}"
 ENABLE_INTAKE_FLAG=false
 BUILD_CONCURRENCY="${RETCON_BUILD_CONCURRENCY:-2}"
@@ -120,6 +133,7 @@ while [[ $# -gt 0 ]]; do
     --skip-bootstrap) SKIP_BOOTSTRAP=true; shift ;;
     --incremental) INCREMENTAL=true; shift ;;
     --plan-only) PLAN_ONLY=true; shift ;;
+    --reserve-ownership) RESERVE_OWNERSHIP=true; shift ;;
     --allow-deletions) ALLOW_DELETIONS=true; shift ;;
     --enable-intake) ENABLE_INTAKE_FLAG=true; shift ;;
     --concurrency)
@@ -136,15 +150,28 @@ deploy_validate_bool "${ALLOW_DELETIONS}" "RETCON_ALLOW_DELETIONS"
 deploy_validate_concurrency "${BUILD_CONCURRENCY}" "--concurrency / RETCON_BUILD_CONCURRENCY"
 
 if [[ "${INCREMENTAL}" == true ]]; then
-  for fc in "SKIP_BUILD:--skip-build" "SKIP_BOOTSTRAP:--skip-bootstrap" "ENABLE_INTAKE_FLAG:--enable-intake" "ALLOW_DELETIONS:--allow-deletions" "PLAN_ONLY:--plan-only"; do
+  for fc in "SKIP_BUILD:--skip-build" "SKIP_BOOTSTRAP:--skip-bootstrap" "ENABLE_INTAKE_FLAG:--enable-intake" "ALLOW_DELETIONS:--allow-deletions" "PLAN_ONLY:--plan-only" "RESERVE_OWNERSHIP:--reserve-ownership"; do
     var="${fc%%:*}"; label="${fc#*:}"
     if [[ "${!var}" == true ]]; then
       echo "Error: --incremental cannot be combined with ${label}." >&2; exit 2
     fi
   done
 fi
+if [[ "${RESERVE_OWNERSHIP}" == true && "${PLAN_ONLY}" == true ]]; then
+  echo "Error: --reserve-ownership cannot be combined with --plan-only." >&2; exit 2
+fi
 
-# Capture caller-supplied operational overrides before exporting wrapper-managed TF_VAR_* vars.
+# Capture caller-supplied overrides before exporting wrapper-managed TF_VAR_* vars.
+CALLER_TF_PROJECT_SET=$([[ -n "${TF_VAR_project_id+x}" ]] && echo true || echo false)
+CALLER_TF_PROJECT="${TF_VAR_project_id:-}"
+CALLER_TF_REGION_SET=$([[ -n "${TF_VAR_region+x}" ]] && echo true || echo false)
+CALLER_TF_REGION="${TF_VAR_region:-}"
+CALLER_TF_PREFIX_SET=$([[ -n "${TF_VAR_name_prefix+x}" ]] && echo true || echo false)
+CALLER_TF_PREFIX="${TF_VAR_name_prefix:-}"
+CALLER_TF_INSTANCE_SET=$([[ -n "${TF_VAR_spanner_instance+x}" ]] && echo true || echo false)
+CALLER_TF_INSTANCE="${TF_VAR_spanner_instance:-}"
+CALLER_TF_DATABASE_SET=$([[ -n "${TF_VAR_spanner_database+x}" ]] && echo true || echo false)
+CALLER_TF_DATABASE="${TF_VAR_spanner_database:-}"
 CALLER_SCHED_SET=$([[ -n "${PORTAL_SCHEDULES_PAUSED+x}" ]] && echo true || echo false)
 CALLER_TF_SCHED_SET=$([[ -n "${TF_VAR_schedules_paused+x}" ]] && echo true || echo false)
 CALLER_TF_SCHED="${TF_VAR_schedules_paused:-}"
@@ -166,7 +193,11 @@ BUILD_SA="${RETCON_BUILD_SA:-retcon-build@${PROJECT}.iam.gserviceaccount.com}"
 TFSTATE_BUCKET="${RETCON_TFSTATE_BUCKET:-${PROJECT}-retcon-tfstate}"
 DEFAULT_PORTAL_PREFIX="retcon/support-portal"
 PORTAL_PREFIX="${RETCON_TFSTATE_PREFIX-${DEFAULT_PORTAL_PREFIX}}"
-STATE_DIR="$(deploy_state_dir)"
+STATE_DIR="$(deploy_resolve_path "${CALLER_PWD}" "$(deploy_state_dir)")"
+OWNERSHIP_FILE=""
+if [[ -n "${RETCON_OWNERSHIP_FILE:-}" ]]; then
+  OWNERSHIP_FILE="$(deploy_resolve_path "${CALLER_PWD}" "${RETCON_OWNERSHIP_FILE}")"
+fi
 ENABLE_IAP="${PORTAL_ENABLE_IAP:-true}"
 ALLOW_WEB_IMPERSONATION="${PORTAL_ALLOW_WEB_IMPERSONATION:-false}"
 if [[ -n "${PORTAL_WORKER_INSTANCES+x}" ]]; then
@@ -181,6 +212,7 @@ deploy_validate_state_prefix "${PORTAL_PREFIX}" "RETCON_TFSTATE_PREFIX" "retcon/
 ISOLATED_STATE=false
 if [[ "${PORTAL_PREFIX}" != "${DEFAULT_PORTAL_PREFIX}" ]]; then
   ISOLATED_STATE=true
+  deploy_validate_state_prefix "${PORTAL_PREFIX}" "RETCON_TFSTATE_PREFIX" "${DEFAULT_PORTAL_PREFIX}"
   if [[ ! "${NAME_PREFIX}" =~ ^[a-z][a-z0-9-]{1,14}$ || "${NAME_PREFIX}" == "portal" ]]; then
     echo "Error: isolated RETCON_TFSTATE_PREFIX ('${PORTAL_PREFIX}') requires an explicit non-default RETCON_PORTAL_PREFIX matching ^[a-z][a-z0-9-]{1,14}$ (got '${NAME_PREFIX}')." >&2
     exit 2
@@ -189,8 +221,16 @@ if [[ "${PORTAL_PREFIX}" != "${DEFAULT_PORTAL_PREFIX}" ]]; then
     echo "Error: isolated RETCON_TFSTATE_PREFIX ('${PORTAL_PREFIX}') requires an explicit non-default RETCON_PORTAL_DATABASE matching ^[a-z][a-z0-9-]{0,28}[a-z0-9]$ (got '${DATABASE}')." >&2
     exit 2
   fi
+  deploy_check_tf_var_conflict "project_id" "${CALLER_TF_PROJECT_SET}" "${CALLER_TF_PROJECT}" "${PROJECT}"
+  deploy_check_tf_var_conflict "region" "${CALLER_TF_REGION_SET}" "${CALLER_TF_REGION}" "${REGION}"
+  deploy_check_tf_var_conflict "name_prefix" "${CALLER_TF_PREFIX_SET}" "${CALLER_TF_PREFIX}" "${NAME_PREFIX}"
+  deploy_check_tf_var_conflict "spanner_instance" "${CALLER_TF_INSTANCE_SET}" "${CALLER_TF_INSTANCE}" "${INSTANCE}"
+  deploy_check_tf_var_conflict "spanner_database" "${CALLER_TF_DATABASE_SET}" "${CALLER_TF_DATABASE}" "${DATABASE}"
   PORTAL_TF_DATA_DIR="$(deploy_tf_data_dir "${STATE_DIR}" "support-portal" "${PORTAL_PREFIX}" "${TFSTATE_BUCKET}")"
   export TF_DATA_DIR="${PORTAL_TF_DATA_DIR}"
+elif [[ "${RESERVE_OWNERSHIP}" == true ]]; then
+  echo "Error: --reserve-ownership may only be used with a non-default isolated RETCON_TFSTATE_PREFIX." >&2
+  exit 2
 fi
 
 export CLOUDSDK_CORE_PROJECT="${PROJECT}"
@@ -225,6 +265,47 @@ MARKER_ARGS=(
   --spanner-instance "${INSTANCE}" --spanner-database "${DATABASE}"
 )
 
+OWNERSHIP_EXISTS=false
+OWNERSHIP_STATUS=""
+OWNERSHIP_PATH=""
+OWNERSHIP_LOC_ARGS=()
+OWNERSHIP_BASE_ARGS=()
+PRE_OWNERSHIP_EXTRAS_JSON="{}"
+PRE_OWNERSHIP_PARTIAL_ARGS=()
+if [[ "${ISOLATED_STATE}" == true ]]; then
+  PORTAL_DATABASES_JSON="$(python3 - "${PROJECT}" "${INSTANCE}" "${DATABASE}" <<'PY'
+import json, sys
+print(json.dumps([{"id": sys.argv[3], "project": sys.argv[1], "instance": sys.argv[2], "database": sys.argv[3]}], sort_keys=True, separators=(",", ":")))
+PY
+)"
+  OWNERSHIP_LOC_ARGS=(
+    --stack support-portal
+    --bucket "${TFSTATE_BUCKET}"
+    --state-prefix "${PORTAL_PREFIX}"
+    --state-dir "${STATE_DIR}"
+  )
+  [[ -n "${OWNERSHIP_FILE}" ]] && OWNERSHIP_LOC_ARGS+=(--ownership-file "${OWNERSHIP_FILE}")
+  OWNERSHIP_BASE_ARGS=(
+    "${OWNERSHIP_LOC_ARGS[@]}"
+    --project "${PROJECT}"
+    --instance "${INSTANCE}"
+    --region "${REGION}"
+    --root "demo/infra/terraform/live/support-portal"
+    --name-prefix "${NAME_PREFIX}"
+    --databases-json "${PORTAL_DATABASES_JSON}"
+    --forbid-prefix "retcon/build"
+    --forbid-prefix "retcon/runtime"
+    --forbid-prefix "${DEFAULT_PORTAL_PREFIX}"
+    --forbid-name-prefix "portal"
+    --forbid-database "support-portal"
+  )
+  if [[ "${CALLER_TF_QUEUE_SET}" == true ]]; then
+    PRE_OWNERSHIP_EXTRAS_JSON="$(portal_extras_json "${CALLER_TF_QUEUE:-${NAME_PREFIX}-work}")"
+  else
+    PRE_OWNERSHIP_PARTIAL_ARGS=(--allow-partial-extras)
+  fi
+fi
+
 # Exclude operational vars so pause/resume and custom queue preservation are checked against live TF outputs.
 SETTINGS_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-settings.XXXXXX")"
 python3 "${DEPLOY_PLAN_PY}" write-settings --out "${SETTINGS_FILE}" \
@@ -251,9 +332,51 @@ export TF_VAR_project_id="${PROJECT}" TF_VAR_region="${REGION}" \
   TF_VAR_seed_invokers="${SEED_INVOKERS_JSON}" TF_VAR_allow_web_impersonation="${ALLOW_WEB_IMPERSONATION}"
 
 init_portal() { deploy_tf_init "${PORTAL_DIR}" "${TFSTATE_BUCKET}" "${PORTAL_PREFIX}"; }
+portal_check_database_absent() {
+  local project="$1" instance="$2" database="$3" out_file err_file rc=0
+  out_file="$(mktemp "${DEPLOY_TMP_DIR}/spanner-db-out.XXXXXX")"
+  err_file="$(mktemp "${DEPLOY_TMP_DIR}/spanner-db-err.XXXXXX")"
+  gcloud spanner databases describe "${database}" \
+    --instance="${instance}" \
+    --project="${project}" \
+    --quiet >"${out_file}" 2>"${err_file}" || rc=$?
+  if [[ "${rc}" -eq 0 ]]; then
+    rm -f "${out_file}" "${err_file}"
+    echo "Error: isolated reserved portal stack requires a non-existent database '${instance}/${database}' (refusing to adopt an existing unowned database)." >&2
+    return 1
+  fi
+  if ! grep -q '[^[:space:]]' "${out_file}" && grep -qiE 'not[_ ]found' "${err_file}"; then
+    rm -f "${out_file}" "${err_file}"
+    return 0
+  fi
+  echo "Error: unable to verify absence of Spanner database '${instance}/${database}' (gcloud exit ${rc}):" >&2
+  cat "${err_file}" >&2
+  rm -f "${out_file}" "${err_file}"
+  return 1
+}
 preserve_queue() {
   if [[ -z "${TF_VAR_work_queue_name:-}" && -n "${EXISTING_QUEUE}" && "${EXISTING_QUEUE}" != "${NAME_PREFIX}-work" ]]; then
     export TF_VAR_work_queue_name="${EXISTING_QUEUE}"
+  fi
+}
+ensure_ownership_active() {
+  if [[ "${ISOLATED_STATE}" == true && "${OWNERSHIP_STATUS}" == "reserved" ]]; then
+    deploy_load_py ownership transition "${OWNERSHIP_LOC_ARGS[@]}" --to active --kv
+  fi
+}
+verify_portal_plan_ownership() {
+  local label="$1"
+  [[ "${ISOLATED_STATE}" == true ]] || return 0
+  local own_err=""
+  if ! own_err="$(python3 "${DEPLOY_PLAN_PY}" ownership check-plan "${OWNERSHIP_LOC_ARGS[@]}" \
+    --plan-json "${DEPLOY_LAST_PLAN_JSON}" --mode deploy 2>&1 >/dev/null)"; then
+    rm -f "${DEPLOY_LAST_PLAN_FILE}" "${DEPLOY_LAST_PLAN_JSON}"
+    DEPLOY_LAST_PLAN_FILE=""
+    DEPLOY_LAST_PLAN_JSON=""
+    DEPLOY_LAST_PLAN_HAS_CHANGES=false
+    echo "Error: ${label} for demo/infra/terraform/live/support-portal failed ownership verification:" >&2
+    printf '%s\n' "${own_err}" >&2
+    return 1
   fi
 }
 run_evaluate() {
@@ -283,12 +406,34 @@ mint_seed_token() {
 
 if [[ "${PLAN_ONLY}" == true ]]; then
   echo "[plan-only] Read-only preview for demo/infra/terraform/live/support-portal (no provisioning, build, bootstrap, or apply)."
+  if [[ "${ISOLATED_STATE}" == true ]]; then
+    deploy_load_py ownership verify "${OWNERSHIP_BASE_ARGS[@]}" \
+      --extras-json "${PRE_OWNERSHIP_EXTRAS_JSON}" "${PRE_OWNERSHIP_PARTIAL_ARGS[@]}" \
+      --expect-status reserved,active,destroying --allow-missing --kv
+    if [[ "${OWNERSHIP_EXISTS}" == true ]]; then
+      echo "  ownership: verified (status=${OWNERSHIP_STATUS}, path=${OWNERSHIP_PATH})"
+    else
+      echo "  ownership: none (preview only; pass --reserve-ownership or run 'deploy_plan.py ownership reserve' before mutating)"
+    fi
+  fi
   deploy_check_state_bucket_exists "${PROJECT}" "${TFSTATE_BUCKET}" "./demo/infra/portal-deploy.sh"
   init_portal
   OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
   deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
   portal_load_py resolve-preview --stack support-portal --outputs-file "${OUT_FILE}"
   preserve_queue
+  if [[ "${ISOLATED_STATE}" == true && "${OWNERSHIP_EXISTS}" == true ]]; then
+    if [[ "${CALLER_TF_QUEUE_SET}" == true || -n "${EXISTING_QUEUE}" ]]; then
+      PREVIEW_QUEUE="${CALLER_TF_QUEUE:-${EXISTING_QUEUE:-${NAME_PREFIX}-work}}"
+      deploy_load_py ownership verify "${OWNERSHIP_BASE_ARGS[@]}" \
+        --extras-json "$(portal_extras_json "${PREVIEW_QUEUE}")" \
+        --expect-status reserved,active,destroying --outputs-file "${OUT_FILE}" --kv
+    else
+      deploy_load_py ownership verify "${OWNERSHIP_BASE_ARGS[@]}" \
+        --extras-json "{}" --allow-partial-extras \
+        --expect-status reserved,active,destroying --outputs-file "${OUT_FILE}" --kv
+    fi
+  fi
   deploy_print_preview_images
 
   EVAL_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-eval.XXXXXX")"
@@ -335,6 +480,11 @@ fi
 
 if [[ "${INCREMENTAL}" == true ]]; then
   echo "[incremental] Checking eligibility for demo/infra/terraform/live/support-portal..."
+  if [[ "${ISOLATED_STATE}" == true ]]; then
+    deploy_load_py ownership verify "${OWNERSHIP_BASE_ARGS[@]}" \
+      --extras-json "${PRE_OWNERSHIP_EXTRAS_JSON}" "${PRE_OWNERSHIP_PARTIAL_ARGS[@]}" \
+      --expect-status active --kv
+  fi
   portal_load_py catalog-marker read "${MARKER_ARGS[@]}"
   if [[ "${MARKER_EXISTS}" == true ]]; then
     echo "Error: incremental rollout blocked — pending/interrupted MCP catalog refresh (status=${MARKER_STATUS:-corrupt}, target='${MARKER_TARGET}', marker=${MARKER_PATH})." >&2
@@ -347,6 +497,13 @@ if [[ "${INCREMENTAL}" == true ]]; then
   OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
   deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
   portal_load_py inspect-live --stack support-portal --outputs-file "${OUT_FILE}" --require-all
+
+  if [[ "${ISOLATED_STATE}" == true ]]; then
+    INC_QUEUE="${CALLER_TF_QUEUE:-${EXISTING_QUEUE:-${NAME_PREFIX}-work}}"
+    deploy_load_py ownership verify "${OWNERSHIP_BASE_ARGS[@]}" \
+      --extras-json "$(portal_extras_json "${INC_QUEUE}")" \
+      --expect-status active --outputs-file "${OUT_FILE}" --kv
+  fi
 
   if [[ -z "${CURRENT_REV}" ]]; then
     echo "Error: incremental rollout blocked — Terraform output mcp_catalog_revision is empty. Run ./demo/infra/portal-deploy.sh first." >&2; exit 1
@@ -408,6 +565,11 @@ if [[ "${INCREMENTAL}" == true ]]; then
     exit 0
   fi
 
+  if ! verify_portal_plan_ownership "incremental rollout saved Terraform plan"; then
+    echo "No resources were modified. Review the plan above and run a full deployment instead: ./demo/infra/portal-deploy.sh" >&2
+    exit 1
+  fi
+
   INC_CHECK_ERR=""
   if ! INC_CHECK_ERR="$(python3 "${PORTAL_PLAN_PY}" check-incremental "${DEPLOY_LAST_PLAN_JSON}" \
     --stack support-portal \
@@ -421,6 +583,7 @@ if [[ "${INCREMENTAL}" == true ]]; then
     exit 1
   fi
   rm -f "${DEPLOY_LAST_PLAN_JSON}"
+  DEPLOY_LAST_PLAN_JSON=""
 
   # Mark baseline pending strictly after plan validation succeeds and right before apply.
   python3 "${PORTAL_INPUTS_PY}" record-begin "${SCOPE_ARGS[@]}" >/dev/null
@@ -433,11 +596,48 @@ fi
 
 # Full deployment
 export TF_VAR_schedules_paused="${SCHEDULES_PAUSED}"
+PORTAL_PRE_INITED=false
+OUT_FILE=""
 
 if [[ "${ISOLATED_STATE}" == true ]]; then
-  echo "[1/7] Verifying existing Terraform state bucket 'gs://${TFSTATE_BUCKET}' and shared build infrastructure (isolated run)..."
+  echo "[1/7] Verifying existing Terraform state bucket 'gs://${TFSTATE_BUCKET}', shared build infrastructure, and ownership (isolated run)..."
+  if [[ "${RESERVE_OWNERSHIP}" != true ]]; then
+    deploy_load_py ownership verify "${OWNERSHIP_BASE_ARGS[@]}" \
+      --extras-json "${PRE_OWNERSHIP_EXTRAS_JSON}" "${PRE_OWNERSHIP_PARTIAL_ARGS[@]}" \
+      --expect-status reserved,active --kv
+  fi
   deploy_check_state_bucket_exists "${PROJECT}" "${TFSTATE_BUCKET}" "./demo/infra/portal-deploy.sh"
   deploy_check_shared_build_infra_exists "${PROJECT}" "${REGION}" "${AR_REPO}" "${BUILD_BUCKET}" "${BUILD_SA}"
+  if [[ "${RESERVE_OWNERSHIP}" == true ]]; then
+    RESERVE_QUEUE="${CALLER_TF_QUEUE:-${NAME_PREFIX}-work}"
+    deploy_check_state_prefix_absent "${PROJECT}" "${TFSTATE_BUCKET}" "${PORTAL_PREFIX}"
+    if [[ "${SKIP_BOOTSTRAP}" != true ]]; then
+      portal_check_database_absent "${PROJECT}" "${INSTANCE}" "${DATABASE}"
+    fi
+    deploy_load_py ownership reserve "${OWNERSHIP_BASE_ARGS[@]}" \
+      --extras-json "$(portal_extras_json "${RESERVE_QUEUE}")" --kv
+  elif [[ "${OWNERSHIP_STATUS}" == "reserved" ]]; then
+    deploy_check_state_prefix_absent "${PROJECT}" "${TFSTATE_BUCKET}" "${PORTAL_PREFIX}"
+    if [[ "${SKIP_BOOTSTRAP}" != true ]]; then
+      portal_check_database_absent "${PROJECT}" "${INSTANCE}" "${DATABASE}"
+    fi
+  fi
+  init_portal
+  OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
+  deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
+  portal_load_py inspect-live --stack support-portal --outputs-file "${OUT_FILE}"
+  PORTAL_PRE_INITED=true
+  if [[ "${OWNERSHIP_STATUS}" == "reserved" ]]; then
+    deploy_load_py ownership verify "${OWNERSHIP_BASE_ARGS[@]}" \
+      --extras-json "$(portal_extras_json "${CALLER_TF_QUEUE:-${NAME_PREFIX}-work}")" \
+      --expect-status reserved --outputs-file "${OUT_FILE}" --kv
+    deploy_check_tf_state_empty "${PORTAL_DIR}" "demo/infra/terraform/live/support-portal"
+  else
+    FULL_QUEUE="${CALLER_TF_QUEUE:-${EXISTING_QUEUE:-${NAME_PREFIX}-work}}"
+    deploy_load_py ownership verify "${OWNERSHIP_BASE_ARGS[@]}" \
+      --extras-json "$(portal_extras_json "${FULL_QUEUE}")" \
+      --expect-status active --outputs-file "${OUT_FILE}" --kv
+  fi
 else
   echo "[1/7] Ensuring Terraform state bucket 'gs://${TFSTATE_BUCKET}', IAP identity, and build root..."
   deploy_ensure_state_bucket_and_iap "${PROJECT}" "${REGION}" "${TFSTATE_BUCKET}"
@@ -463,17 +663,21 @@ if [[ "${SKIP_BOOTSTRAP}" == true ]]; then
   echo "Skipping bootstrap (--skip-bootstrap)."
 elif gcloud spanner databases describe "${DATABASE}" --instance="${INSTANCE}" --project="${PROJECT}" --quiet >/dev/null 2>&1; then
   echo "Database '${INSTANCE}/${DATABASE}' already exists; verifying ownership via retcon-portal-bootstrap --seed-only..."
+  ensure_ownership_active
   run_bootstrap --seed-only
 else
   FIRST_BOOTSTRAP=true
+  ensure_ownership_active
   run_bootstrap
 fi
 
 echo "[4/7] Applying Terraform root (demo/infra/terraform/live/support-portal)..."
-init_portal
-OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
-deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
-portal_load_py inspect-live --stack support-portal --outputs-file "${OUT_FILE}"
+if [[ "${PORTAL_PRE_INITED}" != true ]]; then
+  init_portal
+  OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
+  deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
+  portal_load_py inspect-live --stack support-portal --outputs-file "${OUT_FILE}"
+fi
 preserve_queue
 
 EVAL_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-eval.XXXXXX")"
@@ -497,9 +701,13 @@ begin_baseline_mutation() {
 apply_portal_guarded() {
   deploy_tf_plan_guarded "${PORTAL_DIR}" "demo/infra/terraform/live/support-portal" "${ALLOW_DELETIONS}"
   if [[ "${DEPLOY_LAST_PLAN_HAS_CHANGES}" == true ]]; then
+    verify_portal_plan_ownership "saved Terraform plan" || return 1
     begin_baseline_mutation
+    ensure_ownership_active
     deploy_tf_apply_saved "${PORTAL_DIR}" "${DEPLOY_LAST_PLAN_FILE}"
   fi
+  [[ -n "${DEPLOY_LAST_PLAN_JSON}" ]] && rm -f "${DEPLOY_LAST_PLAN_JSON}"
+  DEPLOY_LAST_PLAN_JSON=""
 }
 
 # Read any prior catalog-refresh marker; remove stale pending marker matching live revision.
@@ -535,6 +743,7 @@ QUEUE_NAME="${OUT_QUEUE_NAME}"
 CURRENT_REV="${OUT_MCP_CATALOG_REVISION}"
 
 echo "[5/7] Applying demo/infra/support-portal.example.yaml via 'retcon apply --apply --json'..."
+ensure_ownership_active
 begin_baseline_mutation
 python3 "${PORTAL_PLAN_PY}" catalog-marker write "${MARKER_ARGS[@]}" --status applying --base-revision "${CURRENT_REV}" --target-revision ""
 
