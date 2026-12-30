@@ -1926,6 +1926,83 @@ def _cmd_ownership_release(args: argparse.Namespace) -> int:
     return 0
 
 
+_MAX_EMPTY_TFSTATE_BYTES = 4096
+_TFSTATE_ALLOWED_KEYS = frozenset(
+    {"version", "terraform_version", "serial", "lineage", "outputs", "resources", "check_results"}
+)
+_TFSTATE_REQUIRED_KEYS = frozenset({"version", "serial", "outputs", "resources"})
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def is_empty_initial_tfstate(raw: bytes) -> tuple[bool, str]:
+    """Return ``(True, "")`` iff ``raw`` is a fresh empty Terraform v4 initial state stub."""
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        return False, "state payload must be bytes"
+    if len(raw) > _MAX_EMPTY_TFSTATE_BYTES:
+        return False, f"state exceeds {_MAX_EMPTY_TFSTATE_BYTES} bytes"
+    try:
+        text = bytes(raw).decode("utf-8")
+        data = json.loads(text, parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        return False, f"invalid UTF-8 JSON ({exc})"
+    if not isinstance(data, dict):
+        return False, "top-level JSON value must be an object"
+    keys = set(data)
+    missing = sorted(_TFSTATE_REQUIRED_KEYS - keys)
+    if missing:
+        return False, f"missing required key(s): {', '.join(missing)}"
+    extra = sorted(keys - _TFSTATE_ALLOWED_KEYS)
+    if extra:
+        return False, f"unexpected key(s): {', '.join(extra)}"
+    version = data["version"]
+    if type(version) is not int or version != 4:
+        return False, f"version must be integer 4, got {version!r}"
+    serial = data["serial"]
+    if type(serial) is not int or serial not in (0, 1):
+        return False, f"serial must be integer 0 or 1, got {serial!r}"
+    resources = data["resources"]
+    if type(resources) is not list or len(resources) != 0:
+        return False, "resources must be an empty array"
+    outputs = data["outputs"]
+    if type(outputs) is not dict or len(outputs) != 0:
+        return False, "outputs must be an empty object"
+    if "check_results" in data:
+        cr = data["check_results"]
+        if cr is not None and (type(cr) is not list or len(cr) != 0):
+            return False, "check_results must be null or an empty array"
+    if "lineage" in data:
+        lineage = data["lineage"]
+        if type(lineage) is not str or not lineage.strip():
+            return False, "lineage must be a non-empty string"
+    if "terraform_version" in data and type(data["terraform_version"]) is not str:
+        return False, "terraform_version must be a string"
+    return True, ""
+
+
+def _cmd_check_empty_tfstate(args: argparse.Namespace) -> int:
+    path = Path(args.path)
+    if path.is_symlink():
+        return die(f"tfstate file must not be a symlink: {path}")
+    if not path.exists():
+        return die(f"tfstate file not found: {path}")
+    if not path.is_file():
+        return die(f"tfstate path is not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(_MAX_EMPTY_TFSTATE_BYTES + 1)
+    except OSError as exc:
+        return die(f"cannot read tfstate file {path}: {exc}")
+    ok, reason = is_empty_initial_tfstate(raw)
+    if not ok:
+        return die(f"not an empty initial Terraform state: {reason}")
+    return 0
+
+
 def _cmd_compare_databases(args: argparse.Namespace) -> int:
     try:
         proj = _validate_token(args.project, "project")
@@ -2125,6 +2202,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--kv", action="append", default=[])
     sp.add_argument("--exclude-tf-var", action="append", default=[])
     sp.set_defaults(func=_cmd_write_settings)
+
+    sp = sub.add_parser("check-empty-tfstate")
+    sp.add_argument("path")
+    sp.set_defaults(func=_cmd_check_empty_tfstate)
 
     sp = sub.add_parser("compare-databases")
     sp.add_argument("--project", required=True)

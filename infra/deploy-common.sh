@@ -158,26 +158,67 @@ deploy_check_state_bucket_exists() {
 }
 
 deploy_check_state_prefix_absent() {
-  local project="$1" bucket="$2" prefix="$3" out_file err_file rc=0
+  local project="$1" bucket="$2" prefix="$3" clean_prefix="${3%/}"
+  local expected_state="gs://${bucket}/${clean_prefix}/default.tfstate"
+  local out_file err_file rc=0
   out_file="$(mktemp "${DEPLOY_TMP_DIR}/gcs-ls-out.XXXXXX")"
   err_file="$(mktemp "${DEPLOY_TMP_DIR}/gcs-ls-err.XXXXXX")"
-  gcloud storage ls "gs://${bucket}/${prefix%/}/**" --project="${project}" --quiet \
+  gcloud storage ls "gs://${bucket}/${clean_prefix}/**" --project="${project}" --quiet \
     >"${out_file}" 2>"${err_file}" || rc=$?
   if [[ "${rc}" -eq 0 ]]; then
-    if grep -q '[^[:space:]]' "${out_file}"; then
-      echo "Error: refusing to claim unowned backend 'gs://${bucket}/${prefix%/}/' — existing object(s) found:" >&2
-      head -n 10 "${out_file}" >&2
+    if ! grep -q '[^[:space:]]' "${out_file}"; then
       rm -f "${out_file}" "${err_file}"
-      return 1
+      return 0
     fi
+    local -a objs=()
+    local line
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      line="${line%$'\r'}"
+      [[ "${line}" == *[^[:space:]]* ]] && objs+=("${line}")
+    done < "${out_file}"
+    if [[ "${#objs[@]}" -eq 1 && "${objs[0]}" == "${expected_state}" ]]; then
+      local state_file cat_err check_err="" state_size=0
+      local -a pipe_rc=()
+      state_file="$(mktemp "${DEPLOY_TMP_DIR}/tfstate.XXXXXX")"
+      cat_err="$(mktemp "${DEPLOY_TMP_DIR}/gcs-cat-err.XXXXXX")"
+      if gcloud storage cat "${expected_state}" --project="${project}" --quiet 2>"${cat_err}" \
+        | head -c 4097 >"${state_file}"; then
+        pipe_rc=("${PIPESTATUS[@]}")
+      else
+        pipe_rc=("${PIPESTATUS[@]}")
+      fi
+      local gcs_rc="${pipe_rc[0]:-1}" head_rc="${pipe_rc[1]:-1}"
+      state_size="$(wc -c < "${state_file}" | tr -d '[:space:]')"
+      if [[ "${gcs_rc}" -ne 0 || "${head_rc}" -ne 0 ]]; then
+        if [[ "${state_size}" -gt 4096 ]]; then
+          echo "Error: refusing to claim unowned backend 'gs://${bucket}/${clean_prefix}/' — default.tfstate exceeds 4096 bytes." >&2
+        else
+          echo "Error: refusing to claim unowned backend 'gs://${bucket}/${clean_prefix}/' — unable to read default.tfstate (gcloud exit ${gcs_rc}, head exit ${head_rc}):" >&2
+          cat "${cat_err}" >&2
+        fi
+        rm -f "${out_file}" "${err_file}" "${state_file}" "${cat_err}"
+        return 1
+      fi
+      if ! check_err="$(python3 "${DEPLOY_COMMON_DIR}/deploy_plan.py" check-empty-tfstate "${state_file}" 2>&1)"; then
+        echo "Error: refusing to claim unowned backend 'gs://${bucket}/${clean_prefix}/' — existing default.tfstate rejected:" >&2
+        printf '%s\n' "${check_err}" >&2
+        rm -f "${out_file}" "${err_file}" "${state_file}" "${cat_err}"
+        return 1
+      fi
+      echo "Note: '${expected_state}' is an empty initial Terraform state (0 resources, 0 outputs, serial <= 1); treating prefix as unclaimed." >&2
+      rm -f "${out_file}" "${err_file}" "${state_file}" "${cat_err}"
+      return 0
+    fi
+    echo "Error: refusing to claim unowned backend 'gs://${bucket}/${clean_prefix}/' — existing object(s) found:" >&2
+    head -n 10 "${out_file}" >&2
     rm -f "${out_file}" "${err_file}"
-    return 0
+    return 1
   fi
   if ! grep -q '[^[:space:]]' "${out_file}" && grep -qi 'matched no objects' "${err_file}"; then
     rm -f "${out_file}" "${err_file}"
     return 0
   fi
-  echo "Error: unable to verify absence of existing state under 'gs://${bucket}/${prefix%/}/' (gcloud exit ${rc}):" >&2
+  echo "Error: unable to verify absence of existing state under 'gs://${bucket}/${clean_prefix}/' (gcloud exit ${rc}):" >&2
   cat "${err_file}" >&2
   rm -f "${out_file}" "${err_file}"
   return 1

@@ -78,6 +78,8 @@ Use the [private ownership procedure](../../infra/README.md#private-ownership-an
 
 Preview with `./demo/infra/portal-deploy.sh --plan-only` and five immutable digests. After review, clear preview-only overrides and run `./demo/infra/portal-deploy.sh --reserve-ownership` for the first full isolated rollout. It checks for an unused GCS prefix, records `reserved` and verifies empty state. With bootstrap enabled, reservation and reserved retries also require `gcloud spanner databases describe` to confirm `NOT_FOUND` before proceeding. An existing database, a 403 or an uncertain result stops the deployment. The record becomes `active` before bootstrap or the first apply, not after success. Never use `--skip-bootstrap` to adopt an unowned database. Do not combine reservation with `--plan-only` or `--incremental` or repeat it for an active stack. Keep the same state directory and, if supplied, `RETCON_OWNERSHIP_FILE` for reruns and cleanup. Preview never writes an ownership record.
 
+On a fresh GCS prefix, `terraform init` during `--plan-only` can write an empty `default.tfstate` with `serial: 1`; repeat previews leave it unchanged. `--reserve-ownership` accepts an empty prefix or only this initial file (`version: 4`, `serial: 0` or `1`, `resources: []`, `outputs: {}`). It rejects serials of 2 or higher, nonempty resources or outputs, extra objects or locks, and unreadable state.
+
 ## Commands
 
 Run from the repository root (or invoke the scripts directly from any working directory):

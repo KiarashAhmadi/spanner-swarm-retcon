@@ -292,14 +292,45 @@ _SHIM_BODY = textwrap.dedent(
             err = tx(lambda s: s.get("gcs_ls_error", ""))
             if err:
                 print(err, file=sys.stderr); return 1
-            pat = a[2].removesuffix("/**").removesuffix("/*").rstrip("/")
-            objs = tx(lambda s: [o for o in s.get("gcs_objects", []) if o == pat or o.startswith(pat + "/")])
+            raw_pat = next(x for x in a[2:] if not x.startswith("-"))
+            pat = raw_pat.removesuffix("/**").removesuffix("/*").rstrip("/")
+            def _ls(s):
+                raw_objs = s.get("gcs_objects", [])
+                keys = list(raw_objs.keys()) if isinstance(raw_objs, dict) else list(raw_objs)
+                return [o for o in keys if o == pat or o.startswith(pat + "/")]
+            objs = tx(_ls)
             if objs:
                 for o in sorted(objs):
                     print(o)
                 return 0
             print("ERROR: (gcloud.storage.ls) One or more URLs matched no objects.", file=sys.stderr)
             return 1
+        if a[:2] == ["storage", "cat"]:
+            err = tx(lambda s: s.get("gcs_cat_error", ""))
+            if err:
+                print(err, file=sys.stderr); return 1
+            uri = next(x for x in a[2:] if not x.startswith("-"))
+            def _cat(s):
+                raw_objs = s.get("gcs_objects", [])
+                if isinstance(raw_objs, dict):
+                    if uri not in raw_objs:
+                        return None
+                    val = raw_objs[uri]
+                    return val if val is not None else json.dumps({"version": 4, "serial": 2, "outputs": {}, "resources": [{"type": "managed"}]})
+                if uri not in raw_objs:
+                    return None
+                contents = s.get("gcs_object_contents", {})
+                return contents.get(uri, json.dumps({"version": 4, "serial": 2, "outputs": {}, "resources": [{"type": "managed"}]}))
+            data = tx(_cat)
+            if data is None:
+                print(f"ERROR: (gcloud.storage.cat) The following URLs matched no objects or files:\\n{uri}", file=sys.stderr)
+                return 1
+            try:
+                sys.stdout.buffer.write(data.encode("utf-8") if isinstance(data, str) else bytes(data))
+                sys.stdout.buffer.flush()
+            except BrokenPipeError:
+                pass
+            return 0
         print(f"unexpected gcloud: {a}", file=sys.stderr); return 98
 
     def terraform(a):
@@ -318,7 +349,18 @@ _SHIM_BODY = textwrap.dedent(
                 elif x.startswith("-backend-config=prefix="):
                     pfx = x.split("=", 2)[2]
             if bkt or pfx:
-                tx(lambda s: s.setdefault("backends", {}).__setitem__(root, {"bucket": bkt, "prefix": pfx}))
+                def _init(s):
+                    s.setdefault("backends", {})[root] = {"bucket": bkt, "prefix": pfx}
+                    if s.get("init_writes_empty_tfstate") and bkt and pfx:
+                        obj = f"gs://{bkt}/{pfx}/default.tfstate"
+                        stub = json.dumps({"version": 4, "terraform_version": "1.10.5", "serial": 1, "lineage": "00000000-0000-4000-8000-000000000001", "outputs": {}, "resources": [], "check_results": None}, indent=2) + "\\n"
+                        raw_objs = s.setdefault("gcs_objects", [])
+                        if isinstance(raw_objs, dict):
+                            raw_objs.setdefault(obj, stub)
+                        elif obj not in raw_objs:
+                            raw_objs.append(obj)
+                            s.setdefault("gcs_object_contents", {})[obj] = stub
+                tx(_init)
             return 0
         if sub == "state" and rest[1:] == ["list"]:
             def _sl(s):
@@ -378,9 +420,14 @@ _SHIM_BODY = textwrap.dedent(
                 bk = s.get("backends", {}).get(root)
                 if bk and bk.get("bucket") and bk.get("prefix"):
                     obj = f"gs://{bk['bucket']}/{bk['prefix']}/default.tfstate"
+                    nonempty = json.dumps({"version": 4, "serial": 2, "outputs": {}, "resources": [{"type": "managed"}]})
                     objs = s.setdefault("gcs_objects", [])
-                    if obj not in objs:
-                        objs.append(obj)
+                    if isinstance(objs, dict):
+                        objs[obj] = nonempty
+                    else:
+                        if obj not in objs:
+                            objs.append(obj)
+                        s.setdefault("gcs_object_contents", {})[obj] = nonempty
             tx(_a); return 0
         if sub == "destroy":
             def _d(s):
@@ -2213,3 +2260,220 @@ def test_workflow_runtime_smoke_fixtures_retains_generic_identities() -> None:
     )
     for kept in ("smoke_agent", "smoke_bf", "mcp_b", "smoke_fixtures"):
         assert kept in combined, f"live/runtime missing {kept!r}"
+
+
+def test_workflow_runtime_empty_initial_tfstate_and_rejections(
+    harness: DeployHarness, plan_mod: Any, tmp_path: Path
+) -> None:
+    """Workflow test: accept sole empty initial GCS default.tfstate; reject all other state shapes."""
+    stub_v4_s1 = (
+        json.dumps(
+            {
+                "version": 4,
+                "terraform_version": "1.10.5",
+                "serial": 1,
+                "lineage": "00000000-0000-4000-8000-000000000001",
+                "outputs": {},
+                "resources": [],
+                "check_results": None,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    stub_v4_s0 = json.dumps(
+        {"version": 4, "serial": 0, "outputs": {}, "resources": [], "check_results": []}
+    )
+    padded_4096 = stub_v4_s0 + (" " * (4096 - len(stub_v4_s0)))
+    assert len(padded_4096.encode("utf-8")) == 4096
+
+    for ok_raw in (stub_v4_s1.encode(), stub_v4_s0.encode(), padded_4096.encode()):
+        ok, reason = plan_mod.is_empty_initial_tfstate(ok_raw)
+        assert ok, (reason, ok_raw[:120])
+
+    # CLI check-empty-tfstate succeeds on valid file, rejects missing/symlink/invalid files.
+    ok_file = tmp_path / "ok.tfstate"
+    ok_file.write_text(stub_v4_s1, encoding="utf-8")
+    assert plan_mod.main(["check-empty-tfstate", str(ok_file)]) == 0
+    assert plan_mod.main(["check-empty-tfstate", str(tmp_path / "missing.tfstate")]) == 1
+    sym_file = tmp_path / "sym.tfstate"
+    sym_file.symlink_to(ok_file)
+    assert plan_mod.main(["check-empty-tfstate", str(sym_file)]) == 1
+
+    bad_payloads: list[tuple[str, bytes]] = [
+        (
+            "serial_2",
+            json.dumps({"version": 4, "serial": 2, "outputs": {}, "resources": []}).encode(),
+        ),
+        (
+            "serial_neg",
+            json.dumps({"version": 4, "serial": -1, "outputs": {}, "resources": []}).encode(),
+        ),
+        (
+            "serial_bool",
+            json.dumps({"version": 4, "serial": True, "outputs": {}, "resources": []}).encode(),
+        ),
+        (
+            "version_3",
+            json.dumps({"version": 3, "serial": 1, "outputs": {}, "resources": []}).encode(),
+        ),
+        (
+            "version_bool",
+            json.dumps({"version": True, "serial": 1, "outputs": {}, "resources": []}).encode(),
+        ),
+        (
+            "nonempty_resources",
+            json.dumps(
+                {"version": 4, "serial": 1, "outputs": {}, "resources": [{"type": "x"}]}
+            ).encode(),
+        ),
+        (
+            "nonempty_outputs",
+            json.dumps(
+                {"version": 4, "serial": 1, "outputs": {"k": {"value": "v"}}, "resources": []}
+            ).encode(),
+        ),
+        (
+            "nonempty_checks",
+            json.dumps(
+                {"version": 4, "serial": 1, "outputs": {}, "resources": [], "check_results": [{}]}
+            ).encode(),
+        ),
+        (
+            "extra_key",
+            json.dumps(
+                {"version": 4, "serial": 1, "outputs": {}, "resources": [], "extra": 1}
+            ).encode(),
+        ),
+        ("missing_key", json.dumps({"version": 4, "serial": 1, "outputs": {}}).encode()),
+        (
+            "empty_lineage",
+            json.dumps(
+                {"version": 4, "serial": 1, "outputs": {}, "resources": [], "lineage": ""}
+            ).encode(),
+        ),
+        (
+            "bad_tf_ver",
+            json.dumps(
+                {"version": 4, "serial": 1, "outputs": {}, "resources": [], "terraform_version": 1}
+            ).encode(),
+        ),
+        ("corrupt_json", b"{not-json"),
+        ("json_list", b"[]"),
+        ("bad_utf8", b"\xff\xfe"),
+        ("oversized", (padded_4096 + " ").encode()),
+    ]
+    for label, raw in bad_payloads:
+        ok, _ = plan_mod.is_empty_initial_tfstate(raw)
+        assert not ok, f"expected is_empty_initial_tfstate to reject {label}"
+
+    build_bucket = f"{PROJECT}-retcon-build-sources"
+    build_sa = f"retcon-build@{PROJECT}.iam.gserviceaccount.com"
+    harness.update(
+        buckets={BUCKET: True, build_bucket: True},
+        ar_repos={AR_REPO: True},
+        service_accounts={build_sa: True},
+        init_writes_empty_tfstate=True,
+    )
+    iso_prefix = "verify/m14-e1/runtime"
+    state_uri = f"gs://{BUCKET}/{iso_prefix}/default.tfstate"
+    iso_env = _rt_env(
+        RETCON_TFSTATE_PREFIX=iso_prefix,
+        RETCON_NAME_PREFIX="m14-e1",
+        RETCON_DATABASE="m14-e1-db",
+        RETCON_DEPLOY_STATE_DIR="e1-state",
+        **_img_env("a"),
+    )
+    own_dir = harness.caller / "e1-state" / "ownership"
+
+    # Real sequence: --plan-only writes sole empty serial=1 default.tfstate; repeat --plan-only keeps it unchanged;
+    # --reserve-ownership then succeeds without mutating anything during previews.
+    proc, cmds = harness.run("infra/deploy.sh", "--plan-only", env=iso_env, cwd=harness.caller)
+    assert proc.returncode == 0, proc.stderr
+    _assert_no_mutations(cmds)
+    assert not own_dir.exists()
+    assert state_uri in harness.read_state()["gcs_objects"]
+
+    first_stub = harness.read_state()["gcs_object_contents"][state_uri]
+    proc, cmds = harness.run("infra/deploy.sh", "--plan-only", env=iso_env, cwd=harness.caller)
+    assert proc.returncode == 0, proc.stderr
+    _assert_no_mutations(cmds)
+    assert harness.read_state()["gcs_object_contents"][state_uri] == first_stub
+
+    proc, cmds = harness.run(
+        "infra/deploy.sh", "--reserve-ownership", "--skip-build", env=iso_env, cwd=harness.caller
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert any(c["tool"] == "gcloud" and c["args"][:2] == ["storage", "cat"] for c in cmds)
+    assert "Note:" in proc.stderr
+    own_files = sorted(own_dir.glob("runtime-*.json"))
+    assert len(own_files) == 1
+    assert json.loads(own_files[0].read_text(encoding="utf-8"))["status"] == "active"
+
+    # serial=0 sole default.tfstate also succeeds.
+    s0_prefix = "verify/m14-e0/runtime"
+    s0_uri = f"gs://{BUCKET}/{s0_prefix}/default.tfstate"
+    harness.update(
+        init_writes_empty_tfstate=False,
+        outputs={"runtime": {}},
+        gcs_objects={s0_uri: stub_v4_s0},
+    )
+    s0_env = _rt_env(
+        RETCON_TFSTATE_PREFIX=s0_prefix,
+        RETCON_NAME_PREFIX="m14-e0",
+        RETCON_DATABASE="m14-e0-db",
+        RETCON_DEPLOY_STATE_DIR="e0-state",
+        **_img_env("a"),
+    )
+    proc, _ = harness.run(
+        "infra/deploy.sh", "--reserve-ownership", "--skip-build", env=s0_env, cwd=harness.caller
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # All invalid/ambiguous/unreadable GCS states fail closed (exit 1, zero ownership record).
+    rej_prefix = "verify/m14-rej/runtime"
+    rej_base = f"gs://{BUCKET}/{rej_prefix}"
+    rej_state = f"{rej_base}/default.tfstate"
+    rej_env = _rt_env(
+        RETCON_TFSTATE_PREFIX=rej_prefix,
+        RETCON_NAME_PREFIX="m14-rej",
+        RETCON_DATABASE="m14-rej-db",
+        RETCON_DEPLOY_STATE_DIR="rej-state",
+        **_img_env("a"),
+    )
+    rej_own = harness.caller / "rej-state" / "ownership"
+    wrapper_bad_cases: list[tuple[str, dict[str, str], str]] = [
+        (label, {rej_state: raw.decode("utf-8")}, "")
+        for label, raw in bad_payloads
+        if label
+        in {
+            "serial_2",
+            "serial_bool",
+            "version_3",
+            "nonempty_resources",
+            "nonempty_outputs",
+            "nonempty_checks",
+            "extra_key",
+            "corrupt_json",
+            "oversized",
+        }
+    ] + [
+        ("extra_sibling", {rej_state: stub_v4_s1, f"{rej_base}/extra.txt": "x"}, ""),
+        ("tflock", {rej_state: stub_v4_s1, f"{rej_base}/default.tflock": "{}"}, ""),
+        ("wrong_filename", {f"{rej_base}/other.tfstate": stub_v4_s1}, ""),
+        ("cat_403", {rej_state: stub_v4_s1}, "ERROR: (gcloud.storage.cat) PERMISSION_DENIED: 403"),
+    ]
+    for label, gcs_map, cat_err in wrapper_bad_cases:
+        if rej_own.exists():
+            shutil.rmtree(rej_own)
+        harness.update(outputs={"runtime": {}}, gcs_objects=gcs_map, gcs_cat_error=cat_err)
+        proc, cmds = harness.run(
+            "infra/deploy.sh",
+            "--reserve-ownership",
+            "--skip-build",
+            env=rej_env,
+            cwd=harness.caller,
+        )
+        assert proc.returncode == 1, (label, proc.returncode, proc.stderr)
+        _assert_no_mutations(cmds)
+        assert not rej_own.exists(), f"ownership record created on rejected case {label}"
