@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Pause or destroy the isolated Cloud Support Portal stack (infra/terraform/live/support-portal).
+# Pause or destroy the isolated Cloud Support Portal stack (demo/infra/terraform/live/support-portal).
 # Never touches infra/terraform/live/runtime, infra/terraform/live/build, or the Spanner instance.
 # Never drops the Spanner database unless --drop-database is explicitly passed with --destroy.
 
 usage() {
   cat <<'EOF'
-Usage: ./infra/portal-teardown.sh (--pause | --destroy) [OPTIONS]
+Usage: ./demo/infra/portal-teardown.sh (--pause | --destroy) [OPTIONS]
 
 Actions (exactly one required):
   --pause          Pause Cloud Scheduler jobs, set intake_enabled=false,
                    and pause the Cloud Tasks queue.
-  --destroy        Destroy all Terraform-managed resources in infra/terraform/live/support-portal.
+  --destroy        Destroy all Terraform-managed resources in demo/infra/terraform/live/support-portal.
 
 Options:
   --drop-database  With --destroy only: also drop the owned Spanner database after verifying
@@ -35,8 +35,8 @@ EOF
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-source "${SCRIPT_DIR}/deploy-common.sh"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+source "${REPO_ROOT}/infra/deploy-common.sh"
 
 ACTION=""
 DROP_DATABASE=false
@@ -252,13 +252,13 @@ if [[ "${ACTION}" == "pause" ]]; then
     --project="${PROJECT}" \
     --quiet
 
-  echo "Paused. Re-run ./infra/portal-deploy.sh to resume."
+  echo "Paused. Re-run ./demo/infra/portal-deploy.sh to resume."
   exit 0
 fi
 
 # --destroy
 echo "About to destroy isolated Cloud Support Portal resources in project '${PROJECT}' (${REGION}):"
-echo "  - Terraform root: infra/terraform/live/support-portal (prefix '${NAME_PREFIX}')"
+echo "  - Terraform root: demo/infra/terraform/live/support-portal (prefix '${NAME_PREFIX}')"
 echo "  - Untouched:      infra/terraform/live/runtime, infra/terraform/live/build, gs://${TFSTATE_BUCKET}"
 if [[ "${DROP_DATABASE}" == true ]]; then
   if [[ -z "${INSTANCE}" ]]; then
@@ -285,7 +285,7 @@ export TF_VAR_mcp_image="${RETCON_MCP_IMAGE:-placeholder}"
 export TF_VAR_portal_backend_image="${PORTAL_BACKEND_IMAGE:-placeholder}"
 export TF_VAR_portal_web_image="${PORTAL_WEB_IMAGE:-placeholder}"
 
-echo "[1/2] Destroying Terraform root (infra/terraform/live/support-portal)..."
+echo "[1/2] Destroying Terraform root (demo/infra/terraform/live/support-portal)..."
 terraform -chdir="${PORTAL_DIR}" destroy -auto-approve -input=false
 
 echo "[2/2] Processing optional Spanner database drop..."

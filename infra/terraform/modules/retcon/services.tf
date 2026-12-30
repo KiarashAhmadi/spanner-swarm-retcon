@@ -54,11 +54,14 @@ resource "google_cloud_run_v2_service" "coordinator" {
         value = var.region
       }
 
+      # Window (~212s = 2s + 42*5s) covers the coordinator's 180s bounded startup
+      # IAM-propagation retry budget with headroom while keeping 2s/5s probes
+      # for fast healthy cold starts.
       startup_probe {
         initial_delay_seconds = 2
         period_seconds        = 5
         timeout_seconds       = 3
-        failure_threshold     = 6
+        failure_threshold     = 42
         http_get {
           path = "/health"
           port = 8080

@@ -817,7 +817,7 @@ def _cmd_resolve_preview(args: argparse.Namespace) -> int:
                 print(f"  - missing {m}", file=sys.stderr)
             build_flag = " --with-portal" if args.stack == "support-portal" else ""
             cmd = (
-                "./infra/portal-deploy.sh"
+                "./demo/infra/portal-deploy.sh"
                 if args.stack == "support-portal"
                 else "./infra/deploy.sh"
             )

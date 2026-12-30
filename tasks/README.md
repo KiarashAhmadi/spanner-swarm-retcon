@@ -6,8 +6,9 @@ Milestone files preserve the original acceptance criteria, paths and verificatio
 
 ## Current scope
 
-| Milestone | What changed | Historical runbooks |
+| Milestone | What changed | Runbooks & guides |
 | :--- | :--- | :--- |
+| [MI.8 · Deployment split](maintenance-iteration.md#deployment-separation-after-m13) | Standalone platform infra and a generic onboarding sample stay under `infra/`; the Cloud Support Portal Terraform root, wrappers, and demo manifests live under `demo/infra/` (D41). | [Portal deployment guide](../demo/infra/README.md) |
 | [M13 · Tracked access](m13-fold-sdk-into-mcp.md) | `retcon-mcp` is the only tracked gateway for `AGENT`, `IMPORT` and `HUMAN` callers. The Python engine is private to the server; there is no standalone SDK (D38). | [Migrate callers and portal writers](../infra/README.md#folding-the-sdk-into-mcp-m13-cutover-runbook) |
 | [M12 · Drift removal](m12-remove-drift-detector.md) | Recovery uses committed lineage and Spanner version history, not a Change Stream. Retcon does not monitor untracked direct writes (D36–D37). | [Retire the detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook) |
 | [M11 · External action removal](m11-remove-external-actions.md) | Retcon repairs tracked rows and manages internal handoffs. Applications own external delivery and compensation. Escrow, the Dispatcher and I9 were retired (D34–D35). | [Reconcile legacy actions](../infra/README.md#removing-external-actions-m11-cutover-runbook) |
@@ -31,7 +32,7 @@ These three tasks remain **deferred** under [D13](../docs/decisions.md). Do not 
 | [M2 · Live containment and crash recovery](m2-containment.md) | [M8 · MCP server, Terraform and multi-database operations](m8-agent-ecosystem-enterprise.md) |
 | [M3 · Preview, MVCC undo, merge and review](m3-resolution-escrow.md) | [M9 · Durable turns, caller bindings and named queries](m9-mcp-enforced-path.md) |
 | [M4 · Historical drift detector and audit work](m4-drift-audit.md) | [M10 · Cloud Support Portal](m10-cloud-support-portal.md) |
-| [M5 · Support swarm demo and healing replay](m5-replay-demo.md) | [Maintenance · Focused checks, incremental builds, deployment modes and documentation](maintenance-iteration.md) |
+| [M5 · Support swarm demo and healing replay](m5-replay-demo.md) | [Maintenance · Focused checks, incremental builds, deployment separation and documentation](maintenance-iteration.md) |
 
 ## Working on a new task
 

@@ -20,7 +20,7 @@ help: ## Show available targets
 	@echo "Mandatory full gates (run before commit / task completion):"
 	@echo "  make check                     Run all offline Go, Python, dashboard, and shell syntax checks (supports make -j2 check)"
 	@echo "  make check-integration         Run all three integration phases sequentially in temporary Spanner DBs (stays serial under -j)"
-	@echo "  make check-terraform           Run terraform fmt -check, init -backend=false, and validate across all 7 roots in infra/terraform/"
+	@echo "  make check-terraform           Run terraform fmt -check, init -backend=false, and validate across all 7 roots (infra/terraform/ and demo/infra/terraform/)"
 	@echo ""
 	@echo "Focused iteration targets (do not replace make check or make check-integration):"
 	@echo "  make check-go                  Run gofmt, go mod tidy -diff, go vet (incl. integration tag), go build, staticcheck, deadcode, and go test in controlplane/"
@@ -29,7 +29,7 @@ help: ## Show available targets
 	@echo "  make check-dashboard-go        Run gofmt/mod tidy/vet/build/staticcheck/deadcode/test in dashboard/"
 	@echo "  make check-web                 Run a single typecheck, build dist/ and dist-support/, and run Vitest in dashboard/web/"
 	@echo "  make check-portal              Run ruff and offline portal pytest (tests/test_portal_offline.py) in demo/"
-	@echo "  make check-shell               Syntax-check each infra/*.sh script separately with bash -n"
+	@echo "  make check-shell               Syntax-check each infra/*.sh and demo/infra/*.sh script separately with bash -n"
 	@echo "  make check-deploy              Run check-shell plus ruff on infra deploy helpers and offline e2e/tests/test_deploy*.py (excl. test_deployed*.py)"
 	@echo "  make check-integration-core    Phase 1: Go (-p 1), mcp/, and core e2e/ on --secondary generic fixture"
 	@echo "  make check-integration-demo    Phase 2: demo/ swarm integration and e2e/tests/test_multi_run_isolation.py"
@@ -125,19 +125,21 @@ check-portal: ## Verify Cloud Support Portal Python lint, formatting, and offlin
 		uv run ruff format --check . && \
 		uv run pytest -q -m "not integration and not portal_integration" tests/test_portal_offline.py
 
-check-shell: ## Syntax-check each infra/*.sh script separately with bash -n
+check-shell: ## Syntax-check each infra/*.sh and demo/infra/*.sh script separately with bash -n
 	@phase=check-shell; $(PHASE_TRAP); \
-	shopt -s nullglob && \
-	scripts=(infra/*.sh) && \
-	if [ $${#scripts[@]} -eq 0 ]; then \
-		echo "No shell scripts matched infra/*.sh." >&2; \
-		exit 1; \
-	fi && \
-	for script in "$${scripts[@]}"; do \
-		bash -n "$$script"; \
+	shopt -s nullglob; \
+	for dir in infra demo/infra; do \
+		scripts=("$$dir"/*.sh); \
+		if [ $${#scripts[@]} -eq 0 ]; then \
+			echo "No shell scripts matched $$dir/*.sh." >&2; \
+			exit 1; \
+		fi; \
+		for script in "$${scripts[@]}"; do \
+			bash -n "$$script"; \
+		done; \
 	done
 
-check-deploy: check-shell ## Syntax-check infra/*.sh and run offline deploy-wrapper tests
+check-deploy: check-shell ## Syntax-check infra/*.sh and demo/infra/*.sh and run offline deploy-wrapper tests
 	@phase=check-deploy; $(PHASE_TRAP); \
 	cd e2e && \
 		shopt -s nullglob && \
@@ -158,6 +160,7 @@ check-deploy: check-shell ## Syntax-check infra/*.sh and run offline deploy-wrap
 
 check-terraform: ## Format-check and validate all Terraform modules, examples, and live roots (needs provider download access)
 	terraform fmt -check -recursive infra/terraform
+	terraform fmt -check -recursive demo/infra/terraform
 	for dir in \
 		infra/terraform/modules/retcon \
 		infra/terraform/modules/retcon-build \
@@ -165,7 +168,7 @@ check-terraform: ## Format-check and validate all Terraform modules, examples, a
 		infra/terraform/examples/private \
 		infra/terraform/live/build \
 		infra/terraform/live/runtime \
-		infra/terraform/live/support-portal; do \
+		demo/infra/terraform/live/support-portal; do \
 		echo "==> terraform validate $${dir}"; \
 		terraform -chdir="$${dir}" init -backend=false -input=false -no-color >/dev/null; \
 		terraform -chdir="$${dir}" validate -no-color; \
@@ -211,7 +214,7 @@ smoke-support-portal: ## Run deployed Cloud Support Portal smoke test
 	cd e2e && uv run pytest -s -v -m portal_deployed
 
 portal-deploy: ## Deploy or update the isolated Cloud Support Portal stack
-	./infra/portal-deploy.sh
+	./demo/infra/portal-deploy.sh
 
 portal-pause: ## Pause the Cloud Support Portal schedules, queue, and intake
-	./infra/portal-teardown.sh --pause
+	./demo/infra/portal-teardown.sh --pause

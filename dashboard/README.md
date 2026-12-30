@@ -51,7 +51,7 @@ All responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: stric
 
 ## Cloud Support Portal
 
-The separate [portal image](Dockerfile.support) runs the same Go binary with `RETCON_APP_MODE=support` and the `web/dist-support` SPA. It forwards only allowlisted `/api/desk/*` operations to `RETCON_CONTROLLER_URL`, not to the coordinator. The proxy has no Spanner or coordinator IAM. `RETCON_DASHBOARD_URL` and `RETCON_DATABASE_ID` link staff to the companion operator dashboard; recovery still happens there. The controller and workers use [retcon-mcp](../mcp/README.md) for tracked turns. See the [portal deployment guide](../infra/README.md#cloud-support-portal-isolated-stack-m10).
+The separate [portal image](Dockerfile.support) runs the same Go binary with `RETCON_APP_MODE=support` and the `web/dist-support` SPA. It forwards only allowlisted `/api/desk/*` operations to `RETCON_CONTROLLER_URL`, not to the coordinator. The proxy has no Spanner or coordinator IAM. `RETCON_DASHBOARD_URL` and `RETCON_DATABASE_ID` link staff to the companion operator dashboard; recovery still happens there. The controller and workers use [retcon-mcp](../mcp/README.md) for tracked turns. See the [portal deployment guide](../demo/infra/README.md).
 
 ## Local Development
 
@@ -100,4 +100,4 @@ make check-dashboard  # Go proxy plus both SPAs (typecheck, builds, frontend tes
 ./infra/build-images.sh --images portal-web
 ```
 
-These repository-root commands build images only. Use the [infrastructure guide](../infra/README.md) for the runtime or isolated support-portal deployment, then verify the live Cloud Run revisions against the pinned digests.
+These repository-root commands build images only. Use the [infrastructure guide](../infra/README.md) for the standalone runtime deployment or the [portal deployment guide](../demo/infra/README.md) for the isolated support portal, then verify the live Cloud Run revisions against the pinned digests.

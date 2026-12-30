@@ -6,9 +6,10 @@ The integration and deployed suites exercise `retcon-mcp`, the support swarm and
 
 - [test_import_boundary.py](tests/test_import_boundary.py) — **M13.5** offline checks for forbidden legacy SDK and private engine imports outside `mcp/`, and for private symbols leaking through the package API (**I1**, D38). Runs in `make check`.
 - `tests/test_offline.py` — Offline unit tests for M5.2 metrics reporting. Runs in `make check`.
+- `tests/test_manifests.py` — Offline cross-component checks verifying `infra/retcon.example.yaml` (required placeholders and registry JSON), `demo/infra/support-swarm.example.yaml` (two-database registry output and three named queries), and `demo/infra/support-portal.example.yaml` (`customer_links`) via the compiled `retcon registry` CLI and `load_manifest_named_queries`. Covers no recovery invariant directly (manifest-query seeding parity stays under `test_m8_1_mcp_e2e.py`). Runs in `make check`.
 - `tests/test_docs.py` — Repository hygiene checks over every Markdown file in the working tree (git-ignored files excluded): relative links and heading anchors must resolve, and backticked repository paths must exist (`tasks/` and `docs/decisions.md` are exempt from the path check). Covers no invariant. Runs in `make check`.
-- `tests/test_deploy_inputs.py` — Offline unit tests for deterministic image input selection, invalidation boundaries, staged contexts, parallel build failures, unique digest resolution, and atomic baseline verification (no cloud calls). Runs in `make check` and `make check-deploy`.
-- `tests/test_deploy.py` — Offline command-recording wrapper tests exercising `infra/deploy.sh` and `infra/portal-deploy.sh` across preview, opt-in incremental, and full flows without cloud credentials (**I12**, **I13**, and workflow checks). Runs in `make check` and `make check-deploy`.
+- `tests/test_deploy_inputs.py` — Offline unit tests for deterministic image input selection, scoped stack hashing, invalidation boundaries, standalone/no-demo safety, `demo/infra/` exclusion from staged contexts, parallel build failures, unique digest resolution, and atomic baseline verification (no cloud calls). Runs in `make check` and `make check-deploy`.
+- `tests/test_deploy.py` — Offline command-recording wrapper tests exercising `infra/deploy.sh`, `demo/infra/portal-deploy.sh`, and `demo/infra/portal-teardown.sh` across preview, opt-in incremental, full, and standalone no-demo flows (including caller-relative paths and invocation outside the repository root) without cloud credentials (**I12**, **I13**, and workflow checks). Runs in `make check` and `make check-deploy`.
 - `tests/test_m2_2_commit_gate_race.py` (`@pytest.mark.integration`) — **M2.2** mid-thought commit-gate race tests covering **I2** (Ordering A: agent paused between read and commit gets `MCPQuarantinedError` (`QUARANTINED`) when quarantine lands first) and **I5** (Ordering B: staggered mid-thought agents committing just before quarantine reaches their source row are caught by containment's strong-read sweep before `CONTAINED`). Runs in `make check-integration`.
 - `tests/test_multi_run_isolation.py` (`@pytest.mark.integration`) — Runs the scripted scenario twice in the same database with Run 1's `agent-07` flagged/quarantined in between, verifying Run 2 starts fresh conversations and commits cleanly. Runs in `make check-integration`.
 - `tests/test_m5_2_demo_acceptance.py` (`@pytest.mark.demo`) — **M5.2** automated verification of all five PoC acceptance checks from [docs/design.md](../docs/design.md) §8 using real Vertex AI Gemini (`gemini-3.8-flash` + `gemini-embedding-001`) and real Cloud Spanner. Runs via `make check-demo`.
@@ -25,7 +26,7 @@ The integration and deployed suites exercise `retcon-mcp`, the support swarm and
 Run from the repository root with Go, `uv`, Node.js/npm and Terraform. Install frontend dependencies once with `(cd dashboard/web && npm ci)`. Run `make check` before each commit; use all three gates for completion:
 
 ```bash
-# Offline checks (Go + demo + mcp + e2e + dashboard + infra/*.sh syntax)
+# Offline checks (Go + demo + mcp + e2e + dashboard + infra/*.sh and demo/infra/*.sh syntax)
 make check
 # Or run independent offline groups concurrently (no shared writes):
 make -j2 check
@@ -44,7 +45,7 @@ Focused iteration targets reuse the same recipes but do not replace full gates. 
 ```bash
 make check-web                 # Single typecheck, both Vite bundles (dist/ and dist-support/), Vitest
 make check-portal              # Portal Python ruff + offline tests in demo/
-make check-deploy              # Individual bash -n on infra/*.sh, ruff on infra/deploy_*.py, offline tests/test_deploy*.py (excl. test_deployed*.py)
+make check-deploy              # Individual bash -n on infra/*.sh and demo/infra/*.sh, ruff on infra/deploy_*.py, offline tests/test_deploy*.py (excl. test_deployed*.py)
 make check-integration-core    # Phase 1: Go (-p 1), mcp/, core e2e/ on --secondary generic fixture
 make check-integration-demo    # Phase 2: demo/ swarm integration + tests/test_multi_run_isolation.py
 make check-integration-portal  # Phase 3: demo/ portal_integration on layered portal fixture
@@ -56,17 +57,22 @@ For the five M5.2 acceptance checks, `make check-demo` uses a fresh temporary da
 
 Both targets **mutate live data** and neither provisions nor drops databases. Use only [isolated run-owned stacks](../infra/README.md#isolated-run-owned-verification-stacks-m132m136). Verify serving revisions against the built digests before testing. Keep all credentials and tokens private.
 
-After deployment, read outputs with the wrapper's root-specific `TF_DATA_DIR`, not the default workspace. In the same shell with the verified bucket and isolated `RETCON_TFSTATE_PREFIX`, set `root` to `runtime` or `support-portal` as appropriate:
+After deployment, read outputs with the wrapper's root-specific `TF_DATA_DIR`, not the default workspace. The runtime and portal roots live in separate trees (`infra/terraform/live/runtime` and `demo/infra/terraform/live/support-portal`), while `deploy_tf_data_dir` still keys on the root name (`runtime` or `support-portal`). In the same shell with the verified bucket and isolated `RETCON_TFSTATE_PREFIX`, set `root` to `runtime` or `support-portal` as appropriate:
 
 ```bash
 (
   set -eu
   REPO_ROOT="$PWD"
   source infra/deploy-common.sh
+  case "${root:?}" in
+    runtime) root_dir="infra/terraform/live/runtime" ;;
+    support-portal) root_dir="demo/infra/terraform/live/support-portal" ;;
+    *) echo "Unknown root: $root (expected runtime or support-portal)" >&2; exit 2 ;;
+  esac
   bucket="${RETCON_TFSTATE_BUCKET:-${RETCON_SPANNER_PROJECT:?}-retcon-tfstate}"
-  TF_DATA_DIR="$(deploy_tf_data_dir "$(deploy_state_dir)" "${root:?}" "${RETCON_TFSTATE_PREFIX:?}" "$bucket")"
+  TF_DATA_DIR="$(deploy_tf_data_dir "$(deploy_state_dir)" "$root" "${RETCON_TFSTATE_PREFIX:?}" "$bucket")"
   export TF_DATA_DIR
-  terraform -chdir="infra/terraform/live/$root" output
+  terraform -chdir="$root_dir" output
 )
 ```
 
@@ -85,7 +91,7 @@ The tests mint service-account tokens for the respective MCP audiences. If the o
 
 ### Portal — `make smoke-support-portal`
 
-From the isolated portal [outputs](../infra/terraform/live/support-portal/outputs.tf), export `PORTAL_CONTROLLER_URL` (`controller_url`), `PORTAL_COORDINATOR_URL` (`coordinator_url`) and optionally `PORTAL_WEB_URL` (`portal_web_url`) for the IAP check. Set `PORTAL_DATABASE_ID` to the run-owned `RETCON_PORTAL_DATABASE` and check that it matches `spanner_database`. Verify the URLs independently: the test uses them to select services and does not enforce a database ID match.
+From the isolated portal [outputs](../demo/infra/terraform/live/support-portal/outputs.tf), export `PORTAL_CONTROLLER_URL` (`controller_url`), `PORTAL_COORDINATOR_URL` (`coordinator_url`) and optionally `PORTAL_WEB_URL` (`portal_web_url`) for the IAP check. Set `PORTAL_DATABASE_ID` to the run-owned `RETCON_PORTAL_DATABASE` and check that it matches `spanner_database`. Verify the URLs independently: the test uses them to select services and does not enforce a database ID match.
 
 - Set `PORTAL_IMPERSONATE_SA` to `web_service_account_email` for desk operations and internal-route rejection checks. Use the isolated deployment opt-in `PORTAL_ALLOW_WEB_IMPERSONATION=true` to grant the deployer impersonation rights.
 - To check successful reconcile, supply `PORTAL_SCHEDULER_IMPERSONATE_SA` (`scheduler_service_account_email`) with appropriate impersonation rights. For idempotent seed verification use the allowlisted `PORTAL_SEED_IMPERSONATE_SA` or set `PORTAL_TEST_CHECK_SEED=true` as the authorized deployer. Without any of these identity or seed settings, the internal authorization test skips.

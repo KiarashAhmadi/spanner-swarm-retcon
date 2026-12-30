@@ -1,7 +1,7 @@
 """Manifest-backed named query loading, seeding, and parity checks (D32, M13.2).
 
-Parses only the requested ``queries:`` entries from ``infra/retcon.example.yaml``
-using the dev-only ``pyyaml`` dependency (never interpolating or connecting to
+Parses only the requested ``queries:`` entries from a declarative manifest
+(defaulting to ``demo/infra/support-swarm.example.yaml``) using the dev-only ``pyyaml`` dependency (never interpolating or connecting to
 the manifest's target ``project``/``instance``/``database``) so temporary test
 databases seed ``retcon.NamedQueries`` before starting ``ManagedMCPServer``.
 """
@@ -37,8 +37,8 @@ class ManifestNamedQuery:
 
 
 def default_manifest_path() -> Path:
-    """Return the repository's ``infra/retcon.example.yaml`` manifest path."""
-    return Path(__file__).resolve().parents[3] / "infra" / "retcon.example.yaml"
+    """Return the repository's ``demo/infra/support-swarm.example.yaml`` manifest path."""
+    return Path(__file__).resolve().parents[3] / "demo" / "infra" / "support-swarm.example.yaml"
 
 
 def _parse_params(query_name: str, raw_params: Any) -> list[dict[str, Any]]:

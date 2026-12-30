@@ -12,42 +12,6 @@ locals {
       guard_env          = db.guard_env
     }
   }
-  smoke_agent_bindings = var.smoke_fixtures ? {
-    "serviceAccount:${local.smoke_agent_email}" = {
-      agents = ["mcp-smoke-*"]
-      kinds  = ["AGENT"]
-    }
-    "serviceAccount:${local.smoke_demo_email}" = {
-      agents = [
-        "demo-importer",
-        "agent-07",
-        "agent-08",
-        "agent-09",
-        "agent-10",
-        "agent-11",
-        "agent-12",
-        "agent-13",
-        "agent-14",
-        "agent-15",
-        "agent-16",
-        "agent-17",
-        "agent-18",
-        "agent-19",
-        "agent-20",
-        "agent-21",
-        "healthy-??",
-        "human-ops-1",
-        "human-ops-2",
-        "c5-importer",
-        "c5-poison-agent",
-      ]
-      kinds = ["AGENT", "HUMAN", "IMPORT"]
-    }
-    "serviceAccount:${local.smoke_bf_email}" = {
-      agents = ["smoke-multidb-a"]
-      kinds  = ["AGENT"]
-    }
-  } : {}
   effective_mcp_agent_bindings = merge(local.smoke_agent_bindings, var.mcp_agent_bindings)
 }
 

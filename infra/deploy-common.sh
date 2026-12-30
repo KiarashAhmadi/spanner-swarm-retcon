@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared helper functions for infra/deploy.sh and infra/portal-deploy.sh.
+# Shared helper functions for infra/deploy.sh and demo/infra/portal-deploy.sh.
 # Keeps only identical behavior: validation, state-bucket/IAP setup, Terraform
 # init/output/plan/apply guards, image build invocation, and cleanup.
 
@@ -269,7 +269,7 @@ deploy_run_build() {
   RETCON_REGION="${REGION}" \
   RETCON_AR_REPO="${AR_REPO}" \
   RETCON_BUILD_BUCKET="${BUILD_BUCKET}" \
-    "${SCRIPT_DIR}/build-images.sh" \
+    "${DEPLOY_COMMON_DIR}/build-images.sh" \
       "$@" \
       --concurrency "${concurrency}" \
       --env \

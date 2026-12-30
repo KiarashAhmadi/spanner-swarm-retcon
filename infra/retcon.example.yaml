@@ -1,140 +1,63 @@
-# Example declarative Retcon manifest for the two demo databases.
-# Copy this file to retcon.yaml (git-ignored) and set RETCON_SPANNER_PROJECT
-# and RETCON_SPANNER_INSTANCE in your environment before running:
+# Example declarative Retcon manifest for an existing Cloud Spanner database.
+# Copy this file to retcon.yaml (git-ignored) at the repository root, replace
+# the sample table with your own existing table(s), and set:
+#   RETCON_SPANNER_PROJECT   GCP project ID
+#   RETCON_SPANNER_INSTANCE  Cloud Spanner Enterprise instance ID
+#   RETCON_DATABASE          Existing Spanner database ID
+#
+# The database and declared business tables must already exist; `retcon apply`
+# installs Retcon metadata, tracking columns/sidecars, and optional views only.
+# Add another entry under `databases:` (with a distinct `id`) for multi-database
+# deployments. See docs/contracts.md for all supported manifest fields and
+# recovery policies, and docs/guardrails.md for SQL guard rules.
+#
+# Usage:
 #   retcon apply -f retcon.yaml --dry-run
 #   retcon apply -f retcon.yaml --apply
 #   retcon registry -f retcon.yaml
 
 apiVersion: retcon.dev/v1
 databases:
-  - id: support-swarm
+  # Logical registry ID; replace with a distinct alias when managing multiple databases.
+  - id: ${RETCON_DATABASE}
     project: ${RETCON_SPANNER_PROJECT}
     instance: ${RETCON_SPANNER_INSTANCE}
-    database: support-swarm
-    # Optional per-database service account for coordinator IAM isolation (M8.3):
-    # service_account: retcon-runtime-support-swarm@${RETCON_SPANNER_PROJECT}.iam.gserviceaccount.com
+    database: ${RETCON_DATABASE}
+    # Optional per-database service account for coordinator IAM isolation:
+    # service_account: retcon-runtime-${RETCON_DATABASE}@${RETCON_SPANNER_PROJECT}.iam.gserviceaccount.com
     retention: 7d
     tables:
-      - name: Customers
+      # Replace ExampleItems with your own existing Spanner table(s).
+      # Policies: MVCC_RESTORE, DELTA_RECONCILE, APPEND_REVERSAL, REVIEW_ALWAYS, READ_ONLY_TRACKED.
+      - name: ExampleItems
+        # Use `inline` (adds RetconStepId/RetconCommitTs) or `sidecar` (zero-touch table).
         tracking: inline
         policy: MVCC_RESTORE
-      - name: CustomerLinks
-        tracking: inline
-        policy: MVCC_RESTORE
-      - name: Tickets
-        tracking: inline
-        policy: MVCC_RESTORE
-      - name: Orders
-        tracking: inline
-        policy: MVCC_RESTORE
-      - name: Refunds
-        tracking: inline
-        policy: MVCC_RESTORE
-      - name: AgentMemory
-        tracking: inline
-        policy: MVCC_RESTORE
-    guards:
-      - name: refund-velocity
-        sql: >-
-          SELECT rw.StepId
-          FROM retcon.RowWrites AS rw
-          JOIN retcon.AgentSteps AS s ON s.StepId = rw.StepId
-          WHERE rw.TableName = 'Refunds'
-            AND s.Status = 'CLEAN'
-            AND rw.CommitTs >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 5 MINUTE)
-          GROUP BY rw.StepId
-          HAVING COUNT(*) > 5
-        interval: 60s
-        mode: preview
-    queries:
-      - name: customer_links
-        description: Customers linked to a customer, with both tiers.
-        sql: >-
-          SELECT c.CustomerId AS SrcCustomerId, c.Tier AS SrcTier, c.RetconStepId AS SrcStepId,
-                 d.CustomerId AS DstCustomerId, d.Tier AS DstTier, d.RetconStepId AS DstStepId,
-                 l.RetconStepId AS LinkStepId
-          FROM Customers AS c
-          JOIN CustomerLinks AS l ON l.CustomerId = c.CustomerId
-          JOIN Customers AS d ON d.CustomerId = l.LinkedCustomerId
-          WHERE c.CustomerId = @cid
-        params:
-          - {name: cid, type: STRING}
-        sources:
-          - {table: Customers, key: [SrcCustomerId], step: SrcStepId}
-          - {table: CustomerLinks, key: [SrcCustomerId, DstCustomerId], step: LinkStepId}
-          - {table: Customers, key: [DstCustomerId], step: DstStepId}
-        max_rows: 200
-      - name: demo_customer_tier
-        description: Look up a single customer's tier for the M5 demo SQL propagation step.
-        sql: >-
-          SELECT CustomerId, Tier, RetconStepId
-          FROM Customers
-          WHERE CustomerId = @cid
-        params:
-          - {name: cid, type: STRING}
-        sources:
-          - {table: Customers, key: [CustomerId], step: RetconStepId}
-        max_rows: 1
-      - name: demo_support_links
-        description: Traverse SupportGraph links filtered by relation for the M5 demo graph propagation step.
-        sql: >-
-          GRAPH SupportGraph
-          MATCH (src:Customer {CustomerId: @cid})-[e:LinkedTo]->(dst:Customer)
-          WHERE e.Relation = @rel
-          RETURN src.CustomerId AS SrcCustomerId, src.Tier AS SrcTier,
-                 src.RetconStepId AS SrcStepId,
-                 dst.CustomerId AS DstCustomerId, dst.RetconStepId AS DstStepId,
-                 e.RetconStepId AS LinkStepId
-        params:
-          - {name: cid, type: STRING}
-          - {name: rel, type: STRING}
-        sources:
-          - {table: Customers, key: [SrcCustomerId], step: SrcStepId}
-          - {table: CustomerLinks, key: [SrcCustomerId, DstCustomerId], step: LinkStepId}
-          - {table: Customers, key: [DstCustomerId], step: DstStepId}
-        max_rows: 200
-
-  - id: brownfield-db
-    project: ${RETCON_SPANNER_PROJECT}
-    instance: ${RETCON_SPANNER_INSTANCE}
-    database: brownfield-db
-    # service_account: retcon-runtime-brownfield-db@${RETCON_SPANNER_PROJECT}.iam.gserviceaccount.com
-    retention: 7d
-    tables:
-      - name: Accounts
-        tracking: inline
-        policy: DELTA_RECONCILE
-        delta_columns: [Balance]
-        clean_view: true
-      - name: AccountHolds
-        tracking: inline
-        policy: MVCC_RESTORE
-      - name: Transfers
-        tracking: inline
-        policy: REVIEW_ALWAYS
-      - name: ledger.LedgerEntries
-        tracking: sidecar
-        policy: APPEND_REVERSAL
-        reversal:
-          mode: ROW
-          negate_columns: [Delta]
-          key_columns:
-            EntryId: GENERATE_UUID
-            PostedAt: COMMIT_TIMESTAMP
-          set_columns:
-            Memo: REVERSAL
-      - name: ledger.ComplianceTags
-        tracking: sidecar
-        policy: READ_ONLY_TRACKED
-    guards:
-      - name: negative-balance-guard
-        sql: >-
-          SELECT rw.StepId
-          FROM retcon.RowWrites AS rw
-          JOIN retcon.AgentSteps AS s ON s.StepId = rw.StepId
-          JOIN Accounts AS a ON LOWER(CAST(a.AccountId AS STRING)) = JSON_VALUE(PARSE_JSON(rw.RowKey), '$[0]')
-          WHERE rw.TableName = 'Accounts'
-            AND s.Status = 'CLEAN'
-            AND a.Balance < 0
-        interval: 60s
-        mode: contain
+        # clean_view: true
+    # Optional SQL guard rules (evaluated by `guard`; see docs/guardrails.md):
+    # guards:
+    #   - name: write-burst
+    #     sql: >-
+    #       SELECT rw.StepId
+    #       FROM retcon.RowWrites AS rw
+    #       JOIN retcon.AgentSteps AS s ON s.StepId = rw.StepId
+    #       WHERE rw.TableName = 'ExampleItems'
+    #         AND s.Status = 'CLEAN'
+    #         AND rw.CommitTs >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 5 MINUTE)
+    #       GROUP BY rw.StepId
+    #       HAVING COUNT(*) > 10
+    #     interval: 60s
+    #     mode: preview
+    # Optional operator-registered named queries (exposed by `retcon-mcp` as `run_<name>`):
+    # queries:
+    #   - name: item_by_id
+    #     description: Look up a single item by primary key.
+    #     sql: >-
+    #       SELECT ItemId, RetconStepId
+    #       FROM ExampleItems
+    #       WHERE ItemId = @item_id
+    #     params:
+    #       - {name: item_id, type: STRING}
+    #     sources:
+    #       - {table: ExampleItems, key: [ItemId], step: RetconStepId}
+    #     max_rows: 1

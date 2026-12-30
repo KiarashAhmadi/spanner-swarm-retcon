@@ -1,6 +1,6 @@
 """Offline command-recording wrapper tests for deployment orchestration (MI.6).
 
-Covers ``infra/deploy.sh``, ``infra/portal-deploy.sh``, ``infra/portal-teardown.sh``,
+Covers ``infra/deploy.sh``, ``demo/infra/portal-deploy.sh``, ``demo/infra/portal-teardown.sh``,
 ``infra/deploy-common.sh``, and ``infra/deploy_plan.py`` using a strict-allowlist
 minimal synthetic repository fixture in ``tmp_path`` (never copying arbitrary
 untracked or sensitive files) and ``PATH``-prepended recording shims for ``gcloud``,
@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import textwrap
@@ -65,9 +66,9 @@ ALLOWLIST_COPY = (
     "infra/teardown.sh",
     "infra/deploy_inputs.py",
     "infra/deploy_plan.py",
-    "infra/portal-deploy.sh",
-    "infra/portal-teardown.sh",
-    "infra/support-portal.example.yaml",
+    "demo/infra/portal-deploy.sh",
+    "demo/infra/portal-teardown.sh",
+    "demo/infra/support-portal.example.yaml",
     "controlplane/cloudbuild.yaml",
     "dashboard/cloudbuild.yaml",
     "dashboard/cloudbuild.support.yaml",
@@ -158,7 +159,7 @@ SYNTHETIC_FILES: dict[str, str] = {
     "infra/terraform/modules/retcon-build/main.tf": "# stub\n",
     "infra/terraform/live/build/main.tf": "# stub\n",
     "infra/terraform/live/runtime/main.tf": "# stub\n",
-    "infra/terraform/live/support-portal/main.tf": "# stub\n",
+    "demo/infra/terraform/live/support-portal/main.tf": "# stub\n",
 }
 
 # Lightweight symlinked driver invoked via `python3 -S` (no site/pathlib/runpy overhead).
@@ -334,7 +335,10 @@ _SHIM_BODY = textwrap.dedent(
     def terraform(a):
         root, rest = "unknown", list(a)
         if rest and rest[0].startswith("-chdir="):
-            root = os.path.basename(rest.pop(0).split("=", 1)[1])
+            chdir = rest.pop(0).split("=", 1)[1]
+            if not os.path.isdir(chdir):
+                print(f"missing chdir: {chdir}", file=sys.stderr); return 1
+            root = os.path.basename(chdir)
         sub = rest[0] if rest else ""
         if sub == "init":
             return 0
@@ -405,6 +409,9 @@ _SHIM_BODY = textwrap.dedent(
                 print(sp["stdout"])
             return int(sp.get("exit_code", 0))
         if a[:3] == ["run", "./cmd/retcon", "apply"]:
+            cfg = a[a.index("-f") + 1] if "-f" in a else ""
+            if not cfg or not os.path.isfile(cfg):
+                print(f"missing manifest: {cfg}", file=sys.stderr); return 1
             sp = tx(lambda s: s["retcon_apply_queue"].pop(0) if s["retcon_apply_queue"] else {"exit_code": 0, "json": {"mode":"apply","changed":False,"applied":False,"mcp_catalog_changed":False,"mcp_catalog_digest":"0123456789abcdef","ddl_count":0,"metadata_change_count":0,"databases":[]}})
             if sp.get("stderr"):
                 print(sp["stderr"], file=sys.stderr)
@@ -557,10 +564,19 @@ def repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
 class DeployHarness:
     """Isolated wrapper environment with strict symlinked recording shims."""
 
-    def __init__(self, tmp_path: Path, template: Path) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        template: Path,
+        *,
+        repo_name: str = "repo",
+        include_demo: bool = True,
+    ) -> None:
         self.root = tmp_path
-        self.repo = tmp_path / "repo"
+        self.repo = tmp_path / repo_name
         shutil.copytree(template, self.repo, symlinks=False)
+        if not include_demo:
+            shutil.rmtree(self.repo / "demo")
         self.bin_dir, self.state_dir = tmp_path / "bin", tmp_path / "state"
         self.home, self.tmp, self.caller = (
             tmp_path / "home",
@@ -654,7 +670,7 @@ class DeployHarness:
         if env:
             full_env.update(env)
         proc = subprocess.run(
-            [str(self.repo / "infra" / script), *args],
+            [str(self.repo / script), *args],
             cwd=cwd or self.repo,
             env=full_env,
             capture_output=True,
@@ -757,6 +773,18 @@ def _pt_outs(
             }
         )
     return out
+
+
+_STALE_PORTAL_REF_RE = re.compile(
+    r"(?<!demo/)infra/"
+    r"(?:portal-deploy\.sh|portal-teardown\.sh|support-portal\.example\.yaml"
+    r"|terraform/live/support-portal)"
+)
+
+
+def _tf_chdir(cmd: dict[str, Any]) -> str:
+    a = cmd["args"]
+    return a[0].split("=", 1)[1] if a and a[0].startswith("-chdir=") else ""
 
 
 def _tf(cmds: list[dict[str, Any]], sub: str, root: str | None = None) -> list[dict[str, Any]]:
@@ -927,6 +955,81 @@ def _apply_resp(changed: bool, digest: str, *, exit_code: int = 0) -> dict[str, 
     }
 
 
+def _seed_runtime_baseline(
+    h: DeployHarness, inputs_mod: Any, work_dir: Path, ch: str = "a"
+) -> Path:
+    """Write a verified runtime baseline in-process matching default ``_rt_env()``."""
+    settings = {
+        "project": PROJECT,
+        "region": REGION,
+        "name_prefix": "retcon",
+        "ar_repo": AR_REPO,
+        "build_bucket": f"{PROJECT}-retcon-build-sources",
+        "mcp_database_id": "",
+        "mcp_database_id_b": "",
+        "mcp_agent_bindings": "{}",
+        "databases": json.dumps(
+            [{"id": RUNTIME_DB, "project": PROJECT, "instance": INSTANCE, "database": RUNTIME_DB}]
+        ),
+        "coordinator_invokers": '["user:op@example.com"]',
+        "dashboard_iap_members": '["user:op@example.com"]',
+        "smoke_fixtures": "false",
+        "schedules_paused": "false",
+        "has_config": "false",
+    }
+    work_dir.mkdir(parents=True, exist_ok=True)
+    sf, of, ef, df, ff = (work_dir / n for n in ("s.json", "o.json", "e.json", "d.json", "f.json"))
+    sf.write_text(json.dumps(settings), encoding="utf-8")
+    of.write_text(json.dumps(_rt_outs(ch)), encoding="utf-8")
+    scope = [
+        "--stack",
+        "runtime",
+        "--backend",
+        f"gs://{BUCKET}/retcon/runtime",
+        "--project",
+        PROJECT,
+        "--region",
+        REGION,
+        "--repository",
+        AR_REPO,
+        "--state-dir",
+        str(h.state_dir_repo()),
+        "--repo-root",
+        str(h.repo),
+    ]
+    buf = StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert (
+            inputs_mod.main(
+                ["evaluate", *scope, "--live-outputs-file", str(of), "--settings-file", str(sf)]
+            )
+            == 0
+        )
+    ev = json.loads(buf.getvalue())
+    ef.write_text(buf.getvalue(), encoding="utf-8")
+    df.write_text(json.dumps({i: _digest(i, ch) for i in RUNTIME_IMAGES}), encoding="utf-8")
+    ff.write_text(json.dumps(ev["fingerprints"]), encoding="utf-8")
+    with contextlib.redirect_stdout(StringIO()):
+        assert (
+            inputs_mod.main(
+                [
+                    "record-write",
+                    *scope,
+                    "--evaluate-file",
+                    str(ef),
+                    "--built-digests-file",
+                    str(df),
+                    "--built-fingerprints-file",
+                    str(ff),
+                    "--settings-file",
+                    str(sf),
+                ]
+            )
+            == 0
+        )
+    return h.baselines("runtime")[0]
+
+
 def _seed_portal_baseline(
     h: DeployHarness,
     inputs_mod: Any,
@@ -1025,7 +1128,7 @@ def test_i13_csv_principal_and_email_normalization(plan_mod: Any) -> None:
     assert plan_mod.normalize_emails_csv(
         "user:Alice@Example.COM, serviceAccount:Bot@proj.iam.gserviceaccount.com, carol@example.com,"
     ) == ["alice@example.com", "bot@proj.iam.gserviceaccount.com", "carol@example.com"]
-    for rel in ("infra/deploy.sh", "infra/deploy-common.sh"):
+    for rel in ("infra/deploy.sh", "infra/deploy-common.sh", "demo/infra/portal-deploy.sh"):
         assert "format_principal" not in (REPO_ROOT / rel).read_text(encoding="utf-8")
 
 
@@ -1159,7 +1262,9 @@ def test_workflow_validators_and_hardening(plan_mod: Any, tmp_path: Path) -> Non
     # and preserves exact nonzero exit codes (#43, #51).
     for rel in (
         "infra/deploy.sh",
-        "infra/portal-deploy.sh",
+        "infra/teardown.sh",
+        "demo/infra/portal-deploy.sh",
+        "demo/infra/portal-teardown.sh",
         "infra/deploy-common.sh",
         "infra/build-images.sh",
     ):
@@ -1494,10 +1599,10 @@ def test_i12_runtime_plan_only_is_read_only_and_rejects_missing_inputs(
         (("--plan-only",), {"RETCON_ENABLE_MCP": "false"}, 1),
         (("--plan-only",), {"RETCON_WORKER_INSTANCES": "1"}, 1),
     ):
-        proc, cmds = harness.run("deploy.sh", *args, env=_rt_env(**extra))
+        proc, cmds = harness.run("infra/deploy.sh", *args, env=_rt_env(**extra))
         assert proc.returncode == rc and cmds == [], (args, proc.stderr)
 
-    proc, cmds = harness.run("deploy.sh", "--plan-only", env=_rt_env())
+    proc, cmds = harness.run("infra/deploy.sh", "--plan-only", env=_rt_env())
     assert proc.returncode != 0 and _tf(cmds, "init") == []
     _assert_no_mutations(cmds)
 
@@ -1507,14 +1612,14 @@ def test_i12_runtime_plan_only_is_read_only_and_rejects_missing_inputs(
         {**_img_env("runtime"), "RETCON_CONTROLPLANE_IMAGE": "placeholder"},
         {**_img_env("runtime"), "RETCON_CONTROLPLANE_IMAGE": f"{REGISTRY}/controlplane:latest"},
     ):
-        proc, cmds = harness.run("deploy.sh", "--plan-only", env=_rt_env(**extra))
+        proc, cmds = harness.run("infra/deploy.sh", "--plan-only", env=_rt_env(**extra))
         assert proc.returncode != 0 and _tf(cmds, "plan") == []
         _assert_no_mutations(cmds)
 
     st = harness.read_state()
     st["outputs"]["runtime"] = _rt_outs("a")
     harness.write_state(st)
-    proc, cmds = harness.run("deploy.sh", "--plan-only", env=_rt_env())
+    proc, cmds = harness.run("infra/deploy.sh", "--plan-only", env=_rt_env())
     assert (
         proc.returncode == 0
         and "current deployed stack digests" in proc.stdout
@@ -1524,14 +1629,16 @@ def test_i12_runtime_plan_only_is_read_only_and_rejects_missing_inputs(
     _assert_no_mutations(cmds)
 
     new_mcp = _digest("mcp", "b")
-    proc, cmds = harness.run("deploy.sh", "--plan-only", env=_rt_env(RETCON_MCP_IMAGE=new_mcp))
+    proc, cmds = harness.run(
+        "infra/deploy.sh", "--plan-only", env=_rt_env(RETCON_MCP_IMAGE=new_mcp)
+    )
     assert proc.returncode == 0 and "newly supplied immutable digest(s) for: mcp" in proc.stdout
     assert _tf(cmds, "plan", "runtime")[0]["tf_vars"]["TF_VAR_mcp_image"] == new_mcp
     _assert_no_mutations(cmds)
 
     st["plan_queue"]["runtime"] = [{"exit_code": 1, "stderr": "plan boom"}]
     harness.write_state(st)
-    proc, cmds = harness.run("deploy.sh", "--plan-only", env=_rt_env())
+    proc, cmds = harness.run("infra/deploy.sh", "--plan-only", env=_rt_env())
     assert proc.returncode == 1
     _assert_no_mutations(cmds)
 
@@ -1549,22 +1656,32 @@ def test_i12_portal_plan_only_is_read_only_preserves_queue_and_markers(
         (("--concurrency",), {}, 2),
         (("--plan-only",), {"PORTAL_WORKER_INSTANCES": "1"}, 1),
     ):
-        proc, cmds = harness.run("portal-deploy.sh", *args, env=_pt_env(**extra))
+        proc, cmds = harness.run("demo/infra/portal-deploy.sh", *args, env=_pt_env(**extra))
         assert proc.returncode == rc and cmds == [], (args, proc.stderr)
 
-    proc, cmds = harness.run("portal-deploy.sh", "--plan-only", env=_pt_env())
+    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--plan-only", env=_pt_env())
     assert proc.returncode != 0
+    assert "./demo/infra/portal-deploy.sh" in proc.stderr
+    assert not _STALE_PORTAL_REF_RE.search(proc.stderr)
     _assert_no_mutations(cmds)
     harness.update(buckets={BUCKET: True})
-    proc, cmds = harness.run("portal-deploy.sh", "--plan-only", env=_pt_env())
+    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--plan-only", env=_pt_env())
     assert proc.returncode != 0 and "placeholder" in proc.stderr.lower()
+    assert "./infra/build-images.sh --with-portal --env" in proc.stderr
+    assert "./demo/infra/portal-deploy.sh" in proc.stderr
+    assert not _STALE_PORTAL_REF_RE.search(proc.stderr)
     _assert_no_mutations(cmds)
 
     st = harness.read_state()
     st["outputs"]["support-portal"] = _pt_outs("a", legacy=True)
     harness.write_state(st)
-    proc, cmds = harness.run("portal-deploy.sh", "--plan-only", env=_pt_env())
+    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--plan-only", env=_pt_env())
     assert proc.returncode == 0 and "missing newer Terraform output(s)" in proc.stdout
+    assert "demo/infra/terraform/live/support-portal" in proc.stdout
+    assert not _STALE_PORTAL_REF_RE.search(proc.stdout)
+    assert _tf_chdir(_tf(cmds, "plan", "support-portal")[0]) == str(
+        harness.repo / "demo/infra/terraform/live/support-portal"
+    )
     _assert_no_mutations(cmds)
 
     rev1, rev2 = "r1-0123456789abcdef", "r2-fedcba9876543210"
@@ -1585,7 +1702,7 @@ def test_i12_portal_plan_only_is_read_only_preserves_queue_and_markers(
     mpath.write_text(payload, encoding="utf-8")
     # Caller TF_VAR_mcp_catalog_revision / TF_VAR_intake_enabled overrides must be ignored (#43).
     proc, cmds = harness.run(
-        "portal-deploy.sh",
+        "demo/infra/portal-deploy.sh",
         "--plan-only",
         env=_pt_env(
             TF_VAR_mcp_catalog_revision="r9-0000000000000000", TF_VAR_intake_enabled="false"
@@ -1607,17 +1724,17 @@ def test_i12_portal_plan_only_is_read_only_preserves_queue_and_markers(
     mpath.write_text(conv, encoding="utf-8")
     st["plan_queue"]["support-portal"] = [{"exit_code": 0}, {"exit_code": 1, "stderr": "err"}]
     harness.write_state(st)
-    proc, cmds = harness.run("portal-deploy.sh", "--plan-only", env=_pt_env())
+    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--plan-only", env=_pt_env())
     assert proc.returncode == 0 and "converged" in proc.stdout and mpath.read_text() == conv
     _assert_no_mutations(cmds)
-    proc, cmds = harness.run("portal-deploy.sh", "--plan-only", env=_pt_env())
+    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--plan-only", env=_pt_env())
     assert proc.returncode == 1
     _assert_no_mutations(cmds)
 
     # Broken-symlink catalog marker blocks --incremental fail-closed without deleting the symlink.
     mpath.unlink()
     mpath.symlink_to(harness.root / "nonexistent-marker-target")
-    proc, cmds = harness.run("portal-deploy.sh", "--incremental", env=_pt_env())
+    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
     assert proc.returncode != 0 and cmds == [] and mpath.is_symlink()
 
 
@@ -1628,7 +1745,7 @@ def test_i13_runtime_relative_config_and_caller_bindings(harness: DeployHarness)
         (("--plan-only",), {"RETCON_MCP_AGENT_BINDINGS": "[]"}),
         (("--config", "missing.yaml", "--plan-only"), {}),
     ):
-        proc, cmds = harness.run("deploy.sh", *args, env=_rt_env(**extra), cwd=harness.caller)
+        proc, cmds = harness.run("infra/deploy.sh", *args, env=_rt_env(**extra), cwd=harness.caller)
         assert proc.returncode != 0 and cmds == []
 
     cfg = harness.caller.parent / "cfg" / "retcon.yaml"
@@ -1643,7 +1760,7 @@ def test_i13_runtime_relative_config_and_caller_bindings(harness: DeployHarness)
     }
     harness.update(registry_queue=[{"exit_code": 1, "stderr": "bad manifest"}])
     proc, cmds = harness.run(
-        "deploy.sh", "--config", "../cfg/retcon.yaml", env=env, cwd=harness.caller
+        "infra/deploy.sh", "--config", "../cfg/retcon.yaml", env=env, cwd=harness.caller
     )
     assert (
         proc.returncode != 0
@@ -1654,7 +1771,12 @@ def test_i13_runtime_relative_config_and_caller_bindings(harness: DeployHarness)
 
     harness.update(buckets={BUCKET: True}, outputs={"runtime": _rt_outs("a"), "support-portal": {}})
     proc, cmds = harness.run(
-        "deploy.sh", "--config", "../cfg/retcon.yaml", "--plan-only", env=env, cwd=harness.caller
+        "infra/deploy.sh",
+        "--config",
+        "../cfg/retcon.yaml",
+        "--plan-only",
+        env=env,
+        cwd=harness.caller,
     )
     assert proc.returncode == 0 and cmds[0]["tool"] == "go"
     pv = _tf(cmds, "plan", "runtime")[0]["tf_vars"]
@@ -1676,7 +1798,7 @@ def _flow_runtime_matrix(harness: DeployHarness) -> None:
         _del_plan("module.build.google_artifact_registry_repository.r")
     ] * 2
     harness.write_state(st)
-    proc, cmds = harness.run("deploy.sh", env=_rt_env())
+    proc, cmds = harness.run("infra/deploy.sh", env=_rt_env())
     assert (
         proc.returncode != 0
         and "--allow-deletions" in proc.stderr
@@ -1684,7 +1806,7 @@ def _flow_runtime_matrix(harness: DeployHarness) -> None:
         and _builds(cmds) == []
     )
 
-    proc, cmds = harness.run("deploy.sh", "--allow-deletions", env=_rt_env())
+    proc, cmds = harness.run("infra/deploy.sh", "--allow-deletions", env=_rt_env())
     assert proc.returncode == 0, proc.stderr
     assert (
         len(_tf(cmds, "apply", "build")) == 1
@@ -1700,12 +1822,12 @@ def _flow_runtime_matrix(harness: DeployHarness) -> None:
     # Ignored files + unchanged repeat -> 0 builds, 0 applies.
     (harness.repo / ".env").write_text("SECRET=nope\n", encoding="utf-8")
     (harness.repo / "local.tfvars").write_text('x = "y"\n', encoding="utf-8")
-    proc, cmds = harness.run("deploy.sh", "--incremental", env=_rt_env())
+    proc, cmds = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
     assert proc.returncode == 0 and _builds(cmds) == [] and _tf(cmds, "apply") == []
 
     # Dirty private engine -> mcp only (and .env never staged); dirty coordinator -> controlplane only.
     harness.edit("mcp/src/retcon_mcp/_internal/client.py", "X = 2\n")
-    proc, cmds = harness.run("deploy.sh", "--incremental", env=_rt_env())
+    proc, cmds = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
     assert (
         proc.returncode == 0
         and _builds(cmds) == ["mcp"]
@@ -1717,7 +1839,7 @@ def _flow_runtime_matrix(harness: DeployHarness) -> None:
     assert all(".env" not in s["files"] for s in harness.read_state()["submitted"])
 
     harness.edit("controlplane/cmd/coordinator/main.go", "// edit\n")
-    proc, cmds = harness.run("deploy.sh", "--incremental", env=_rt_env())
+    proc, cmds = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
     assert (
         proc.returncode == 0
         and _builds(cmds) == ["controlplane"]
@@ -1726,7 +1848,7 @@ def _flow_runtime_matrix(harness: DeployHarness) -> None:
 
     # Non-image, setting, binding, and live digest mismatches -> 0 builds, 0 applies.
     orig_tf = harness.edit("infra/terraform/live/runtime/main.tf", "# drift\n")
-    proc, cmds = harness.run("deploy.sh", "--incremental", env=_rt_env())
+    proc, cmds = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
     assert proc.returncode != 0 and _builds(cmds) == [] and _tf(cmds, "apply") == []
     harness.restore("infra/terraform/live/runtime/main.tf", orig_tf)
 
@@ -1735,14 +1857,14 @@ def _flow_runtime_matrix(harness: DeployHarness) -> None:
         {"RETCON_MCP_AGENT_BINDINGS": '{"user:a@b.com":{"agents":["a"],"kinds":["AGENT"]}}'},
         {"TF_VAR_custom_extra": "1"},
     ):
-        proc, cmds = harness.run("deploy.sh", "--incremental", env=_rt_env(**extra))
+        proc, cmds = harness.run("infra/deploy.sh", "--incremental", env=_rt_env(**extra))
         assert proc.returncode != 0 and _builds(cmds) == []
 
     st = harness.read_state()
     saved = copy.deepcopy(st["outputs"]["runtime"])
     st["outputs"]["runtime"]["mcp_image"] = {"value": _digest("mcp", "f")}
     harness.write_state(st)
-    proc, cmds = harness.run("deploy.sh", "--incremental", env=_rt_env())
+    proc, cmds = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
     assert proc.returncode != 0 and _builds(cmds) == []
     st["outputs"]["runtime"] = saved
     harness.write_state(st)
@@ -1752,7 +1874,7 @@ def _flow_runtime_matrix(harness: DeployHarness) -> None:
     orig_op = harness.edit("dashboard/web/src/operator.ts", "export const y = 2;\n")
     st["plan_queue"]["runtime"] = [_del_plan("module.retcon.google_cloud_run_v2_service.dashboard")]
     harness.write_state(st)
-    proc, cmds = harness.run("deploy.sh", "--incremental", env=_rt_env())
+    proc, cmds = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
     assert proc.returncode != 0 and _builds(cmds) == ["dashboard"] and _tf(cmds, "apply") == []
     assert bfile.read_text() == before_txt
     harness.restore("dashboard/web/src/operator.ts", orig_op)
@@ -1765,12 +1887,12 @@ def _flow_runtime_matrix(harness: DeployHarness) -> None:
         RETCON_DASHBOARD_IMAGE=saved["dashboard_image"]["value"],
         RETCON_MCP_IMAGE=_digest("mcp", "e"),
     )
-    proc, cmds = harness.run("deploy.sh", "--skip-build", env=sb_env)
+    proc, cmds = harness.run("infra/deploy.sh", "--skip-build", env=sb_env)
     assert proc.returncode != 0 and _tf(cmds, "apply", "runtime") == []
-    proc, cmds = harness.run("deploy.sh", "--skip-build", env=sb_env)
+    proc, cmds = harness.run("infra/deploy.sh", "--skip-build", env=sb_env)
     assert proc.returncode == 0 and _builds(cmds) == [] and len(_tf(cmds, "apply", "runtime")) == 1
     assert harness.baselines("runtime") == []
-    proc, cmds = harness.run("deploy.sh", "--incremental", env=_rt_env())
+    proc, cmds = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
     assert proc.returncode != 0 and _builds(cmds) == []
 
 
@@ -1779,10 +1901,18 @@ def _flow_portal_full_matrix(harness: DeployHarness) -> None:
     d1 = "1111111111111111"
     with _SeedServer(harness):
         harness.update(retcon_apply_queue=[_apply_resp(True, d1)])
-        proc, cmds = harness.run("portal-deploy.sh", env=_pt_env(TF_VAR_work_queue_name="custom-q"))
+        proc, cmds = harness.run(
+            "demo/infra/portal-deploy.sh", env=_pt_env(TF_VAR_work_queue_name="custom-q")
+        )
         assert proc.returncode == 0, proc.stderr
-        assert len(_tf(cmds, "apply", "build")) == 1 and _builds(cmds) == list(PORTAL_IMAGES)
+        build_applies = _tf(cmds, "apply", "build")
+        assert len(build_applies) == 1 and _builds(cmds) == list(PORTAL_IMAGES)
+        assert _tf_chdir(build_applies[0]) == str(harness.repo / "infra/terraform/live/build")
         assert harness.read_state()["max_concurrent"] <= 2 and harness.markers() == []
+        assert all(
+            not any(f.startswith("demo/infra/") for f in s["files"])
+            for s in harness.read_state()["submitted"]
+        )
         assert not any(
             c["tool"] == "gcloud" and c["args"][:3] == ["run", "services", "update"] for c in cmds
         )
@@ -1797,6 +1927,11 @@ def _flow_portal_full_matrix(harness: DeployHarness) -> None:
             if c["tool"] == "gcloud" and c["args"][:3] == ["tasks", "queues", "resume"]
         )
         assert len(applies) == 3 and "--json" in ra["args"]
+        assert str(harness.repo / "demo/infra/support-portal.example.yaml") in ra["args"]
+        assert all(
+            _tf_chdir(c) == str(harness.repo / "demo/infra/terraform/live/support-portal")
+            for c in applies
+        )
         assert (
             applies[0]["seq"]
             < ra["seq"]
@@ -1819,7 +1954,7 @@ def _flow_portal_full_matrix(harness: DeployHarness) -> None:
         assert res["args"][3] == "custom-q"
 
     # Unchanged incremental preserves custom-q with 0 builds/applies.
-    proc, cmds = harness.run("portal-deploy.sh", "--incremental", env=_pt_env())
+    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
     assert proc.returncode == 0 and _builds(cmds) == [] and _tf(cmds, "apply") == []
     assert _tf(cmds, "plan", "support-portal")[0]["tf_vars"]["TF_VAR_work_queue_name"] == "custom-q"
 
@@ -1831,7 +1966,7 @@ def _flow_portal_full_matrix(harness: DeployHarness) -> None:
         ("demo/src/retcon_demo/portal/worker.py", "W = 2\n", ["portal-backend"]),
     ):
         harness.edit(rel, edit)
-        proc, cmds = harness.run("portal-deploy.sh", "--incremental", env=_pt_env())
+        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
         assert (
             proc.returncode == 0
             and _builds(cmds) == exp_b
@@ -1847,11 +1982,13 @@ def _flow_portal_full_matrix(harness: DeployHarness) -> None:
         "demo/src/retcon_demo/portal/bootstrap.py",
         "demo/src/retcon_demo/portal/mcp_client.py",
         "demo/src/retcon_demo/portal/pending_ops.py",
-        "infra/terraform/live/support-portal/main.tf",
+        "demo/infra/terraform/live/support-portal/main.tf",
     ):
         orig = harness.edit(rel, "\n# change\n")
-        proc, cmds = harness.run("portal-deploy.sh", "--incremental", env=_pt_env())
+        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
         assert proc.returncode != 0 and _builds(cmds) == [] and _tf(cmds, "apply") == []
+        assert "./demo/infra/portal-deploy.sh" in proc.stderr
+        assert not _STALE_PORTAL_REF_RE.search(proc.stderr)
         harness.restore(rel, orig)
 
 
@@ -1861,7 +1998,7 @@ def _flow_portal_pause_and_overrides(harness: DeployHarness) -> None:
 
     # Pause preserves mcp_catalog_revision (overriding stale env); incremental preserves paused state.
     proc, cmds = harness.run(
-        "portal-teardown.sh",
+        "demo/infra/portal-teardown.sh",
         "--pause",
         env=_pt_env(TF_VAR_mcp_catalog_revision="r99-stale0000000000"),
     )
@@ -1874,7 +2011,7 @@ def _flow_portal_pause_and_overrides(harness: DeployHarness) -> None:
     )
 
     harness.edit("dashboard/web/src/support/supportOnly.ts", "export const s3 = 3;\n")
-    proc, cmds = harness.run("portal-deploy.sh", "--incremental", env=_pt_env())
+    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
     assert proc.returncode == 0 and _builds(cmds) == ["portal-web"]
     iv = _tf(cmds, "apply", "support-portal")[0]["tf_vars"]
     assert (
@@ -1893,11 +2030,13 @@ def _flow_portal_pause_and_overrides(harness: DeployHarness) -> None:
         {"TF_VAR_mcp_catalog_revision": f"r2-{d1}"},
         {"TF_VAR_work_queue_name": "other-q"},
     ):
-        proc, cmds = harness.run("portal-deploy.sh", "--incremental", env=_pt_env(**extra))
+        proc, cmds = harness.run(
+            "demo/infra/portal-deploy.sh", "--incremental", env=_pt_env(**extra)
+        )
         assert proc.returncode != 0 and _builds(cmds) == []
     for outs in (_pt_outs("a", legacy=True), _pt_outs("a", rev="")):
         harness.update(outputs={"runtime": {}, "support-portal": outs})
-        proc, cmds = harness.run("portal-deploy.sh", "--incremental", env=_pt_env())
+        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
         assert proc.returncode != 0 and _builds(cmds) == []
 
 
@@ -1924,7 +2063,11 @@ def _flow_portal_catalog_refresh(
 
         # No-op keeps r1-d1 stable (0 applies).
         proc, cmds = harness.run(
-            "portal-deploy.sh", "--skip-build", "--skip-bootstrap", "--enable-intake", env=sb
+            "demo/infra/portal-deploy.sh",
+            "--skip-build",
+            "--skip-bootstrap",
+            "--enable-intake",
+            env=sb,
         )
         assert (
             proc.returncode == 0
@@ -1935,20 +2078,24 @@ def _flow_portal_catalog_refresh(
         # retcon apply failure leaves applying marker and blocks --incremental before TF init.
         harness.update(retcon_apply_queue=[_apply_resp(False, d1, exit_code=1)])
         proc, _ = harness.run(
-            "portal-deploy.sh", "--skip-build", "--skip-bootstrap", "--enable-intake", env=sb
+            "demo/infra/portal-deploy.sh",
+            "--skip-build",
+            "--skip-bootstrap",
+            "--enable-intake",
+            env=sb,
         )
         assert (
             proc.returncode != 0
             and json.loads(harness.markers()[0].read_text())["status"] == "applying"
         )
-        proc, cmds = harness.run("portal-deploy.sh", "--incremental", env=_pt_env())
+        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
         assert proc.returncode != 0 and _builds(cmds) == [] and _tf(cmds, "init") == []
 
         # Interrupted refresh TF apply leaves pending r2-d2 marker without seeding; retry reuses r2-d2 even on no-op.
         harness.update(
             retcon_apply_queue=[_apply_resp(True, d2)], apply_exit_queue={"support-portal": [0, 1]}
         )
-        proc, cmds = harness.run("portal-deploy.sh", "--skip-build", env=sb)
+        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--skip-build", env=sb)
         assert proc.returncode != 0 and json.loads(harness.markers()[0].read_text()) == {
             "base_revision": f"r1-{d1}",
             "status": "pending",
@@ -1960,7 +2107,7 @@ def _flow_portal_catalog_refresh(
         harness.update(
             retcon_apply_queue=[_apply_resp(False, d2)], apply_exit_queue={"support-portal": []}
         )
-        proc, cmds = harness.run("portal-deploy.sh", "--skip-build", env=sb)
+        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--skip-build", env=sb)
         assert proc.returncode == 0 and harness.markers() == []
         assert sum(1 for c in cmds if c["tool"] == "seed_http") == 1
         op = harness.read_state()["outputs"]["support-portal"]
@@ -1977,7 +2124,7 @@ def _flow_portal_catalog_refresh(
         ):
             srv.queue.append(bad_resp)
             harness.update(retcon_apply_queue=[_apply_resp(False, d2)])
-            proc, cmds = harness.run("portal-deploy.sh", "--skip-build", env=sb)
+            proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--skip-build", env=sb)
             assert proc.returncode != 0, bad_resp
             cur_out = harness.read_state()["outputs"]["support-portal"]
             assert cur_out["intake_enabled"]["value"] is False
@@ -1988,7 +2135,7 @@ def _flow_portal_catalog_refresh(
 
         # Retry after seed failure succeeds and re-enables intake.
         harness.update(retcon_apply_queue=[_apply_resp(False, d2)])
-        proc, _ = harness.run("portal-deploy.sh", "--skip-build", env=sb)
+        proc, _ = harness.run("demo/infra/portal-deploy.sh", "--skip-build", env=sb)
         assert proc.returncode == 0, proc.stderr
         cur_out = harness.read_state()["outputs"]["support-portal"]
         assert cur_out["intake_enabled"]["value"] is True
@@ -1996,7 +2143,9 @@ def _flow_portal_catalog_refresh(
     # --skip-bootstrap --enable-intake re-enables intake after step-6 refresh and clears baseline on bootstrap edit.
     harness.edit("demo/src/retcon_demo/portal/bootstrap.py", "B = 2\n")
     harness.update(retcon_apply_queue=[_apply_resp(True, d3)])
-    proc, _ = harness.run("portal-deploy.sh", "--skip-bootstrap", "--enable-intake", env=_pt_env())
+    proc, _ = harness.run(
+        "demo/infra/portal-deploy.sh", "--skip-bootstrap", "--enable-intake", env=_pt_env()
+    )
     assert proc.returncode == 0 and harness.baselines("support-portal") == []
     op = harness.read_state()["outputs"]["support-portal"]
     assert (
@@ -2010,7 +2159,11 @@ def _flow_portal_catalog_refresh(
             retcon_apply_queue=[_apply_resp(False, d3)], queue_resume_queue=[1], queue_state=q_state
         )
         proc, cmds = harness.run(
-            "portal-deploy.sh", "--skip-build", "--skip-bootstrap", "--enable-intake", env=sb_cur
+            "demo/infra/portal-deploy.sh",
+            "--skip-build",
+            "--skip-bootstrap",
+            "--enable-intake",
+            env=sb_cur,
         )
         assert (proc.returncode == 0) is expect_ok, (q_state, proc.stderr)
         assert any(
@@ -2023,7 +2176,7 @@ def _flow_parallel_build_failure(harness: DeployHarness, bfile: Path) -> None:
     harness.update(
         build_failures={"mcp": {"exit_code": 1, "stderr": "mcp boom"}},
     )
-    proc, cmds = harness.run("deploy.sh", "--concurrency", "2", env=_rt_env())
+    proc, cmds = harness.run("infra/deploy.sh", "--concurrency", "2", env=_rt_env())
     assert (
         proc.returncode != 0
         and "mcp boom" in proc.stderr
@@ -2036,7 +2189,7 @@ def _flow_parallel_build_failure(harness: DeployHarness, bfile: Path) -> None:
     before_txt = bfile.read_text()
     harness.edit("dashboard/main.go", "// fail\n")
     proc, cmds = harness.run(
-        "portal-deploy.sh", "--incremental", "--concurrency", "2", env=_pt_env()
+        "demo/infra/portal-deploy.sh", "--incremental", "--concurrency", "2", env=_pt_env()
     )
     assert (
         proc.returncode != 0
@@ -2050,7 +2203,7 @@ def _flow_parallel_build_failure(harness: DeployHarness, bfile: Path) -> None:
     harness.update(
         build_failures={}, plan_queue={"support-portal": [{"exit_code": 1, "stderr": "plan fail"}]}
     )
-    proc, cmds = harness.run("portal-deploy.sh", "--incremental", env=_pt_env())
+    proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
     assert proc.returncode == 1 and _tf(cmds, "apply") == [] and bfile.read_text() == before_txt
 
 
@@ -2082,7 +2235,9 @@ def test_workflow_portal_disqualifying_inputs_in_process(
         "demo/src/retcon_demo/llm.py",
         "demo/src/retcon_demo/portal/mcp_client.py",
         "demo/src/retcon_demo/portal/pending_ops.py",
-        "infra/support-portal.example.yaml",
+        "demo/infra/support-portal.example.yaml",
+        "demo/infra/portal-deploy.sh",
+        "demo/infra/terraform/live/support-portal/main.tf",
         "schema/migrations/0001_retcon_core.sql",
         "controlplane/internal/store/store.go",
     ):
@@ -2149,18 +2304,26 @@ def test_workflow_portal_isolated_state_and_seed_guards(
 
     for bad_prefix in ("", "../x", "/abs", "a/", "a//b", "retcon/build", "retcon/runtime"):
         proc, cmds = harness.run(
-            "portal-deploy.sh", "--plan-only", env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix}
+            "demo/infra/portal-deploy.sh",
+            "--plan-only",
+            env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix},
         )
         assert proc.returncode == 2 and cmds == [], (bad_prefix, proc.stderr)
         proc, cmds = harness.run(
-            "portal-teardown.sh", "--pause", env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix}
+            "demo/infra/portal-teardown.sh",
+            "--pause",
+            env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix},
         )
         assert proc.returncode == 2 and cmds == [], (bad_prefix, proc.stderr)
 
     for override in ({"RETCON_PORTAL_PREFIX": "portal"}, {"RETCON_PORTAL_DATABASE": PORTAL_DB}):
-        proc, cmds = harness.run("portal-deploy.sh", "--plan-only", env={**iso_env, **override})
+        proc, cmds = harness.run(
+            "demo/infra/portal-deploy.sh", "--plan-only", env={**iso_env, **override}
+        )
         assert proc.returncode == 2 and cmds == [], (override, proc.stderr)
-        proc, cmds = harness.run("portal-teardown.sh", "--pause", env={**iso_env, **override})
+        proc, cmds = harness.run(
+            "demo/infra/portal-teardown.sh", "--pause", env={**iso_env, **override}
+        )
         assert proc.returncode == 2 and cmds == [], (override, proc.stderr)
 
     build_bucket = f"{PROJECT}-retcon-build-sources"
@@ -2175,7 +2338,7 @@ def test_workflow_portal_isolated_state_and_seed_guards(
         ({BUCKET: True, build_bucket: True}, {AR_REPO: True}, {}),
     ):
         harness.update(buckets=buckets, ar_repos=repos, service_accounts=sas)
-        proc, cmds = harness.run("portal-deploy.sh", "--skip-build", env=sb)
+        proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--skip-build", env=sb)
         assert proc.returncode != 0 and _tf(cmds, "apply") == []
         _assert_no_mutations(cmds)
 
@@ -2190,7 +2353,7 @@ def test_workflow_portal_isolated_state_and_seed_guards(
     secret_tok = "tok-super-secret-value"
     with _SeedServer(harness) as srv:
         proc, cmds = harness.run(
-            "portal-deploy.sh",
+            "demo/infra/portal-deploy.sh",
             "--skip-build",
             env={
                 **sb,
@@ -2211,6 +2374,7 @@ def test_workflow_portal_isolated_state_and_seed_guards(
         )
         inits = _tf(cmds, "init", "support-portal")
         assert inits and f"-backend-config=prefix={iso_prefix}" in inits[0]["args"]
+        assert _tf_chdir(inits[0]) == str(harness.repo / "demo/infra/terraform/live/support-portal")
         tf_data = inits[0]["tf_data_dir"]
         assert tf_data.startswith(str(harness.state_dir_repo() / "tfdata" / "support-portal-"))
         assert all(c["tf_data_dir"] == tf_data for c in _tf(cmds, "apply", "support-portal"))
@@ -2240,14 +2404,14 @@ def test_workflow_portal_isolated_state_and_seed_guards(
 
     # Explicit empty PORTAL_SEED_INVOKERS fails closed to [].
     proc, cmds = harness.run(
-        "portal-deploy.sh", "--plan-only", env={**sb, "PORTAL_SEED_INVOKERS": ""}
+        "demo/infra/portal-deploy.sh", "--plan-only", env={**sb, "PORTAL_SEED_INVOKERS": ""}
     )
     assert proc.returncode == 0, proc.stderr
     assert _tf(cmds, "plan", "support-portal")[0]["tf_vars"]["TF_VAR_seed_invokers"] == "[]"
 
-    # Relative RETCON_DEPLOY_STATE_DIR is absolutized against caller cwd (not live/support-portal).
+    # Relative RETCON_DEPLOY_STATE_DIR is absolutized against caller cwd (not demo/infra/terraform/live/support-portal).
     proc, cmds = harness.run(
-        "portal-deploy.sh",
+        "demo/infra/portal-deploy.sh",
         "--plan-only",
         env={**sb, "RETCON_DEPLOY_STATE_DIR": "rel-state"},
         cwd=harness.caller,
@@ -2258,10 +2422,11 @@ def test_workflow_portal_isolated_state_and_seed_guards(
     assert rel_tf_data.startswith(str(harness.caller / "rel-state" / "tfdata" / "support-portal-"))
 
     # portal-teardown.sh --pause honors isolated prefix and identical root-scoped TF_DATA_DIR.
-    proc, cmds = harness.run("portal-teardown.sh", "--pause", env=iso_env)
+    proc, cmds = harness.run("demo/infra/portal-teardown.sh", "--pause", env=iso_env)
     assert proc.returncode == 0, proc.stderr
     td_init = _tf(cmds, "init", "support-portal")[0]
     assert f"-backend-config=prefix={iso_prefix}" in td_init["args"]
+    assert _tf_chdir(td_init) == str(harness.repo / "demo/infra/terraform/live/support-portal")
     assert td_init["tf_data_dir"] == tf_data
 
     # invoke-seed rejects non-loopback http URL and empty stdin token.
@@ -2375,11 +2540,11 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
 
     for bad_prefix in ("", "../x", "/abs", "a/", "a//b", "retcon/build", "retcon/support-portal"):
         proc, cmds = harness.run(
-            "deploy.sh", "--plan-only", env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix}
+            "infra/deploy.sh", "--plan-only", env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix}
         )
         assert proc.returncode == 2 and cmds == [], (bad_prefix, proc.stderr)
         proc, cmds = harness.run(
-            "teardown.sh",
+            "infra/teardown.sh",
             "--yes",
             "--runtime-only",
             env={**iso_env, "RETCON_TFSTATE_PREFIX": bad_prefix},
@@ -2388,28 +2553,31 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
 
     # Isolated prefix requires non-default RETCON_NAME_PREFIX; teardown also requires --runtime-only.
     proc, cmds = harness.run(
-        "deploy.sh", "--plan-only", env={**iso_env, "RETCON_NAME_PREFIX": "retcon"}
+        "infra/deploy.sh", "--plan-only", env={**iso_env, "RETCON_NAME_PREFIX": "retcon"}
     )
     assert proc.returncode == 2 and cmds == []
     proc, cmds = harness.run(
-        "teardown.sh", "--yes", "--runtime-only", env={**iso_env, "RETCON_NAME_PREFIX": "retcon"}
+        "infra/teardown.sh",
+        "--yes",
+        "--runtime-only",
+        env={**iso_env, "RETCON_NAME_PREFIX": "retcon"},
     )
     assert proc.returncode == 2 and cmds == []
-    proc, cmds = harness.run("teardown.sh", "--yes", env=iso_env)
+    proc, cmds = harness.run("infra/teardown.sh", "--yes", env=iso_env)
     assert proc.returncode == 2 and cmds == []
 
     # --smoke-fixtures requires distinct RETCON_MCP_DATABASE_ID_B; rejected when smoke disabled.
-    proc, cmds = harness.run("deploy.sh", "--plan-only", "--smoke-fixtures", env=iso_env)
+    proc, cmds = harness.run("infra/deploy.sh", "--plan-only", "--smoke-fixtures", env=iso_env)
     assert proc.returncode == 2 and cmds == []
     proc, cmds = harness.run(
-        "deploy.sh",
+        "infra/deploy.sh",
         "--plan-only",
         "--smoke-fixtures",
         env={**iso_env, "RETCON_MCP_DATABASE_ID": "db-a", "RETCON_MCP_DATABASE_ID_B": "db-a"},
     )
     assert proc.returncode == 2 and cmds == []
     proc, cmds = harness.run(
-        "deploy.sh",
+        "infra/deploy.sh",
         "--plan-only",
         env={**iso_env, "RETCON_MCP_DATABASE_ID_B": "db-b"},
     )
@@ -2437,7 +2605,7 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
     for bad_b in ("missing-db", "m13r-a1b2-a"):
         harness.update(registry_queue=[{"exit_code": 0, "stdout": reg_two}])
         proc, cmds = harness.run(
-            "deploy.sh",
+            "infra/deploy.sh",
             "--plan-only",
             "--smoke-fixtures",
             "--config",
@@ -2450,7 +2618,7 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
     # Isolated runtime deploy does NOT auto-load repo-root retcon.yaml when --config is omitted.
     (harness.repo / "retcon.yaml").write_text("invalid: true\n", encoding="utf-8")
     harness.update(registry_queue=[{"exit_code": 1, "stderr": "should not run"}])
-    proc, cmds = harness.run("deploy.sh", "--plan-only", env=iso_env)
+    proc, cmds = harness.run("infra/deploy.sh", "--plan-only", env=iso_env)
     assert not any(c["tool"] == "go" for c in cmds)
 
     # Missing shared build infra fails closed without mutations.
@@ -2469,7 +2637,7 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
         registry_queue=[{"exit_code": 0, "stdout": reg_two}],
     )
     proc, cmds = harness.run(
-        "deploy.sh",
+        "infra/deploy.sh",
         "--skip-build",
         "--smoke-fixtures",
         "--config",
@@ -2488,7 +2656,7 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
         registry_queue=[{"exit_code": 0, "stdout": reg_two}],
     )
     proc, cmds = harness.run(
-        "deploy.sh",
+        "infra/deploy.sh",
         "--skip-build",
         "--smoke-fixtures",
         "--config",
@@ -2524,7 +2692,7 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
         "RETCON_MCP_DATABASE_ID_B": "m13r-a1b2-b",
     }
     proc, cmds = harness.run(
-        "teardown.sh",
+        "infra/teardown.sh",
         "--yes",
         "--runtime-only",
         env=td_env,
@@ -2538,3 +2706,244 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
     td_destroy = _tf(cmds, "destroy", "runtime")[0]
     assert td_destroy["tf_vars"]["TF_VAR_smoke_fixtures"] == "false"
     assert td_destroy["tf_vars"]["TF_VAR_mcp_database_id_b"] == ""
+
+
+def test_workflow_split_layout_and_modes() -> None:
+    """Workflow test: portal deployment files live under demo/infra with no forwarding paths."""
+    for rel in ("demo/infra/portal-deploy.sh", "demo/infra/portal-teardown.sh"):
+        p = REPO_ROOT / rel
+        assert p.is_file() and not p.is_symlink(), rel
+        assert stat.S_IMODE(p.stat().st_mode) & stat.S_IXUSR, f"missing +x on {rel}"
+    for rel in (
+        "demo/infra/support-portal.example.yaml",
+        "demo/infra/terraform/live/support-portal/main.tf",
+        "demo/infra/terraform/live/support-portal/outputs.tf",
+        "demo/infra/terraform/live/support-portal/variables.tf",
+        "demo/infra/terraform/live/support-portal/versions.tf",
+    ):
+        p = REPO_ROOT / rel
+        assert p.is_file() and not p.is_symlink(), rel
+    # Old tracked files are removed; ignored files in old portal TF dir are intentionally allowed.
+    for old_rel in (
+        "infra/portal-deploy.sh",
+        "infra/portal-teardown.sh",
+        "infra/support-portal.example.yaml",
+        "infra/terraform/live/support-portal/main.tf",
+        "infra/terraform/live/support-portal/outputs.tf",
+        "infra/terraform/live/support-portal/variables.tf",
+        "infra/terraform/live/support-portal/versions.tf",
+        "demo/infra/build-images.sh",
+    ):
+        old_p = REPO_ROOT / old_rel
+        assert not old_p.exists() and not old_p.is_symlink(), old_rel
+
+
+def test_i12_standalone_runtime_without_demo_tree(tmp_path: Path, repo_template: Path) -> None:
+    """I12 (preview) + workflow: runtime works without demo/; no portal file or root is read."""
+    h = DeployHarness(tmp_path, repo_template, include_demo=False)
+    assert not (h.repo / "demo").exists()
+    # Lingering old portal path (even with a broken symlink) must never be read or touched.
+    stale_dir = h.repo / "infra/terraform/live/support-portal"
+    (stale_dir / ".terraform").mkdir(parents=True)
+    os.symlink("/nonexistent", stale_dir / "stale.tf")
+
+    def _assert_no_portal_refs(cmds: list[dict[str, Any]]) -> None:
+        for c in cmds:
+            if c["tool"] == "terraform":
+                assert _tf_chdir(c) in {
+                    str(h.repo / "infra/terraform/live/build"),
+                    str(h.repo / "infra/terraform/live/runtime"),
+                }, c["args"]
+            assert not any("demo" in a or "support-portal" in a for a in c["args"]), c["args"]
+
+    # Read-only --plan-only preview (default and explicit --config).
+    h.update(buckets={BUCKET: True}, outputs={"runtime": _rt_outs("a"), "support-portal": {}})
+    proc, cmds = h.run("infra/deploy.sh", "--plan-only", env=_rt_env())
+    assert proc.returncode == 0, proc.stderr
+    _assert_no_mutations(cmds)
+    _assert_no_portal_refs(cmds)
+
+    cfg = h.caller / "runtime.yaml"
+    cfg.write_text("apiVersion: retcon.dev/v1\ndatabases: []\n", encoding="utf-8")
+    proc, cmds = h.run(
+        "infra/deploy.sh", "--plan-only", "--config", "runtime.yaml", env=_rt_env(), cwd=h.caller
+    )
+    assert proc.returncode == 0, proc.stderr
+    _assert_no_mutations(cmds)
+    _assert_no_portal_refs(cmds)
+
+    # Full deploy builds only the 3 runtime images and applies build + runtime roots.
+    h.update(buckets={}, outputs={"runtime": {}, "support-portal": {}}, build_applied=False)
+    proc, cmds = h.run("infra/deploy.sh", env=_rt_env())
+    assert proc.returncode == 0, proc.stderr
+    assert _builds(cmds) == list(RUNTIME_IMAGES)
+    assert len(_tf(cmds, "apply", "build")) == 1 and len(_tf(cmds, "apply", "runtime")) == 1
+    assert h.baselines("runtime")
+    _assert_no_portal_refs(cmds)
+
+    # Repeat --incremental is a no-op; editing mcp rebuilds only mcp.
+    proc, cmds = h.run("infra/deploy.sh", "--incremental", env=_rt_env())
+    assert proc.returncode == 0 and _builds(cmds) == [] and _tf(cmds, "apply") == []
+    _assert_no_portal_refs(cmds)
+
+    h.edit("mcp/src/retcon_mcp/_internal/client.py", "X = 9\n")
+    proc, cmds = h.run("infra/deploy.sh", "--incremental", env=_rt_env())
+    assert proc.returncode == 0 and _builds(cmds) == ["mcp"]
+    assert len(_tf(cmds, "apply", "runtime")) == 1
+    _assert_no_portal_refs(cmds)
+
+    # Teardown works without demo/.
+    proc, cmds = h.run("infra/teardown.sh", "--yes", "--runtime-only", env=_rt_env())
+    assert proc.returncode == 0, proc.stderr
+    assert len(_tf(cmds, "destroy", "runtime")) == 1 and _tf(cmds, "destroy", "build") == []
+    _assert_no_portal_refs(cmds)
+
+
+def test_workflow_portal_outside_cwd_and_spaces(tmp_path: Path, repo_template: Path) -> None:
+    """Workflow test: portal wrapper resolves shared tooling/roots/manifest from outside cwd with spaces."""
+    h = DeployHarness(tmp_path, repo_template, repo_name="repo with spaces")
+    outside = tmp_path / "outside dir" / "nested cwd"
+    outside_alt = tmp_path / "other cwd"
+    outside.mkdir(parents=True)
+    outside_alt.mkdir(parents=True)
+    rel_state = "rel state/deploy"
+    portal_root = str(h.repo / "demo/infra/terraform/live/support-portal")
+    build_root = str(h.repo / "infra/terraform/live/build")
+    manifest_path = str(h.repo / "demo/infra/support-portal.example.yaml")
+
+    assert not (h.repo / "demo/infra/build-images.sh").exists()
+    assert not (h.repo / "infra/portal-deploy.sh").exists()
+    assert not (h.repo / "infra/support-portal.example.yaml").exists()
+
+    # Deletion guard on portal root is still enforced without --allow-deletions.
+    with _SeedServer(h):
+        h.update(
+            plan_queue={"support-portal": [_del_plan("google_cloud_run_v2_service.web")]},
+            retcon_apply_queue=[_apply_resp(True, "1111111111111111")],
+        )
+        proc, cmds = h.run(
+            "demo/infra/portal-deploy.sh",
+            env=_pt_env(RETCON_DEPLOY_STATE_DIR=rel_state),
+            cwd=outside,
+        )
+        assert proc.returncode != 0 and "--allow-deletions" in proc.stderr
+        assert _tf(cmds, "apply", "support-portal") == []
+
+        # Full deploy from outside cwd resolves shared build-images.sh, build root, portal root, manifest.
+        h.update(retcon_apply_queue=[_apply_resp(True, "1111111111111111")])
+        proc, cmds = h.run(
+            "demo/infra/portal-deploy.sh",
+            env=_pt_env(RETCON_DEPLOY_STATE_DIR=rel_state),
+            cwd=outside,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert _builds(cmds) == list(PORTAL_IMAGES)
+        assert all(
+            not any(f.startswith(("demo/infra/", "infra/")) for f in s["files"])
+            for s in h.read_state()["submitted"]
+        )
+        tf_roots = {_tf_chdir(c) for c in cmds if c["tool"] == "terraform"}
+        assert tf_roots == {portal_root} or tf_roots == {build_root, portal_root}
+        ra = next(c for c in cmds if c["tool"] == "go" and "apply" in c["args"])
+        assert manifest_path in ra["args"]
+
+    # Caller-relative state dir received the baseline (not repo/.retcon or demo/infra).
+    caller_state = outside / rel_state
+    assert sorted(caller_state.glob("support-portal-*.json"))
+    assert h.baselines("support-portal") == []
+
+    # Repeat --incremental from outside cwd with caller-relative state dir is a no-op.
+    proc, cmds = h.run(
+        "demo/infra/portal-deploy.sh",
+        "--incremental",
+        env=_pt_env(RETCON_DEPLOY_STATE_DIR=rel_state),
+        cwd=outside,
+    )
+    assert proc.returncode == 0 and _builds(cmds) == [] and _tf(cmds, "apply") == []
+
+    # Both portal commands agree on backend, portal root, and TF_DATA_DIR with caller-relative state.
+    iso_prefix = "retcon/runs/sp1-a1b2/support-portal"
+    iso_env = _pt_env(
+        RETCON_TFSTATE_PREFIX=iso_prefix,
+        RETCON_PORTAL_PREFIX="sp1-a1b2",
+        RETCON_PORTAL_DATABASE="sp1-a1b2",
+        RETCON_DEPLOY_STATE_DIR=rel_state,
+    )
+    proc, cmds = h.run("demo/infra/portal-deploy.sh", "--plan-only", env=iso_env, cwd=outside)
+    assert proc.returncode == 0, proc.stderr
+    dep_init = _tf(cmds, "init", "support-portal")[0]
+    assert _tf_chdir(dep_init) == portal_root
+    assert f"-backend-config=prefix={iso_prefix}" in dep_init["args"]
+    assert dep_init["tf_data_dir"].startswith(str(caller_state / "tfdata" / "support-portal-"))
+
+    proc, cmds = h.run("demo/infra/portal-teardown.sh", "--pause", env=iso_env, cwd=outside)
+    assert proc.returncode == 0, proc.stderr
+    td_init = _tf(cmds, "init", "support-portal")[0]
+    assert _tf_chdir(td_init) == portal_root
+    assert f"-backend-config=prefix={iso_prefix}" in td_init["args"]
+    assert td_init["tf_data_dir"] == dep_init["tf_data_dir"]
+
+    # Default repo-relative state dir matches across distinct outside working directories.
+    iso_default = {k: v for k, v in iso_env.items() if k != "RETCON_DEPLOY_STATE_DIR"}
+    proc, cmds = h.run("demo/infra/portal-deploy.sh", "--plan-only", env=iso_default, cwd=outside)
+    assert proc.returncode == 0, proc.stderr
+    def_init = _tf(cmds, "init", "support-portal")[0]
+    assert def_init["tf_data_dir"].startswith(
+        str(h.repo / ".retcon" / "deploy-state" / "tfdata" / "support-portal-")
+    )
+    proc, cmds = h.run("demo/infra/portal-teardown.sh", "--pause", env=iso_default, cwd=outside_alt)
+    assert proc.returncode == 0, proc.stderr
+    assert _tf(cmds, "init", "support-portal")[0]["tf_data_dir"] == def_init["tf_data_dir"]
+
+    # --destroy targets only demo/infra/terraform/live/support-portal.
+    proc, cmds = h.run(
+        "demo/infra/portal-teardown.sh", "--destroy", "--yes", env=iso_default, cwd=outside_alt
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert not _STALE_PORTAL_REF_RE.search(proc.stdout)
+    destroy_cmds = _tf(cmds, "destroy")
+    assert len(destroy_cmds) == 1 and _tf_chdir(destroy_cmds[0]) == portal_root
+
+
+def test_workflow_cross_stack_invalidation_isolation(
+    harness: DeployHarness, inputs_mod: Any, tmp_path: Path
+) -> None:
+    """Workflow test: portal-only edits keep runtime eligible; shared edits block both stacks."""
+    harness.update(
+        buckets={BUCKET: True},
+        ar_repos={AR_REPO: True},
+        build_applied=True,
+        outputs={"runtime": _rt_outs("a"), "support-portal": _pt_outs("a")},
+    )
+    _seed_runtime_baseline(harness, inputs_mod, tmp_path / "seed-rt", "a")
+    _seed_portal_baseline(harness, inputs_mod, tmp_path / "seed-pt", "a")
+
+    cases = (
+        ("demo/infra/terraform/live/support-portal/main.tf", "\n# edit\n", True, False),
+        ("demo/infra/portal-deploy.sh", "\n# edit\n", True, False),
+        ("demo/infra/support-portal.example.yaml", "\n# edit\n", True, False),
+        ("infra/deploy.sh", "\n# edit\n", False, True),
+        ("infra/terraform/live/runtime/main.tf", "\n# edit\n", False, True),
+        ("infra/terraform/modules/retcon/main.tf", "\n# edit\n", False, False),
+        ("infra/deploy-common.sh", "\n# edit\n", False, False),
+    )
+    for rel, suffix, rt_ok, pt_ok in cases:
+        orig = harness.edit(rel, suffix)
+        try:
+            pr, cr = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
+            assert (pr.returncode == 0) is rt_ok, (rel, pr.stderr)
+            assert _builds(cr) == [] and _tf(cr, "apply") == [], rel
+            pp, cp = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
+            assert (pp.returncode == 0) is pt_ok, (rel, pp.stderr)
+            assert _builds(cp) == [] and _tf(cp, "apply") == [], rel
+            if not pt_ok:
+                assert not _STALE_PORTAL_REF_RE.search(pp.stderr), (rel, pp.stderr)
+        finally:
+            harness.restore(rel, orig)
+
+    # Image-only portal UI edit still rebuilds only portal-web while runtime stays a no-op.
+    harness.edit("dashboard/web/src/support/supportOnly.ts", "export const s9 = 9;\n")
+    pr, cr = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
+    assert pr.returncode == 0 and _builds(cr) == [] and _tf(cr, "apply") == []
+    pp, cp = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
+    assert pp.returncode == 0 and _builds(cp) == ["portal-web"]

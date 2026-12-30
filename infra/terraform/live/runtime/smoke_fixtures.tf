@@ -11,6 +11,43 @@ locals {
   smoke_demo_email  = "${var.name_prefix}-smoke-demo@${var.project_id}.iam.gserviceaccount.com"
   smoke_bf_email    = "${var.name_prefix}-smoke-bf@${var.project_id}.iam.gserviceaccount.com"
 
+  smoke_agent_bindings = var.smoke_fixtures ? {
+    "serviceAccount:${local.smoke_agent_email}" = {
+      agents = ["mcp-smoke-*"]
+      kinds  = ["AGENT"]
+    }
+    "serviceAccount:${local.smoke_demo_email}" = {
+      agents = [
+        "demo-importer",
+        "agent-07",
+        "agent-08",
+        "agent-09",
+        "agent-10",
+        "agent-11",
+        "agent-12",
+        "agent-13",
+        "agent-14",
+        "agent-15",
+        "agent-16",
+        "agent-17",
+        "agent-18",
+        "agent-19",
+        "agent-20",
+        "agent-21",
+        "healthy-??",
+        "human-ops-1",
+        "human-ops-2",
+        "c5-importer",
+        "c5-poison-agent",
+      ]
+      kinds = ["AGENT", "HUMAN", "IMPORT"]
+    }
+    "serviceAccount:${local.smoke_bf_email}" = {
+      agents = ["smoke-multidb-a"]
+      kinds  = ["AGENT"]
+    }
+  } : {}
+
   mcp_b_db_valid = (
     var.smoke_fixtures
     && trimspace(var.mcp_database_id_b) != ""
@@ -40,7 +77,7 @@ locals {
   ) : toset([])
 }
 
-# Spanner-less MCP smoke-test agent service account (bound to mcp-smoke-* in main.tf; zero Spanner IAM).
+# Spanner-less MCP smoke-test agent service account (bound to mcp-smoke-* above; zero Spanner IAM).
 resource "google_service_account" "smoke_agent" {
   count = var.smoke_fixtures ? 1 : 0
 
@@ -57,7 +94,7 @@ resource "google_service_account_iam_member" "smoke_agent_token_creator" {
   member             = each.value
 }
 
-# Spanner-less demo smoke-test service account (bound to M5 demo agents in main.tf; zero Spanner IAM).
+# Spanner-less demo smoke-test service account (bound to M5 demo agents above; zero Spanner IAM).
 resource "google_service_account" "smoke_demo" {
   count = var.smoke_fixtures ? 1 : 0
 

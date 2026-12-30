@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -91,20 +92,33 @@ SYNTH_FILES: dict[str, str] = {
     "demo/pyproject.toml": "[project]\nname='demo'\n",
     "demo/README.md": "# demo\n",
     "demo/schema/support_portal.sql": "-- ddl\n",
-    "demo/src/retcon_demo/portal/worker.py": "W = 1\n",
+    "demo/src/retcon_demo/__init__.py": "",
+    "demo/src/retcon_demo/llm.py": "L = 1\n",
+    "demo/src/retcon_demo/seed.py": "SE = 1\n",
+    "demo/src/retcon_demo/portal/__init__.py": "",
     "demo/src/retcon_demo/portal/bootstrap.py": "B = 1\n",
+    "demo/src/retcon_demo/portal/budget.py": "BU = 1\n",
+    "demo/src/retcon_demo/portal/catalog.py": "CA = 1\n",
+    "demo/src/retcon_demo/portal/config.py": "CF = 1\n",
     "demo/src/retcon_demo/portal/mcp_client.py": "M = 1\n",
     "demo/src/retcon_demo/portal/pending_ops.py": "P = 1\n",
     "demo/src/retcon_demo/portal/store.py": "S = 1\n",
-    "demo/src/retcon_demo/llm.py": "L = 1\n",
+    "demo/src/retcon_demo/portal/vip_seed.py": "VS = 1\n",
+    "demo/src/retcon_demo/portal/worker.py": "W = 1\n",
+    "demo/infra/portal-deploy.sh": "#!/usr/bin/env bash\n",
+    "demo/infra/support-portal.example.yaml": "apiVersion: retcon.dev/v1\n",
+    "demo/infra/terraform/live/support-portal/main.tf": "# sp\n",
     "schema/migrations/0001_retcon_core.sql": "-- core\n",
     "schema/README.md": "# schema\n",
-    "infra/support-portal.example.yaml": "apiVersion: retcon.dev/v1\n",
+    "infra/build-images.sh": "#!/usr/bin/env bash\n",
+    "infra/deploy-common.sh": "#!/usr/bin/env bash\n",
+    "infra/deploy.sh": "#!/usr/bin/env bash\n",
+    "infra/deploy_inputs.py": "#!/usr/bin/env python3\n",
+    "infra/deploy_plan.py": "#!/usr/bin/env python3\n",
     "infra/terraform/modules/retcon/main.tf": "# mod\n",
     "infra/terraform/modules/retcon-build/main.tf": "# bmod\n",
     "infra/terraform/live/build/main.tf": "# b\n",
     "infra/terraform/live/runtime/main.tf": "# rt\n",
-    "infra/terraform/live/support-portal/main.tf": "# sp\n",
 }
 
 
@@ -210,18 +224,58 @@ def test_real_repo_partition_and_stage(tmp_path: Path) -> None:
         "src/retcon_mcp/_internal/client.py",
     }
     assert expected_mcp <= set(m["staged_files"])
+    assert (REPO_ROOT / "demo" / "infra").is_dir()
     assert not any(f.startswith(("sdk/", "demo/", "mcp/")) for f in m["staged_files"])
     assert all(f.startswith(("demo/", "schema/")) for f in specs["portal-backend"]["files"])
-    assert not any(f.startswith("sdk/") for f in specs["portal-backend"]["files"])
+    assert not any(f.startswith(("sdk/", "demo/infra/")) for f in specs["portal-backend"]["files"])
     assert (
         sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
         == m["staged_files"]
     )
 
+    pb_dest, pb_manifest = tmp_path / "pb-stage", tmp_path / "pb-manifest.json"
+    assert (
+        DI.main(
+            [
+                "stage",
+                "--repo-root",
+                str(REPO_ROOT),
+                "--image",
+                "portal-backend",
+                "--dest",
+                str(pb_dest),
+                "--manifest-out",
+                str(pb_manifest),
+            ]
+        )
+        == 0
+    )
+    pbm = json.loads(pb_manifest.read_text(encoding="utf-8"))
+    assert pbm["fingerprint"] == specs["portal-backend"]["fingerprint"]
+    assert not any(f.startswith("demo/infra/") for f in pbm["staged_files"])
+    assert not (pb_dest / "demo" / "infra").exists()
+
+    assert set(DI.compute_non_image_fingerprints(REPO_ROOT, "runtime")) == {
+        "terraform",
+        "schema",
+        "wrappers",
+        "manifest",
+        "retcon_cli",
+    }
+    assert set(DI.compute_non_image_fingerprints(REPO_ROOT, "support-portal")) == {
+        "terraform",
+        "schema",
+        "wrappers",
+        "bootstrap_seed",
+        "manifest",
+        "retcon_cli",
+    }
+
 
 def test_determinism_mode_add_delete_and_ignored(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path / "repo")
     base, base_ni, _ = _fps(repo)
+    base_rt, base_rt_ni, _ = _fps(repo, "runtime")
     assert _fps(repo)[0] == base
 
     # mtime ignored; mode, add, delete, and cloudbuild.yaml invalidate.
@@ -251,6 +305,22 @@ def test_determinism_mode_add_delete_and_ignored(tmp_path: Path) -> None:
     (repo / "retcon.yaml").write_text("x: 1\n", encoding="utf-8")
     (repo / "infra/terraform/live/runtime/a.tfvars").write_text("x=1\n", encoding="utf-8")
     (repo / "infra/terraform/live/runtime/terraform.tfstate").write_text("{}\n", encoding="utf-8")
+    (repo / "demo/infra/terraform/live/support-portal/a.tfvars").write_text(
+        "x=1\n", encoding="utf-8"
+    )
+    (repo / "demo/infra/terraform/live/support-portal/terraform.tfstate").write_text(
+        "{}\n", encoding="utf-8"
+    )
+    (repo / "demo/infra/terraform/live/support-portal/.terraform").mkdir()
+    os.symlink(
+        "/nonexistent", repo / "demo/infra/terraform/live/support-portal/.terraform/provider"
+    )
+    (repo / "demo/infra/README.md").write_text("# portal\n", encoding="utf-8")
+    (repo / "demo/infra/support-swarm.example.yaml").write_text(
+        "apiVersion: retcon.dev/v1\n", encoding="utf-8"
+    )
+    (repo / "infra/terraform/live/support-portal").mkdir(parents=True)
+    os.symlink("/nonexistent", repo / "infra/terraform/live/support-portal/stale.tf")
     (repo / "mcp/.venv/bin").mkdir(parents=True)
     os.symlink("/nonexistent", repo / "mcp/.venv/bin/python")
     (repo / "dashboard/web/node_modules").mkdir(parents=True)
@@ -261,6 +331,7 @@ def test_determinism_mode_add_delete_and_ignored(tmp_path: Path) -> None:
     (repo / ".retcon/deploy-state").mkdir(parents=True)
     (repo / ".retcon/deploy-state/x.json").write_text("{}\n", encoding="utf-8")
     assert _fps(repo)[:2] == (base, base_ni)
+    assert _fps(repo, "runtime")[:2] == (base_rt, base_rt_ni)
 
     # Custom .gitignore patterns (file, symlink, directory) require git repo.
     subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
@@ -281,10 +352,23 @@ def test_determinism_mode_add_delete_and_ignored(tmp_path: Path) -> None:
         "unexpected_web",
         "bad_go_import",
         "bad_go_embed",
+        "mcp_infra_dir",
+        "controlplane_infra_dir",
+        "dashboard_infra_dir",
+        "dashboard_web_infra_dir",
+        "demo_other_dir",
+        "demo_infra_file",
+        "demo_infra_symlink",
+        "portal_tf_symlink",
+        "portal_tf_parent_symlink",
+        "portal_tf_key",
+        "portal_manifest_symlink",
+        "portal_wrapper_symlink",
     ],
 )
 def test_unsafe_and_unexpected_inputs_rejected(tmp_path: Path, case: str) -> None:
     repo = _make_repo(tmp_path / "repo")
+    runtime_ok = False
     if case == "symlink":
         os.symlink("/etc/hosts", repo / "mcp/src/retcon_mcp/_internal/evil.py")
     elif case == "fifo":
@@ -303,8 +387,55 @@ def test_unsafe_and_unexpected_inputs_rejected(tmp_path: Path, case: str) -> Non
         (repo / "controlplane/internal/api/e.go").write_text(
             "package api\n//go:embed missing.sql\nvar x string\n", encoding="utf-8"
         )
+    elif case == "mcp_infra_dir":
+        (repo / "mcp/infra").mkdir()
+    elif case == "controlplane_infra_dir":
+        (repo / "controlplane/infra").mkdir()
+    elif case == "dashboard_infra_dir":
+        (repo / "dashboard/infra").mkdir()
+    elif case == "dashboard_web_infra_dir":
+        (repo / "dashboard/web/infra").mkdir()
+    elif case == "demo_other_dir":
+        (repo / "demo/other").mkdir()
+        runtime_ok = True
+    elif case == "demo_infra_file":
+        shutil.rmtree(repo / "demo/infra")
+        (repo / "demo/infra").write_text("not a dir\n", encoding="utf-8")
+        runtime_ok = True
+    elif case == "demo_infra_symlink":
+        ext = tmp_path / "ext-infra"
+        shutil.move(str(repo / "demo/infra"), str(ext))
+        os.symlink(ext, repo / "demo/infra")
+        runtime_ok = True
+    elif case == "portal_tf_symlink":
+        os.symlink("/etc/hosts", repo / "demo/infra/terraform/live/support-portal/evil.tf")
+        runtime_ok = True
+    elif case == "portal_tf_parent_symlink":
+        ext = tmp_path / "ext-tf"
+        shutil.move(str(repo / "demo/infra/terraform"), str(ext))
+        os.symlink(ext, repo / "demo/infra/terraform")
+        runtime_ok = True
+    elif case == "portal_tf_key":
+        (repo / "demo/infra/terraform/live/support-portal/priv.pem").write_text(
+            "S", encoding="utf-8"
+        )
+        runtime_ok = True
+    elif case == "portal_manifest_symlink":
+        ext = tmp_path / "m.yaml"
+        ext.write_text("apiVersion: retcon.dev/v1\n", encoding="utf-8")
+        (repo / "demo/infra/support-portal.example.yaml").unlink()
+        os.symlink(ext, repo / "demo/infra/support-portal.example.yaml")
+        runtime_ok = True
+    elif case == "portal_wrapper_symlink":
+        ext = tmp_path / "p.sh"
+        ext.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        (repo / "demo/infra/portal-deploy.sh").unlink()
+        os.symlink(ext, repo / "demo/infra/portal-deploy.sh")
+        runtime_ok = True
     with pytest.raises(DI.InputError):
         _fps(repo)
+    if runtime_ok:
+        _fps(repo, "runtime")
 
 
 def test_invalidation_boundaries_and_web_fail_closed(tmp_path: Path) -> None:
@@ -532,14 +663,95 @@ def test_invalidation_boundaries_and_web_fail_closed(tmp_path: Path) -> None:
         ),
         ("infra/terraform/live/runtime/main.tf", "# 2\n", set(), set(), "support-portal"),
         ("infra/terraform/live/runtime/main.tf", "# 2\n", set(), {"terraform"}, "runtime"),
-        ("infra/terraform/modules/retcon/main.tf", "# 2\n", set(), {"terraform"}, "support-portal"),
         (
-            "infra/support-portal.example.yaml",
+            "demo/infra/terraform/live/support-portal/main.tf",
+            "# 2\n",
+            set(),
+            {"terraform"},
+            "support-portal",
+        ),
+        ("demo/infra/terraform/live/support-portal/main.tf", "# 2\n", set(), set(), "runtime"),
+        ("infra/deploy.sh", "#!/usr/bin/env bash\n# 2\n", set(), {"wrappers"}, "runtime"),
+        ("infra/deploy.sh", "#!/usr/bin/env bash\n# 2\n", set(), set(), "support-portal"),
+        (
+            "demo/infra/portal-deploy.sh",
+            "#!/usr/bin/env bash\n# 2\n",
+            set(),
+            {"wrappers"},
+            "support-portal",
+        ),
+        ("demo/infra/portal-deploy.sh", "#!/usr/bin/env bash\n# 2\n", set(), set(), "runtime"),
+        (
+            "demo/infra/support-portal.example.yaml",
             "apiVersion: retcon.dev/v1 # 2\n",
             set(),
             {"manifest"},
             "support-portal",
         ),
+        (
+            "demo/infra/support-portal.example.yaml",
+            "apiVersion: retcon.dev/v1 # 2\n",
+            set(),
+            set(),
+            "runtime",
+        ),
+        ("demo/schema/support_portal.sql", "-- 2\n", set(), set(), "runtime"),
+        ("demo/src/retcon_demo/portal/bootstrap.py", "B=2\n", set(), set(), "runtime"),
+        ("demo/infra/README.md", "# doc\n", set(), set(), "support-portal"),
+        ("demo/infra/README.md", "# doc\n", set(), set(), "runtime"),
+        (
+            "demo/infra/support-swarm.example.yaml",
+            "apiVersion: v1\n",
+            set(),
+            set(),
+            "support-portal",
+        ),
+        ("demo/infra/support-swarm.example.yaml", "apiVersion: v1\n", set(), set(), "runtime"),
+        ("infra/terraform/modules/retcon/main.tf", "# 2\n", set(), {"terraform"}, "support-portal"),
+        ("infra/terraform/modules/retcon/main.tf", "# 2\n", set(), {"terraform"}, "runtime"),
+        (
+            "infra/terraform/modules/retcon-build/main.tf",
+            "# 2\n",
+            set(),
+            {"terraform"},
+            "support-portal",
+        ),
+        ("infra/terraform/modules/retcon-build/main.tf", "# 2\n", set(), {"terraform"}, "runtime"),
+        ("infra/terraform/live/build/main.tf", "# 2\n", set(), {"terraform"}, "support-portal"),
+        ("infra/terraform/live/build/main.tf", "# 2\n", set(), {"terraform"}, "runtime"),
+        (
+            "infra/deploy-common.sh",
+            "#!/usr/bin/env bash\n# 2\n",
+            set(),
+            {"wrappers"},
+            "support-portal",
+        ),
+        ("infra/deploy-common.sh", "#!/usr/bin/env bash\n# 2\n", set(), {"wrappers"}, "runtime"),
+        (
+            "infra/build-images.sh",
+            "#!/usr/bin/env bash\n# 2\n",
+            set(),
+            {"wrappers"},
+            "support-portal",
+        ),
+        ("infra/build-images.sh", "#!/usr/bin/env bash\n# 2\n", set(), {"wrappers"}, "runtime"),
+        (
+            "infra/deploy_inputs.py",
+            "#!/usr/bin/env python3\n# 2\n",
+            set(),
+            {"wrappers"},
+            "support-portal",
+        ),
+        ("infra/deploy_inputs.py", "#!/usr/bin/env python3\n# 2\n", set(), {"wrappers"}, "runtime"),
+        (
+            "infra/deploy_plan.py",
+            "#!/usr/bin/env python3\n# 2\n",
+            set(),
+            {"wrappers"},
+            "support-portal",
+        ),
+        ("infra/deploy_plan.py", "#!/usr/bin/env python3\n# 2\n", set(), {"wrappers"}, "runtime"),
+        ("schema/migrations/0001_retcon_core.sql", "-- 2\n", set(), {"schema"}, "runtime"),
         # Ambiguous / ambient web changes must fail closed into BOTH images.
         (
             "dashboard/web/src/support/Inbox.tsx",
@@ -586,6 +798,158 @@ def test_invalidation_boundaries_and_web_fail_closed(tmp_path: Path) -> None:
     ]
     for args in cases:
         check(*args)
+
+    # Explicit runtime config_file invalidates only runtime's manifest (not support-portal).
+    cfg = tmp_path / "runtime.yaml"
+    cfg.write_text("apiVersion: retcon.dev/v1\n", encoding="utf-8")
+    rt_cfg1 = DI.compute_non_image_fingerprints(repo, "runtime", str(cfg))
+    cfg.write_text("apiVersion: retcon.dev/v1\n# edited\n", encoding="utf-8")
+    rt_cfg2 = DI.compute_non_image_fingerprints(repo, "runtime", str(cfg))
+    assert {k for k in rt_cfg1 if rt_cfg1[k] != rt_cfg2[k]} == {"manifest"}
+
+
+def test_demo_infra_excluded_from_image_and_not_walked(tmp_path: Path) -> None:
+    """demo/infra is allowed at demo root without being walked, required, or staged for images."""
+    repo = _make_repo(tmp_path / "repo", with_scripts=True)
+    base_spec = DI.compute_image_specs(repo, ["portal-backend"])["portal-backend"]
+    assert not any(f.startswith("demo/infra/") for f in base_spec["files"])
+
+    # Even unsafe files/symlinks nested inside demo/infra are not walked or staged for images.
+    nested = repo / "demo/infra/nested"
+    nested.mkdir()
+    (nested / "extra.py").write_text("X = 1\n", encoding="utf-8")
+    (nested / "secret.pem").write_text("SECRET\n", encoding="utf-8")
+    os.symlink("/nonexistent", nested / "dangling")
+    after_spec = DI.compute_image_specs(repo, ["portal-backend"])["portal-backend"]
+    assert after_spec == base_spec
+
+    proc, calls, _ = _run_build(repo, tmp_path, "pb", ["--images", "portal-backend", "--env"])
+    assert proc.returncode == 0, proc.stderr
+    sub = next(c for c in calls if c["cmd"] == "submit" and c["image"] == "portal-backend")
+    assert not any(f.startswith(("demo/infra/", "infra/")) for f in sub["staged"])
+
+    # Removing demo/infra leaves portal-backend image fingerprint unchanged (separation of inputs).
+    shutil.rmtree(repo / "demo/infra")
+    assert DI.compute_image_specs(repo, ["portal-backend"])["portal-backend"] == base_spec
+
+
+def test_standalone_without_demo_tree(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Standalone runtime works when demo/ is absent; portal targets fail clearly."""
+    repo = _make_repo(tmp_path / "repo", with_scripts=True)
+    shutil.rmtree(repo / "demo")
+    # Lingering old portal path (even with a broken symlink) is never read by runtime.
+    old_dir = repo / "infra/terraform/live/support-portal"
+    old_dir.mkdir(parents=True)
+    os.symlink("/nonexistent", old_dir / "stale.tf")
+
+    specs = DI.compute_image_specs(repo, list(DI.STACK_IMAGES["runtime"]))
+    assert set(specs) == {"controlplane", "dashboard", "mcp"}
+    assert all(sp["warnings"] == [] for sp in specs.values())
+    assert DI.main(["fingerprint", "--repo-root", str(repo), "--stack", "runtime"]) == 0
+    fp_out = json.loads(capsys.readouterr().out)
+    assert set(fp_out["images"]) == {"controlplane", "dashboard", "mcp"}
+    assert set(fp_out["non_image_fingerprints"]) == {
+        "terraform",
+        "schema",
+        "wrappers",
+        "manifest",
+        "retcon_cli",
+    }
+
+    rt_scope = {**SCOPE, "backend": "gs://test-proj-tfstate/retcon/runtime", "stack": "runtime"}
+    ev = DI.evaluate_state(repo, rt_scope, tmp_path / "state/rt.json", {})
+    assert ev["baseline_status"] == "missing" and ev["build"] == list(DI.STACK_IMAGES["runtime"])
+
+    proc, calls, _ = _run_build(repo, tmp_path, "nodemo", ["--env"])
+    assert proc.returncode == 0, proc.stderr
+    assert sorted(c["image"] for c in calls if c["cmd"] == "submit") == [
+        "controlplane",
+        "dashboard",
+        "mcp",
+    ]
+
+    with pytest.raises(DI.InputError, match="demo/"):
+        DI.compute_image_specs(repo, ["portal-backend"])
+    with pytest.raises(DI.InputError, match="demo/infra/terraform/live/support-portal"):
+        DI.compute_non_image_fingerprints(repo, "support-portal")
+    assert DI.main(["fingerprint", "--repo-root", str(repo), "--stack", "support-portal"]) == 1
+    assert "Error:" in capsys.readouterr().err
+    for flag in ("--with-portal", "--portal-only"):
+        pf, cf, _ = _run_build(repo, tmp_path, f"nodemo-{flag}", [flag, "--env"])
+        assert pf.returncode == 1 and cf == [], flag
+
+
+@pytest.mark.parametrize(
+    ("target", "kind", "fail_stacks", "match"),
+    [
+        (
+            "demo/infra/terraform/live/support-portal",
+            "rmdir",
+            ("support-portal",),
+            "missing: demo/infra/terraform/live/support-portal",
+        ),
+        (
+            "demo/infra/terraform/live/support-portal",
+            "empty_ignored",
+            ("support-portal",),
+            "empty: demo/infra/terraform/live/support-portal",
+        ),
+        ("demo/infra/portal-deploy.sh", "unlink", ("support-portal",), "portal-deploy.sh"),
+        (
+            "demo/infra/support-portal.example.yaml",
+            "unlink",
+            ("support-portal",),
+            "support-portal.example.yaml",
+        ),
+        ("demo/schema", "rmdir", ("support-portal",), "missing: demo/schema"),
+        ("demo/src/retcon_demo/portal/bootstrap.py", "unlink", ("support-portal",), "bootstrap.py"),
+        ("infra/terraform/live/runtime", "rmdir", ("runtime",), "infra/terraform/live/runtime"),
+        ("infra/deploy.sh", "unlink", ("runtime",), "infra/deploy.sh"),
+        (
+            "infra/terraform/modules/retcon",
+            "rmdir",
+            ("runtime", "support-portal"),
+            "modules/retcon",
+        ),
+        (
+            "infra/terraform/modules/retcon-build",
+            "rmdir",
+            ("runtime", "support-portal"),
+            "modules/retcon-build",
+        ),
+        ("infra/terraform/live/build", "rmdir", ("runtime", "support-portal"), "live/build"),
+        ("infra/deploy-common.sh", "unlink", ("runtime", "support-portal"), "deploy-common.sh"),
+        ("schema/migrations", "rmdir", ("runtime", "support-portal"), "schema/migrations"),
+    ],
+)
+def test_missing_required_selected_inputs_fail_clearly(
+    tmp_path: Path, target: str, kind: str, fail_stacks: tuple[str, ...], match: str
+) -> None:
+    repo = _make_repo(tmp_path / "repo")
+    p = repo / target
+    if kind == "rmdir":
+        shutil.rmtree(p)
+    elif kind == "empty_ignored":
+        for child in list(p.iterdir()):
+            child.unlink()
+        (p / "local.tfvars").write_text("x = 1\n", encoding="utf-8")
+    else:
+        p.unlink()
+
+    for stack in ("runtime", "support-portal"):
+        if stack in fail_stacks:
+            with pytest.raises(DI.InputError, match=re.escape(match)):
+                DI.compute_non_image_fingerprints(repo, stack)
+        else:
+            DI.compute_non_image_fingerprints(repo, stack)
+
+
+def test_invalid_stack_and_missing_config_rejected(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path / "repo")
+    with pytest.raises(DI.InputError, match="invalid stack"):
+        DI.compute_non_image_fingerprints(repo, "bogus")
+    with pytest.raises(DI.InputError, match="config file is missing"):
+        DI.compute_non_image_fingerprints(repo, "runtime", str(tmp_path / "nope.yaml"))
 
 
 def test_baseline_lifecycle_and_cli_roundtrip(

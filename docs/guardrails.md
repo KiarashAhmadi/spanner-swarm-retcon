@@ -104,11 +104,11 @@ The fraud case ID (`fraud-case-88412`) keeps retries tied to the original incide
 
 ## 4. Scheduled SQL Invariant Rules (`retcon.GuardRules` & `guard`)
 
-Declare checks under `databases[].guards` in `retcon.yaml` (see [retcon.example.yaml](../infra/retcon.example.yaml)) and reconcile them with `retcon apply -f retcon.yaml --apply` after reviewing the dry run. Alternatively, insert rules directly as shown below. Each rule's `Query` runs in a single-use read-only Spanner transaction and **must return a `StepId` column**. Optional `Reason` and `DedupeKey` string columns customize each match. The rule name becomes `source`; changing only `Mode` does not reset deduplication.
+Declare checks under `databases[].guards` in `retcon.yaml` (commented example in [retcon.example.yaml](../infra/retcon.example.yaml); active rule in [support-swarm.example.yaml](../demo/infra/support-swarm.example.yaml)) and reconcile them with `retcon apply -f retcon.yaml --apply` after reviewing the dry run. Alternatively, insert rules directly as shown below. Each rule's `Query` runs in a single-use read-only Spanner transaction and **must return a `StepId` column**. Optional `Reason` and `DedupeKey` string columns customize each match. The rule name becomes `source`; changing only `Mode` does not reset deduplication.
 
 ### Example Rule 1: Refund Velocity Check
 
-This variant of the example manifest rule contains a clean agent turn that inserted more than three `Refunds` rows in the last ten minutes. It targets the actual writer, not the first turn of a run. Test in `PREVIEW` mode before enabling automatic containment.
+This variant of the [support-swarm.example.yaml](../demo/infra/support-swarm.example.yaml) rule contains a clean agent turn that inserted more than three `Refunds` rows in the last ten minutes. It targets the actual writer, not the first turn of a run. Test in `PREVIEW` mode before enabling automatic containment.
 
 ```sql
 INSERT INTO retcon.GuardRules (RuleName, Query, IntervalSeconds, Mode, AlertChannels, Enabled)

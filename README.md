@@ -39,7 +39,7 @@ These screenshots use fictional sample data.
 ## Where to go next
 
 - **Try the example:** [Run the support demo](demo/README.md#run-it) with Cloud Spanner and Gemini.
-- **Try the interactive portal:** [Deploy the Cloud Support Portal](infra/README.md#cloud-support-portal-isolated-stack-m10) in its own database.
+- **Try the interactive portal:** [Deploy the Cloud Support Portal](demo/infra/README.md) in its own database.
 - **Connect your agents:** [Run a tracked turn](mcp/README.md#a-turn-over-mcp) and bind each caller to the agent IDs and step kinds it can use. Deployed agents need permission to invoke the service, not direct Spanner access.
 - **Set up Retcon:** [Connect a database and deploy](infra/README.md), [configure guardrails](docs/guardrails.md), or [run the dashboard locally](dashboard/README.md#local-development).
 - **Explore the design:** Read [how recovery works and where its limits are](docs/design.md) or see the [safety guarantees and tests](docs/invariants.md).

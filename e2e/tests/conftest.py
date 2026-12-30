@@ -73,7 +73,7 @@ def mcp_client(mcp_server: ManagedMCPServer) -> Iterator[Any]:
 
 @pytest.fixture
 def demo_mcp_server(spanner_env: SpannerEnv) -> Iterator[ManagedMCPServer]:
-    """Seed demo named queries from ``infra/retcon.example.yaml``, then start ``retcon-mcp``."""
+    """Seed demo named queries from ``demo/infra/support-swarm.example.yaml``, then start ``retcon-mcp``."""
     from google.cloud import spanner
 
     sp_client = spanner.Client(project=spanner_env.project)

@@ -7,14 +7,14 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: ./infra/portal-deploy.sh [OPTIONS]
+Usage: ./demo/infra/portal-deploy.sh [OPTIONS]
 
 Options:
   --skip-build        Skip building container images (uses RETCON_*_IMAGE / PORTAL_*_IMAGE env vars, or existing TF outputs in --plan-only).
   --skip-bootstrap    Skip DB creation/verification and seeding (steps 3 and 6 seed).
   --incremental       Opt-in repeat image-only update against a verified baseline (conflicts with --skip-build, --skip-bootstrap, --enable-intake, --allow-deletions, --plan-only).
-  --plan-only         Read-only preview of live/support-portal using real digests without provisioning, building, bootstrapping, or applying.
-  --allow-deletions   Allow terraform apply to destroy or replace existing resources (applies to live/build and live/support-portal).
+  --plan-only         Read-only preview of demo/infra/terraform/live/support-portal using real digests without provisioning, building, bootstrapping, or applying.
+  --allow-deletions   Allow terraform apply to destroy or replace existing resources (applies to infra/terraform/live/build and demo/infra/terraform/live/support-portal).
   --enable-intake     Ensure intake_enabled=true after apply (default: enabled after bootstrap/seed succeeds).
   --concurrency <n>   Max parallel Cloud Build submissions (default: RETCON_BUILD_CONCURRENCY or 2).
   -h, --help          Show this help message.
@@ -53,8 +53,8 @@ EOF
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-source "${SCRIPT_DIR}/deploy-common.sh"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+source "${REPO_ROOT}/infra/deploy-common.sh"
 
 SKIP_BUILD=false
 SKIP_BOOTSTRAP=false
@@ -162,7 +162,7 @@ if [[ "${PLAN_ONLY}" != true && "${SKIP_BUILD}" == true ]]; then
   deploy_load_py validate-images --stack support-portal
 fi
 
-BUILD_DIR="${SCRIPT_DIR}/terraform/live/build"
+BUILD_DIR="${REPO_ROOT}/infra/terraform/live/build"
 PORTAL_DIR="${SCRIPT_DIR}/terraform/live/support-portal"
 SCOPE_ARGS=(
   --stack support-portal --backend "gs://${TFSTATE_BUCKET}/${PORTAL_PREFIX}"
@@ -232,8 +232,8 @@ mint_seed_token() {
 }
 
 if [[ "${PLAN_ONLY}" == true ]]; then
-  echo "[plan-only] Read-only preview for infra/terraform/live/support-portal (no provisioning, build, bootstrap, or apply)."
-  deploy_check_state_bucket_exists "${PROJECT}" "${TFSTATE_BUCKET}" "./infra/portal-deploy.sh"
+  echo "[plan-only] Read-only preview for demo/infra/terraform/live/support-portal (no provisioning, build, bootstrap, or apply)."
+  deploy_check_state_bucket_exists "${PROJECT}" "${TFSTATE_BUCKET}" "./demo/infra/portal-deploy.sh"
   init_portal
   OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
   deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
@@ -279,58 +279,58 @@ if [[ "${PLAN_ONLY}" == true ]]; then
   [[ "${CURRENT_PAUSED}" != "${SCHEDULES_PAUSED}" ]] && echo "Schedule transition: current=${CURRENT_PAUSED} -> planned=${SCHEDULES_PAUSED}"
 
   export TF_VAR_mcp_catalog_revision="${PLANNED_REV}" TF_VAR_intake_enabled="${PLAN_FINAL}" TF_VAR_schedules_paused="${SCHEDULES_PAUSED}"
-  deploy_tf_plan_preview "${PORTAL_DIR}" "infra/terraform/live/support-portal"
+  deploy_tf_plan_preview "${PORTAL_DIR}" "demo/infra/terraform/live/support-portal"
   exit 0
 fi
 
 if [[ "${INCREMENTAL}" == true ]]; then
-  echo "[incremental] Checking eligibility for infra/terraform/live/support-portal..."
+  echo "[incremental] Checking eligibility for demo/infra/terraform/live/support-portal..."
   deploy_load_py catalog-marker read "${MARKER_ARGS[@]}"
   if [[ "${MARKER_EXISTS}" == true ]]; then
     echo "Error: incremental rollout blocked — pending/interrupted MCP catalog refresh (status=${MARKER_STATUS:-corrupt}, target='${MARKER_TARGET}', marker=${MARKER_PATH})." >&2
-    echo "Run a full deployment to finish and clear the catalog refresh: ./infra/portal-deploy.sh" >&2
+    echo "Run a full deployment to finish and clear the catalog refresh: ./demo/infra/portal-deploy.sh" >&2
     exit 1
   fi
 
-  deploy_check_state_bucket_exists "${PROJECT}" "${TFSTATE_BUCKET}" "./infra/portal-deploy.sh"
+  deploy_check_state_bucket_exists "${PROJECT}" "${TFSTATE_BUCKET}" "./demo/infra/portal-deploy.sh"
   init_portal
   OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
   deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
   deploy_load_py inspect-live --stack support-portal --outputs-file "${OUT_FILE}" --require-all
 
   if [[ -z "${CURRENT_REV}" ]]; then
-    echo "Error: incremental rollout blocked — Terraform output mcp_catalog_revision is empty. Run ./infra/portal-deploy.sh first." >&2; exit 1
+    echo "Error: incremental rollout blocked — Terraform output mcp_catalog_revision is empty. Run ./demo/infra/portal-deploy.sh first." >&2; exit 1
   fi
   if [[ -n "${LIVE_INSTANCE}" && "${LIVE_INSTANCE}" != "${INSTANCE}" ]] || [[ -n "${LIVE_DATABASE}" && "${LIVE_DATABASE}" != "${DATABASE}" ]]; then
-    echo "Error: incremental rollout blocked — spanner_instance/spanner_database mismatch with live outputs. Run ./infra/portal-deploy.sh." >&2; exit 1
+    echo "Error: incremental rollout blocked — spanner_instance/spanner_database mismatch with live outputs. Run ./demo/infra/portal-deploy.sh." >&2; exit 1
   fi
   if [[ "${CALLER_SCHED_SET}" == true && "${SCHEDULES_PAUSED}" != "${CURRENT_PAUSED}" ]] \
     || [[ "${CALLER_TF_SCHED_SET}" == true && "${CALLER_TF_SCHED}" != "${CURRENT_PAUSED}" ]]; then
     echo "Error: cannot change schedules_paused (${CURRENT_PAUSED} -> requested) in --incremental mode. Omit PORTAL_SCHEDULES_PAUSED to preserve live state." >&2; exit 1
   fi
   if [[ "${CALLER_TF_INTAKE_SET}" == true && "${CALLER_TF_INTAKE}" != "${CURRENT_INTAKE}" ]]; then
-    echo "Error: cannot change TF_VAR_intake_enabled in --incremental mode. Run ./infra/portal-deploy.sh." >&2; exit 1
+    echo "Error: cannot change TF_VAR_intake_enabled in --incremental mode. Run ./demo/infra/portal-deploy.sh." >&2; exit 1
   fi
   if [[ "${CALLER_TF_REV_SET}" == true && "${CALLER_TF_REV}" != "${CURRENT_REV}" ]]; then
-    echo "Error: cannot change TF_VAR_mcp_catalog_revision in --incremental mode. Run ./infra/portal-deploy.sh." >&2; exit 1
+    echo "Error: cannot change TF_VAR_mcp_catalog_revision in --incremental mode. Run ./demo/infra/portal-deploy.sh." >&2; exit 1
   fi
   if [[ "${CALLER_TF_QUEUE_SET}" == true && "${CALLER_TF_QUEUE:-${NAME_PREFIX}-work}" != "${EXISTING_QUEUE}" ]]; then
-    echo "Error: cannot change TF_VAR_work_queue_name in --incremental mode. Run ./infra/portal-deploy.sh." >&2; exit 1
+    echo "Error: cannot change TF_VAR_work_queue_name in --incremental mode. Run ./demo/infra/portal-deploy.sh." >&2; exit 1
   fi
 
   EVAL_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-eval.XXXXXX")"
   run_evaluate "${OUT_FILE}" "${EVAL_FILE}"
   if [[ "${EVAL_ELIGIBLE}" != true ]]; then
-    echo "Error: --incremental rollout is not eligible for infra/terraform/live/support-portal:" >&2
+    echo "Error: --incremental rollout is not eligible for demo/infra/terraform/live/support-portal:" >&2
     deploy_print_eval_summary >&2
-    echo "No builds or infrastructure changes were run. Run a full deployment instead: ./infra/portal-deploy.sh" >&2
+    echo "No builds or infrastructure changes were run. Run a full deployment instead: ./demo/infra/portal-deploy.sh" >&2
     exit 1
   fi
 
   preserve_queue
   export TF_VAR_mcp_catalog_revision="${CURRENT_REV}" TF_VAR_intake_enabled="${CURRENT_INTAKE}" TF_VAR_schedules_paused="${CURRENT_PAUSED}"
-  deploy_execute_incremental "${PORTAL_DIR}" "infra/terraform/live/support-portal" "support-portal" \
-    "./infra/portal-deploy.sh" "${EVAL_FILE}" "${SETTINGS_FILE}" \
+  deploy_execute_incremental "${PORTAL_DIR}" "demo/infra/terraform/live/support-portal" "support-portal" \
+    "./demo/infra/portal-deploy.sh" "${EVAL_FILE}" "${SETTINGS_FILE}" \
     "; intake_enabled=${CURRENT_INTAKE}, schedules_paused=${CURRENT_PAUSED}, queue=${EXISTING_QUEUE}" \
     "${SCOPE_ARGS[@]}"
   exit 0
@@ -341,7 +341,7 @@ export TF_VAR_schedules_paused="${SCHEDULES_PAUSED}"
 
 if [[ "${ISOLATED_STATE}" == true ]]; then
   echo "[1/7] Verifying existing Terraform state bucket 'gs://${TFSTATE_BUCKET}' and shared build infrastructure (isolated run)..."
-  deploy_check_state_bucket_exists "${PROJECT}" "${TFSTATE_BUCKET}" "./infra/portal-deploy.sh"
+  deploy_check_state_bucket_exists "${PROJECT}" "${TFSTATE_BUCKET}" "./demo/infra/portal-deploy.sh"
   deploy_check_shared_build_infra_exists "${PROJECT}" "${REGION}" "${AR_REPO}" "${BUILD_BUCKET}" "${BUILD_SA}"
 else
   echo "[1/7] Ensuring Terraform state bucket 'gs://${TFSTATE_BUCKET}', IAP identity, and build root..."
@@ -374,7 +374,7 @@ else
   run_bootstrap
 fi
 
-echo "[4/7] Applying Terraform root (infra/terraform/live/support-portal)..."
+echo "[4/7] Applying Terraform root (demo/infra/terraform/live/support-portal)..."
 init_portal
 OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-out.XXXXXX")"
 deploy_tf_read_outputs_file "${PORTAL_DIR}" "${OUT_FILE}"
@@ -400,7 +400,7 @@ begin_baseline_mutation() {
   python3 "${DEPLOY_INPUTS_PY}" "${sub}" "${SCOPE_ARGS[@]}" >/dev/null
 }
 apply_portal_guarded() {
-  deploy_tf_plan_guarded "${PORTAL_DIR}" "infra/terraform/live/support-portal" "${ALLOW_DELETIONS}"
+  deploy_tf_plan_guarded "${PORTAL_DIR}" "demo/infra/terraform/live/support-portal" "${ALLOW_DELETIONS}"
   if [[ "${DEPLOY_LAST_PLAN_HAS_CHANGES}" == true ]]; then
     begin_baseline_mutation
     deploy_tf_apply_saved "${PORTAL_DIR}" "${DEPLOY_LAST_PLAN_FILE}"
@@ -439,7 +439,7 @@ QUEUE_NAME="${OUT_QUEUE_NAME}"
 [[ -n "${QUEUE_NAME}" ]] || { echo "Error: Terraform output 'queue_name' is empty." >&2; exit 1; }
 CURRENT_REV="${OUT_MCP_CATALOG_REVISION}"
 
-echo "[5/7] Applying infra/support-portal.example.yaml via 'retcon apply --apply --json'..."
+echo "[5/7] Applying demo/infra/support-portal.example.yaml via 'retcon apply --apply --json'..."
 begin_baseline_mutation
 python3 "${DEPLOY_PLAN_PY}" catalog-marker write "${MARKER_ARGS[@]}" --status applying --base-revision "${CURRENT_REV}" --target-revision ""
 

@@ -18,10 +18,10 @@ For `guard` and the single-database coordinator (both registry variables unset),
 ```bash
 export RETCON_SPANNER_PROJECT="<gcp-project>"
 export RETCON_SPANNER_INSTANCE="<spanner-instance>"
-export RETCON_DATABASE="<your-app-database>"   # e.g. support-swarm
+export RETCON_DATABASE="<your-app-database>"
 ```
 
-For multiple databases, set **one** of `RETCON_REGISTRY` (JSON array) or `RETCON_REGISTRY_FILE` (path to that JSON, not YAML). `GET /v1/databases` lists the registry. Use `/v1/db/{id}/...` for a specific database; unprefixed incident and trigger routes target the first entry. `POST /v1/resume` is different: it resumes incomplete incidents across **all** entries, just as coordinator startup does. The [Terraform module](../infra/terraform/modules/retcon/services.tf) schedules that POST; a standalone process does not run a periodic timer.
+For multiple databases, set **one** of `RETCON_REGISTRY` (JSON array) or `RETCON_REGISTRY_FILE` (path to that JSON, not YAML). `GET /v1/databases` lists the registry. Use `/v1/db/{id}/...` for a specific database; unprefixed incident and trigger routes target the first entry. `POST /v1/resume` is different: it resumes incomplete incidents across **all** entries, just as coordinator startup does. The [Terraform module](../infra/terraform/modules/retcon/services.tf) schedules that POST; a standalone process does not run a periodic timer. Before listening, startup resumes each database in registry order (never repeating databases that already succeeded) and retries only the narrow transient IAM impersonation 403 (`iam.serviceAccounts.getAccessToken` / `IAM_PERMISSION_DENIED` on `iam.googleapis.com`, wrapped as gRPC `Unauthenticated`) within a shared 180s budget (cancelable `1s`–`10s` exponential backoff with `0–25%` jitter; zero new env vars or IAM privileges; healthy startup has zero added delay and long-running recovery is not cut short by the retry deadline). All other errors fail fast, startup exits `1` (fails closed) on budget exhaustion or cancellation, retry logs omit raw error bodies and credentials, and `POST /v1/resume` does not apply this retry.
 
 ## Internal Packages (`internal/`)
 

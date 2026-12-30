@@ -14,6 +14,10 @@ from typing import Any
 
 import pytest
 
+_PORTAL_MANIFEST_PATH = (
+    Path(__file__).resolve().parents[1] / "infra" / "support-portal.example.yaml"
+)
+
 
 def _ensure_retcon_e2e() -> None:
     e2e_src = Path(__file__).resolve().parents[2] / "e2e" / "src"
@@ -37,7 +41,7 @@ def _require_spanner_env() -> tuple[str, str, str]:
 
 @pytest.fixture
 def demo_mcp_server() -> Iterator[Any]:
-    """Seed demo named queries from ``infra/retcon.example.yaml``, then start ``retcon-mcp``."""
+    """Seed demo named queries from ``demo/infra/support-swarm.example.yaml``, then start ``retcon-mcp``."""
     _ensure_retcon_e2e()
     from google.cloud import spanner
     from retcon_e2e import (
@@ -82,13 +86,12 @@ def demo_mcp_client(demo_mcp_server: Any) -> Iterator[Any]:
 
 @pytest.fixture(scope="module")
 def portal_mcp_server() -> Iterator[Any]:
-    """Seed portal named queries from ``support-portal.example.yaml``, then start ``retcon-mcp``."""
+    """Seed portal named queries from ``demo/infra/support-portal.example.yaml``, then start ``retcon-mcp``."""
     _ensure_retcon_e2e()
     from google.cloud import spanner
     from retcon_e2e import ManagedMCPServer, seed_named_queries_from_manifest
 
     project, instance, database_id = _require_spanner_env()
-    manifest_path = Path(__file__).resolve().parents[2] / "infra" / "support-portal.example.yaml"
     sp_client = spanner.Client(project=project)
     try:
         database = sp_client.instance(instance).database(database_id)
@@ -96,7 +99,7 @@ def portal_mcp_server() -> Iterator[Any]:
             database,
             query_names=("customer_links",),
             database_id="support-portal",
-            manifest_path=manifest_path,
+            manifest_path=_PORTAL_MANIFEST_PATH,
         )
     finally:
         sp_client.close()
@@ -113,11 +116,10 @@ def portal_mcp_client(portal_mcp_server: Any) -> Iterator[Any]:
 
     from retcon_demo.portal.mcp_client import AUTH_MODE_NONE, SyncStreamableHTTPMCPClient
 
-    manifest_path = Path(__file__).resolve().parents[2] / "infra" / "support-portal.example.yaml"
     expected = load_manifest_named_queries(
         query_names=("customer_links",),
         database_id="support-portal",
-        manifest_path=manifest_path,
+        manifest_path=_PORTAL_MANIFEST_PATH,
     )
     with SyncStreamableHTTPMCPClient(
         portal_mcp_server.base_url,

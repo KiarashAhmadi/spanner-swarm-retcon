@@ -115,7 +115,7 @@ export CLOUDSDK_CORE_PROJECT="$RETCON_SPANNER_PROJECT"
 make check-demo
 ```
 
-The harness creates a temporary database, installs the core and demo schemas, and loads just the two demo queries from the [example manifest](../infra/retcon.example.yaml). It starts a local coordinator and loopback `retcon-mcp`, verifies the query tools, plays the story, prints the measurements, and drops the database even on failure. You do not need a running deployment or a separate `retcon apply`.
+The harness creates a temporary database, installs the core and demo schemas, and loads just the two demo queries from the [demo manifest](infra/support-swarm.example.yaml). It starts a local coordinator and loopback `retcon-mcp`, verifies the query tools, plays the story, prints the measurements, and drops the database even on failure. You do not need a running deployment or a separate `retcon apply`.
 
 For a scripted integration run without Gemini, use `make check-integration-demo` instead. It still uses real Spanner and does not run the five paid acceptance checks.
 
@@ -123,7 +123,7 @@ For a scripted integration run without Gemini, use `make check-integration-demo`
 
 Unlike `make check-demo`, the CLI seeds data, runs the 15 affected agents and unrelated traffic, prints the root step ID, and **leaves the data in place**. It does not flag, undo, or clean up. Use a separate database you created for this run, not the temporary database from the acceptance test.
 
-Before starting [the MCP server](../mcp/README.md#running), install the [core schema](../schema/migrations) and [demo tables and graph](schema/support_swarm.sql). Register the following bounded queries from the `support-swarm` entry of the [example manifest](../infra/retcon.example.yaml). Confirm both tools appear in `tools/list`:
+Before starting [the MCP server](../mcp/README.md#running), install the [core schema](../schema/migrations) and [demo tables and graph](schema/support_swarm.sql). Register the following bounded queries from the `support-swarm` entry of the [demo manifest](infra/support-swarm.example.yaml). Confirm both tools appear in `tools/list`:
 
 | Tool | Required string parameters | Maximum rows | Used by |
 | :--- | :--- | ---: | :--- |
@@ -138,7 +138,7 @@ With the local server listening on loopback, run this from the repository root i
   --llm scripted --prefix trial1-)
 ```
 
-For Gemini, replace `--llm scripted` with `--llm gemini --project "$RETCON_SPANNER_PROJECT"`. For Cloud Run, use the deployed URL and `--auth-mode cloud-run`. The CLI fetches a Google OIDC ID token or accepts `RETCON_MCP_ID_TOKEN` via the environment. Its single demo identity must be allowed to invoke MCP and run the importer (`demo-importer`, `IMPORT`), agents (`agent-07` through `agent-21` and `healthy-??`, `AGENT`), and reps (`human-ops-1` and `human-ops-2`, `HUMAN`). This is a [test-only binding](../infra/terraform/live/runtime/main.tf), not a production worker role.
+For Gemini, replace `--llm scripted` with `--llm gemini --project "$RETCON_SPANNER_PROJECT"`. For Cloud Run, use the deployed URL and `--auth-mode cloud-run`. The CLI fetches a Google OIDC ID token or accepts `RETCON_MCP_ID_TOKEN` via the environment. Its single demo identity must be allowed to invoke MCP and run the importer (`demo-importer`, `IMPORT`), agents (`agent-07` through `agent-21` and `healthy-??`, `AGENT`), and reps (`human-ops-1` and `human-ops-2`, `HUMAN`). This is a [test-only binding](../infra/terraform/live/runtime/smoke_fixtures.tf), not a production worker role.
 
 | Option | Default | What it does |
 | :--- | :--- | :--- |
@@ -181,17 +181,18 @@ If Gemini reports a tier other than VIP, or declines a refund, the run fails. Th
 - [src/retcon_demo/llm.py](src/retcon_demo/llm.py): the Gemini client and its scripted stand-in.
 - [src/retcon_demo/cli.py](src/retcon_demo/cli.py): the command-line runner.
 - [schema/support_swarm.sql](schema/support_swarm.sql): the store's tables and the customer graph.
+- [infra/README.md](infra/README.md): portal Terraform root, deployment and teardown wrappers, and demo manifests (`support-swarm.example.yaml` and `support-portal.example.yaml`).
 - [../e2e/tests/test_m5_2_demo_acceptance.py](../e2e/tests/test_m5_2_demo_acceptance.py): the checks behind `make check-demo`.
 
 For how containment, undo, and review work, see the [design](../docs/design.md).
 
 ## Cloud Support Portal (M10)
 
-The interactive portal runs behind Cloud Run IAP in an [isolated stack](../infra/terraform/live/support-portal) with its own database. It layers [support_portal.sql](schema/support_portal.sql) after [support_swarm.sql](schema/support_swarm.sql). Its [manifest](../infra/support-portal.example.yaml) registers `customer_links`, exposed as `run_customer_links` (`cid`, up to 200 rows), not the two M5 demo queries.
+The interactive portal runs behind Cloud Run IAP in an [isolated stack](infra/terraform/live/support-portal) with its own database. It layers [support_portal.sql](schema/support_portal.sql) after [support_swarm.sql](schema/support_swarm.sql). Its [manifest](infra/support-portal.example.yaml) registers `customer_links`, exposed as `run_customer_links` (`cid`, up to 200 rows), not the two M5 demo queries.
 
-The [two HTTP clients](src/retcon_demo/portal/mcp_client.py) use separate [caller bindings](../infra/terraform/live/support-portal/main.tf):
+The [two HTTP clients](src/retcon_demo/portal/mcp_client.py) use separate [caller bindings](infra/terraform/live/support-portal/main.tf):
 
 - **Workers** use `StreamableHTTPMCPClient` (async), have no Spanner IAM, and can start only `AGENT` turns. They handle Cloud Tasks, call metered Gemini, and read and write business records, including `Refunds` and `WorkReceipts`, through MCP.
 - **The controller** uses `SyncStreamableHTTPMCPClient` (also used by the M5 CLI). It writes tracked imports as `portal-seed`, `portal-intake`, `portal-rush-seed`, or `portal-vip-seed` and human edits as `human-*`. Its MCP binding permits `IMPORT` and `HUMAN`, not `AGENT`. Direct mutations are limited to untracked `portal.*` tables; operational reads such as quarantine masking do not replace tracked inputs.
 
-Bootstrap prepares the database; the controller owns seeding via `POST /internal/seed`. For each [pending operation](src/retcon_demo/portal/pending_ops.py), the controller reserves work in `portal.Meta`, commits one fully staged MCP turn per batch, then finalizes portal state. `/internal/reconcile` resumes interrupted operations. See the [deployment guide](../infra/README.md#cloud-support-portal-isolated-stack-m10) for setup. `make check-integration-portal` tests the layered schema in a temporary database; `make smoke-support-portal` targets a deployed stack and requires `PORTAL_TEST_ALLOW_PAID=true` to include the Gemini scenario.
+Bootstrap prepares the database; the controller owns seeding via `POST /internal/seed`. For each [pending operation](src/retcon_demo/portal/pending_ops.py), the controller reserves work in `portal.Meta`, commits one fully staged MCP turn per batch, then finalizes portal state. `/internal/reconcile` resumes interrupted operations. See the [portal deployment guide](infra/README.md) for setup. `make check-integration-portal` tests the layered schema in a temporary database; `make smoke-support-portal` targets a deployed stack and requires `PORTAL_TEST_ALLOW_PAID=true` to include the Gemini scenario.

@@ -398,35 +398,30 @@ func TestParse_RejectsObsoleteDriftFieldWithMigrationGuidance(t *testing.T) {
 
 func TestExampleManifestAndRegistryJSON(t *testing.T) {
 	examplePath := filepath.Join("..", "..", "..", "infra", "retcon.example.yaml")
-	env := mapEnv(map[string]string{
-		"RETCON_SPANNER_PROJECT":  "demo-proj",
-		"RETCON_SPANNER_INSTANCE": "demo-inst",
-	})
-	cfg, err := LoadFile(examplePath, env)
+	baseEnv := map[string]string{
+		"RETCON_SPANNER_PROJECT":  "example-proj",
+		"RETCON_SPANNER_INSTANCE": "example-inst",
+		"RETCON_DATABASE":         "example-db",
+	}
+	cfg, err := LoadFile(examplePath, mapEnv(baseEnv))
 	if err != nil {
 		t.Fatalf("LoadFile(%s): %v", examplePath, err)
 	}
-	if len(cfg.Databases) != 2 {
-		t.Fatalf("expected 2 databases in example manifest, got %d", len(cfg.Databases))
+	if len(cfg.Databases) != 1 {
+		t.Fatalf("expected 1 database in example manifest, got %d", len(cfg.Databases))
 	}
-	if cfg.Databases[0].ID != "support-swarm" || cfg.Databases[1].ID != "brownfield-db" {
-		t.Fatalf("unexpected database IDs: %s, %s", cfg.Databases[0].ID, cfg.Databases[1].ID)
+	db := cfg.Databases[0]
+	if db.ID != "example-db" || db.Database != "example-db" || db.Retention != "7d" {
+		t.Fatalf("unexpected database config: %+v", db)
 	}
-	wantQueries := []string{"customer_links", "demo_customer_tier", "demo_support_links"}
-	gotQueries := make([]string, 0, len(cfg.Databases[0].Queries))
-	for _, q := range cfg.Databases[0].Queries {
-		gotQueries = append(gotQueries, q.Name)
+	wantTables := []TableConfig{
+		{Name: "ExampleItems", Tracking: store.TrackingModeInline, Policy: PolicyMVCCRestore},
 	}
-	if !reflect.DeepEqual(gotQueries, wantQueries) {
-		t.Fatalf("expected support-swarm queries %v, got %v (%+v)", wantQueries, gotQueries, cfg.Databases[0].Queries)
+	if !reflect.DeepEqual(db.Tables, wantTables) {
+		t.Fatalf("expected tables %+v, got %+v", wantTables, db.Tables)
 	}
-	qTier := cfg.Databases[0].Queries[1]
-	if qTier.MaxRows == nil || *qTier.MaxRows != 1 || len(qTier.Sources) != 1 || len(qTier.Params) != 1 {
-		t.Fatalf("unexpected demo_customer_tier config: %+v", qTier)
-	}
-	qLinks := cfg.Databases[0].Queries[2]
-	if qLinks.MaxRows == nil || *qLinks.MaxRows != 200 || len(qLinks.Sources) != 3 || len(qLinks.Params) != 2 {
-		t.Fatalf("unexpected demo_support_links config: %+v", qLinks)
+	if len(db.Guards) != 0 || len(db.Queries) != 0 {
+		t.Fatalf("expected no active guards or queries in generic example, got guards=%d queries=%d", len(db.Guards), len(db.Queries))
 	}
 
 	raw, err := FormatRegistryJSON(cfg)
@@ -438,11 +433,22 @@ func TestExampleManifestAndRegistryJSON(t *testing.T) {
 		t.Fatalf("unmarshal registry json: %v", err)
 	}
 	want := []RegistryEntry{
-		{ID: "support-swarm", Project: "demo-proj", Instance: "demo-inst", Database: "support-swarm"},
-		{ID: "brownfield-db", Project: "demo-proj", Instance: "demo-inst", Database: "brownfield-db"},
+		{ID: "example-db", Project: "example-proj", Instance: "example-inst", Database: "example-db"},
 	}
 	if !reflect.DeepEqual(entries, want) {
 		t.Fatalf("registry entries = %+v, want %+v", entries, want)
+	}
+
+	for _, missing := range []string{"RETCON_SPANNER_PROJECT", "RETCON_SPANNER_INSTANCE", "RETCON_DATABASE"} {
+		partial := make(map[string]string, len(baseEnv)-1)
+		for k, v := range baseEnv {
+			if k != missing {
+				partial[k] = v
+			}
+		}
+		if _, err := LoadFile(examplePath, mapEnv(partial)); err == nil || !strings.Contains(err.Error(), missing) {
+			t.Fatalf("expected error mentioning %s when unset, got %v", missing, err)
+		}
 	}
 }
 

@@ -89,7 +89,7 @@ resource "google_service_account" "portal_scheduler" {
 # Isolated Retcon control plane, dashboard, MCP server, and guard job.
 
 module "retcon" {
-  source = "../../modules/retcon"
+  source = "../../../../../infra/terraform/modules/retcon"
 
   project_id           = var.project_id
   region               = var.region

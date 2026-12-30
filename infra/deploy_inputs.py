@@ -54,14 +54,25 @@ IMAGE_CLOUDBUILD_FILES: dict[str, str] = {
     "portal-backend": "demo/cloudbuild.yaml",
     "portal-web": "dashboard/cloudbuild.support.yaml",
 }
-WRAPPER_FILES = (
+SHARED_TERRAFORM_DIRS = (
+    "infra/terraform/modules/retcon",
+    "infra/terraform/modules/retcon-build",
+    "infra/terraform/live/build",
+)
+STACK_TERRAFORM_ROOTS: dict[str, str] = {
+    "runtime": "infra/terraform/live/runtime",
+    "support-portal": "demo/infra/terraform/live/support-portal",
+}
+SHARED_WRAPPER_FILES = (
     "infra/build-images.sh",
     "infra/deploy-common.sh",
-    "infra/deploy.sh",
     "infra/deploy_inputs.py",
     "infra/deploy_plan.py",
-    "infra/portal-deploy.sh",
 )
+STACK_WRAPPER_FILES: dict[str, tuple[str, ...]] = {
+    "runtime": ("infra/deploy.sh",),
+    "support-portal": ("demo/infra/portal-deploy.sh",),
+}
 PORTAL_BOOTSTRAP_SEED_FILES = (
     "demo/pyproject.toml",
     "demo/src/retcon_demo/__init__.py",
@@ -77,7 +88,7 @@ PORTAL_BOOTSTRAP_SEED_FILES = (
     "demo/src/retcon_demo/portal/vip_seed.py",
     "demo/src/retcon_demo/seed.py",
 )
-PORTAL_MANIFEST_FILE = "infra/support-portal.example.yaml"
+PORTAL_MANIFEST_FILE = "demo/infra/support-portal.example.yaml"
 
 SKIP_DIR_NAMES = frozenset(
     {
@@ -623,7 +634,13 @@ def _collect_dashboard(scanner: _RepoScanner) -> tuple[list[str], list[str], lis
 
 
 def _collect_py_pkg(
-    scanner: _RepoScanner, pkg: str, *, dockerfile: bool, cloudbuild: bool, schema: bool
+    scanner: _RepoScanner,
+    pkg: str,
+    *,
+    dockerfile: bool,
+    cloudbuild: bool,
+    schema: bool,
+    excluded_dirs: frozenset[str] = frozenset(),
 ) -> list[str]:
     dirs, files = scanner.list_dir(pkg)
     req = {"pyproject.toml", "README.md"} | ({"Dockerfile"} if dockerfile else set())
@@ -633,7 +650,7 @@ def _collect_py_pkg(
         pkg,
         dirs,
         files,
-        allowed_dirs={"src", "tests"} | ({"schema"} if schema else set()),
+        allowed_dirs={"src", "tests"} | ({"schema"} if schema else set()) | excluded_dirs,
         allowed_files=req,
         required_files=req,
     )
@@ -696,7 +713,14 @@ def _select_image_files(
             scanner, "mcp", dockerfile=True, cloudbuild=True, schema=False
         )
     if "portal-backend" in want:
-        demo = _collect_py_pkg(scanner, "demo", dockerfile=True, cloudbuild=True, schema=True)
+        demo = _collect_py_pkg(
+            scanner,
+            "demo",
+            dockerfile=True,
+            cloudbuild=True,
+            schema=True,
+            excluded_dirs=frozenset({"infra"}),
+        )
         schema = scanner.walk("schema")
         if not schema:
             raise InputError("required schema files missing under schema/")
@@ -769,18 +793,6 @@ def _stage_one(
     }
 
 
-def _hash_optional_files(repo_root: Path, name: str, rels: tuple[str, ...]) -> str:
-    entries: list[tuple[str, int, bytes]] = []
-    extras: list[tuple[str, bytes]] = []
-    for rel in rels:
-        p = repo_root / rel
-        if p.exists() or p.is_symlink():
-            entries.append((rel, *_read_safe_file(repo_root, rel)))
-        else:
-            extras.append((f"missing:{rel}", b"1"))
-    return _hash_records("non_image", name, entries, extras=extras)
-
-
 def compute_non_image_fingerprints(
     repo_root: Path,
     stack: str,
@@ -788,30 +800,41 @@ def compute_non_image_fingerprints(
     *,
     scanner: _RepoScanner | None = None,
 ) -> dict[str, str]:
+    if stack not in STACK_TERRAFORM_ROOTS:
+        raise InputError(f"invalid stack {stack!r}")
     sc = scanner or _RepoScanner(repo_root)
 
     def hash_files(n: str, fs: list[str]) -> str:
         return _hash_records("non_image", n, [(r, *_read_safe_file(sc.repo_root, r)) for r in fs])
 
-    tf_dirs = (
-        "infra/terraform/modules/retcon",
-        "infra/terraform/modules/retcon-build",
-        "infra/terraform/live/build",
-        f"infra/terraform/live/{stack}",
-    )
+    def walk_required(rel_dir: str) -> list[str]:
+        cur, acc = sc.repo_root, ""
+        for part in PurePosixPath(rel_dir).parts:
+            acc = _safe_rel(part, acc)
+            cur = cur / part
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError as exc:
+                raise InputError(f"required input directory is missing: {rel_dir}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise InputError(f"unsafe symlink in build input tree: {acc}")
+            if not stat.S_ISDIR(st.st_mode):
+                raise InputError(f"expected directory at {acc}")
+        found = sc.walk(rel_dir)
+        if not found:
+            raise InputError(f"required input directory is empty: {rel_dir}")
+        return found
+
+    tf_dirs = (*SHARED_TERRAFORM_DIRS, STACK_TERRAFORM_ROOTS[stack])
+    schema_dirs = ("schema/migrations", *(("demo/schema",) if stack == "support-portal" else ()))
+    wrapper_files = [*SHARED_WRAPPER_FILES, *STACK_WRAPPER_FILES[stack]]
     out = {
-        "terraform": hash_files("terraform", [f for d in tf_dirs for f in sc.walk(d)]),
-        "schema": hash_files(
-            "schema",
-            sc.walk("schema/migrations")
-            + (sc.walk("demo/schema") if stack == "support-portal" else []),
-        ),
-        "wrappers": _hash_optional_files(sc.repo_root, "wrappers", WRAPPER_FILES),
+        "terraform": hash_files("terraform", [f for d in tf_dirs for f in walk_required(d)]),
+        "schema": hash_files("schema", [f for d in schema_dirs for f in walk_required(d)]),
+        "wrappers": hash_files("wrappers", wrapper_files),
     }
     if stack == "support-portal":
-        out["bootstrap_seed"] = _hash_optional_files(
-            sc.repo_root, "bootstrap_seed", PORTAL_BOOTSTRAP_SEED_FILES
-        )
+        out["bootstrap_seed"] = hash_files("bootstrap_seed", list(PORTAL_BOOTSTRAP_SEED_FILES))
         out["manifest"] = hash_files("manifest", [PORTAL_MANIFEST_FILE])
     elif config_file:
         p = Path(config_file)
