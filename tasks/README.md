@@ -1,6 +1,6 @@
 # Task Backlog
 
-**Next: [M14 · Make the demo a one-way consumer of Retcon](m14-decouple-demo.md).** Continue with M14.3 (separate the portal proxy and frontend). Full deployment verification remains open.
+**Next: [M14 · Make the demo a one-way consumer of Retcon](m14-decouple-demo.md).** Continue with M14.4 (separate smoke identities and protect stack ownership). Full deployment verification remains open.
 
 M0–M13 are complete through [M13.6](m13-fold-sdk-into-mcp.md). The [maintenance track](maintenance-iteration.md) is also complete.
 

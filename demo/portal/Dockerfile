@@ -7,7 +7,7 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci
 
 COPY web/ ./
-RUN npm run build:support
+RUN npm run build
 
 FROM golang:1.27 AS go-builder
 
@@ -21,17 +21,16 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY *.go ./
-RUN go build -trimpath -ldflags="-s -w" -o /out/dashboard .
+RUN go build -trimpath -ldflags="-s -w" -o /out/portal .
 
 FROM gcr.io/distroless/static-debian12:nonroot
 
-COPY --from=go-builder /out/dashboard /usr/local/bin/dashboard
-COPY --from=web-builder /web/dist-support /srv/web
+COPY --from=go-builder /out/portal /usr/local/bin/portal
+COPY --from=web-builder /web/dist /srv/web
 
-ENV RETCON_APP_MODE=support \
-    RETCON_STATIC_DIR=/srv/web
+ENV RETCON_STATIC_DIR=/srv/web
 
 USER nonroot:nonroot
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/local/bin/dashboard"]
+ENTRYPOINT ["/usr/local/bin/portal"]

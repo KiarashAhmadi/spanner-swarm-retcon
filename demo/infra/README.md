@@ -37,7 +37,7 @@ Default targets (`name_prefix = "portal"`, database `support-portal`, state pref
 
 ## Container Images
 
-The portal deploys five digest-pinned images built in Google Cloud Build (no local Docker, [D38](../../docs/decisions.md)): the three core Retcon images (`controlplane`, `dashboard`, `mcp`) plus `portal-backend` (`demo/cloudbuild.yaml`) and `portal-web` (`dashboard/cloudbuild.support.yaml`, built from the support proxy and SPA in `dashboard/`).
+The portal deploys five digest-pinned images built in Google Cloud Build (no local Docker, [D38](../../docs/decisions.md)): the three core Retcon images (`controlplane`, `dashboard`, `mcp`) plus `portal-backend` (`demo/cloudbuild.yaml`) and `portal-web` ([demo/portal/cloudbuild.yaml](../portal/cloudbuild.yaml), built from the independent Go proxy and SPA in `demo/portal/`). The companion operator dashboard uses the standard `dashboard` image. The two web services have separate binaries and do not select a mode at startup.
 
 ```bash
 # Choose one command from the repository root:
@@ -50,7 +50,7 @@ Use only one selection flag. The default concurrency is two. Relative `--fingerp
 
 When pre-building with `--env` before `--skip-build`, export `CONTROLPLANE_IMAGE`, `DASHBOARD_IMAGE`, and `MCP_IMAGE` as `RETCON_CONTROLPLANE_IMAGE`, `RETCON_DASHBOARD_IMAGE`, and `RETCON_MCP_IMAGE`; `PORTAL_BACKEND_IMAGE` and `PORTAL_WEB_IMAGE` already match. Supply all five immutable `@sha256:...` digests for `--skip-build` applies (see [Step 4](../../infra/README.md#step-4-building-images--deploying-deploysh--teardownsh)).
 
-[portal_inputs.py](portal_inputs.py) excludes `demo/infra/` from `portal-backend` staging. [portal_plan.py](portal_plan.py) maps that image to both controller and worker, maps `portal-web` to the web service, and handles operational outputs, catalog markers and seed requests.
+[portal_inputs.py](portal_inputs.py) stages `portal-web` only from `demo/portal/` and excludes both `demo/infra/` and `demo/portal/` from `portal-backend` staging. Changing the portal UI does not change the operator image, or vice versa. [portal_plan.py](portal_plan.py) maps that image to both controller and worker, maps `portal-web` to the web service, and handles operational outputs, catalog markers and seed requests.
 
 **Which changes require a full deployment?** The portal fingerprints its own build command, deploy wrapper and two Python helpers, not `infra/build-images.sh` or `infra/deploy.sh`. Changing a portal wrapper affects only the portal. Changing a shared Terraform module, the build root or one of the three shared helpers (`infra/deploy-common.sh`, `infra/deploy_inputs.py`, `infra/deploy_plan.py`) invalidates both stacks' incremental baselines.
 
@@ -139,5 +139,6 @@ All portal service accounts are prefixed with `name_prefix` (default `portal`). 
 ## Verification
 
 - **Architecture & local integration:** See [demo/README.md](../README.md#cloud-support-portal-m10) (`make check-integration-portal`).
+- **Web applications:** After both frontend installs, `make check-dashboard check-portal-app` checks the operator and portal separately, including a disposable build isolation test. See the [test guide](../../e2e/README.md#running).
 - **Offline wrapper & Terraform checks:** `make check-deploy` syntax-checks both `infra/*.sh` and `demo/infra/*.sh`, checks both sets of Python helpers and tests with `ruff`, and runs offline deployment tests in `e2e/` and `demo/`; `make check-terraform` format-checks both `infra/terraform` and `demo/infra/terraform` and validates all seven configurations.
 - **Deployed smoke tests:** See [e2e/README.md](../../e2e/README.md#portal--make-smoke-support-portal) for reading isolated portal outputs with `TF_DATA_DIR` and running `make smoke-support-portal` (add `PORTAL_TEST_ALLOW_PAID=true` for the Gemini scenario).

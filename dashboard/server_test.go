@@ -1357,11 +1357,11 @@ func TestI6_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 			wantQ   string
 		}{
 			{"/api/databases", "/v1/databases", ""},
-			{"/api/db/brownfield-db/overview", "/v1/db/brownfield-db/overview", ""},
-			{"/api/db/brownfield-db/policies", "/v1/db/brownfield-db/policies", ""},
-			{"/api/db/brownfield-db/alerts?kind=GUARD_BREACH&limit=25&offset=0", "/v1/db/brownfield-db/alerts", "kind=GUARD_BREACH&limit=25&offset=0"},
-			{"/api/db/support-swarm/alerts?limit=50", "/v1/db/support-swarm/alerts", "limit=50"},
-			{"/api/db/support-swarm/tables", "/v1/db/support-swarm/tables", ""},
+			{"/api/db/secondary-db/overview", "/v1/db/secondary-db/overview", ""},
+			{"/api/db/secondary-db/policies", "/v1/db/secondary-db/policies", ""},
+			{"/api/db/secondary-db/alerts?kind=GUARD_BREACH&limit=25&offset=0", "/v1/db/secondary-db/alerts", "kind=GUARD_BREACH&limit=25&offset=0"},
+			{"/api/db/primary-db/alerts?limit=50", "/v1/db/primary-db/alerts", "limit=50"},
+			{"/api/db/primary-db/tables", "/v1/db/primary-db/tables", ""},
 		}
 		for _, tc := range cases {
 			req := httptest.NewRequest(http.MethodGet, tc.in, nil)
@@ -1389,32 +1389,32 @@ func TestI6_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 		}{
 			{
 				name:    "prefixed incidents flag",
-				inPath:  "/api/db/brownfield-db/incidents",
-				wantEsc: "/v1/db/brownfield-db/incidents",
+				inPath:  "/api/db/secondary-db/incidents",
+				wantEsc: "/v1/db/secondary-db/incidents",
 				field:   "flagged_by",
 				dupKey:  "FLAGGED_BY",
 				body:    `{"step_id":"s-1","reason":"bad","flagged_by":"spoof@evil","FLAGGED_BY":"spoof2@evil"}`,
 			},
 			{
 				name:    "prefixed incidents flag trailing slash",
-				inPath:  "/api/db/brownfield-db/incidents/",
-				wantEsc: "/v1/db/brownfield-db/incidents/",
+				inPath:  "/api/db/secondary-db/incidents/",
+				wantEsc: "/v1/db/secondary-db/incidents/",
 				field:   "flagged_by",
 				dupKey:  "Flagged_By",
 				body:    `{"step_id":"s-1","reason":"bad","Flagged_By":"spoof@evil"}`,
 			},
 			{
 				name:    "prefixed review resolution",
-				inPath:  "/api/db/brownfield-db/incidents/inc-42/reviews",
-				wantEsc: "/v1/db/brownfield-db/incidents/inc-42/reviews",
+				inPath:  "/api/db/secondary-db/incidents/inc-42/reviews",
+				wantEsc: "/v1/db/secondary-db/incidents/inc-42/reviews",
 				field:   "resolved_by",
 				dupKey:  "Resolved_By",
 				body:    `{"table":"LedgerEntries","row_key":"[\"e1\"]","choice":"apply_policy","resolved_by":"spoof@evil","Resolved_By":"spoof2@evil"}`,
 			},
 			{
 				name:    "prefixed review resolution trailing slash",
-				inPath:  "/api/db/brownfield-db/incidents/inc-42/reviews/",
-				wantEsc: "/v1/db/brownfield-db/incidents/inc-42/reviews/",
+				inPath:  "/api/db/secondary-db/incidents/inc-42/reviews/",
+				wantEsc: "/v1/db/secondary-db/incidents/inc-42/reviews/",
 				field:   "resolved_by",
 				dupKey:  "RESOLVED_BY",
 				body:    `{"table":"LedgerEntries","row_key":"[\"e1\"]","choice":"keep_current","RESOLVED_BY":"spoof@evil"}`,
@@ -1452,8 +1452,8 @@ func TestI6_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 		before := hits.Load()
 		for _, p := range []string{
 			"/api/db//incidents",
-			"/api//db/brownfield-db/incidents",
-			"/api/db/brownfield-db//incidents",
+			"/api//db/secondary-db/incidents",
+			"/api/db/secondary-db//incidents",
 		} {
 			req := httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{"step_id":"s-1","flagged_by":"evil"}`))
 			req.Header.Set(iapJWTHeader, "valid")
@@ -1467,14 +1467,14 @@ func TestI6_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 
 	t.Run("unauthenticated and invalid JSON on prefixed review route fail before forwarding", func(t *testing.T) {
 		before := hits.Load()
-		req := httptest.NewRequest(http.MethodPost, "/api/db/brownfield-db/incidents/inc-1/reviews", strings.NewReader(`{bad`))
+		req := httptest.NewRequest(http.MethodPost, "/api/db/secondary-db/incidents/inc-1/reviews", strings.NewReader(`{bad`))
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("unauthenticated status = %d, want 401", rec.Code)
 		}
 
-		req = httptest.NewRequest(http.MethodPost, "/api/db/brownfield-db/incidents/inc-1/reviews", strings.NewReader(`[]`))
+		req = httptest.NewRequest(http.MethodPost, "/api/db/secondary-db/incidents/inc-1/reviews", strings.NewReader(`[]`))
 		req.Header.Set(iapJWTHeader, "valid")
 		rec = httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -1488,7 +1488,7 @@ func TestI6_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 	})
 
 	t.Run("prefixed preview and resolve routes proxy without stamping", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/api/db/brownfield-db/preview", strings.NewReader(`{"step_id":"s-1"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/db/secondary-db/preview", strings.NewReader(`{"step_id":"s-1"}`))
 		req.Header.Set(iapJWTHeader, "valid")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
@@ -1496,7 +1496,7 @@ func TestI6_I12_MultiDBProxyRoutingAndActorStamping(t *testing.T) {
 			t.Fatalf("POST preview status = %d %s", rec.Code, rec.Body.String())
 		}
 		_, p, _, _, b := readGot()
-		if p != "/v1/db/brownfield-db/preview" || string(b) != `{"step_id":"s-1"}` {
+		if p != "/v1/db/secondary-db/preview" || string(b) != `{"step_id":"s-1"}` {
 			t.Errorf("preview upstream = %q body=%q", p, string(b))
 		}
 	})
@@ -1578,7 +1578,7 @@ func TestI6_I12_ProxyRefusesTriggersEndpoint(t *testing.T) {
 		}
 		paths := []string{
 			"/api/triggers",
-			"/api/db/brownfield-db/triggers",
+			"/api/db/secondary-db/triggers",
 		}
 		for _, p := range paths {
 			for _, method := range methods {
@@ -1606,46 +1606,46 @@ func TestI6_I12_ProxyRefusesTriggersEndpoint(t *testing.T) {
 		variants := []string{
 			// Plain and query string
 			"/api/triggers?source=spoof",
-			"/api/db/brownfield-db/triggers?source=spoof",
+			"/api/db/secondary-db/triggers?source=spoof",
 			// Trailing slashes
 			"/api/triggers/",
 			"/api/triggers///",
-			"/api/db/brownfield-db/triggers/",
-			"/api/db/brownfield-db/triggers//",
+			"/api/db/secondary-db/triggers/",
+			"/api/db/secondary-db/triggers//",
 			// Double slashes
 			"/api//triggers",
 			"//api/triggers",
-			"/api//db/brownfield-db/triggers",
-			"/api/db//brownfield-db/triggers",
-			"/api/db/brownfield-db//triggers",
-			"/api//db//brownfield-db//triggers/",
+			"/api//db/secondary-db/triggers",
+			"/api/db//secondary-db/triggers",
+			"/api/db/secondary-db//triggers",
+			"/api//db//secondary-db//triggers/",
 			// Percent-encoded
 			"/api/%74riggers",
 			"/%61pi/triggers",
-			"/%61pi/db/brownfield-db/triggers",
-			"/api/%64b/brownfield-db/triggers",
-			"/api/%64%62/brownfield-db/%74riggers",
-			"/api/db/brownfield-db/%74riggers",
-			"/api/db/brownfield-db/%74riggers/",
+			"/%61pi/db/secondary-db/triggers",
+			"/api/%64b/secondary-db/triggers",
+			"/api/%64%62/secondary-db/%74riggers",
+			"/api/db/secondary-db/%74riggers",
+			"/api/db/secondary-db/%74riggers/",
 			"/api/db/team%2Fprod/triggers",
 			"/api/db/team%2Fprod/triggers/",
 			"/api/db/team%2Fprod/%74riggers",
-			"/api/db/brownfield-db/triggers%2F",
+			"/api/db/secondary-db/triggers%2F",
 			// Mixed-case db and triggers
-			"/api/DB/brownfield-db/triggers",
-			"/api/Db/brownfield-db/triggers",
-			"/api/dB/brownfield-db/triggers",
-			"/api/DB/brownfield-db/triggers/",
-			"/api/DB/brownfield-db//triggers",
+			"/api/DB/secondary-db/triggers",
+			"/api/Db/secondary-db/triggers",
+			"/api/dB/secondary-db/triggers",
+			"/api/DB/secondary-db/triggers/",
+			"/api/DB/secondary-db//triggers",
 			"/api/Db/team%2Fprod/%74riggers",
 			"/api/Triggers",
-			"/api/db/brownfield-db/TRIGGERS",
+			"/api/db/secondary-db/TRIGGERS",
 			// Dot-segment traversal and subpaths
 			"/api/foo/../triggers",
-			"/api/db/brownfield-db/foo/../triggers",
+			"/api/db/secondary-db/foo/../triggers",
 			"/api/foo/%2e%2e/triggers",
 			"/api/triggers/extra",
-			"/api/db/brownfield-db/triggers/extra",
+			"/api/db/secondary-db/triggers/extra",
 			// Database literally named "triggers" targeting triggers endpoint
 			"/api/db/triggers/triggers",
 		}
@@ -1686,10 +1686,10 @@ func TestI6_I12_ProxyRefusesTriggersEndpoint(t *testing.T) {
 			"/api/triggers",
 			"/api/triggers/",
 			"/api//triggers",
-			"/api/db/brownfield-db/triggers",
-			"/api/db/brownfield-db/triggers/",
-			"/api/db/brownfield-db//triggers",
-			"/api/DB/brownfield-db/%74riggers",
+			"/api/db/secondary-db/triggers",
+			"/api/db/secondary-db/triggers/",
+			"/api/db/secondary-db//triggers",
+			"/api/DB/secondary-db/%74riggers",
 			"/api/db/team%2Fprod/triggers",
 		}
 		for _, target := range directTargets {
@@ -1710,8 +1710,8 @@ func TestI6_I12_ProxyRefusesTriggersEndpoint(t *testing.T) {
 		for _, target := range []string{
 			"/api/triggers",
 			"/api//triggers",
-			"/api/db/brownfield-db/triggers",
-			"/api/DB/brownfield-db/triggers",
+			"/api/db/secondary-db/triggers",
+			"/api/DB/secondary-db/triggers",
 		} {
 			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"source":"forged"}`))
 			rec := httptest.NewRecorder()
@@ -1731,7 +1731,7 @@ func TestI6_I12_ProxyRefusesTriggersEndpoint(t *testing.T) {
 			wantOut string
 		}{
 			{"/api/tables/triggers/rows", "/v1/tables/triggers/rows"},
-			{"/api/db/brownfield-db/tables/triggers/rows", "/v1/db/brownfield-db/tables/triggers/rows"},
+			{"/api/db/secondary-db/tables/triggers/rows", "/v1/db/secondary-db/tables/triggers/rows"},
 			{"/api/db/triggers/overview", "/v1/db/triggers/overview"},
 		}
 		for _, tc := range allowed {
@@ -1748,6 +1748,94 @@ func TestI6_I12_ProxyRefusesTriggersEndpoint(t *testing.T) {
 			if got != tc.wantOut {
 				t.Errorf("GET %s upstream path = %q, want %q", tc.in, got, tc.wantOut)
 			}
+		}
+	})
+}
+
+func TestOperatorHasNoSupportModeOrDeskHandler(t *testing.T) {
+	noDirs := func(string) bool { return false }
+
+	t.Run("RETCON_APP_MODE and RETCON_CONTROLLER_URL do not enable a support mode", func(t *testing.T) {
+		_, err := LoadConfig(mapEnv(map[string]string{
+			"RETCON_APP_MODE":       "support",
+			"RETCON_CONTROLLER_URL": "http://controller.local:8080",
+			"RETCON_IAP_DISABLED":   "true",
+		}), noDirs)
+		if err == nil || !strings.Contains(err.Error(), "RETCON_COORDINATOR_URL") {
+			t.Fatalf("expected missing RETCON_COORDINATOR_URL error, got %v", err)
+		}
+
+		// With RETCON_COORDINATOR_URL set, static dir ignores support-mode defaults.
+		cfg, err := LoadConfig(mapEnv(map[string]string{
+			"RETCON_APP_MODE":        "support",
+			"RETCON_COORDINATOR_URL": "http://coordinator.local:8080",
+			"RETCON_IAP_DISABLED":    "true",
+		}), func(p string) bool { return p == "./web/dist-support" })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.StaticDir != "/srv/web" {
+			t.Errorf("StaticDir = %q, want /srv/web (must ignore ./web/dist-support)", cfg.StaticDir)
+		}
+	})
+
+	t.Run("no desk handler exists and /api/me exposes only operator fields", func(t *testing.T) {
+		var gotPath string
+		coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			writeError(w, http.StatusNotFound, "coordinator not found")
+		}))
+		defer coord.Close()
+
+		srv, err := NewServer(Config{
+			CoordinatorURL:  mustURL(t, coord.URL),
+			StaticDir:       newStaticDir(t),
+			AuthMode:        AuthModeIAP,
+			IAPAudience:     "aud",
+			CoordinatorAuth: CoordinatorAuthNone,
+		}, ServerDeps{
+			IAPValidator: IAPValidatorFunc(func(_ context.Context, jwt string) (string, error) {
+				if jwt == "valid" {
+					return "ops@example.com", nil
+				}
+				return "", errors.New("bad token")
+			}),
+			Logger: discardLogger(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Unauthenticated /api/desk/cases returns 401.
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/desk/cases", nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("unauthenticated GET /api/desk/cases = %d, want 401", rec.Code)
+		}
+
+		// Authenticated /api/desk/cases has no special desk handler (proxies as /v1/desk/cases -> coordinator 404).
+		req := httptest.NewRequest(http.MethodGet, "/api/desk/cases", nil)
+		req.Header.Set(iapJWTHeader, "valid")
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound || gotPath != "/v1/desk/cases" {
+			t.Errorf("authenticated GET /api/desk/cases = %d (upstream=%q), want 404 (/v1/desk/cases)", rec.Code, gotPath)
+		}
+
+		// /api/me contains strictly email and auth_mode (no role, dashboard_url, database_id).
+		req = httptest.NewRequest(http.MethodGet, "/api/me", nil)
+		req.Header.Set(iapJWTHeader, "valid")
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/me = %d %s", rec.Code, rec.Body.String())
+		}
+		var me map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+			t.Fatal(err)
+		}
+		if len(me) != 2 || me["email"] != "ops@example.com" || me["auth_mode"] != "iap" {
+			t.Errorf("/api/me = %v, want only email and auth_mode", me)
 		}
 	})
 }

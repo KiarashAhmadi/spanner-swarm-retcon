@@ -26,9 +26,9 @@ function installFetchMock(requests: Array<{ url: string; method: string }>) {
       alert_id: 'al-guard-1',
       kind: 'GUARD_BREACH',
       severity: 'CRITICAL',
-      table: 'Customers',
-      row_key: '["cust-42"]',
-      source: 'guard:vip-blast-radius',
+      table: 'Entities',
+      row_key: '["ent-42"]',
+      source: 'guard:entity-blast-radius',
       detail: { matched_rows: 12 },
       created_at: '2026-12-27T01:05:00Z',
     },
@@ -68,13 +68,13 @@ function installFetchMock(requests: Array<{ url: string; method: string }>) {
     if (url === '/api/databases') {
       return respond({
         databases: [
-          { id: 'support-swarm', default: true },
-          { id: 'brownfield-db', default: false },
+          { id: 'primary-db', default: true },
+          { id: 'secondary-db', default: false },
         ],
       });
     }
     if (url.includes('/overview')) {
-      const isSecondary = url.startsWith('/api/db/brownfield-db/');
+      const isSecondary = url.startsWith('/api/db/secondary-db/');
       return respond(
         isSecondary
           ? {
@@ -98,7 +98,7 @@ function installFetchMock(requests: Array<{ url: string; method: string }>) {
       );
     }
     if (url.includes('/alerts')) {
-      const isSecondary = url.startsWith('/api/db/brownfield-db/');
+      const isSecondary = url.startsWith('/api/db/secondary-db/');
       const kind = new URL(url, 'http://localhost').searchParams.get('kind');
       const all = isSecondary ? secondaryAlerts : defaultAlerts;
       const filtered = kind ? all.filter((a) => a.kind === kind) : all;
@@ -223,21 +223,21 @@ describe('Dashboard database selector, overview, and governance views (I6, I12)'
     expect(container.querySelector('[data-testid="overview-flag-btn"]')).not.toBeNull();
     expect(container.textContent).toContain('Incidents by phase');
 
-    // Switch to brownfield-db and verify overview counts refresh with no drift panels.
+    // Switch to secondary-db and verify overview counts refresh with no drift panels.
     const dbBtn = container.querySelector('[data-testid="db-selector-btn"]') as HTMLButtonElement | null;
     expect(dbBtn).not.toBeNull();
     await act(async () => {
       dbBtn!.click();
     });
     await flush();
-    const secondaryOpt = document.querySelector('[data-testid="db-option-brownfield-db"]') as HTMLButtonElement | null;
+    const secondaryOpt = document.querySelector('[data-testid="db-option-secondary-db"]') as HTMLButtonElement | null;
     expect(secondaryOpt).not.toBeNull();
     await act(async () => {
       secondaryOpt!.click();
     });
     await flush();
 
-    expect(requests.some((r) => r.url.startsWith('/api/db/brownfield-db/overview'))).toBe(true);
+    expect(requests.some((r) => r.url.startsWith('/api/db/secondary-db/overview'))).toBe(true);
     expect(container.querySelector('[data-testid="overview-drift-alert"]')).toBeNull();
     expect(container.textContent).not.toContain('Drift events');
     expect(container.textContent).not.toContain('Change-stream partition watermarks');
@@ -275,8 +275,8 @@ describe('Dashboard database selector, overview, and governance views (I6, I12)'
     // Default database is selected and stored in localStorage.
     const dbBtn = container.querySelector('[data-testid="db-selector-btn"]') as HTMLButtonElement | null;
     expect(dbBtn).not.toBeNull();
-    expect(dbBtn?.textContent).toContain('support-swarm');
-    expect(window.localStorage.getItem(DB_STORAGE_KEY)).toBe('support-swarm');
+    expect(dbBtn?.textContent).toContain('primary-db');
+    expect(window.localStorage.getItem(DB_STORAGE_KEY)).toBe('primary-db');
 
     // Default tab is Alerts and no Approvals tab or /actions calls exist.
     expect(container.querySelector('[data-testid="gov-tab-approvals"]')).toBeNull();
@@ -289,7 +289,7 @@ describe('Dashboard database selector, overview, and governance views (I6, I12)'
     // Default database renders GUARD_BREACH alert.
     expect(container.querySelector('[data-testid="alert-row-al-guard-1"]')).not.toBeNull();
     expect(container.textContent).toContain('GUARD_BREACH');
-    expect(container.textContent).toContain('guard:vip-blast-radius');
+    expect(container.textContent).toContain('guard:entity-blast-radius');
 
     // Filter to QUARANTINED_ROW_MUTATED_EXTERNALLY on default database -> updated empty state.
     const extChip = container.querySelector(
@@ -328,28 +328,28 @@ describe('Dashboard database selector, overview, and governance views (I6, I12)'
     });
     await flush();
 
-    // Open database selector menu and switch to brownfield-db.
+    // Open database selector menu and switch to secondary-db.
     await act(async () => {
       dbBtn!.click();
     });
     await flush();
-    const secondaryOpt = document.querySelector('[data-testid="db-option-brownfield-db"]') as HTMLButtonElement | null;
+    const secondaryOpt = document.querySelector('[data-testid="db-option-secondary-db"]') as HTMLButtonElement | null;
     expect(secondaryOpt).not.toBeNull();
     await act(async () => {
       secondaryOpt!.click();
     });
     await flush();
 
-    expect(window.localStorage.getItem(DB_STORAGE_KEY)).toBe('brownfield-db');
-    expect(requests.some((r) => r.url.startsWith('/api/db/brownfield-db/alerts'))).toBe(true);
+    expect(window.localStorage.getItem(DB_STORAGE_KEY)).toBe('secondary-db');
+    expect(requests.some((r) => r.url.startsWith('/api/db/secondary-db/alerts'))).toBe(true);
     expect(requests.some((r) => r.url.includes('/actions'))).toBe(false);
 
-    // Historical QUARANTINED_ROW_MUTATED_EXTERNALLY alert from brownfield-db renders cleanly.
+    // Historical QUARANTINED_ROW_MUTATED_EXTERNALLY alert from secondary-db renders cleanly.
     expect(container.querySelector('[data-testid="alert-row-al-1"]')).not.toBeNull();
     expect(container.textContent).toContain('QUARANTINED_ROW_MUTATED_EXTERNALLY');
     expect(container.textContent).toContain('erp-sync');
 
-    // Filter chip on brownfield-db retains historical alert.
+    // Filter chip on secondary-db retains historical alert.
     await act(async () => {
       extChip!.click();
     });
@@ -357,7 +357,7 @@ describe('Dashboard database selector, overview, and governance views (I6, I12)'
     expect(
       requests.some(
         (r) =>
-          r.url.startsWith('/api/db/brownfield-db/alerts') &&
+          r.url.startsWith('/api/db/secondary-db/alerts') &&
           r.url.includes('kind=QUARANTINED_ROW_MUTATED_EXTERNALLY'),
       ),
     ).toBe(true);
@@ -370,7 +370,7 @@ describe('Dashboard database selector, overview, and governance views (I6, I12)'
       policiesTab!.click();
     });
     await flush();
-    expect(requests.some((r) => r.url.startsWith('/api/db/brownfield-db/policies'))).toBe(true);
+    expect(requests.some((r) => r.url.startsWith('/api/db/secondary-db/policies'))).toBe(true);
     expect(container.querySelector('[data-testid="policy-row-LedgerEntries"]')).not.toBeNull();
     expect(container.textContent).toContain('APPEND_REVERSAL');
     expect(container.textContent).toContain('DELTA_RECONCILE');

@@ -31,8 +31,8 @@ describe('API client multi-database prefixing and isolation (I6, I12)', () => {
     expect(apiPath('/overview', '   ')).toBe('/api/overview');
     expect(apiPath('policies', null)).toBe('/api/policies');
 
-    expect(apiPath('/overview', 'support-swarm')).toBe('/api/db/support-swarm/overview');
-    expect(apiPath('/policies', 'brownfield-db')).toBe('/api/db/brownfield-db/policies');
+    expect(apiPath('/overview', 'primary-db')).toBe('/api/db/primary-db/overview');
+    expect(apiPath('/policies', 'secondary-db')).toBe('/api/db/secondary-db/policies');
     expect(apiPath('alerts?kind=GUARD_BREACH', 'team/prod')).toBe(
       '/api/db/team%2Fprod/alerts?kind=GUARD_BREACH',
     );
@@ -40,8 +40,8 @@ describe('API client multi-database prefixing and isolation (I6, I12)', () => {
 
   it('I6/I12: global endpoints never prefix with /api/db even when active database is set', async () => {
     const fetchMock = mockFetchOk({ status: 'ok', databases: [] });
-    setActiveDatabase('brownfield-db');
-    expect(getActiveDatabase()).toBe('brownfield-db');
+    setActiveDatabase('secondary-db');
+    expect(getActiveDatabase()).toBe('secondary-db');
 
     await api.getMe();
     await api.getHealth();
@@ -57,7 +57,7 @@ describe('API client multi-database prefixing and isolation (I6, I12)', () => {
   it('I6/I12: switching active database routes all read and write calls strictly to that database', async () => {
     const fetchMock = mockFetchOk({});
 
-    setActiveDatabase('support-swarm');
+    setActiveDatabase('primary-db');
     await api.getOverview();
     await api.listIncidents({ phase: 'CONTAINED', limit: 25, offset: 0 });
     await api.listTables();
@@ -65,7 +65,7 @@ describe('API client multi-database prefixing and isolation (I6, I12)', () => {
     await api.listAlerts({ kind: 'GUARD_BREACH', limit: 10, offset: 5 });
     await api.previewStep('step-1');
 
-    setActiveDatabase('brownfield-db');
+    setActiveDatabase('secondary-db');
     await api.getOverview();
     await api.listPolicies();
     await api.createIncident({ step_id: 'step-2', reason: 'poisoned ledger entry' });
@@ -78,51 +78,51 @@ describe('API client multi-database prefixing and isolation (I6, I12)', () => {
 
     const urls = fetchMock.mock.calls.map((c) => c[0]);
     expect(urls).toEqual([
-      '/api/db/support-swarm/overview',
-      '/api/db/support-swarm/incidents?phase=CONTAINED&limit=25&offset=0',
-      '/api/db/support-swarm/tables',
-      '/api/db/support-swarm/policies',
-      '/api/db/support-swarm/alerts?kind=GUARD_BREACH&limit=10&offset=5',
-      '/api/db/support-swarm/preview',
-      '/api/db/brownfield-db/overview',
-      '/api/db/brownfield-db/policies',
-      '/api/db/brownfield-db/incidents',
-      '/api/db/brownfield-db/incidents/inc-9/reviews',
-      '/api/db/brownfield-db/resume',
+      '/api/db/primary-db/overview',
+      '/api/db/primary-db/incidents?phase=CONTAINED&limit=25&offset=0',
+      '/api/db/primary-db/tables',
+      '/api/db/primary-db/policies',
+      '/api/db/primary-db/alerts?kind=GUARD_BREACH&limit=10&offset=5',
+      '/api/db/primary-db/preview',
+      '/api/db/secondary-db/overview',
+      '/api/db/secondary-db/policies',
+      '/api/db/secondary-db/incidents',
+      '/api/db/secondary-db/incidents/inc-9/reviews',
+      '/api/db/secondary-db/resume',
     ]);
   });
 
   it('I6/I12: createApiClient supports explicit per-database binding and unprefixed fallback', async () => {
     const fetchMock = mockFetchOk({});
-    const clientA = createApiClient('support-swarm');
-    const clientB = createApiClient('brownfield-db');
+    const clientA = createApiClient('primary-db');
+    const clientB = createApiClient('secondary-db');
     const fallbackClient = createApiClient(null);
 
-    await clientA.listTableRows('Orders', { quarantined: true, limit: 20 });
+    await clientA.listTableRows('Records', { quarantined: true, limit: 20 });
     await clientB.getRowHistory('LedgerEntries', '["e-1"]');
     await clientB.getRowDiff('LedgerEntries', '["e-1"]', '2026-12-27T00:00:00Z');
     await clientB.getLineage('step-7', { direction: 'forward', max_depth: 5 });
     await fallbackClient.listPolicies();
 
     expect(fetchMock.mock.calls.map((c) => c[0])).toEqual([
-      '/api/db/support-swarm/tables/Orders/rows?quarantined=true&limit=20',
-      '/api/db/brownfield-db/tables/LedgerEntries/history?row_key=%5B%22e-1%22%5D',
-      '/api/db/brownfield-db/tables/LedgerEntries/diff?row_key=%5B%22e-1%22%5D&commit_ts=2026-12-27T00%3A00%3A00Z',
-      '/api/db/brownfield-db/lineage/step-7?direction=forward&max_depth=5',
+      '/api/db/primary-db/tables/Records/rows?quarantined=true&limit=20',
+      '/api/db/secondary-db/tables/LedgerEntries/history?row_key=%5B%22e-1%22%5D',
+      '/api/db/secondary-db/tables/LedgerEntries/diff?row_key=%5B%22e-1%22%5D&commit_ts=2026-12-27T00%3A00%3A00Z',
+      '/api/db/secondary-db/lineage/step-7?direction=forward&max_depth=5',
       '/api/policies',
     ]);
   });
 
   it('I6/I12: resolveDatabaseSelection prioritizes URL param, then stored DB, then registry default', () => {
     const dbs = [
-      { id: 'support-swarm', default: true },
-      { id: 'brownfield-db', default: false },
+      { id: 'primary-db', default: true },
+      { id: 'secondary-db', default: false },
     ];
-    expect(resolveDatabaseSelection('brownfield-db', 'support-swarm', dbs)).toBe('brownfield-db');
-    expect(resolveDatabaseSelection(null, 'brownfield-db', dbs)).toBe('brownfield-db');
-    expect(resolveDatabaseSelection('unknown-db', 'brownfield-db', dbs)).toBe('brownfield-db');
-    expect(resolveDatabaseSelection('unknown-db', 'also-unknown', dbs)).toBe('support-swarm');
-    expect(resolveDatabaseSelection(null, null, dbs)).toBe('support-swarm');
+    expect(resolveDatabaseSelection('secondary-db', 'primary-db', dbs)).toBe('secondary-db');
+    expect(resolveDatabaseSelection(null, 'secondary-db', dbs)).toBe('secondary-db');
+    expect(resolveDatabaseSelection('unknown-db', 'secondary-db', dbs)).toBe('secondary-db');
+    expect(resolveDatabaseSelection('unknown-db', 'also-unknown', dbs)).toBe('primary-db');
+    expect(resolveDatabaseSelection(null, null, dbs)).toBe('primary-db');
     expect(resolveDatabaseSelection(null, null, [])).toBeNull();
   });
 });

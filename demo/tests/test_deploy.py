@@ -74,7 +74,7 @@ ALLOWLIST_COPY = (
     "demo/infra/support-portal.example.yaml",
     "controlplane/cloudbuild.yaml",
     "dashboard/cloudbuild.yaml",
-    "dashboard/cloudbuild.support.yaml",
+    "demo/portal/cloudbuild.yaml",
     "mcp/cloudbuild.yaml",
     "demo/cloudbuild.yaml",
 )
@@ -117,22 +117,29 @@ SYNTHETIC_FILES: dict[str, str] = {
     "dashboard/go.mod": "module example.com/retcon/dashboard\n\ngo 1.24\n",
     "dashboard/go.sum": "",
     "dashboard/Dockerfile": "FROM scratch\n",
-    "dashboard/Dockerfile.support": "FROM scratch\n",
     "dashboard/main.go": "package main\nfunc main() {}\n",
     "dashboard/web/package.json": '{"name":"web","private":true}\n',
     "dashboard/web/package-lock.json": '{"name":"web","lockfileVersion":3}\n',
     "dashboard/web/tsconfig.json": '{"compilerOptions":{"strict":true},"include":["src"]}\n',
     "dashboard/web/index.html": '<html><script type="module" src="/src/main.tsx"></script></html>\n',
-    "dashboard/web/support.html": (
-        '<html><script type="module" src="/src/support/main.tsx"></script></html>\n'
-    ),
     "dashboard/web/vite.config.ts": "export default {};\n",
-    "dashboard/web/vite.support.config.ts": "export default {};\n",
     "dashboard/web/src/shared.ts": "export const shared = 1;\n",
     "dashboard/web/src/operator.ts": "export const op = 1;\n",
     "dashboard/web/src/main.tsx": "import './shared';\nimport './operator';\n",
-    "dashboard/web/src/support/supportOnly.ts": "export const sup = 1;\n",
-    "dashboard/web/src/support/main.tsx": "import '../shared';\nimport './supportOnly';\n",
+    "demo/portal/go.mod": "module example.com/retcon/demo/portal\n\ngo 1.24\n",
+    "demo/portal/go.sum": "",
+    "demo/portal/Dockerfile": "FROM scratch\n",
+    "demo/portal/main.go": "package main\nfunc main() {}\n",
+    "demo/portal/web/package.json": '{"name":"portal-web","private":true}\n',
+    "demo/portal/web/package-lock.json": '{"name":"portal-web","lockfileVersion":3}\n',
+    "demo/portal/web/tsconfig.json": '{"compilerOptions":{"strict":true},"include":["src"]}\n',
+    "demo/portal/web/index.html": (
+        '<html><script type="module" src="/src/support/main.tsx"></script></html>\n'
+    ),
+    "demo/portal/web/vite.config.ts": "export default {};\n",
+    "demo/portal/web/src/shared.ts": "export const shared = 1;\n",
+    "demo/portal/web/src/support/supportOnly.ts": "export const sup = 1;\n",
+    "demo/portal/web/src/support/main.tsx": "import '../shared';\nimport './supportOnly';\n",
     "mcp/Dockerfile": "FROM scratch\n",
     "mcp/pyproject.toml": '[project]\nname="retcon-mcp"\nversion="0.0.0"\n',
     "mcp/README.md": "# mcp\n",
@@ -1517,9 +1524,19 @@ def _flow_portal_full_matrix(harness: DeployHarness) -> None:
         assert len(build_applies) == 1 and _builds(cmds) == list(PORTAL_IMAGES)
         assert _tf_chdir(build_applies[0]) == str(harness.repo / "infra/terraform/live/build")
         assert harness.read_state()["max_concurrent"] <= 2 and harness.markers() == []
+        submitted_by_image = {s["image"]: s["files"] for s in harness.read_state()["submitted"]}
         assert all(
-            not any(f.startswith("demo/infra/") for f in s["files"])
-            for s in harness.read_state()["submitted"]
+            not any(f.startswith(("demo/infra/", "demo/portal/")) for f in files)
+            for files in submitted_by_image.values()
+        )
+        assert not any(
+            f.startswith(("dashboard/", "web/src/operator"))
+            for f in submitted_by_image["portal-web"]
+        )
+        assert "web/src/support/main.tsx" in submitted_by_image["portal-web"]
+        assert not any(
+            f.startswith(("demo/", "web/src/support/")) or f.endswith(".support")
+            for f in submitted_by_image["dashboard"]
         )
         assert not any(
             c["tool"] == "gcloud" and c["args"][:3] == ["run", "services", "update"] for c in cmds
@@ -1566,8 +1583,9 @@ def _flow_portal_full_matrix(harness: DeployHarness) -> None:
     assert _tf(cmds, "plan", "support-portal")[0]["tf_vars"]["TF_VAR_work_queue_name"] == "custom-q"
 
     for rel, edit, exp_b in (
-        ("dashboard/web/src/support/supportOnly.ts", "export const s2 = 2;\n", ["portal-web"]),
-        ("dashboard/main.go", "// proxy\n", ["dashboard", "portal-web"]),
+        ("demo/portal/web/src/support/supportOnly.ts", "export const s2 = 2;\n", ["portal-web"]),
+        ("dashboard/main.go", "// proxy\n", ["dashboard"]),
+        ("demo/portal/main.go", "// portal proxy\n", ["portal-web"]),
         ("mcp/src/retcon_mcp/_internal/client.py", "V = 2\n", ["mcp"]),
         ("demo/src/retcon_demo/portal/worker.py", "W = 2\n", ["portal-backend"]),
     ):
@@ -1613,7 +1631,7 @@ def _flow_portal_pause_and_overrides(harness: DeployHarness) -> None:
         and pa["TF_VAR_intake_enabled"] == "false"
     )
 
-    harness.edit("dashboard/web/src/support/supportOnly.ts", "export const s3 = 3;\n")
+    harness.edit("demo/portal/web/src/support/supportOnly.ts", "export const s3 = 3;\n")
     proc, cmds = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
     assert proc.returncode == 0 and _builds(cmds) == ["portal-web"]
     iv = _tf(cmds, "apply", "support-portal")[0]["tf_vars"]
@@ -1768,6 +1786,7 @@ def _flow_portal_parallel_build_failure(harness: DeployHarness, bfile: Path) -> 
     harness.update(build_failures={"dashboard": {"exit_code": 1, "stderr": "dash boom"}})
     before_txt = bfile.read_text()
     harness.edit("dashboard/main.go", "// fail\n")
+    harness.edit("demo/portal/main.go", "// portal edit\n")
     proc, cmds = harness.run(
         "demo/infra/portal-deploy.sh", "--incremental", "--concurrency", "2", env=_pt_env()
     )
@@ -2038,6 +2057,15 @@ def test_workflow_split_layout_and_modes() -> None:
         "demo/infra/terraform/live/support-portal/outputs.tf",
         "demo/infra/terraform/live/support-portal/variables.tf",
         "demo/infra/terraform/live/support-portal/versions.tf",
+        "demo/portal/Dockerfile",
+        "demo/portal/cloudbuild.yaml",
+        "demo/portal/go.mod",
+        "demo/portal/go.sum",
+        "demo/portal/main.go",
+        "demo/portal/web/package.json",
+        "demo/portal/web/package-lock.json",
+        "demo/portal/web/index.html",
+        "demo/portal/web/vite.config.ts",
     ):
         p = REPO_ROOT / rel
         assert p.is_file() and not p.is_symlink(), rel
@@ -2049,9 +2077,24 @@ def test_workflow_split_layout_and_modes() -> None:
         "infra/terraform/live/support-portal/outputs.tf",
         "infra/terraform/live/support-portal/variables.tf",
         "infra/terraform/live/support-portal/versions.tf",
+        "dashboard/support.go",
+        "dashboard/support_test.go",
+        "dashboard/Dockerfile.support",
+        "dashboard/cloudbuild.support.yaml",
+        "dashboard/web/support.html",
+        "dashboard/web/vite.support.config.ts",
+        "dashboard/web/src/support",
     ):
         old_p = REPO_ROOT / old_rel
         assert not old_p.exists() and not old_p.is_symlink(), old_rel
+    # M14.3: no symlinks committed anywhere under demo/portal (skip local node_modules/dist).
+    portal_root = REPO_ROOT / "demo/portal"
+    assert portal_root.is_dir() and not portal_root.is_symlink()
+    for dirpath, dirnames, filenames in os.walk(portal_root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in ("node_modules", "dist")]
+        for name in (*dirnames, *filenames):
+            entry = Path(dirpath) / name
+            assert not entry.is_symlink(), f"unexpected symlink under demo/portal: {entry}"
 
 
 def test_workflow_portal_outside_cwd_and_spaces(tmp_path: Path, repo_template: Path) -> None:
@@ -2092,7 +2135,7 @@ def test_workflow_portal_outside_cwd_and_spaces(tmp_path: Path, repo_template: P
         assert proc.returncode == 0, proc.stderr
         assert _builds(cmds) == list(PORTAL_IMAGES)
         assert all(
-            not any(f.startswith(("demo/infra/", "infra/")) for f in s["files"])
+            not any(f.startswith(("demo/infra/", "demo/portal/", "infra/")) for f in s["files"])
             for s in h.read_state()["submitted"]
         )
         tf_roots = {_tf_chdir(c) for c in cmds if c["tool"] == "terraform"}
@@ -2195,9 +2238,13 @@ def test_workflow_cross_stack_invalidation_isolation(
         finally:
             harness.restore(rel, orig)
 
-    # Image-only portal UI edit rebuilds only portal-web while runtime stays a no-op.
-    harness.edit("dashboard/web/src/support/supportOnly.ts", "export const s9 = 9;\n")
-    pr, cr = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
-    assert pr.returncode == 0 and _builds(cr) == [] and _tf(cr, "apply") == []
-    pp, cp = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
-    assert pp.returncode == 0 and _builds(cp) == ["portal-web"]
+    # Image-only portal UI and proxy edits rebuild only portal-web while runtime stays a no-op.
+    for rel, content in (
+        ("demo/portal/web/src/support/supportOnly.ts", "export const s9 = 9;\n"),
+        ("demo/portal/main.go", "// portal proxy edit\n"),
+    ):
+        harness.edit(rel, content)
+        pr, cr = harness.run("infra/deploy.sh", "--incremental", env=_rt_env())
+        assert pr.returncode == 0 and _builds(cr) == [] and _tf(cr, "apply") == [], rel
+        pp, cp = harness.run("demo/infra/portal-deploy.sh", "--incremental", env=_pt_env())
+        assert pp.returncode == 0 and _builds(cp) == ["portal-web"], rel

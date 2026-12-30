@@ -27,7 +27,7 @@ import subprocess
 import sys
 import tempfile
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -110,10 +110,7 @@ SKIP_GLOBS = (
     "*.tfvars.json",
     "*.log",
 )
-# Retained until M14.3 removes the secondary web bundle from dashboard/.
-SKIP_REL_PATHS = frozenset(
-    {"dashboard/dashboard", "dashboard/web/dist", "dashboard/web/dist-support"}
-)
+SKIP_REL_PATHS = frozenset({"dashboard/dashboard", "dashboard/web/dist"})
 FORBIDDEN_GLOBS = (
     "*.pem",
     "*.key",
@@ -133,24 +130,6 @@ _IMAGE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 GO_EMBED_RE = re.compile(r"^\s*//go:embed\s+(.+)$", re.MULTILINE)
 GO_BAD_IMPORT_RE = re.compile(r'"[^"]*(?:internal/testdb|cmd/migrate)(?:/[^"]*)?"')
 WEB_TEST_RE = re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$")
-WEB_DTS_RE = re.compile(r"\.d\.[cm]?ts$")
-WEB_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".css", ".json")
-HTML_REF_RE = re.compile(
-    r"""<(?:script|link)\b[^>]*(?:src|href)\s*=\s*['"]([^'"]+)['"]""", re.IGNORECASE
-)
-EXTERNAL_URL_RE = re.compile(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//|#)")
-TS_FROM_RE = re.compile(r"""\b(?:import|export)\b[^;'"]*?\bfrom\s*(['"])([^'"]+)\1""")
-TS_BARE_IMPORT_RE = re.compile(r"""(?<![.\w$])\bimport\s*(['"])([^'"]+)\1""")
-TS_DYN_IMPORT_RE = re.compile(r"""(?<![.\w$])\bimport\s*\(([^()]*)\)""")
-TS_AMBIG_RE = re.compile(r"""(?<![.\w$])\brequire\s*\(|\bimport\s*\.\s*meta\s*\.\s*glob\s*\(""")
-TS_NEW_URL_RE = re.compile(
-    r"""\bnew\s+URL\s*\(\s*([^,]+?)\s*,\s*import\s*\.\s*meta\s*\.\s*url\s*\)"""
-)
-TS_AMBIENT_RE = re.compile(r"""\bdeclare\s+(?:global|module)\b|///\s*<reference\b""")
-STR_LIT_RE = re.compile(r"""^\s*(['"])([^'"]+)\1\s*$""")
-CSS_REF_RE = re.compile(
-    r"""(?:@import\s+|url\(\s*)(?:url\(\s*)?(?:(['"])([^'"]+)\1|([^)'"\s;]+))""", re.IGNORECASE
-)
 _OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
 
@@ -173,9 +152,9 @@ def _match_any(name: str, globs: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatch(name, pat) for pat in globs)
 
 
-def _is_skipped(name: str, rel: str) -> bool:
+def _is_skipped(name: str, rel: str, skip_rel_paths: frozenset[str] = SKIP_REL_PATHS) -> bool:
     return (
-        rel in SKIP_REL_PATHS
+        rel in skip_rel_paths
         or name in SKIP_DIR_NAMES
         or name in SKIP_FILE_NAMES
         or _match_any(name, SKIP_GLOBS)
@@ -186,6 +165,23 @@ def _safe_rel(name: str, parent: str) -> str:
     if not name or name in (".", "..") or "/" in name or "\\" in name or CTRL_RE.search(name):
         raise InputError(f"unsafe path segment {name!r} under {parent or '.'}")
     return f"{parent}/{name}" if parent else name
+
+
+def _validate_rel_posix_path(raw: str, *, label: str) -> str:
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or raw.startswith("/")
+        or raw.endswith("/")
+        or "\\" in raw
+        or "//" in raw
+        or CTRL_RE.search(raw)
+    ):
+        raise InputError(f"unsafe {label}: {raw!r}")
+    acc = ""
+    for part in raw.split("/"):
+        acc = _safe_rel(part, acc)
+    return acc
 
 
 def read_safe_file(repo_root: Path, rel: str) -> tuple[int, bytes]:
@@ -235,8 +231,14 @@ def read_safe_file(repo_root: Path, rel: str) -> tuple[int, bytes]:
 class RepoScanner:
     """Walks non-ignored regular files using a single ``git ls-files`` ignore query."""
 
-    def __init__(self, repo_root: Path) -> None:
+    def __init__(self, repo_root: Path, *, extra_skip_rel: Collection[str] = ()) -> None:
         self.repo_root = repo_root.resolve()
+        if isinstance(extra_skip_rel, (str, bytes)):
+            raise InputError("extra_skip_rel must be a collection of relative POSIX paths")
+        validated = {
+            _validate_rel_posix_path(item, label="extra_skip_rel entry") for item in extra_skip_rel
+        }
+        self._skip_rel = SKIP_REL_PATHS | frozenset(validated)
         self._ignored = self._load_git_ignores()
 
     def _load_git_ignores(self) -> frozenset[str]:
@@ -290,7 +292,7 @@ class RepoScanner:
             for entry in it:
                 name = entry.name
                 rel = _safe_rel(name, rel_dir)
-                if _is_skipped(name, rel):
+                if _is_skipped(name, rel, self._skip_rel):
                     continue  # Prune ignored dirs/files before rejecting symlinks.
                 est = os.lstat(entry.path)
                 is_dir = stat.S_ISDIR(est.st_mode)
@@ -378,183 +380,6 @@ def check_dir(
             raise InputError(f"required file missing: {rel}/{req}")
 
 
-def _resolve_web(web_root: str, importer: str, spec: str, pool: set[str]) -> str | None:
-    clean = spec.split("?", 1)[0].split("#", 1)[0]
-    if not clean:
-        return None
-    base = (
-        posixpath.normpath(posixpath.join(web_root, clean.lstrip("/")))
-        if clean.startswith("/")
-        else posixpath.normpath(posixpath.join(posixpath.dirname(importer), clean))
-    )
-    if base != web_root and not base.startswith(web_root + "/"):
-        raise InputError(f"web import escapes {web_root}: {importer} -> {spec}")
-    stem, ext = posixpath.splitext(base)
-    alt = (
-        [stem + ".ts", stem + ".tsx"]
-        if ext == ".js"
-        else [stem + ".tsx"]
-        if ext == ".jsx"
-        else [stem + ".mts"]
-        if ext == ".mjs"
-        else []
-    )
-    cands = [base, *alt, *(base + e for e in WEB_EXTS), *(f"{base}/index{e}" for e in WEB_EXTS[:4])]
-    return next((c for c in cands if c in pool), None)
-
-
-def _scan_web_refs(repo_root: Path, rel: str) -> tuple[list[str], bool, list[str]]:
-    """Scan raw lines (ignoring leading ``//`` lines) for local imports and ambiguity."""
-    ext = posixpath.splitext(rel)[1].lower()
-    if ext not in {".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs", ".css"}:
-        return [], False, []
-    try:
-        raw = (repo_root / rel).read_text(encoding="utf-8")
-    except UnicodeDecodeError as exc:
-        raise InputError(f"non-UTF-8 web source file: {rel}") from exc
-    if ext == ".css":
-        refs = [
-            s
-            for m in CSS_REF_RE.finditer(raw)
-            if (s := (m.group(2) or m.group(3) or "").strip())
-            and s.startswith((".", "/"))
-            and not EXTERNAL_URL_RE.match(s)
-        ]
-        return refs, False, []
-    ambient = bool(WEB_DTS_RE.search(rel) or TS_AMBIENT_RE.search(raw))
-    # Skip only pure leading-`//` comment lines so JS regex literals like `/https:\/\//` stay intact.
-    code = "\n".join("" if ln.lstrip().startswith("//") else ln for ln in raw.splitlines())
-    ambig: list[str] = []
-    if TS_AMBIG_RE.search(code):
-        ambig.append(f"dynamic require/import.meta.glob in {rel}")
-    refs = [m.group(2) for m in TS_FROM_RE.finditer(code) if m.group(2).startswith((".", "/"))]
-    refs += [
-        m.group(2) for m in TS_BARE_IMPORT_RE.finditer(code) if m.group(2).startswith((".", "/"))
-    ]
-    for pat, label in ((TS_DYN_IMPORT_RE, "import()"), (TS_NEW_URL_RE, "new URL()")):
-        for m in pat.finditer(code):
-            lit = STR_LIT_RE.match(m.group(1))
-            if not lit:
-                ambig.append(f"non-literal {label} in {rel}")
-            elif lit.group(2).startswith((".", "/")):
-                refs.append(lit.group(2))
-    return refs, ambient, ambig
-
-
-def _partition_web(
-    repo_root: Path,
-    tsconfig_files: list[str],
-    all_src: list[str],
-    *,
-    has_support_html: bool,
-    has_support_vite: bool,
-) -> tuple[set[str], set[str], list[str]]:
-    """Conservative split: operator = non-support, support = src/support + its local deps."""
-    web_root = "dashboard/web"
-    supp_prefix = f"{web_root}/src/support/"
-    non_test = {f for f in all_src if not WEB_TEST_RE.search(f)}
-    entry_names = ["index.html", "vite.config.ts"]
-    if has_support_html:
-        entry_names.append("support.html")
-    if has_support_vite:
-        entry_names.append("vite.support.config.ts")
-    pool = set(all_src) | {f"{web_root}/{n}" for n in entry_names}
-    reasons: list[str] = []
-
-    for tsc in tsconfig_files:
-        try:
-            data = json.loads((repo_root / tsc).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            reasons.append(f"unparseable {tsc}")
-            continue
-        opts = data.get("compilerOptions") if isinstance(data, dict) else None
-        if (
-            not isinstance(data, dict)
-            or data.get("extends")
-            or data.get("references")
-            or (isinstance(opts, dict) and opts.get("paths"))
-        ):
-            reasons.append(f"{tsc} uses extends/references/paths")
-
-    refs_map: dict[str, list[str]] = {}
-    ambient_files: set[str] = set()
-    for rel in sorted(non_test):
-        refs, is_amb, amb_r = _scan_web_refs(repo_root, rel)
-        refs_map[rel] = refs
-        if is_amb:
-            ambient_files.add(rel)
-        reasons.extend(amb_r)
-
-    def _html_refs(html_rel: str) -> list[str]:
-        txt = (repo_root / html_rel).read_text(encoding="utf-8")
-        return [
-            r
-            for r in HTML_REF_RE.findall(txt)
-            if r.strip() and not EXTERNAL_URL_RE.match(r.strip())
-        ]
-
-    # Verify operator-side files never import into src/support/.
-    for rel in sorted(non_test):
-        if rel.startswith(supp_prefix):
-            continue
-        for spec in refs_map[rel]:
-            tgt = _resolve_web(web_root, rel, spec, pool)
-            if tgt is not None and tgt.startswith(supp_prefix):
-                reasons.append(f"operator file {rel} imports {tgt}")
-    for spec in _html_refs(f"{web_root}/index.html"):
-        tgt = _resolve_web(web_root, f"{web_root}/index.html", spec, pool)
-        if tgt is None or tgt.startswith(supp_prefix):
-            reasons.append(f"index.html references {spec!r}")
-    v_refs, _, v_amb = _scan_web_refs(repo_root, f"{web_root}/vite.config.ts")
-    reasons.extend(v_amb)
-    for spec in v_refs:
-        tgt = _resolve_web(web_root, f"{web_root}/vite.config.ts", spec, pool)
-        if (
-            tgt is None
-            or tgt.startswith(supp_prefix)
-            or tgt == f"{web_root}/vite.support.config.ts"
-        ):
-            reasons.append(f"vite.config.ts imports {spec!r}")
-
-    # Trace support closure from support entrypoints (when present) and all src/support/**.
-    supp_set = {f for f in non_test if f.startswith(supp_prefix)} | ambient_files
-    q: deque[str] = deque(sorted(supp_set))
-    supp_entries: list[tuple[str, list[str]]] = []
-    if has_support_html:
-        supp_entries.append((f"{web_root}/support.html", _html_refs(f"{web_root}/support.html")))
-    if has_support_vite:
-        sv_refs, _, sv_amb = _scan_web_refs(repo_root, f"{web_root}/vite.support.config.ts")
-        reasons.extend(sv_amb)
-        supp_entries.append((f"{web_root}/vite.support.config.ts", sv_refs))
-    for importer, specs in supp_entries:
-        for spec in specs:
-            tgt = _resolve_web(web_root, importer, spec, pool)
-            if tgt is None or tgt == f"{web_root}/vite.config.ts":
-                reasons.append(f"{importer} references {spec!r}")
-            elif tgt.startswith(f"{web_root}/src/") and tgt not in supp_set:
-                supp_set.add(tgt)
-                q.append(tgt)
-    while q:
-        cur = q.popleft()
-        if cur not in refs_map:
-            refs, _, amb_r = _scan_web_refs(repo_root, cur)
-            refs_map[cur] = refs
-            reasons.extend(amb_r)
-        for spec in refs_map[cur]:
-            tgt = _resolve_web(web_root, cur, spec, pool)
-            if tgt is None:
-                reasons.append(f"unresolved import {spec!r} in {cur}")
-            elif tgt.startswith(f"{web_root}/src/") and tgt not in supp_set:
-                supp_set.add(tgt)
-                q.append(tgt)
-
-    if reasons:
-        both = non_test | supp_set
-        return both, set(both), ["dashboard/web fell back to shared: " + "; ".join(sorted(reasons))]
-    dash_set = {f for f in non_test if not f.startswith(supp_prefix)} | ambient_files
-    return dash_set, supp_set, []
-
-
 def _collect_controlplane(scanner: RepoScanner) -> list[str]:
     dirs, files = scanner.list_dir("controlplane")
     check_dir(
@@ -612,76 +437,57 @@ def _collect_controlplane(scanner: RepoScanner) -> list[str]:
     return sorted(sel_set)
 
 
-def collect_dashboard_sources(
-    scanner: RepoScanner, *, require_support: bool = False
-) -> tuple[list[str], list[str], list[str]]:
-    """Collect operator and secondary ``dashboard/`` file sets (pre-M14.3 dual-tree bridge).
-
-    Returns ``(operator_files, support_files, warnings)``. Until M14.3 moves the
-    secondary web files out of ``dashboard/``, they remain permitted under
-    ``dashboard/`` and ``dashboard/web/``; setting ``require_support=True``
-    enforces their presence.
-    """
-    dirs, files = scanner.list_dir("dashboard")
+def collect_go_web_app(scanner: RepoScanner, app_dir: str) -> list[str]:
+    """Collect shipped files for a single-app Go proxy + Vite/React ``web/`` directory."""
+    root = _validate_rel_posix_path(app_dir, label="app_dir")
+    dirs, files = scanner.list_dir(root)
     req_root = {"Dockerfile", "cloudbuild.yaml", "go.mod", "go.sum"}
-    supp_root = {"Dockerfile.support", "cloudbuild.support.yaml"}
     check_dir(
-        "dashboard",
+        root,
         dirs,
         files,
         allowed_dirs={"web"},
-        allowed_files=req_root | supp_root | {"README.md"},
-        required_files=req_root | (supp_root if require_support else set()),
+        allowed_files=req_root | {"README.md"},
+        required_files=req_root,
         extra_file_ok=lambda f: f.endswith(".go"),
     )
-    go_files = [f"dashboard/{f}" for f in files if f.endswith(".go") and not f.endswith("_test.go")]
+    go_files = [f"{root}/{f}" for f in files if f.endswith(".go") and not f.endswith("_test.go")]
     if not go_files:
-        raise InputError("required Go proxy sources missing in dashboard/")
+        raise InputError(f"required Go proxy sources missing in {root}/")
 
-    w_dirs, w_files = scanner.list_dir("dashboard/web")
+    web_root = f"{root}/web"
+    w_dirs, w_files = scanner.list_dir(web_root)
     req_web = {"package.json", "package-lock.json", "tsconfig.json", "index.html", "vite.config.ts"}
-    supp_web = {"support.html", "vite.support.config.ts"}
     check_dir(
-        "dashboard/web",
+        web_root,
         w_dirs,
         w_files,
         allowed_dirs={"src", "public"},
-        allowed_files=req_web | supp_web,
-        required_files=req_web | (supp_web if require_support else set()),
+        allowed_files=req_web,
+        required_files=req_web,
         extra_file_ok=lambda f: fnmatch.fnmatch(f, "tsconfig*.json"),
     )
-    tsconfigs = [f"dashboard/web/{f}" for f in w_files if fnmatch.fnmatch(f, "tsconfig*.json")]
-    public = scanner.walk("dashboard/web/public") if "public" in w_dirs else []
-    has_supp_html = "support.html" in w_files
-    has_supp_vite = "vite.support.config.ts" in w_files
-    dash_src, supp_src, warns = _partition_web(
-        scanner.repo_root,
-        tsconfigs,
-        scanner.walk("dashboard/web/src"),
-        has_support_html=has_supp_html,
-        has_support_vite=has_supp_vite,
+    tsconfigs = [f"{web_root}/{f}" for f in w_files if fnmatch.fnmatch(f, "tsconfig*.json")]
+    public = scanner.walk(f"{web_root}/public") if "public" in w_dirs else []
+    web_src = [f for f in scanner.walk(f"{web_root}/src") if not WEB_TEST_RE.search(f)]
+    if not web_src:
+        raise InputError(f"required web sources missing in {web_root}/src/")
+
+    return sorted(
+        {
+            f"{root}/Dockerfile",
+            f"{root}/go.mod",
+            f"{root}/go.sum",
+            *go_files,
+            f"{web_root}/package.json",
+            f"{web_root}/package-lock.json",
+            *tsconfigs,
+            f"{web_root}/index.html",
+            f"{web_root}/vite.config.ts",
+            *public,
+            *web_src,
+        }
     )
-    shared = {
-        "dashboard/go.mod",
-        "dashboard/go.sum",
-        *go_files,
-        "dashboard/web/package.json",
-        "dashboard/web/package-lock.json",
-        *tsconfigs,
-        *public,
-    }
-    dash = sorted(
-        shared
-        | {"dashboard/Dockerfile", "dashboard/web/index.html", "dashboard/web/vite.config.ts"}
-        | dash_src
-    )
-    supp_entries = (
-        ({"dashboard/Dockerfile.support"} if "Dockerfile.support" in files else set())
-        | ({"dashboard/web/support.html"} if has_supp_html else set())
-        | ({"dashboard/web/vite.support.config.ts"} if has_supp_vite else set())
-    )
-    supp = sorted(shared | supp_entries | supp_src) if (require_support or supp_entries) else []
-    return dash, supp, warns
 
 
 def collect_py_pkg(
@@ -775,9 +581,7 @@ def collect_core_image_files(
     if "controlplane" in want:
         files["controlplane"] = _collect_controlplane(scanner)
     if "dashboard" in want:
-        dash_files, _, dash_warns = collect_dashboard_sources(scanner, require_support=False)
-        files["dashboard"] = dash_files
-        warns["dashboard"] = list(dash_warns)
+        files["dashboard"] = collect_go_web_app(scanner, "dashboard")
     if "mcp" in want:
         files["mcp"] = collect_py_pkg(
             scanner, "mcp", dockerfile=True, cloudbuild=True, schema=False

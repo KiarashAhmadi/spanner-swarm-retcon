@@ -61,7 +61,6 @@ ALLOWLIST_COPY = (
     "infra/deploy_plan.py",
     "controlplane/cloudbuild.yaml",
     "dashboard/cloudbuild.yaml",
-    "dashboard/cloudbuild.support.yaml",
     "mcp/cloudbuild.yaml",
 )
 
@@ -103,22 +102,15 @@ SYNTHETIC_FILES: dict[str, str] = {
     "dashboard/go.mod": "module example.com/retcon/dashboard\n\ngo 1.24\n",
     "dashboard/go.sum": "",
     "dashboard/Dockerfile": "FROM scratch\n",
-    "dashboard/Dockerfile.support": "FROM scratch\n",
     "dashboard/main.go": "package main\nfunc main() {}\n",
     "dashboard/web/package.json": '{"name":"web","private":true}\n',
     "dashboard/web/package-lock.json": '{"name":"web","lockfileVersion":3}\n',
     "dashboard/web/tsconfig.json": '{"compilerOptions":{"strict":true},"include":["src"]}\n',
     "dashboard/web/index.html": '<html><script type="module" src="/src/main.tsx"></script></html>\n',
-    "dashboard/web/support.html": (
-        '<html><script type="module" src="/src/support/main.tsx"></script></html>\n'
-    ),
     "dashboard/web/vite.config.ts": "export default {};\n",
-    "dashboard/web/vite.support.config.ts": "export default {};\n",
     "dashboard/web/src/shared.ts": "export const shared = 1;\n",
     "dashboard/web/src/operator.ts": "export const op = 1;\n",
     "dashboard/web/src/main.tsx": "import './shared';\nimport './operator';\n",
-    "dashboard/web/src/support/supportOnly.ts": "export const sup = 1;\n",
-    "dashboard/web/src/support/main.tsx": "import '../shared';\nimport './supportOnly';\n",
     "mcp/Dockerfile": "FROM scratch\n",
     "mcp/pyproject.toml": '[project]\nname="retcon-mcp"\nversion="0.0.0"\n',
     "mcp/README.md": "# mcp\n",

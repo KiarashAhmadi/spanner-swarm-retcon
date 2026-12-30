@@ -588,11 +588,6 @@ resource "google_cloud_run_v2_service" "web" {
       }
 
       env {
-        name  = "RETCON_APP_MODE"
-        value = "support"
-      }
-
-      env {
         name  = "RETCON_CONTROLLER_URL"
         value = google_cloud_run_v2_service.controller.uri
       }

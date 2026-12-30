@@ -2,17 +2,22 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"path"
 	"strings"
+	"time"
 )
 
 const (
+	maxProxyBodyBytes int64 = 2 << 20 // 2 MiB
+
 	portalUserHeader    = "X-Retcon-Portal-User"
 	portalRoleHeader    = "X-Retcon-Portal-Role"
 	portalRequestHeader = "X-Retcon-Portal-Request"
@@ -21,6 +26,9 @@ const (
 
 var errSupportRouteDenied = errors.New("not found")
 
+type emailContextKey struct{}
+type roleContextKey struct{}
+
 type supportRole string
 
 const (
@@ -28,12 +36,18 @@ const (
 	supportRoleSupervisor supportRole = roleSupervisor
 )
 
-type roleContextKey struct{}
+// ServerDeps holds optional injectable dependencies for NewServer.
+type ServerDeps struct {
+	IAPValidator  IAPValidator
+	TokenProvider TokenProvider
+	Transport     http.RoundTripper
+	Logger        *log.Logger
+}
 
-// NewSupportServer constructs the Store Support Portal HTTP handler combining
-// health, IAP/dev auth, strict role-gated reverse proxying to the support
-// controller, CSRF/Origin checks on POSTs, and SPA static serving.
-func NewSupportServer(cfg Config, deps ServerDeps) (http.Handler, error) {
+// NewServer constructs the Store Support Portal HTTP handler combining health,
+// IAP/dev auth, strict role-gated reverse proxying to the support controller,
+// CSRF/Origin checks on POSTs, and SPA static serving.
+func NewServer(cfg Config, deps ServerDeps) (http.Handler, error) {
 	if cfg.ControllerURL == nil {
 		return nil, errors.New("controller URL is required")
 	}
@@ -93,30 +107,43 @@ func NewSupportServer(cfg Config, deps ServerDeps) (http.Handler, error) {
 		}
 	}
 
-	baseSrv := &server{
+	s := &server{
 		cfg:       cfg,
 		validator: deps.IAPValidator,
 		logger:    logger,
 		staticFS:  http.Dir(cfg.StaticDir),
+		proxy:     newSupportProxy(cfg.ControllerURL, transport, logger),
 	}
 
-	ss := &supportServer{
-		base:  baseSrv,
-		cfg:   cfg,
-		proxy: newSupportProxy(cfg.ControllerURL, transport, logger),
+	return securityHeadersMiddleware(http.HandlerFunc(s.serveHTTP)), nil
+}
+
+type server struct {
+	cfg       Config
+	validator IAPValidator
+	logger    *log.Logger
+	staticFS  http.Dir
+	proxy     *httputil.ReverseProxy
+}
+
+func defaultProxyTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   20,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
 	}
-
-	handler := http.HandlerFunc(ss.serveHTTP)
-	return securityHeadersMiddleware(handler), nil
 }
 
-type supportServer struct {
-	base  *server
-	cfg   Config
-	proxy *httputil.ReverseProxy
-}
-
-func (s *supportServer) resolveRole(email string) supportRole {
+func (s *server) resolveRole(email string) supportRole {
 	if s.cfg.AuthMode == AuthModeDev && s.cfg.DevRole == roleSupervisor {
 		return supportRoleSupervisor
 	}
@@ -126,7 +153,7 @@ func (s *supportServer) resolveRole(email string) supportRole {
 	return supportRoleStaff
 }
 
-func (s *supportServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
+func (s *server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// Reject path traversal, double slashes, or encoded slash bypasses before
 	// any ServeMux canonicalization could rewrite or redirect the request.
 	rawPath := r.URL.RawPath
@@ -141,12 +168,12 @@ func (s *supportServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		s.base.handleHealth(w, r)
+		s.handleHealth(w, r)
 		return
 	}
 
 	if isAPILikePath(inPath, rawPath) {
-		s.base.requireAuth(http.HandlerFunc(s.handleAPI)).ServeHTTP(w, r)
+		s.requireAuth(http.HandlerFunc(s.handleAPI)).ServeHTTP(w, r)
 		return
 	}
 
@@ -155,10 +182,52 @@ func (s *supportServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.base.handleSPA(w, r)
+	s.handleSPA(w, r)
 }
 
-func (s *supportServer) handleAPI(w http.ResponseWriter, r *http.Request) {
+func (s *server) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var email string
+		switch s.cfg.AuthMode {
+		case AuthModeDev:
+			email = s.cfg.DevUser
+		case AuthModeIAP:
+			jwt := strings.TrimSpace(r.Header.Get(iapJWTHeader))
+			if jwt == "" {
+				writeError(w, http.StatusUnauthorized, "missing IAP authentication header")
+				return
+			}
+			verified, err := s.validator.Validate(r.Context(), jwt)
+			if err != nil {
+				s.logger.Printf("portal: iap validation failed path=%s err=%v", r.URL.Path, err)
+				writeError(w, http.StatusUnauthorized, "invalid IAP authentication header")
+				return
+			}
+			verified = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(verified), iapEmailPrefix))
+			if verified == "" {
+				writeError(w, http.StatusUnauthorized, "missing email in IAP token")
+				return
+			}
+			email = verified
+		default:
+			writeError(w, http.StatusUnauthorized, "authentication not configured")
+			return
+		}
+		ctx := context.WithValue(r.Context(), emailContextKey{}, email)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func verifiedEmail(ctx context.Context) string {
+	email, _ := ctx.Value(emailContextKey{}).(string)
+	return email
+}
+
+func (s *server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	inPath := r.URL.Path
 	rawPath := r.URL.RawPath
 	if rawPath == "" {
@@ -298,6 +367,33 @@ func matchSupportRoute(method, inPath string) (*matchedSupportRoute, []string) {
 	return nil, nil
 }
 
+func splitCleanSegments(p string, unescape bool) []string {
+	parts := strings.Split(p, "/")
+	segs := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		seg := part
+		if unescape {
+			if decoded, err := url.PathUnescape(part); err == nil {
+				seg = decoded
+			}
+		}
+		if seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segs) > 0 {
+				segs = segs[:len(segs)-1]
+			}
+			continue
+		}
+		segs = append(segs, seg)
+	}
+	return segs
+}
+
 func isAPILikePath(inPath, rawPath string) bool {
 	if inPath == "/api" || strings.HasPrefix(inPath, "/api/") {
 		return true
@@ -370,6 +466,23 @@ func hasAllowedPostHeader(r *http.Request) bool {
 	return strings.TrimSpace(r.Header.Get(portalRequestHeader)) == "1"
 }
 
+func stripProxyAuthHeaders(h http.Header) {
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	for _, k := range keys {
+		lower := strings.ToLower(k)
+		if lower == "authorization" ||
+			lower == "x-serverless-authorization" ||
+			lower == "proxy-authorization" ||
+			lower == "cookie" ||
+			strings.HasPrefix(lower, "x-goog-") {
+			delete(h, k)
+		}
+	}
+}
+
 func stripPortalHeaders(h http.Header) {
 	keys := make([]string, 0, len(h))
 	for k := range h {
@@ -418,8 +531,10 @@ func newSupportProxy(targetURL *url.URL, transport http.RoundTripper, logger *lo
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.SetXForwarded()
 
-			// Strip client-supplied auth and any spoofed X-Retcon-Portal-* headers
-			// before stamping verified identity and role. Idempotency-Key is preserved.
+			// Strip browser-supplied credentials, Google/IAP/Cloud Run proxy auth
+			// headers (including X-Serverless-Authorization), and any spoofed
+			// X-Retcon-Portal-* headers before stamping verified identity and role.
+			// Idempotency-Key is preserved.
 			stripProxyAuthHeaders(pr.Out.Header)
 			stripPortalHeaders(pr.Out.Header)
 
@@ -432,6 +547,8 @@ func newSupportProxy(targetURL *url.URL, transport http.RoundTripper, logger *lo
 			pr.Out.Header.Set(portalRoleHeader, string(role))
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			// Ensure security headers set by securityHeadersMiddleware are not
+			// duplicated or overridden by upstream headers.
 			resp.Header.Del("X-Content-Type-Options")
 			resp.Header.Del("Referrer-Policy")
 			resp.Header.Del("X-Frame-Options")
@@ -450,7 +567,7 @@ func newSupportProxy(targetURL *url.URL, transport http.RoundTripper, logger *lo
 				writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
 				return
 			}
-			logger.Printf("dashboard: support proxy error method=%s path=%s err=%v", r.Method, r.URL.Path, err)
+			logger.Printf("portal: controller proxy error method=%s path=%s err=%v", r.Method, r.URL.Path, err)
 			writeError(w, http.StatusBadGateway, "controller unreachable")
 		},
 	}
@@ -480,4 +597,66 @@ func (rt *supportAllowlistRoundTripper) RoundTrip(req *http.Request) (*http.Resp
 		return nil, errSupportRouteDenied
 	}
 	return rt.base.RoundTrip(req)
+}
+
+func (s *server) handleSPA(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	clean := path.Clean("/" + r.URL.Path)
+	if clean != "/" && clean != "/index.html" {
+		if f, err := s.staticFS.Open(clean); err == nil {
+			defer func() { _ = f.Close() }()
+			if info, statErr := f.Stat(); statErr == nil && !info.IsDir() {
+				switch {
+				case strings.HasPrefix(clean, "/assets/"):
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				case strings.HasSuffix(clean, ".html"):
+					w.Header().Set("Cache-Control", "no-cache")
+				default:
+					w.Header().Set("Cache-Control", "public, max-age=3600")
+				}
+				http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+				return
+			}
+		}
+	}
+
+	idx, err := s.staticFS.Open("/index.html")
+	if err != nil {
+		writeError(w, http.StatusNotFound, "portal assets not found")
+		return
+	}
+	defer func() { _ = idx.Close() }()
+
+	info, err := idx.Stat()
+	if err != nil || info.IsDir() {
+		writeError(w, http.StatusNotFound, "portal assets not found")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	http.ServeContent(w, r, info.Name(), info.ModTime(), idx)
+}
+
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		h.Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
 }

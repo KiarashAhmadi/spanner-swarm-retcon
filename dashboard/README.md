@@ -40,7 +40,6 @@ All responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: stric
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `RETCON_APP_MODE` | `operator` | Use `support` only for the separate portal below. |
 | `PORT` | `8081` | Listening TCP port (Cloud Run sets `8080`). |
 | `RETCON_COORDINATOR_URL` | *(required)* | Base coordinator URL (trailing slashes are trimmed). |
 | `RETCON_STATIC_DIR` | `./web/dist` if present, else `/srv/web` | Directory containing built SPA assets (`index.html`, `assets/`). |
@@ -48,10 +47,6 @@ All responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: stric
 | `RETCON_IAP_DISABLED` | `false` | Set to `true` (with `RETCON_IAP_AUDIENCE` empty) only for local dev. Startup fails fast if neither `RETCON_IAP_AUDIENCE` nor `RETCON_IAP_DISABLED=true` is set. |
 | `RETCON_DEV_USER` | `dev@localhost` | Operator email used when `RETCON_IAP_DISABLED=true`. |
 | `RETCON_COORDINATOR_AUTH` | `auto` | Outbound coordinator auth: `auto`, `oidc`, or `none`. `auto` chooses `oidc` when `K_SERVICE` is non-empty or `RETCON_COORDINATOR_URL` uses `https://`, otherwise `none`. |
-
-## Cloud Support Portal
-
-The separate [portal image](Dockerfile.support) runs the same Go binary with `RETCON_APP_MODE=support` and the `web/dist-support` SPA. It forwards only allowlisted `/api/desk/*` operations to `RETCON_CONTROLLER_URL`, not to the coordinator. The proxy has no Spanner or coordinator IAM. `RETCON_DASHBOARD_URL` and `RETCON_DATABASE_ID` link staff to the companion operator dashboard; recovery still happens there. The controller and workers use [retcon-mcp](../mcp/README.md) for tracked turns. See the [portal deployment guide](../demo/infra/README.md).
 
 ## Local Development
 
@@ -87,17 +82,21 @@ Open `http://localhost:5173` for Vite. To serve a production frontend build dire
 From the repository root, after `npm ci` in `dashboard/web`:
 
 ```bash
-make check-dashboard  # Go proxy plus both SPAs (typecheck, builds, frontend tests)
+make check-dashboard  # Operator Go checks plus make check-web (typecheck, Vite build, Vitest)
 ```
+
+### Security fixes across both proxies
+
+This binary serves only the operator application. The [Cloud Support Portal](../demo/README.md#cloud-support-portal-m10) has its own proxy, dependencies, tests and UI. A change to one does not update the other.
+
+For auth or proxy fixes, review both copies of `auth.go`, `config.go` and `server.go` and add regression tests in each affected app. Check IAP signature and audience validation, outbound OIDC audience, credential stripping and denied requests in both. Keep actor stamping and both trigger refusals here; verify role, CSRF and route enforcement in the portal. In a full checkout install each frontend's dependencies separately, then run `make check-dashboard check-portal-app` before the full gates. See the [test guide](../e2e/README.md#running).
 
 ## Container Build
 
-`Dockerfile` performs a multi-stage build (Node 24 builds `web/dist`, Go 1.27 builds a static binary, final image is `gcr.io/distroless/static-debian12:nonroot`). Per the standing cloud-only policy ([D38](../docs/decisions.md)), build and push images in Google Cloud Build (no local Docker) via [the platform command](../infra/build-images.sh) for `dashboard/cloudbuild.yaml` or [the demo command](../demo/infra/build-images.sh) for `dashboard/cloudbuild.support.yaml` with `_IMAGE` and `_IMAGE_LATEST` substitutions and `CLOUD_LOGGING_ONLY` logging, publishing immutable `@sha256:...` digests to Artifact Registry:
+`Dockerfile` performs a multi-stage build (Node 24 builds `web/dist`, Go 1.27 builds a static binary, final image is `gcr.io/distroless/static-debian12:nonroot`). Per the standing cloud-only policy ([D38](../docs/decisions.md)), build and push images in Google Cloud Build (no local Docker) via [the platform command](../infra/build-images.sh) for `dashboard/cloudbuild.yaml` with `_IMAGE` and `_IMAGE_LATEST` substitutions and `CLOUD_LOGGING_ONLY` logging, publishing immutable `@sha256:...` digests to Artifact Registry:
 
 ```bash
 ./infra/build-images.sh --images dashboard
-# Or for the Cloud Support Portal SPA:
-./demo/infra/build-images.sh --images portal-web
 ```
 
-These repository-root commands build images only. Use the [infrastructure guide](../infra/README.md) for the standalone runtime deployment or the [portal deployment guide](../demo/infra/README.md) for the isolated support portal, then verify the live Cloud Run revisions against the pinned digests.
+This repository-root command builds the operator image only. Follow the [infrastructure guide](../infra/README.md) to deploy and verify its pinned digest on Cloud Run.

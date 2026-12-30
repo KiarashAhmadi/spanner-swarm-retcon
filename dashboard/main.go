@@ -27,11 +27,6 @@ func run() error {
 		return err
 	}
 
-	upstreamURL := cfg.CoordinatorURL
-	if cfg.AppMode == AppModeSupport {
-		upstreamURL = cfg.ControllerURL
-	}
-
 	var deps ServerDeps
 	if cfg.AuthMode == AuthModeIAP {
 		validator, err := NewIAPValidator(cfg.IAPAudience, nil)
@@ -41,19 +36,14 @@ func run() error {
 		deps.IAPValidator = validator
 	}
 	if cfg.CoordinatorAuth == CoordinatorAuthOIDC {
-		tokens, err := NewOIDCTokenProvider(upstreamURL.String())
+		tokens, err := NewOIDCTokenProvider(cfg.CoordinatorURL.String())
 		if err != nil {
 			return err
 		}
 		deps.TokenProvider = tokens
 	}
 
-	var handler http.Handler
-	if cfg.AppMode == AppModeSupport {
-		handler, err = NewSupportServer(cfg, deps)
-	} else {
-		handler, err = NewServer(cfg, deps)
-	}
+	handler, err := NewServer(cfg, deps)
 	if err != nil {
 		return err
 	}
@@ -71,10 +61,9 @@ func run() error {
 	errCh := make(chan error, 1)
 	go func() {
 		log.Printf(
-			"dashboard: listening on :%s mode=%s upstream=%s auth=%s upstream_auth=%s static_dir=%s",
+			"dashboard: listening on :%s coordinator=%s auth=%s coordinator_auth=%s static_dir=%s",
 			cfg.Port,
-			cfg.AppMode,
-			upstreamURL.String(),
+			cfg.CoordinatorURL.String(),
 			cfg.AuthMode,
 			cfg.CoordinatorAuth,
 			cfg.StaticDir,

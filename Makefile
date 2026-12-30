@@ -15,13 +15,13 @@ REPO_CHECKS_DIR := ../repo_checks
 # Report phase start, outcome, and elapsed wall seconds without weakening -euo pipefail.
 PHASE_TRAP = start=$$SECONDS; trap 'rc=$$?; elapsed=$$((SECONDS - start)); if [ "$$rc" -eq 0 ]; then echo "==> $$phase: OK ($${elapsed}s)"; else echo "==> $$phase: FAILED (exit $$rc, $${elapsed}s)" >&2; fi' EXIT; echo "==> $$phase"
 
-.PHONY: help check check-go check-python check-dashboard check-dashboard-go check-web check-portal check-shell check-deploy check-terraform check-integration check-integration-core check-integration-demo check-integration-portal check-demo smoke-deployed smoke-support-portal portal-deploy portal-pause
+.PHONY: help check check-go check-python check-dashboard check-dashboard-go check-web check-portal-app check-portal-go check-portal-web check-portal check-shell check-deploy check-terraform check-integration check-integration-core check-integration-demo check-integration-portal check-demo smoke-deployed smoke-support-portal portal-deploy portal-pause
 
 help: ## Show available targets
 	@echo "Retcon workflow targets:"
 	@echo ""
 	@echo "Mandatory full gates (run before commit / task completion):"
-	@echo "  make check                     Run all offline Go, Python, dashboard, and shell syntax checks (supports make -j2 check)"
+	@echo "  make check                     Run all offline Go, Python, dashboard, portal app, and shell syntax checks (supports make -j2 check)"
 	@echo "  make check-integration         Run all three integration phases sequentially in temporary Spanner DBs (stays serial under -j)"
 	@echo "  make check-terraform           Run terraform fmt -check, init -backend=false, and validate across all 7 roots (infra/terraform/ and demo/infra/terraform/)"
 	@echo ""
@@ -30,7 +30,10 @@ help: ## Show available targets
 	@echo "  make check-python              Run ruff check, ruff format --check, and offline pytest in demo/, mcp/, e2e/, and repo_checks/ (plus ruff on infra/ and demo/infra/ deploy helpers)"
 	@echo "  make check-dashboard           Run check-dashboard-go and check-web (offline)"
 	@echo "  make check-dashboard-go        Run gofmt/mod tidy/vet/build/staticcheck/deadcode/test in dashboard/"
-	@echo "  make check-web                 Run a single typecheck, build dist/ and dist-support/, and run Vitest in dashboard/web/"
+	@echo "  make check-web                 Run typecheck, Vite build (dist/), and Vitest in dashboard/web/"
+	@echo "  make check-portal-app          Run check-portal-go and check-portal-web (offline)"
+	@echo "  make check-portal-go           Run gofmt/mod tidy/vet/build/staticcheck/deadcode/test in demo/portal/"
+	@echo "  make check-portal-web          Run typecheck, Vite build (dist/), Vitest in demo/portal/web/, and broken-portal TS isolation check"
 	@echo "  make check-portal              Run ruff and offline portal pytest (tests/test_portal_offline.py) in demo/"
 	@echo "  make check-shell               Syntax-check each infra/*.sh and demo/infra/*.sh script separately with bash -n"
 	@echo "  make check-deploy              Run check-shell plus ruff on infra/ and demo/infra/ deploy helpers and offline deploy tests in e2e/ and demo/ (excl. test_deployed*.py)"
@@ -47,7 +50,7 @@ help: ## Show available targets
 
 # Independent offline groups with no shared writes (safe with `make -j2 check`).
 # Do not run overlapping focused targets (e.g. check-portal or check-deploy) alongside check-python under -j.
-check: check-go check-python check-dashboard check-shell ## Run all offline Go, Python, dashboard, and shell syntax checks
+check: check-go check-python check-dashboard check-portal-app check-shell ## Run all offline Go, Python, dashboard, portal app, and shell syntax checks
 
 check-go: ## Verify Go formatting, module tidiness, vet, build, staticcheck, dead code, and unit tests
 	@phase=check-go; $(PHASE_TRAP); \
@@ -98,7 +101,7 @@ check-dashboard: check-dashboard-go check-web ## Verify dashboard Go proxy and R
 check-dashboard-go: ## Verify dashboard Go proxy (offline)
 	@phase=check-dashboard-go; $(PHASE_TRAP); \
 	cd dashboard && \
-		unformatted="$$(find . -path './web/node_modules' -prune -o -path './web/dist' -prune -o -path './web/dist-support' -prune -o -name '*.go' -exec gofmt -l {} +)" && \
+		unformatted="$$(find . -path './web/node_modules' -prune -o -path './web/dist' -prune -o -name '*.go' -exec gofmt -l {} +)" && \
 		if [ -n "$$unformatted" ]; then \
 			echo "Unformatted Go files in dashboard/:"; \
 			echo "$$unformatted"; \
@@ -116,15 +119,72 @@ check-dashboard-go: ## Verify dashboard Go proxy (offline)
 		fi && \
 		go test ./...
 
-check-web: ## Verify dashboard frontend with a single typecheck, both Vite bundles, and Vitest (offline)
+check-web: ## Verify dashboard frontend typecheck, Vite build, and Vitest (offline)
 	@phase=check-web; $(PHASE_TRAP); \
 	cd dashboard/web && \
 		if [ ! -d node_modules ]; then \
 			echo "dashboard/web/node_modules is missing; run 'cd dashboard/web && npm ci' first." >&2; \
 			exit 1; \
 		fi && \
-		npm run build:all && \
+		npm run build && \
 		npm test
+
+check-portal-app: check-portal-go check-portal-web ## Verify portal Go proxy and React frontend (offline; requires demo/portal/web/node_modules and dashboard/web/node_modules)
+
+check-portal-go: ## Verify portal Go proxy (offline)
+	@phase=check-portal-go; $(PHASE_TRAP); \
+	cd demo/portal && \
+		unformatted="$$(find . -path './web/node_modules' -prune -o -path './web/dist' -prune -o -name '*.go' -exec gofmt -l {} +)" && \
+		if [ -n "$$unformatted" ]; then \
+			echo "Unformatted Go files in demo/portal/:"; \
+			echo "$$unformatted"; \
+			exit 1; \
+		fi && \
+		go mod tidy -diff && \
+		go vet ./... && \
+		go build -o /dev/null . && \
+		$(STATICCHECK) ./... && \
+		dead="$$($(DEADCODE) -test ./... || echo "deadcode failed to run")" && \
+		if [ -n "$$dead" ]; then \
+			echo "Unreachable Go functions in demo/portal/ (remove them or add a caller):"; \
+			echo "$$dead"; \
+			exit 1; \
+		fi && \
+		go test ./...
+
+check-portal-web: ## Verify portal frontend typecheck, Vite build, Vitest, and broken-portal TS isolation (offline)
+	@phase=check-portal-web; $(PHASE_TRAP); \
+	if [ ! -d demo/portal/web/node_modules ]; then \
+		echo "demo/portal/web/node_modules is missing; run 'cd demo/portal/web && npm ci' first." >&2; \
+		exit 1; \
+	fi && \
+	if [ ! -d dashboard/web/node_modules ]; then \
+		echo "dashboard/web/node_modules is missing; run 'cd dashboard/web && npm ci' first." >&2; \
+		exit 1; \
+	fi && \
+	(cd demo/portal/web && npm run build && npm test) && \
+	( \
+		repo_root="$$(pwd)"; \
+		tmp="$$(mktemp -d)"; \
+		trap 'rm -rf "$$tmp"' EXIT; \
+		mkdir -p "$$tmp/dashboard/web" "$$tmp/demo/portal/web"; \
+		shopt -s nullglob; \
+		for app in dashboard/web demo/portal/web; do \
+			for entry in "$$repo_root/$$app"/*; do \
+				base="$$(basename "$$entry")"; \
+				case "$$base" in node_modules|dist|dist-support) continue ;; esac; \
+				cp -a "$$entry" "$$tmp/$$app/$$base"; \
+			done; \
+		done; \
+		ln -s "$$repo_root/dashboard/web/node_modules" "$$tmp/dashboard/web/node_modules"; \
+		ln -s "$$repo_root/demo/portal/web/node_modules" "$$tmp/demo/portal/web/node_modules"; \
+		printf '\nconst __retcon_broken_portal_ts: number = "intentional-compile-error";\n' >> "$$tmp/demo/portal/web/src/support/main.tsx"; \
+		if (cd "$$tmp/demo/portal/web" && npm run typecheck >/dev/null 2>&1); then \
+			echo "Expected deliberate portal TypeScript error to fail typecheck." >&2; \
+			exit 1; \
+		fi; \
+		(cd "$$tmp/dashboard/web" && npm run build); \
+	)
 
 check-portal: ## Verify Cloud Support Portal Python lint, formatting, and offline tests in demo/
 	@phase=check-portal; $(PHASE_TRAP); \

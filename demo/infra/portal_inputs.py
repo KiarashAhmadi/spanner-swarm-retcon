@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Cloud Support Portal image input selection, staging, and baseline records (M14.2).
+"""Cloud Support Portal image input selection, staging, and baseline records.
 
 Demo-owned policy composing the platform's ``CORE_IMAGES`` with
 ``portal-backend`` and ``portal-web`` via validated generic helpers in
-``infra/deploy_inputs.py`` (one-way ``demo -> infra`` dependency). Until M14.3
-moves the support proxy/SPA under ``demo/``, ``portal-web`` continues to stage
-its support-side sources from ``dashboard/``.
+``infra/deploy_inputs.py`` (one-way ``demo -> infra`` dependency).
 """
 
 from __future__ import annotations
@@ -67,13 +65,17 @@ IMAGE_OUTPUT_KEYS: dict[str, str] = {
 PORTAL_IMAGE_CONTEXT_ROOTS: dict[str, str] = {
     **deploy_inputs.CORE_IMAGE_CONTEXT_ROOTS,
     "portal-backend": "",
-    "portal-web": "dashboard",
+    "portal-web": "demo/portal",
 }
 PORTAL_IMAGE_CLOUDBUILD_FILES: dict[str, str] = {
     **deploy_inputs.CORE_IMAGE_CLOUDBUILD_FILES,
     "portal-backend": "demo/cloudbuild.yaml",
-    "portal-web": "dashboard/cloudbuild.support.yaml",
+    "portal-web": "demo/portal/cloudbuild.yaml",
 }
+PORTAL_SKIP_REL_PATHS: tuple[str, ...] = (
+    "demo/portal/portal",
+    "demo/portal/web/dist",
+)
 PORTAL_TERRAFORM_ROOT = "demo/infra/terraform/live/support-portal"
 PORTAL_SCHEMA_DIRS: tuple[str, ...] = ("schema/migrations", "demo/schema")
 PORTAL_MANIFEST_FILE = "demo/infra/support-portal.example.yaml"
@@ -115,6 +117,11 @@ def _validate_stack(stack: str) -> str:
     return stack
 
 
+def _make_scanner(repo_root: Path) -> Any:
+    """Create a repo scanner skipping generated portal build outputs."""
+    return deploy_inputs.RepoScanner(repo_root, extra_skip_rel=PORTAL_SKIP_REL_PATHS)
+
+
 def select_portal_image_files(
     scanner: Any, images: Sequence[str]
 ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
@@ -124,22 +131,15 @@ def select_portal_image_files(
     files: dict[str, list[str]] = {}
     warns: dict[str, list[str]] = {img: [] for img in want}
 
-    core_other = [img for img in ("controlplane", "mcp") if img in want]
-    if core_other:
-        c_files, c_warns = deploy_inputs.collect_core_image_files(scanner, core_other)
+    core_want = [img for img in CORE_IMAGES if img in want]
+    if core_want:
+        c_files, c_warns = deploy_inputs.collect_core_image_files(scanner, core_want)
         files.update(c_files)
         warns.update(c_warns)
 
-    if want & {"dashboard", "portal-web"}:
-        dash, supp, web_warns = deploy_inputs.collect_dashboard_sources(
-            scanner, require_support="portal-web" in want
-        )
-        if "dashboard" in want:
-            files["dashboard"] = dash
-            warns["dashboard"] = list(web_warns)
-        if "portal-web" in want:
-            files["portal-web"] = supp
-            warns["portal-web"] = list(web_warns)
+    if "portal-web" in want:
+        files["portal-web"] = deploy_inputs.collect_go_web_app(scanner, "demo/portal")
+        warns["portal-web"] = []
 
     if "portal-backend" in want:
         demo_files = deploy_inputs.collect_py_pkg(
@@ -148,7 +148,7 @@ def select_portal_image_files(
             dockerfile=True,
             cloudbuild=True,
             schema=True,
-            excluded_dirs=frozenset({"infra"}),
+            excluded_dirs=frozenset({"infra", "portal"}),
         )
         schema_files = scanner.walk("schema")
         if not schema_files:
@@ -162,7 +162,7 @@ def compute_image_specs(
     repo_root: Path, images: Sequence[str], *, scanner: Any | None = None
 ) -> dict[str, dict[str, Any]]:
     selected = _validate_images(images)
-    sc = scanner or deploy_inputs.RepoScanner(repo_root)
+    sc = scanner or _make_scanner(repo_root)
     files_map, warns_map = select_portal_image_files(sc, selected)
     return dict(
         deploy_inputs.compute_image_specs_for(
@@ -180,7 +180,7 @@ def compute_non_image_fingerprints(
     repo_root: Path, stack: str = PORTAL_STACK, *, scanner: Any | None = None
 ) -> dict[str, str]:
     _validate_stack(stack)
-    sc = scanner or deploy_inputs.RepoScanner(repo_root)
+    sc = scanner or _make_scanner(repo_root)
     return dict(
         deploy_inputs.compute_non_image_fingerprints_for(
             sc,
@@ -202,7 +202,7 @@ def evaluate_state(
     settings_file: str | None = None,
 ) -> dict[str, Any]:
     _validate_stack(str(scope.get("stack") or ""))
-    sc = deploy_inputs.RepoScanner(repo_root)
+    sc = _make_scanner(repo_root)
     specs = compute_image_specs(sc.repo_root, PORTAL_IMAGES, scanner=sc)
     non_image = compute_non_image_fingerprints(sc.repo_root, PORTAL_STACK, scanner=sc)
     return dict(
@@ -241,7 +241,7 @@ def cmd_fingerprint(args: argparse.Namespace) -> int:
         if args.images
         else list(PORTAL_IMAGES)
     )
-    sc = deploy_inputs.RepoScanner(Path(args.repo_root))
+    sc = _make_scanner(Path(args.repo_root))
     specs = compute_image_specs(sc.repo_root, images, scanner=sc)
     warns = list(dict.fromkeys(w for img in images for w in specs[img]["warnings"]))
     img_out = {
@@ -267,7 +267,7 @@ def cmd_fingerprint(args: argparse.Namespace) -> int:
 
 
 def cmd_stage(args: argparse.Namespace) -> int:
-    sc = deploy_inputs.RepoScanner(Path(args.repo_root))
+    sc = _make_scanner(Path(args.repo_root))
     files_map, warns_map = select_portal_image_files(sc, [args.image])
     manifest = deploy_inputs.stage_image(
         sc,
@@ -288,7 +288,7 @@ def cmd_stage(args: argparse.Namespace) -> int:
 
 def cmd_build_prep(args: argparse.Namespace) -> int:
     images = deploy_inputs.parse_image_csv(args.images, allowed_images=PORTAL_IMAGES)
-    sc = deploy_inputs.RepoScanner(Path(args.repo_root))
+    sc = _make_scanner(Path(args.repo_root))
     files_map, warns_map = select_portal_image_files(sc, images)
     deploy_inputs.run_build_prep(
         sc,

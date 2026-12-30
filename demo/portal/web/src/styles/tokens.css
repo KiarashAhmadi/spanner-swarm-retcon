@@ -1,0 +1,590 @@
+/* M3 Expressive tokens & Google Liquid Glass calibrated surfaces */
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Surface & structural roles (dark) */
+  --md-surface: #0e1218;
+  --md-surface-dim: #0a0d12;
+  --md-surface-bright: #353d4c;
+  --md-surface-container-lowest: #080b10;
+  --md-surface-container-low: #131820;
+  --md-surface-container: #181e28;
+  --md-surface-container-high: #222936;
+  --md-surface-container-highest: #2c3545;
+  --md-on-surface: #e3e3e3;
+  --md-on-surface-variant: #c4c7c5;
+  --md-outline: #8e918f;
+  --md-outline-variant: #444746;
+  --md-inverse-surface: #e3e3e3;
+  --md-inverse-on-surface: #303030;
+  --md-inverse-primary: #0b57d0;
+  --md-scrim: rgba(0, 0, 0, 0.54);
+
+  /* Interactive & semantic roles (dark) */
+  --md-primary: #a8c7fa;
+  --md-on-primary: #062e6f;
+  --md-primary-container: #0842a0;
+  --md-on-primary-container: #d3e3fd;
+  --md-secondary: #7fcfff;
+  --md-on-secondary: #003355;
+  --md-secondary-container: #004a77;
+  --md-on-secondary-container: #c2e7ff;
+  --md-tertiary: #6dd58c;
+  --md-on-tertiary: #0a3818;
+  --md-tertiary-container: #0f5223;
+  --md-on-tertiary-container: #c4eed0;
+  --md-error: #f2b8b5;
+  --md-on-error: #601410;
+  --md-error-container: #8c1d18;
+  --md-on-error-container: #f9dedc;
+
+  /* Warning role (derived cleanly for amber operator statuses: CONTAINING, REVIEW) */
+  --md-warning: #fdd663;
+  --md-on-warning: #3f2e00;
+  --md-warning-container: #5c4300;
+  --md-on-warning-container: #feefc3;
+
+  /* Glass tints (dark, from design-values.md §2) */
+  --lg-tint-clear: rgba(33, 41, 56, 0.34);
+  --lg-tint-lens: rgba(41, 54, 74, 0.28);
+  --lg-tint-card: rgba(33, 41, 54, 0.56);
+  --lg-tint-bar: rgba(26, 33, 46, 0.62);
+  --lg-tint-overlay: rgba(33, 41, 56, 0.72);
+  --lg-tint-tinted-primary: color-mix(in srgb, var(--md-primary) 78%, transparent);
+  --lg-tint-tinted-container: color-mix(in srgb, var(--md-primary-container) 82%, transparent);
+  --lg-tint-tinted-error: color-mix(in srgb, var(--md-error) 78%, transparent);
+  --lg-tint-tinted-tertiary: color-mix(in srgb, var(--md-tertiary) 78%, transparent);
+
+  /* Rim, border & light (dark) */
+  --lg-top-rim: rgba(255, 255, 255, 0.24);
+  --lg-top-rim-bright: rgba(255, 255, 255, 0.34);
+  --lg-bottom-rim: rgba(168, 199, 250, 0.12);
+  --lg-hairline: rgba(255, 255, 255, 0.13);
+  --lg-hairline-overlay: rgba(255, 255, 255, 0.22);
+  --lg-inner-glow: rgba(168, 199, 250, 0.12);
+  --lg-highlight-spot: rgba(255, 255, 255, 0.18);
+  --lg-ink: #f3f6fc;
+  --lg-ink-muted: #c4c7c5;
+
+  /* Elevation shadows (dark) */
+  --md-elev-1: 0 1px 2px rgba(0, 0, 0, 0.35), 0 1px 3px 1px rgba(0, 0, 0, 0.22);
+  --md-elev-2: 0 3px 8px rgba(0, 0, 0, 0.4), 0 8px 20px rgba(0, 0, 0, 0.28);
+  --md-elev-3: 0 6px 16px rgba(0, 0, 0, 0.45), 0 18px 40px rgba(0, 0, 0, 0.36);
+  --md-elev-overlay: 0 12px 28px rgba(0, 0, 0, 0.5), 0 28px 64px rgba(0, 0, 0, 0.48);
+
+  /* Typography grade */
+  --font-grade: -15;
+  --icon-grade: -15;
+
+  /* Sheet translucency so subtle backdrop texture stays gently visible behind shell edge */
+  --sheet-bg: rgba(11, 15, 22, 0.88);
+  --card-border: rgba(168, 199, 250, 0.08);
+  --divider: rgba(255, 255, 255, 0.08);
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* Surface & structural roles (light) */
+  --md-surface: #f8fafd;
+  --md-surface-dim: #d8dce4;
+  --md-surface-bright: #ffffff;
+  --md-surface-container-lowest: #ffffff;
+  --md-surface-container-low: #f3f6fc;
+  --md-surface-container: #edf2fa;
+  --md-surface-container-high: #e6ecf6;
+  --md-surface-container-highest: #dde4f0;
+  --md-on-surface: #1f1f1f;
+  --md-on-surface-variant: #444746;
+  --md-outline: #747775;
+  --md-outline-variant: #c4c7c5;
+  --md-inverse-surface: #303030;
+  --md-inverse-on-surface: #f2f2f2;
+  --md-inverse-primary: #a8c7fa;
+  --md-scrim: rgba(11, 21, 38, 0.32);
+
+  /* Interactive & semantic roles (light) */
+  --md-primary: #0b57d0;
+  --md-on-primary: #ffffff;
+  --md-primary-container: #d3e3fd;
+  --md-on-primary-container: #041e49;
+  --md-secondary: #00639b;
+  --md-on-secondary: #ffffff;
+  --md-secondary-container: #c2e7ff;
+  --md-on-secondary-container: #001d35;
+  --md-tertiary: #146c2e;
+  --md-on-tertiary: #ffffff;
+  --md-tertiary-container: #c4eed0;
+  --md-on-tertiary-container: #072711;
+  --md-error: #b3261e;
+  --md-on-error: #ffffff;
+  --md-error-container: #f9dedc;
+  --md-on-error-container: #410e0b;
+
+  /* Warning role (light) */
+  --md-warning: #8f5b00;
+  --md-on-warning: #ffffff;
+  --md-warning-container: #feefc3;
+  --md-on-warning-container: #382100;
+
+  /* Glass tints (light, tuned so tinted glass keeps >= 4.5:1 WCAG AA contrast over bright hero stages) */
+  --lg-tint-clear: rgba(255, 255, 255, 0.28);
+  --lg-tint-lens: rgba(255, 255, 255, 0.22);
+  --lg-tint-card: rgba(252, 254, 255, 0.54);
+  --lg-tint-bar: rgba(245, 249, 255, 0.62);
+  --lg-tint-overlay: rgba(242, 247, 252, 0.76);
+  --lg-tint-tinted-primary: rgba(9, 71, 178, 0.94);
+  --lg-tint-tinted-container: color-mix(in srgb, var(--md-primary-container) 86%, transparent);
+  --lg-tint-tinted-error: rgba(155, 29, 22, 0.94);
+  --lg-tint-tinted-tertiary: rgba(15, 92, 39, 0.94);
+
+  /* Rim, border & light (light) */
+  --lg-top-rim: rgba(255, 255, 255, 0.85);
+  --lg-top-rim-bright: rgba(255, 255, 255, 0.94);
+  --lg-bottom-rim: rgba(11, 87, 208, 0.12);
+  --lg-hairline: rgba(31, 31, 31, 0.1);
+  --lg-hairline-overlay: rgba(31, 31, 31, 0.16);
+  --lg-inner-glow: rgba(255, 255, 255, 0.55);
+  --lg-highlight-spot: rgba(255, 255, 255, 0.52);
+  --lg-ink: #1f1f1f;
+  --lg-ink-muted: #444746;
+
+  /* Elevation shadows (light) */
+  --md-elev-1: 0 1px 2px rgba(15, 23, 42, 0.06), 0 1px 3px 1px rgba(15, 23, 42, 0.04);
+  --md-elev-2: 0 2px 6px rgba(15, 23, 42, 0.07), 0 6px 16px rgba(15, 23, 42, 0.06);
+  --md-elev-3: 0 4px 12px rgba(15, 23, 42, 0.08), 0 16px 36px rgba(15, 23, 42, 0.1);
+  --md-elev-overlay: 0 8px 24px rgba(11, 21, 38, 0.1), 0 24px 56px rgba(11, 21, 38, 0.14);
+
+  --font-grade: 0;
+  --icon-grade: 0;
+
+  --sheet-bg: rgba(255, 255, 255, 0.9);
+  --card-border: rgba(11, 87, 208, 0.08);
+  --divider: rgba(31, 31, 31, 0.08);
+}
+
+/* Shared constants */
+:root {
+  --font-sans: 'Google Sans Flex', 'Google Sans', 'Plus Jakarta Sans', 'Inter', 'Roboto', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --radius-xs: 4px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-lg-inc: 20px;
+  --radius-sheet: 24px;
+  --radius-xl: 28px;
+  --radius-xxl: 48px;
+  --radius-pill: 9999px;
+
+  --state-hover: 0.08;
+  --state-focus: 0.1;
+  --state-pressed: 0.12;
+
+  /* Calibrated effects curves (critically damped feel, no overshoot) */
+  --ease-effects: cubic-bezier(0.2, 0, 0, 1);
+  --dur-effects-fast: 160ms;
+  --dur-effects-default: 240ms;
+  --dur-effects-slow: 360ms;
+
+  /* Calibrated spatial fallback CSS transition for non-JS micro-morphs */
+  --ease-spatial: cubic-bezier(0.22, 1.18, 0.36, 1);
+  --dur-spatial-fast: 280ms;
+  --dur-spatial-default: 360ms;
+  --dur-spatial-slow: 460ms;
+
+  /* Four-color sweep */
+  --sweep-blue: #1a73e8;
+  --sweep-red: #d93025;
+  --sweep-yellow: #f9ab00;
+  --sweep-green: #188038;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.43;
+  font-weight: 400;
+  font-variation-settings: 'GRAD' var(--font-grade), 'ROND' 20, 'opsz' 14;
+  color: var(--md-on-surface);
+  background: var(--md-surface);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
+}
+
+code,
+pre,
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+a {
+  color: var(--md-primary);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled,
+input:disabled,
+select:disabled {
+  cursor: not-allowed;
+}
+
+:focus-visible {
+  outline: 2px solid var(--md-primary);
+  outline-offset: 2px;
+}
+
+/* Material Symbols Rounded discipline */
+.ms-icon {
+  font-family: 'Material Symbols Rounded';
+  font-weight: 400;
+  font-style: normal;
+  font-size: 20px;
+  line-height: 1;
+  letter-spacing: normal;
+  text-transform: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  word-wrap: normal;
+  direction: ltr;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' var(--icon-grade), 'opsz' 24;
+  transition: font-variation-settings var(--dur-effects-fast) var(--ease-effects);
+  flex-shrink: 0;
+}
+
+.ms-icon.filled {
+  font-variation-settings: 'FILL' 1, 'wght' 500, 'GRAD' var(--icon-grade), 'opsz' 24;
+}
+
+.ms-icon.sm {
+  font-size: 16px;
+}
+
+.ms-icon.lg {
+  font-size: 24px;
+}
+
+/* Real optical glass surface rules */
+.lg-surface {
+  position: relative;
+  border-radius: var(--lg-radius, var(--radius-pill));
+  --lg-hx: 50%;
+  --lg-hy: 0%;
+  transition:
+    background-color var(--dur-effects-default) var(--ease-effects),
+    box-shadow var(--dur-effects-default) var(--ease-effects),
+    border-color var(--dur-effects-default) var(--ease-effects);
+}
+
+/* Layer that bends the live backdrop behind the element (separate from crisp children) */
+.lg-surface::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* Layer for crisp specular rim highlights & grazing pointer spot */
+.lg-surface::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.lg-surface > .lg-content {
+  position: relative;
+  z-index: 2;
+  display: inherit;
+  flex-direction: inherit;
+  align-items: inherit;
+  justify-content: inherit;
+  gap: inherit;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Active real refraction (Chromium only, SVG feDisplacementMap) */
+.lg-surface[data-glass-state='refract'] {
+  background: transparent;
+}
+
+.lg-surface[data-glass-state='refract']::before {
+  backdrop-filter: var(--lg-filter-url);
+  -webkit-backdrop-filter: var(--lg-filter-url);
+  background: var(--lg-tint);
+}
+
+.lg-surface[data-glass-state='refract']::after {
+  border: 1px solid var(--lg-border, var(--lg-hairline));
+  background: radial-gradient(
+    180px circle at var(--lg-hx) var(--lg-hy),
+    var(--lg-highlight-spot),
+    transparent 65%
+  );
+  box-shadow:
+    inset 0 1px 0.5px 0 var(--lg-top-rim),
+    inset 0 -1px 0.5px 0 var(--lg-bottom-rim),
+    inset 0 0 14px 0 var(--lg-inner-glow);
+}
+
+.lg-surface[data-glass-state='refract'][data-glass-material='clear'] {
+  --lg-tint: var(--lg-tint-clear);
+  color: var(--lg-ink);
+  box-shadow: var(--md-elev-2);
+}
+
+.lg-surface[data-glass-state='refract'][data-glass-material='lens'] {
+  --lg-tint: var(--lg-tint-lens);
+  --lg-border: var(--lg-hairline-overlay);
+  color: var(--lg-ink);
+  box-shadow: var(--md-elev-3);
+}
+
+.lg-surface[data-glass-state='refract'][data-glass-material='card'] {
+  --lg-tint: var(--lg-tint-card);
+  color: var(--lg-ink);
+  box-shadow: var(--md-elev-2);
+}
+
+.lg-surface[data-glass-state='refract'][data-glass-material='bar'] {
+  --lg-tint: var(--lg-tint-bar);
+  color: var(--lg-ink);
+  box-shadow: var(--md-elev-1);
+}
+
+.lg-surface[data-glass-state='refract'][data-glass-material='overlay'] {
+  --lg-tint: var(--lg-tint-overlay);
+  --lg-border: var(--lg-hairline-overlay);
+  color: var(--lg-ink);
+  box-shadow: var(--md-elev-overlay);
+}
+
+.lg-surface[data-glass-state='refract'][data-glass-material='tinted'][data-glass-tone='primary'] {
+  --lg-tint: var(--lg-tint-tinted-primary);
+  color: var(--md-on-primary);
+  box-shadow: var(--md-elev-1);
+}
+
+.lg-surface[data-glass-state='refract'][data-glass-material='tinted'][data-glass-tone='primary-container'] {
+  --lg-tint: var(--lg-tint-tinted-container);
+  color: var(--md-on-primary-container);
+  box-shadow: var(--md-elev-1);
+}
+
+.lg-surface[data-glass-state='refract'][data-glass-material='tinted'][data-glass-tone='error'] {
+  --lg-tint: var(--lg-tint-tinted-error);
+  color: var(--md-on-error);
+  box-shadow: var(--md-elev-1);
+}
+
+.lg-surface[data-glass-state='refract'][data-glass-material='tinted'][data-glass-tone='tertiary'] {
+  --lg-tint: var(--lg-tint-tinted-tertiary);
+  color: var(--md-on-tertiary);
+  box-shadow: var(--md-elev-1);
+}
+
+/* Keep light-mode white-ink tinted glass specular wash subtle so worst-case p90 contrast stays >= 4.5:1 */
+[data-theme='light'] .lg-surface[data-glass-state='refract'][data-glass-material='tinted']:not([data-glass-tone='primary-container']) {
+  --lg-highlight-spot: rgba(255, 255, 255, 0.14);
+  --lg-inner-glow: rgba(255, 255, 255, 0.08);
+  --lg-top-rim: rgba(255, 255, 255, 0.42);
+  --lg-border: rgba(4, 30, 73, 0.22);
+}
+
+/* Honest solid tonal fallback (NEVER blur-only!) — used when unsupported,
+   prefers-reduced-transparency: reduce, before first measurement, or nested inside glass */
+.lg-surface[data-glass-state='solid']::before,
+.lg-surface[data-glass-state='solid']::after {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  content: none;
+}
+
+.lg-surface[data-glass-state='solid'] {
+  background: var(--md-surface-container-high);
+  border: 1px solid var(--md-outline-variant);
+  color: var(--md-on-surface);
+  box-shadow: var(--md-elev-1);
+}
+
+.lg-surface[data-glass-state='solid'][data-glass-material='overlay'] {
+  box-shadow: var(--md-elev-overlay);
+}
+
+.lg-surface[data-glass-state='solid'][data-glass-material='lens'] {
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+  border-color: transparent;
+  box-shadow: var(--md-elev-1);
+}
+
+.lg-surface[data-glass-state='solid'][data-glass-material='tinted'][data-glass-tone='primary'] {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  border-color: transparent;
+}
+
+.lg-surface[data-glass-state='solid'][data-glass-material='tinted'][data-glass-tone='primary-container'] {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  border-color: transparent;
+}
+
+.lg-surface[data-glass-state='solid'][data-glass-material='tinted'][data-glass-tone='error'] {
+  background: var(--md-error);
+  color: var(--md-on-error);
+  border-color: transparent;
+}
+
+.lg-surface[data-glass-state='solid'][data-glass-material='tinted'][data-glass-tone='tertiary'] {
+  background: var(--md-tertiary);
+  color: var(--md-on-tertiary);
+  border-color: transparent;
+}
+
+/* Reduced motion & reduced transparency guards */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .lg-surface::before {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
+
+/* Quiet brand-palette backdrop artwork (Night grid in dark, Contours in light) */
+.app-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background: var(--md-surface);
+}
+
+[data-theme='dark'] .app-backdrop {
+  background:
+    radial-gradient(60% 55% at 12% 8%, rgba(101, 85, 235, 0.22), transparent 68%),
+    radial-gradient(55% 50% at 88% 88%, rgba(11, 87, 208, 0.24), transparent 70%),
+    radial-gradient(40% 35% at 52% 2%, rgba(127, 207, 255, 0.1), transparent 60%),
+    #0b0f17;
+}
+
+.app-backdrop-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* Four-color theme sweep veil (only mounted during theme transition) */
+.theme-sweep {
+  position: fixed;
+  inset: -40%;
+  z-index: 9999;
+  pointer-events: none;
+  background: linear-gradient(
+    115deg,
+    transparent 0%,
+    rgba(26, 115, 232, 0.42) 22%,
+    rgba(217, 48, 37, 0.36) 42%,
+    rgba(249, 171, 0, 0.36) 60%,
+    rgba(24, 128, 56, 0.4) 78%,
+    transparent 100%
+  );
+  animation: lg-sweep 820ms cubic-bezier(0.24, 0.9, 0.32, 1) forwards;
+}
+
+@keyframes lg-sweep {
+  0% {
+    transform: translateX(-110%) skewX(-12deg);
+    opacity: 0.95;
+  }
+  50% {
+    transform: translateX(0%) skewX(-12deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(110%) skewX(-12deg);
+    opacity: 0;
+  }
+}
+
+/* Scrollbar polish */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--md-outline-variant) 55%, transparent);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--md-outline) 70%, transparent);
+}

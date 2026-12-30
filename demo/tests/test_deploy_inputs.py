@@ -62,30 +62,41 @@ SYNTH_FILES: dict[str, str] = {
     "controlplane/internal/migrate/migrate.go": "package migrate\n//go:embed core_schema.sql\nvar s string\n",
     "controlplane/internal/testdb/client.go": "package testdb\n",
     "dashboard/Dockerfile": "FROM scratch\n",
-    "dashboard/Dockerfile.support": "FROM scratch\n",
     "dashboard/cloudbuild.yaml": "steps: []\n",
-    "dashboard/cloudbuild.support.yaml": "steps: []\n",
     "dashboard/go.mod": "module example.test/dash\n",
     "dashboard/go.sum": "",
     "dashboard/server.go": "package main\n",
-    "dashboard/support.go": "package main\n",
     "dashboard/web/package.json": '{"name":"web"}\n',
     "dashboard/web/package-lock.json": "{}\n",
     "dashboard/web/tsconfig.json": '{"compilerOptions":{"strict":true},"include":["src"]}\n',
     "dashboard/web/index.html": '<script type="module" src="/src/main.tsx"></script>\n',
-    "dashboard/web/support.html": '<script type="module" src="/src/support/main.tsx"></script>\n',
     "dashboard/web/vite.config.ts": "export default {};\n",
-    "dashboard/web/vite.support.config.ts": "export default {};\n",
     "dashboard/web/src/main.tsx": "import './styles/app.css';\nimport './views/OverviewView';\nimport './views/LensCheckView';\n",
     "dashboard/web/src/styles/app.css": "body {}\n",
     "dashboard/web/src/styles/tokens.css": ":root {}\n",
     "dashboard/web/src/components/Icon.tsx": "export const Icon = 1;\n",
     "dashboard/web/src/views/OverviewView.tsx": "export const O = 1;\n",
+    "dashboard/web/src/views/OverviewView.test.tsx": "export {};\n",
     "dashboard/web/src/views/LensCheckView.tsx": "export const L = 1;\n",
-    "dashboard/web/src/support/main.tsx": "import '../styles/tokens.css';\nimport './support.css';\nimport './Inbox';\nimport '../views/LensCheckView';\n",
-    "dashboard/web/src/support/support.css": ".s {}\n",
-    "dashboard/web/src/support/Inbox.tsx": "import { Icon } from '../components/Icon';\nexport const I = Icon;\n",
-    "dashboard/web/src/support/SupportApp.test.tsx": "export {};\n",
+    "demo/portal/Dockerfile": "FROM scratch\n",
+    "demo/portal/cloudbuild.yaml": "steps: []\n",
+    "demo/portal/go.mod": "module example.test/portal\n",
+    "demo/portal/go.sum": "",
+    "demo/portal/main.go": "package main\n",
+    "demo/portal/server_test.go": "package main\n",
+    "demo/portal/README.md": "# portal\n",
+    "demo/portal/web/package.json": '{"name":"portal-web"}\n',
+    "demo/portal/web/package-lock.json": "{}\n",
+    "demo/portal/web/tsconfig.json": '{"compilerOptions":{"strict":true},"include":["src"]}\n',
+    "demo/portal/web/index.html": '<script type="module" src="/src/support/main.tsx"></script>\n',
+    "demo/portal/web/vite.config.ts": "export default {};\n",
+    "demo/portal/web/src/styles/tokens.css": ":root {}\n",
+    "demo/portal/web/src/components/Icon.tsx": "export const Icon = 1;\n",
+    "demo/portal/web/src/views/LensCheckView.tsx": "export const L = 1;\n",
+    "demo/portal/web/src/support/main.tsx": "import '../styles/tokens.css';\nimport './support.css';\nimport './Inbox';\nimport '../views/LensCheckView';\n",
+    "demo/portal/web/src/support/support.css": ".s {}\n",
+    "demo/portal/web/src/support/Inbox.tsx": "import { Icon } from '../components/Icon';\nexport const I = Icon;\n",
+    "demo/portal/web/src/support/SupportApp.test.tsx": "export {};\n",
     "mcp/Dockerfile": "FROM scratch\n",
     "mcp/cloudbuild.yaml": "steps: []\n",
     "mcp/pyproject.toml": "[project]\nname='mcp'\n",
@@ -241,14 +252,46 @@ def test_portal_real_repo_partition_and_stage(pi: Any, tmp_path: Path) -> None:
     assert set(data["images"]) == set(PORTAL_IMAGES)
     dash = set(data["images"]["dashboard"]["files"])
     supp = set(data["images"]["portal-web"]["files"])
-    assert "dashboard/web/src/views/LensCheckView.tsx" in (dash & supp)
-    assert "dashboard/web/src/support/Inbox.tsx" in (supp - dash)
-    assert "dashboard/web/src/views/OverviewView.tsx" in (dash - supp)
-    assert "dashboard/web/src/support/SupportApp.test.tsx" not in (dash | supp)
+    assert all(f.startswith("dashboard/") for f in dash)
+    assert all(f.startswith("demo/portal/") for f in supp)
+    assert dash.isdisjoint(supp)
+    assert "dashboard/web/src/views/OverviewView.tsx" in dash
+    assert "dashboard/web/src/views/LensCheckView.tsx" in dash
+    assert "demo/portal/web/src/support/main.tsx" in supp
+    assert "demo/portal/web/src/support/Inbox.tsx" in supp
+    assert "demo/portal/web/src/views/OverviewView.tsx" not in supp
+    assert not any(f.endswith(("_test.go", ".test.ts", ".test.tsx")) for f in (dash | supp))
 
     pb_files = data["images"]["portal-backend"]["files"]
     assert all(f.startswith(("demo/", "schema/")) for f in pb_files)
-    assert not any(f.startswith(("sdk/", "demo/infra/")) for f in pb_files)
+    assert not any(f.startswith(("sdk/", "demo/infra/", "demo/portal/")) for f in pb_files)
+
+    pw_dest, pw_manifest = tmp_path / "pw-stage", tmp_path / "pw-manifest.json"
+    rc, _, err = _run_cli(
+        pi,
+        [
+            "stage",
+            "--repo-root",
+            str(REPO_ROOT),
+            "--image",
+            "portal-web",
+            "--dest",
+            str(pw_dest),
+            "--manifest-out",
+            str(pw_manifest),
+        ],
+    )
+    assert rc == 0, err
+    pwm = json.loads(pw_manifest.read_text(encoding="utf-8"))
+    assert pwm["fingerprint"] == data["images"]["portal-web"]["fingerprint"]
+    assert pwm["context_root"] == "demo/portal"
+    assert "web/src/support/Inbox.tsx" in pwm["staged_files"]
+    assert not any(f.startswith("dashboard/") for f in pwm["staged_files"])
+    assert not any(f.endswith(("_test.go", ".test.ts", ".test.tsx")) for f in pwm["staged_files"])
+    assert (
+        sorted(p.relative_to(pw_dest).as_posix() for p in pw_dest.rglob("*") if p.is_file())
+        == pwm["staged_files"]
+    )
 
     pb_dest, pb_manifest = tmp_path / "pb-stage", tmp_path / "pb-manifest.json"
     rc, _, err = _run_cli(
@@ -268,8 +311,9 @@ def test_portal_real_repo_partition_and_stage(pi: Any, tmp_path: Path) -> None:
     assert rc == 0, err
     pbm = json.loads(pb_manifest.read_text(encoding="utf-8"))
     assert pbm["fingerprint"] == data["images"]["portal-backend"]["fingerprint"]
-    assert not any(f.startswith("demo/infra/") for f in pbm["staged_files"])
+    assert not any(f.startswith(("demo/infra/", "demo/portal/")) for f in pbm["staged_files"])
     assert not (pb_dest / "demo" / "infra").exists()
+    assert not (pb_dest / "demo" / "portal").exists()
     assert (
         sorted(p.relative_to(pb_dest).as_posix() for p in pb_dest.rglob("*") if p.is_file())
         == pbm["staged_files"]
@@ -294,7 +338,7 @@ def test_portal_determinism_and_ignored(di: Any, pi: Any, tmp_path: Path) -> Non
     # Portal cloudbuild edits invalidate only the matching image.
     for rel, img in (
         ("demo/cloudbuild.yaml", "portal-backend"),
-        ("dashboard/cloudbuild.support.yaml", "portal-web"),
+        ("demo/portal/cloudbuild.yaml", "portal-web"),
     ):
         p = repo / rel
         p.write_text("steps: [] # edited\n", encoding="utf-8")
@@ -316,6 +360,12 @@ def test_portal_determinism_and_ignored(di: Any, pi: Any, tmp_path: Path) -> Non
     (repo / "demo/infra/support-swarm.example.yaml").write_text(
         "apiVersion: retcon.dev/v1\n", encoding="utf-8"
     )
+    (repo / "demo/portal/portal").write_bytes(b"bin")
+    (repo / "demo/portal/web/dist").mkdir(parents=True)
+    (repo / "demo/portal/web/dist/app.js").write_text("js", encoding="utf-8")
+    (repo / "demo/portal/web/node_modules").mkdir(parents=True)
+    os.symlink("/nonexistent", repo / "demo/portal/web/node_modules/x")
+    (repo / "demo/portal/README.md").write_text("# portal updated\n", encoding="utf-8")
     (repo / "infra/terraform/live/support-portal").mkdir(parents=True)
     os.symlink("/nonexistent", repo / "infra/terraform/live/support-portal/stale.tf")
     assert _portal_fps(pi, repo)[:2] == (base, base_ni)
@@ -333,6 +383,12 @@ def test_portal_determinism_and_ignored(di: Any, pi: Any, tmp_path: Path) -> Non
         "portal_tf_key",
         "portal_manifest_symlink",
         "portal_wrapper_symlink",
+        "demo_portal_file",
+        "demo_portal_symlink",
+        "demo_portal_infra_dir",
+        "demo_portal_unexpected_root",
+        "demo_portal_src_symlink",
+        "demo_portal_key",
     ],
 )
 def test_portal_unsafe_and_unexpected_inputs_rejected(
@@ -368,6 +424,21 @@ def test_portal_unsafe_and_unexpected_inputs_rejected(
         ext.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
         (repo / "demo/infra/portal-deploy.sh").unlink()
         os.symlink(ext, repo / "demo/infra/portal-deploy.sh")
+    elif case == "demo_portal_file":
+        shutil.rmtree(repo / "demo/portal")
+        (repo / "demo/portal").write_text("not a dir\n", encoding="utf-8")
+    elif case == "demo_portal_symlink":
+        ext = tmp_path / "ext-portal"
+        shutil.move(str(repo / "demo/portal"), str(ext))
+        os.symlink(ext, repo / "demo/portal")
+    elif case == "demo_portal_infra_dir":
+        (repo / "demo/portal/infra").mkdir()
+    elif case == "demo_portal_unexpected_root":
+        (repo / "demo/portal/mystery.txt").write_text("?\n", encoding="utf-8")
+    elif case == "demo_portal_src_symlink":
+        os.symlink("/etc/hosts", repo / "demo/portal/web/src/support/evil.ts")
+    elif case == "demo_portal_key":
+        (repo / "demo/portal/web/src/support/priv.pem").write_text("S\n", encoding="utf-8")
 
     rc, _, err = _run_cli(
         pi, ["fingerprint", "--repo-root", str(repo), "--stack", "support-portal"]
@@ -468,38 +539,66 @@ def test_portal_invalidation_boundaries_and_cross_stack_isolation(
             "support-portal",
         ),
         ("schema/README.md", "# 2\n", {"portal-backend"}, set(), "support-portal"),
+        # Independent portal app edits invalidate only portal-web (never dashboard or runtime).
         (
-            "dashboard/web/src/support/Inbox.tsx",
-            SYNTH_FILES["dashboard/web/src/support/Inbox.tsx"] + "const u = /https:\\/\\//;\n",
+            "demo/portal/web/src/support/Inbox.tsx",
+            SYNTH_FILES["demo/portal/web/src/support/Inbox.tsx"] + "const u = /https:\\/\\//;\n",
             {"portal-web"},
             set(),
             "support-portal",
         ),
+        ("demo/portal/web/src/support/Inbox.tsx", "export const I = 2;\n", set(), set(), "runtime"),
         (
-            "dashboard/web/src/support/support.css",
+            "demo/portal/web/src/support/support.css",
             ".s{color:red}\n",
             {"portal-web"},
             set(),
             "support-portal",
         ),
         (
-            "dashboard/web/support.html",
-            SYNTH_FILES["dashboard/web/support.html"] + "<!-- x -->\n",
+            "demo/portal/web/index.html",
+            SYNTH_FILES["demo/portal/web/index.html"] + "<!-- x -->\n",
             {"portal-web"},
             set(),
             "support-portal",
         ),
         (
-            "dashboard/web/vite.support.config.ts",
+            "demo/portal/web/vite.config.ts",
             "export default {x:1};\n",
             {"portal-web"},
             set(),
             "support-portal",
         ),
+        ("demo/portal/main.go", "package main // 2\n", {"portal-web"}, set(), "support-portal"),
+        ("demo/portal/main.go", "package main // 2\n", set(), set(), "runtime"),
+        ("demo/portal/server_test.go", "package main // 2\n", set(), set(), "support-portal"),
+        ("demo/portal/README.md", "# 2\n", set(), set(), "support-portal"),
+        (
+            "demo/portal/web/src/support/SupportApp.test.tsx",
+            "export const t=1;\n",
+            set(),
+            set(),
+            "support-portal",
+        ),
+        (
+            "demo/portal/web/package.json",
+            '{"name":"portal-web2"}\n',
+            {"portal-web"},
+            set(),
+            "support-portal",
+        ),
+        # Independent dashboard app edits invalidate only dashboard (never portal-web).
         (
             "dashboard/web/src/views/OverviewView.tsx",
             "export const O = 2;\n",
             {"dashboard"},
+            set(),
+            "support-portal",
+        ),
+        (
+            "dashboard/web/src/views/OverviewView.test.tsx",
+            "export const t = 2;\n",
+            set(),
             set(),
             "support-portal",
         ),
@@ -525,94 +624,31 @@ def test_portal_invalidation_boundaries_and_cross_stack_isolation(
             "support-portal",
         ),
         (
-            "dashboard/web/src/support/SupportApp.test.tsx",
-            "export const t=1;\n",
-            set(),
-            set(),
-            "support-portal",
-        ),
-        (
             "dashboard/web/src/components/Icon.tsx",
             "export const Icon = 2;\n",
-            {"dashboard", "portal-web"},
+            {"dashboard"},
             set(),
             "support-portal",
         ),
         (
             "dashboard/web/src/styles/tokens.css",
             ":root{--a:1}\n",
-            {"dashboard", "portal-web"},
+            {"dashboard"},
             set(),
             "support-portal",
         ),
         (
             "dashboard/web/src/views/LensCheckView.tsx",
             "export const L = 2;\n",
-            {"dashboard", "portal-web"},
+            {"dashboard"},
             set(),
             "support-portal",
         ),
-        (
-            "dashboard/server.go",
-            "package main // 2\n",
-            {"dashboard", "portal-web"},
-            set(),
-            "support-portal",
-        ),
-        (
-            "dashboard/support.go",
-            "package main // 2\n",
-            {"dashboard", "portal-web"},
-            set(),
-            "support-portal",
-        ),
+        ("dashboard/server.go", "package main // 2\n", {"dashboard"}, set(), "support-portal"),
         (
             "dashboard/web/package.json",
             '{"name":"web2"}\n',
-            {"dashboard", "portal-web"},
-            set(),
-            "support-portal",
-        ),
-        # Ambiguous / ambient web changes fail closed into both dashboard and portal-web.
-        (
-            "dashboard/web/src/support/Inbox.tsx",
-            SYNTH_FILES["dashboard/web/src/support/Inbox.tsx"] + "const f=(x:string)=>import(x);\n",
-            {"dashboard", "portal-web"},
-            set(),
-            "support-portal",
-        ),
-        (
-            "dashboard/web/src/support/Inbox.tsx",
-            "import './missing';\n" + SYNTH_FILES["dashboard/web/src/support/Inbox.tsx"],
-            {"dashboard", "portal-web"},
-            set(),
-            "support-portal",
-        ),
-        (
-            "dashboard/web/src/support/global.d.ts",
-            "declare const X: string;\n",
-            {"dashboard", "portal-web"},
-            set(),
-            "support-portal",
-        ),
-        (
-            "dashboard/web/src/support/amb.ts",
-            "declare global { interface Window { a?: number } }\n",
-            {"dashboard", "portal-web"},
-            set(),
-            "support-portal",
-        ),
-        (
-            "dashboard/web/src/views/OverviewView.tsx",
-            "import '../support/Inbox';\n",
-            {"dashboard", "portal-web"},
-            set(),
-            "support-portal",
-        ),
-        (
-            "dashboard/web/tsconfig.json",
-            '{"compilerOptions":{"paths":{"@/*":["src/*"]}}}\n',
-            {"dashboard", "portal-web"},
+            {"dashboard"},
             set(),
             "support-portal",
         ),
@@ -742,8 +778,8 @@ def test_portal_invalidation_boundaries_and_cross_stack_isolation(
         check(*args)
 
 
-def test_demo_infra_excluded_from_image_and_not_walked(pi: Any, tmp_path: Path) -> None:
-    """demo/infra (incl. build-images.sh & portal_*.py) is never walked or staged for images."""
+def test_demo_infra_excluded_from_image_and_not_walked(di: Any, pi: Any, tmp_path: Path) -> None:
+    """demo/infra and demo/portal are never walked or staged for portal-backend."""
     repo = _make_repo(tmp_path / "repo", with_scripts=True)
     rc, out, err = _run_cli(
         pi,
@@ -751,34 +787,51 @@ def test_demo_infra_excluded_from_image_and_not_walked(pi: Any, tmp_path: Path) 
     )
     assert rc == 0, err
     base_spec = json.loads(out)["images"]["portal-backend"]
-    assert not any(f.startswith("demo/infra/") for f in base_spec["files"])
+    assert not any(f.startswith(("demo/infra/", "demo/portal/")) for f in base_spec["files"])
+    base_rt = _runtime_fps(di, repo)
 
-    # Even unsafe files/symlinks nested inside demo/infra are not walked or staged for images.
-    nested = repo / "demo/infra/nested"
-    nested.mkdir()
-    (nested / "extra.py").write_text("X = 1\n", encoding="utf-8")
-    (nested / "secret.pem").write_text("SECRET\n", encoding="utf-8")
-    os.symlink("/nonexistent", nested / "dangling")
+    # Even unsafe files/symlinks nested inside demo/infra or demo/portal do not affect portal-backend or runtime.
+    for parent in ("demo/infra/nested", "demo/portal/nested"):
+        nested = repo / parent
+        nested.mkdir()
+        (nested / "extra.py").write_text("X = 1\n", encoding="utf-8")
+        (nested / "secret.pem").write_text("SECRET\n", encoding="utf-8")
+        os.symlink("/nonexistent", nested / "dangling")
     rc2, out2, err2 = _run_cli(
         pi,
         ["fingerprint", "--repo-root", str(repo), "--images", "portal-backend", "--include-files"],
     )
     assert rc2 == 0, err2
     assert json.loads(out2)["images"]["portal-backend"] == base_spec
+    assert _runtime_fps(di, repo) == base_rt
 
     proc, calls, _ = _run_build(repo, tmp_path, "pb", ["--images", "portal-backend", "--env"])
     assert proc.returncode == 0, proc.stderr
     sub = next(c for c in calls if c["cmd"] == "submit" and c["image"] == "portal-backend")
-    assert not any(f.startswith(("demo/infra/", "infra/")) for f in sub["staged"])
+    assert not any(f.startswith(("demo/infra/", "demo/portal/", "infra/")) for f in sub["staged"])
 
-    # Removing demo/infra leaves portal-backend image fingerprint unchanged.
-    shutil.rmtree(repo / "demo/infra")
+    # Removing demo/portal leaves portal-backend and runtime unchanged while failing portal-web.
+    shutil.rmtree(repo / "demo/portal")
+    rc_pw, _, err_pw = _run_cli(
+        pi, ["fingerprint", "--repo-root", str(repo), "--images", "portal-web"]
+    )
+    assert rc_pw == 1 and "Error:" in err_pw, (rc_pw, err_pw)
     rc3, out3, err3 = _run_cli(
         pi,
         ["fingerprint", "--repo-root", str(repo), "--images", "portal-backend", "--include-files"],
     )
     assert rc3 == 0, err3
     assert json.loads(out3)["images"]["portal-backend"] == base_spec
+    assert _runtime_fps(di, repo) == base_rt
+
+    # Removing demo/infra also leaves portal-backend image fingerprint unchanged.
+    shutil.rmtree(repo / "demo/infra")
+    rc4, out4, err4 = _run_cli(
+        pi,
+        ["fingerprint", "--repo-root", str(repo), "--images", "portal-backend", "--include-files"],
+    )
+    assert rc4 == 0, err4
+    assert json.loads(out4)["images"]["portal-backend"] == base_spec
 
 
 def test_portal_fails_without_demo_tree_while_runtime_succeeds(
@@ -898,12 +951,14 @@ def test_portal_missing_required_selected_inputs_fail_clearly(
 
 
 def test_portal_missing_support_web_files_rejected(pi: Any, tmp_path: Path) -> None:
-    """With require_support=True, removing any pre-M14.3 support web entrypoint fails closed."""
+    """Removing any required demo/portal entrypoint fails portal-web closed."""
     for rel in (
-        "dashboard/Dockerfile.support",
-        "dashboard/cloudbuild.support.yaml",
-        "dashboard/web/support.html",
-        "dashboard/web/vite.support.config.ts",
+        "demo/portal/Dockerfile",
+        "demo/portal/cloudbuild.yaml",
+        "demo/portal/go.mod",
+        "demo/portal/go.sum",
+        "demo/portal/web/index.html",
+        "demo/portal/web/vite.config.ts",
     ):
         repo = _make_repo(tmp_path / rel.replace("/", "_"))
         (repo / rel).unlink()
@@ -911,6 +966,89 @@ def test_portal_missing_support_web_files_rejected(pi: Any, tmp_path: Path) -> N
             pi, ["fingerprint", "--repo-root", str(repo), "--images", "portal-web"]
         )
         assert rc == 1 and "Error:" in err, (rel, rc, err)
+
+
+def test_broken_portal_does_not_break_operator_go_build_or_staging(
+    di: Any, pi: Any, tmp_path: Path
+) -> None:
+    """M14.3 exit: deliberate Go error and unsafe symlink in demo/portal cannot break dashboard."""
+    fix = tmp_path / "fixture"
+    dash_root = REPO_ROOT / "dashboard"
+    portal_root = REPO_ROOT / "demo" / "portal"
+
+    def _ignore_app(root: Path, binary: str):
+        def _cb(dirpath: str, names: list[str]) -> set[str]:
+            p = Path(dirpath)
+            skip: set[str] = set()
+            if p == root and binary in names:
+                skip.add(binary)
+            if p == root / "web":
+                skip.update(n for n in ("node_modules", "dist", "dist-support") if n in names)
+            return skip
+
+        return _cb
+
+    shutil.copytree(dash_root, fix / "dashboard", ignore=_ignore_app(dash_root, "dashboard"))
+    shutil.copytree(portal_root, fix / "demo" / "portal", ignore=_ignore_app(portal_root, "portal"))
+    # Break portal Go compilation and drop an unsafe symlink inside demo/portal.
+    (fix / "demo" / "portal" / "main.go").write_text("this is not valid go\n", encoding="utf-8")
+    os.symlink("/nonexistent", fix / "demo" / "portal" / "web" / "src" / "support" / "evil.ts")
+
+    bad_portal = subprocess.run(
+        ["go", "build", "-o", "/dev/null", "."],
+        cwd=fix / "demo" / "portal",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_portal.returncode != 0, "expected broken demo/portal/main.go to fail go build"
+
+    rc_pw, _, err_pw = _run_cli(
+        pi,
+        [
+            "stage",
+            "--repo-root",
+            str(fix),
+            "--image",
+            "portal-web",
+            "--dest",
+            str(tmp_path / "pw-stage"),
+            "--manifest-out",
+            str(tmp_path / "pw-manifest.json"),
+        ],
+    )
+    assert rc_pw == 1 and "Error:" in err_pw, (rc_pw, err_pw)
+
+    ok_dash = subprocess.run(
+        ["go", "build", "-o", "/dev/null", "."],
+        cwd=fix / "dashboard",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_dash.returncode == 0, ok_dash.stderr
+
+    dest, manifest_out = tmp_path / "dash-stage", tmp_path / "dash-manifest.json"
+    rc, _, err = _run_cli(
+        di,
+        [
+            "stage",
+            "--repo-root",
+            str(fix),
+            "--image",
+            "dashboard",
+            "--dest",
+            str(dest),
+            "--manifest-out",
+            str(manifest_out),
+        ],
+    )
+    assert rc == 0, err
+    manifest = json.loads(manifest_out.read_text(encoding="utf-8"))
+    assert manifest["context_root"] == "dashboard"
+    assert not any(
+        f.startswith(("demo/", "portal/")) or "/support/" in f for f in manifest["staged_files"]
+    )
 
 
 def test_portal_baseline_lifecycle_and_cli_roundtrip(pi: Any, tmp_path: Path) -> None:
@@ -1008,7 +1146,7 @@ def test_portal_baseline_lifecycle_and_cli_roundtrip(pi: Any, tmp_path: Path) ->
         )["build"]
         == []
     )
-    (repo / "dashboard/web/src/support/support.css").write_text(
+    (repo / "demo/portal/web/src/support/support.css").write_text(
         ".s{padding:1px}\n", encoding="utf-8"
     )
     rc, ev2_txt, err = _run_cli(
@@ -1220,8 +1358,11 @@ def test_portal_build_images_end_to_end(pi: Any, tmp_path: Path) -> None:
             r"-\d{8}T\d{6}Z-[0-9a-f]{8}-[0-9a-f]{8}$", c["tag"]
         )
     assert "web/src/support/Inbox.tsx" not in subs["dashboard"]["staged"]
+    assert "web/src/views/OverviewView.tsx" in subs["dashboard"]["staged"]
     assert "web/src/views/OverviewView.tsx" not in subs["portal-web"]["staged"]
-    assert "web/src/views/LensCheckView.tsx" in subs["portal-web"]["staged"]
+    assert "web/src/support/Inbox.tsx" in subs["portal-web"]["staged"]
+    assert "web/src/support/SupportApp.test.tsx" not in subs["portal-web"]["staged"]
+    assert "server_test.go" not in subs["portal-web"]["staged"]
 
     # Default (no image flag) and --with-portal build all 5; --portal-only builds 2.
     pd, cd, _ = _run_build(repo, tmp_path, "def", ["--env"])

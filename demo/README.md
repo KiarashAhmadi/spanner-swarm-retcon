@@ -190,6 +190,10 @@ For how containment, undo, and review work, see the [design](../docs/design.md).
 
 The interactive portal runs behind Cloud Run IAP in an [isolated stack](infra/terraform/live/support-portal) with its own database. It layers [support_portal.sql](schema/support_portal.sql) after [support_swarm.sql](schema/support_swarm.sql). Its [manifest](infra/support-portal.example.yaml) registers `customer_links`, exposed as `run_customer_links` (`cid`, up to 200 rows), not the two M5 demo queries.
 
+The [desk proxy](portal/server.go) and [React/Vite UI](portal/web/src/support/) live in `demo/portal/`, independent of the [operator dashboard](../dashboard/README.md). The proxy verifies IAP identity, assigns staff or supervisor access, and forwards only allowed desk operations to `RETCON_CONTROLLER_URL`. It cannot access Spanner or the coordinator. The UI shows restricted placeholders for quarantined records. `RETCON_DASHBOARD_URL` and `RETCON_DATABASE_ID` point step and incident links at the companion operator dashboard and its database (`?db=`); recovery happens there.
+
+**Maintaining both proxies:** For auth or proxy changes, review both implementations and add the applicable fix and regression test to each. Follow the [security checklist](../dashboard/README.md#security-fixes-across-both-proxies). Run `npm ci` in each frontend, then `make check-dashboard check-portal-app` from the repository root. The portal Go proxy and UI have separate focused checks (`make check-portal-go`, `make check-portal-web`); `make check-portal` checks Python, not this app.
+
 The [two HTTP clients](src/retcon_demo/portal/mcp_client.py) use separate [caller bindings](infra/terraform/live/support-portal/main.tf):
 
 - **Workers** use `StreamableHTTPMCPClient` (async), have no Spanner IAM, and can start only `AGENT` turns. They handle Cloud Tasks, call metered Gemini, and read and write business records, including `Refunds` and `WorkReceipts`, through MCP.

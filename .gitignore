@@ -15,5 +15,6 @@ uv.lock
 dashboard/dashboard
 dashboard/web/node_modules/
 dashboard/web/dist/
-
-dashboard/web/dist-support/
+demo/portal/portal
+demo/portal/web/node_modules/
+demo/portal/web/dist/

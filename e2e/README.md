@@ -34,10 +34,13 @@ The integration and deployed suites exercise `retcon-mcp`, the support swarm and
 
 ## Running
 
-Run from the repository root with Go, `uv`, Node.js/npm and Terraform. Install frontend dependencies once with `(cd dashboard/web && npm ci)`. Run `make check` before each commit; use all three gates for completion:
+Run from the repository root with Go, `uv`, Node.js/npm and Terraform. Install both frontends from their own lockfiles. Run `make check` before each commit; use all three gates for implementation changes:
 
 ```bash
-# Offline checks (Go + demo + mcp + e2e + repo_checks + dashboard + infra/*.sh and demo/infra/*.sh syntax)
+(cd dashboard/web && npm ci)
+(cd demo/portal/web && npm ci)
+
+# Offline checks, including independent operator and portal Go and frontend builds
 make check
 # Or run independent offline groups concurrently (no shared writes):
 make -j2 check
@@ -54,7 +57,11 @@ make check-integration
 Focused iteration targets reuse the same recipes but do not replace full gates. Avoid running `check-portal` or `check-deploy` concurrently with `check-python` under `-j`:
 
 ```bash
-make check-web                 # Single typecheck, both Vite bundles (dist/ and dist-support/), Vitest
+make check-dashboard           # Operator Go checks + check-web
+make check-web                 # Operator only: npm run build && npm test
+make check-portal-app          # check-portal-go + check-portal-web
+make check-portal-go           # Independent Go module in demo/portal/
+make check-portal-web          # Portal build and Vitest, then disposable TypeScript isolation check
 make check-portal              # Ruff in demo/ + demo/tests/test_portal_offline.py
 make check-python              # All offline Python checks, including both sets of deployment helpers and tests
 make check-deploy              # Both shell groups, ruff on helpers/tests, offline deploy suites in e2e/ and demo/ (not test_deployed*.py)
@@ -62,6 +69,8 @@ make check-integration-core    # Phase 1: Go (-p 1), mcp/, core e2e/ on --second
 make check-integration-demo    # Phase 2: demo/ swarm integration including multi-run isolation
 make check-integration-portal  # Phase 3: demo/ portal_integration on layered portal fixture
 ```
+
+`make check-portal-web` requires both sets of `node_modules`. After testing the portal, it introduces a type error in a disposable copy, verifies the portal typecheck fails and confirms the operator still builds. [Deployment tests](../demo/tests/test_deploy_inputs.py) also break portal Go and staging inputs in a disposable fixture and verify the operator still builds and stages independently. Neither app imports the other.
 
 For the five M5.2 acceptance checks, `make check-demo` uses a fresh temporary database and **paid** Vertex AI Gemini calls. It requires Vertex AI access in the same verified project, not a deployed stack.
 

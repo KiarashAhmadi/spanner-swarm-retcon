@@ -59,30 +59,24 @@ SYNTH_FILES: dict[str, str] = {
     "controlplane/internal/migrate/migrate.go": "package migrate\n//go:embed core_schema.sql\nvar s string\n",
     "controlplane/internal/testdb/client.go": "package testdb\n",
     "dashboard/Dockerfile": "FROM scratch\n",
-    "dashboard/Dockerfile.support": "FROM scratch\n",
     "dashboard/cloudbuild.yaml": "steps: []\n",
-    "dashboard/cloudbuild.support.yaml": "steps: []\n",
     "dashboard/go.mod": "module example.test/dash\n",
     "dashboard/go.sum": "",
     "dashboard/server.go": "package main\n",
-    "dashboard/support.go": "package main\n",
+    "dashboard/server_test.go": "package main\n",
+    "dashboard/README.md": "# dash\n",
     "dashboard/web/package.json": '{"name":"web"}\n',
     "dashboard/web/package-lock.json": "{}\n",
     "dashboard/web/tsconfig.json": '{"compilerOptions":{"strict":true},"include":["src"]}\n',
     "dashboard/web/index.html": '<script type="module" src="/src/main.tsx"></script>\n',
-    "dashboard/web/support.html": '<script type="module" src="/src/support/main.tsx"></script>\n',
     "dashboard/web/vite.config.ts": "export default {};\n",
-    "dashboard/web/vite.support.config.ts": "export default {};\n",
     "dashboard/web/src/main.tsx": "import './styles/app.css';\nimport './views/OverviewView';\nimport './views/LensCheckView';\n",
     "dashboard/web/src/styles/app.css": "body {}\n",
     "dashboard/web/src/styles/tokens.css": ":root {}\n",
     "dashboard/web/src/components/Icon.tsx": "export const Icon = 1;\n",
     "dashboard/web/src/views/OverviewView.tsx": "export const O = 1;\n",
+    "dashboard/web/src/views/OverviewView.test.tsx": "export {};\n",
     "dashboard/web/src/views/LensCheckView.tsx": "export const L = 1;\n",
-    "dashboard/web/src/support/main.tsx": "import '../styles/tokens.css';\nimport './support.css';\nimport './Inbox';\nimport '../views/LensCheckView';\n",
-    "dashboard/web/src/support/support.css": ".s {}\n",
-    "dashboard/web/src/support/Inbox.tsx": "import { Icon } from '../components/Icon';\nexport const I = Icon;\n",
-    "dashboard/web/src/support/SupportApp.test.tsx": "export {};\n",
     "mcp/Dockerfile": "FROM scratch\n",
     "mcp/cloudbuild.yaml": "steps: []\n",
     "mcp/pyproject.toml": "[project]\nname='mcp'\n",
@@ -183,15 +177,31 @@ def test_real_repo_partition_and_stage(tmp_path: Path) -> None:
         "infra/deploy.sh",
     )
 
+    assert not hasattr(DI, "collect_dashboard_sources")
+    assert hasattr(DI, "collect_go_web_app")
+
     specs = DI.compute_image_specs(REPO_ROOT, list(DI.CORE_IMAGES))
     assert set(specs) == set(CORE_IMAGES)
     for img, sp in specs.items():
         assert sp["warnings"] == [], (img, sp["warnings"])
     dash = set(specs["dashboard"]["files"])
+    assert all(f.startswith("dashboard/") for f in dash)
     assert "dashboard/web/src/views/OverviewView.tsx" in dash
     assert "dashboard/web/src/views/LensCheckView.tsx" in dash
-    assert "dashboard/web/src/support/Inbox.tsx" not in dash
-    assert "dashboard/web/src/support/SupportApp.test.tsx" not in dash
+    assert "dashboard/README.md" not in dash
+    assert not any(f.endswith(("_test.go", ".test.ts", ".test.tsx")) for f in dash)
+    assert not any(
+        f.endswith(
+            (
+                "Dockerfile.support",
+                "cloudbuild.support.yaml",
+                "support.html",
+                "vite.support.config.ts",
+            )
+        )
+        or "/src/support/" in f
+        for f in dash
+    )
 
     dest, manifest_out = tmp_path / "stage", tmp_path / "manifest.json"
     assert (
@@ -274,8 +284,6 @@ def test_determinism_mode_add_delete_and_ignored(tmp_path: Path) -> None:
     os.symlink("/nonexistent", repo / "dashboard/web/node_modules/x")
     (repo / "dashboard/web/dist").mkdir(parents=True)
     (repo / "dashboard/web/dist/app.js").write_text("js", encoding="utf-8")
-    (repo / "dashboard/web/dist-support").mkdir(parents=True)
-    (repo / "dashboard/web/dist-support/app.js").write_text("js", encoding="utf-8")
     (repo / "dashboard/dashboard").write_bytes(b"bin")
     (repo / ".retcon/deploy-state").mkdir(parents=True)
     (repo / ".retcon/deploy-state/x.json").write_text("{}\n", encoding="utf-8")
@@ -307,6 +315,11 @@ def test_determinism_mode_add_delete_and_ignored(tmp_path: Path) -> None:
         "controlplane_infra_dir",
         "dashboard_infra_dir",
         "dashboard_web_infra_dir",
+        "dashboard_dockerfile_support",
+        "dashboard_cloudbuild_support",
+        "dashboard_support_html",
+        "dashboard_vite_support_config",
+        "dashboard_web_dist_support",
     ],
 )
 def test_unsafe_and_unexpected_inputs_rejected(tmp_path: Path, case: str) -> None:
@@ -337,6 +350,19 @@ def test_unsafe_and_unexpected_inputs_rejected(tmp_path: Path, case: str) -> Non
         (repo / "dashboard/infra").mkdir()
     elif case == "dashboard_web_infra_dir":
         (repo / "dashboard/web/infra").mkdir()
+    elif case == "dashboard_dockerfile_support":
+        (repo / "dashboard/Dockerfile.support").write_text("FROM scratch\n", encoding="utf-8")
+    elif case == "dashboard_cloudbuild_support":
+        (repo / "dashboard/cloudbuild.support.yaml").write_text("steps: []\n", encoding="utf-8")
+    elif case == "dashboard_support_html":
+        (repo / "dashboard/web/support.html").write_text("<html/>\n", encoding="utf-8")
+    elif case == "dashboard_vite_support_config":
+        (repo / "dashboard/web/vite.support.config.ts").write_text(
+            "export default {};\n", encoding="utf-8"
+        )
+    elif case == "dashboard_web_dist_support":
+        (repo / "dashboard/web/dist-support").mkdir()
+        (repo / "dashboard/web/dist-support/app.js").write_text("js\n", encoding="utf-8")
     with pytest.raises(DI.InputError):
         _fps(repo)
 
@@ -372,24 +398,9 @@ def test_invalidation_boundaries_and_web_fail_closed(tmp_path: Path) -> None:
         ("mcp/src/retcon_mcp/__init__.py", "X=1\n", {"mcp"}, set()),
         ("mcp/README.md", "# x\n", {"mcp"}, set()),
         ("mcp/tests/test_offline.py", "X=1\n", set(), set()),
-        # Support-only web edits do not invalidate dashboard until M14.3 removes them.
-        (
-            "dashboard/web/src/support/Inbox.tsx",
-            SYNTH_FILES["dashboard/web/src/support/Inbox.tsx"] + "const u = /https:\\/\\//;\n",
-            set(),
-            set(),
-        ),
-        ("dashboard/web/src/support/support.css", ".s{color:red}\n", set(), set()),
-        (
-            "dashboard/web/support.html",
-            SYNTH_FILES["dashboard/web/support.html"] + "<!-- x -->\n",
-            set(),
-            set(),
-        ),
-        ("dashboard/web/vite.support.config.ts", "export default {x:1};\n", set(), set()),
-        ("dashboard/web/src/support/SupportApp.test.tsx", "export const t=1;\n", set(), set()),
-        # Operator and shared dashboard files invalidate dashboard.
+        # Single-tree dashboard files (tests and README are excluded).
         ("dashboard/web/src/views/OverviewView.tsx", "export const O = 2;\n", {"dashboard"}, set()),
+        ("dashboard/web/src/views/OverviewView.test.tsx", "export const t = 1;\n", set(), set()),
         ("dashboard/web/src/styles/app.css", "body{color:red}\n", {"dashboard"}, set()),
         (
             "dashboard/web/index.html",
@@ -405,39 +416,10 @@ def test_invalidation_boundaries_and_web_fail_closed(tmp_path: Path) -> None:
             set(),
         ),
         ("dashboard/server.go", "package main // 2\n", {"dashboard"}, set()),
-        ("dashboard/support.go", "package main // 2\n", {"dashboard"}, set()),
+        ("dashboard/server_test.go", "package main // 2\n", set(), set()),
+        ("dashboard/README.md", "# updated\n", set(), set()),
+        ("dashboard/cloudbuild.yaml", "steps: [] # 2\n", {"dashboard"}, set()),
         ("dashboard/web/package.json", '{"name":"web2"}\n', {"dashboard"}, set()),
-        # Ambiguous / ambient web changes fail closed into dashboard.
-        (
-            "dashboard/web/src/support/Inbox.tsx",
-            SYNTH_FILES["dashboard/web/src/support/Inbox.tsx"] + "const f=(x:string)=>import(x);\n",
-            {"dashboard"},
-            set(),
-        ),
-        (
-            "dashboard/web/src/support/Inbox.tsx",
-            "import './missing';\n" + SYNTH_FILES["dashboard/web/src/support/Inbox.tsx"],
-            {"dashboard"},
-            set(),
-        ),
-        (
-            "dashboard/web/src/support/global.d.ts",
-            "declare const X: string;\n",
-            {"dashboard"},
-            set(),
-        ),
-        (
-            "dashboard/web/src/support/amb.ts",
-            "declare global { interface Window { a?: number } }\n",
-            {"dashboard"},
-            set(),
-        ),
-        (
-            "dashboard/web/src/views/OverviewView.tsx",
-            "import '../support/Inbox';\n",
-            {"dashboard"},
-            set(),
-        ),
         (
             "dashboard/web/tsconfig.json",
             '{"compilerOptions":{"paths":{"@/*":["src/*"]}}}\n',
@@ -969,7 +951,9 @@ def test_build_images_end_to_end(tmp_path: Path) -> None:
         for c in calls
         if c["cmd"] == "describe"
     )
-    assert "web/src/support/Inbox.tsx" not in subs["dashboard"]["staged"]
+    assert "web/src/views/OverviewView.tsx" in subs["dashboard"]["staged"]
+    assert "web/src/views/OverviewView.test.tsx" not in subs["dashboard"]["staged"]
+    assert "server_test.go" not in subs["dashboard"]["staged"]
     assert "Dockerfile" in subs["mcp"]["staged"]
     assert "src/retcon_mcp/_internal/client.py" in subs["mcp"]["staged"]
     assert not any(f.startswith(("sdk/", "mcp/")) for f in subs["mcp"]["staged"])
