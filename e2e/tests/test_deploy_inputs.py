@@ -193,13 +193,13 @@ def test_real_repo_partition_and_stage(tmp_path: Path) -> None:
     assert not any(
         f.endswith(
             (
-                "Dockerfile.support",
-                "cloudbuild.support.yaml",
-                "support.html",
-                "vite.support.config.ts",
+                "Dockerfile.extra",
+                "cloudbuild.extra.yaml",
+                "extra.html",
+                "vite.extra.config.ts",
             )
         )
-        or "/src/support/" in f
+        or "/src/extra/" in f
         for f in dash
     )
 
@@ -315,11 +315,11 @@ def test_determinism_mode_add_delete_and_ignored(tmp_path: Path) -> None:
         "controlplane_infra_dir",
         "dashboard_infra_dir",
         "dashboard_web_infra_dir",
-        "dashboard_dockerfile_support",
-        "dashboard_cloudbuild_support",
-        "dashboard_support_html",
-        "dashboard_vite_support_config",
-        "dashboard_web_dist_support",
+        "dashboard_dockerfile_extra",
+        "dashboard_cloudbuild_extra",
+        "dashboard_extra_html",
+        "dashboard_vite_extra_config",
+        "dashboard_web_dist_extra",
     ],
 )
 def test_unsafe_and_unexpected_inputs_rejected(tmp_path: Path, case: str) -> None:
@@ -350,19 +350,19 @@ def test_unsafe_and_unexpected_inputs_rejected(tmp_path: Path, case: str) -> Non
         (repo / "dashboard/infra").mkdir()
     elif case == "dashboard_web_infra_dir":
         (repo / "dashboard/web/infra").mkdir()
-    elif case == "dashboard_dockerfile_support":
-        (repo / "dashboard/Dockerfile.support").write_text("FROM scratch\n", encoding="utf-8")
-    elif case == "dashboard_cloudbuild_support":
-        (repo / "dashboard/cloudbuild.support.yaml").write_text("steps: []\n", encoding="utf-8")
-    elif case == "dashboard_support_html":
-        (repo / "dashboard/web/support.html").write_text("<html/>\n", encoding="utf-8")
-    elif case == "dashboard_vite_support_config":
-        (repo / "dashboard/web/vite.support.config.ts").write_text(
+    elif case == "dashboard_dockerfile_extra":
+        (repo / "dashboard/Dockerfile.extra").write_text("FROM scratch\n", encoding="utf-8")
+    elif case == "dashboard_cloudbuild_extra":
+        (repo / "dashboard/cloudbuild.extra.yaml").write_text("steps: []\n", encoding="utf-8")
+    elif case == "dashboard_extra_html":
+        (repo / "dashboard/web/extra.html").write_text("<html/>\n", encoding="utf-8")
+    elif case == "dashboard_vite_extra_config":
+        (repo / "dashboard/web/vite.extra.config.ts").write_text(
             "export default {};\n", encoding="utf-8"
         )
-    elif case == "dashboard_web_dist_support":
-        (repo / "dashboard/web/dist-support").mkdir()
-        (repo / "dashboard/web/dist-support/app.js").write_text("js\n", encoding="utf-8")
+    elif case == "dashboard_web_dist_extra":
+        (repo / "dashboard/web/dist-extra").mkdir()
+        (repo / "dashboard/web/dist-extra/app.js").write_text("js\n", encoding="utf-8")
     with pytest.raises(DI.InputError):
         _fps(repo)
 
@@ -487,13 +487,13 @@ def test_standalone_without_demo_tree(tmp_path: Path, capsys: pytest.CaptureFixt
     assert proc.returncode == 0, proc.stderr
     assert sorted(c["image"] for c in calls if c["cmd"] == "submit") == list(CORE_IMAGES)
 
-    # Removed workload flags and non-core images exit 2 with zero submissions.
+    # Unknown flags and non-core images exit 2 with zero submissions.
     for idx, args in enumerate(
         (
-            ["--with-portal", "--env"],
-            ["--portal-only", "--env"],
-            ["--images", "portal-backend", "--env"],
-            ["--images", "portal-web", "--env"],
+            ["--unknown-flag", "--env"],
+            ["--extra-only", "--env"],
+            ["--images", "unknown-backend", "--env"],
+            ["--images", "unknown-web", "--env"],
         )
     ):
         pf, cf, _ = _run_build(repo, tmp_path, f"reject-{idx}", args)
@@ -553,7 +553,7 @@ def test_invalid_stack_and_missing_config_rejected(tmp_path: Path) -> None:
             check=False,
         )
         assert proc.returncode == 2, (bad_stack, proc.returncode, proc.stderr)
-    for bad_img in ("portal-backend", "portal-web", "unknown"):
+    for bad_img in ("unknown-backend", "unknown-web", "unknown"):
         with pytest.raises(DI.InputError):
             DI.compute_image_specs(repo, [bad_img])
         proc = subprocess.run(
@@ -999,7 +999,7 @@ def test_build_images_end_to_end(tmp_path: Path) -> None:
     assert (lf / "done_dashboard").read_text() == "ok"
     assert "mcp" not in [c["image"] for c in cf if c["cmd"] == "submit"]
 
-    # Bad digest, CLI exit-2 errors (incl. removed portal flags), and unsafe input abort with 0 submissions.
+    # Bad digest, CLI exit-2 errors (incl. unknown flags/images), and unsafe input abort with 0 submissions.
     pb, _, _ = _run_build(repo, tmp_path, "bad", ["--images", "mcp", "--env"], {"FAKE_BAD": "mcp"})
     assert pb.returncode == 1 and pb.stdout == ""
     for i, bad in enumerate(
@@ -1009,12 +1009,12 @@ def test_build_images_end_to_end(tmp_path: Path) -> None:
             ["--images", "mcp,"],
             ["--images", "mcp,mcp"],
             ["--images", "x"],
-            ["--images", "portal-backend"],
-            ["--images", "portal-web"],
-            ["--with-portal"],
-            ["--portal-only"],
-            ["--images", "mcp", "--with-portal"],
-            ["--images", "mcp", "--portal-only"],
+            ["--images", "unknown-backend"],
+            ["--images", "unknown-web"],
+            ["--unknown-flag"],
+            ["--extra-only"],
+            ["--images", "mcp", "--unknown-flag"],
+            ["--images", "mcp", "--extra-only"],
             ["--concurrency"],
             ["--concurrency", "0"],
             ["--concurrency", "a"],

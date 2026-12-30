@@ -43,7 +43,7 @@ Every task owns its checkbox in this file, affected guides and contract sections
   - **Safety:** Replace hardcoded portal state/database exclusions with fail-closed ownership checks for isolated deploy and teardown. Check resolved targets, including manifests, before mutation. An empty optional denylist is not equivalent protection. Exercise the actual protected portal names from demo-side tests and arbitrary foreign targets from platform tests.
   - **Done when:** Generic deployed tests need no workload schema, query, principal or agent ID. Demo smoke still has narrowly scoped identities. Negative tests refuse shared, foreign, conflicting or ambiguous targets before apply or database deletion. Preview stays read-only (I12); no IAM widening or loss of I13 coverage.
 
-- [ ] **M14.5 Enforce independent platform checks**
+- [x] **M14.5 Enforce independent platform checks**
   - **Needs:** M14.4.
   - **Files:** `Makefile`, `repo_checks/` (repository-only verification commands and tests), `e2e/tests/`, `demo/tests/`, `AGENTS.md`, `README.md`, `e2e/README.md`, `demo/README.md`, `infra/README.md`, `demo/infra/README.md`, `docs/contracts.md` §13.
   - **Scope:** Expose `make check-platform`, `make check-integration-platform` and `make check-terraform-platform` plus corresponding demo targets. Keep `make check-demo` reserved for the paid acceptance suite. Compose both sides and repository-only checks in the existing full gates. Preserve serial integration phases, individual shell checks, Go analysis, Python lint/tests, independent frontend builds and all Terraform roots. Keep the full Markdown/link checks outside platform-only collection.

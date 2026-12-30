@@ -1075,10 +1075,10 @@ def test_m14_1_i1_loopback_http_and_deterministic_shutdown(
 
 
 def test_m14_1_i1_client_surface_and_import_isolation() -> None:
-    """I1: Test-only client imports no private engine or demo module and keeps surface minimal."""
+    """I1: Test-only client imports no private engine module and keeps surface minimal."""
     source_path = Path(inspect.getsourcefile(mcp_client_mod) or "")
     tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
-    forbidden_roots = {"retcon", "retcon_sdk", "retcon_mcp", "retcon_demo"}
+    forbidden_roots = {"retcon", "retcon_sdk", "retcon_mcp"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:

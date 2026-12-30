@@ -2659,3 +2659,16 @@ def test_workflow_platform_omits_demo_smoke_and_portal_literals() -> None:
         encoding="utf-8"
     )
     assert "support-swarm" not in reg_test
+
+
+def test_platform_deploy_plan_rejects_removed_portal_subcommands() -> None:
+    """Workflow test: platform deploy_plan.py rejects legacy portal-only subcommands (exit 2)."""
+    plan_py = str(INFRA_DIR / "deploy_plan.py")
+    for argv in (["catalog-marker", "read"], ["catalog-decide"], ["invoke-seed"]):
+        res = subprocess.run(
+            [sys.executable, plan_py, *argv],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 2, (argv, res.returncode, res.stderr)

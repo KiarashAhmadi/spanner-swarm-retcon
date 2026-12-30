@@ -1,6 +1,6 @@
 # Task Backlog
 
-**Next: [M14 · Make the demo a one-way consumer of Retcon](m14-decouple-demo.md).** Continue with M14.5 (enforce independent platform checks). Full deployment verification remains open.
+**Next: [M14 · Make the demo a one-way consumer of Retcon](m14-decouple-demo.md).** Continue with M14.6 (verify both deployments and publish the evidence).
 
 M0–M13 are complete through [M13.6](m13-fold-sdk-into-mcp.md). The [maintenance track](maintenance-iteration.md) is also complete.
 

@@ -36,6 +36,12 @@ These screenshots use fictional sample data.
 
 ![Incident VIP-1042 with one open review comparing the original Standard tier, the mistaken VIP tier, and the current Plus tier.](docs/images/dashboard-incident.png)
 
+## Verify Retcon without the demo
+
+For a platform-only checkout, install the operator frontend with `(cd dashboard/web && npm ci)` and run `make check-platform`. Neither the demo package nor its sources are required. `make check-terraform-platform` validates six Terraform configurations. `make check-integration-platform` uses real temporary Spanner databases and requires [cloud preflight](infra/README.md#prerequisites--environment-variables).
+
+In a full checkout, `make check` runs `make check-platform` and `make check-demo-offline`, then `make check-repo` verifies a clean platform-only build from cached dependencies. **`make check-demo` is different:** it runs the paid Gemini acceptance suite. See the [test guide](e2e/README.md#running) for setup, the full Terraform and integration gates, and separate live verification.
+
 ## Where to go next
 
 - **Try the example:** [Run the support demo](demo/README.md#run-it) with Cloud Spanner and Gemini.

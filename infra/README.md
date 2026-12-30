@@ -87,13 +87,11 @@ Deploys the full Retcon control plane from digest-pinned container images (never
 
 ### Validating Terraform Locally
 
-```bash
-make check-terraform
-```
+For the standalone platform use `make check-terraform-platform`: two modules, two examples, `infra/terraform/live/build` and `infra/terraform/live/runtime`. `make check-terraform-demo` checks the two independent demo roots (`swarm-smoke` and `support-portal`) with the reusable Retcon module present. The full `make check-terraform` runs both sets in order. A missing required root fails the gate.
 
-Runs `terraform fmt -check -recursive` across `infra/terraform` and `demo/infra/terraform`, `terraform init -backend=false`, and `terraform validate` across all eight configurations (both modules, both examples, `infra/terraform/live/build`, `infra/terraform/live/runtime`, `demo/infra/terraform/live/swarm-smoke` and `demo/infra/terraform/live/support-portal`; requires network access for the HashiCorp provider registry).
+The targets run recursive `terraform fmt -check`, then `terraform init -backend=false` and `terraform validate` using a fresh temporary `TF_DATA_DIR` per root. Each temporary directory is cleaned up without reusing or overwriting existing `.terraform/` backend pointers. Provider downloads may require network access. Validation does not authorize an apply or verify a running deployment.
 
-Use a clean checkout for validation. A previously initialized root can still refer to its cached GCS backend, even with `-backend=false`. If validation tries to lock remote state, rerun the target with a clean copy of the same [Makefile](../Makefile) and tracked Terraform trees ([infra/terraform](terraform/) and [demo/infra/terraform](../demo/infra/terraform/), preserving relative paths) without cached `.terraform/` directories. Do not recreate a bucket or change live state just to validate the configuration.
+For offline wrapper checks use `make check-deploy-platform`, or `make check-deploy` for both trees. The [disposable checkout proof](../e2e/README.md#offline-checks) in `make check-repo` stages images and records a simulated preview only. Run `make check-integration-platform` against real temporary Spanner databases after project verification, and follow the isolated deployment procedure for live Cloud Run checks.
 
 ## Step 4: Building Images & Deploying (`deploy.sh` / `teardown.sh`)
 
@@ -401,7 +399,7 @@ export RETCON_MCP_DATABASE_ID="$RETCON_DATABASE" RETCON_MCP_DATABASE_ID_B="$RETC
 ./infra/deploy.sh --config "$manifest" --smoke-fixtures --plan-only
 ```
 
-5. **Reserve and deploy once.** After review, clear preview-only digest overrides and run `./infra/deploy.sh --config "$manifest" --smoke-fixtures --reserve-ownership`. This option is isolated-only and conflicts with `--plan-only` and `--incremental`. The wrapper checks the GCS prefix for absence, rejects collisions with sibling records, writes a `reserved` record and checks empty Terraform state before building. Review the actual plan and final digests; the full build may differ from the preview. The record becomes `active` before applying the first changes. It is not a success receipt.
+5. **Reserve and deploy once.** After review, clear preview-only digest overrides and run `./infra/deploy.sh --config "$manifest" --smoke-fixtures --reserve-ownership`. This option is isolated-only and conflicts with `--plan-only` and `--incremental`. Before building, the wrapper checks the GCS prefix for absence, rejects collisions with sibling records and writes a `reserved` record. After resolving the images and initializing Terraform, it verifies empty outputs and an empty `terraform state list` before planning. Review the actual plan and final digests; the full build may differ from the preview. The record becomes `active` before applying the first changes. It is not a success receipt.
 6. **Verify and repeat.** Check the serving Cloud Run revisions, traffic and executed guard image against immutable digests. Run [the runtime smoke suite](../e2e/README.md#runtime--make-smoke-deployed) with only this stack's outputs. The secondary MCP identity has database access only on B; both fixture callers have no Spanner roles. Preserve the operator's unbound negative test. Repeat the preview, then use `--incremental` instead of `--reserve-ownership` to confirm no changes, builds or applies. Keep the same `--config`, `--smoke-fixtures` and MCP IDs. Normal deployments use one MCP endpoint: omit the fixture flag and unset the secondary ID.
 
 #### Private ownership and cleanup

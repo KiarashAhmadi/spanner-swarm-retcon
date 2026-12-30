@@ -1453,3 +1453,94 @@ def test_portal_build_images_end_to_end(pi: Any, tmp_path: Path) -> None:
     os.symlink("/etc/hosts", repo / "demo/src/retcon_demo/portal/bad.py")
     pu, cu, _ = _run_build(repo, tmp_path, "uns", ["--images", "portal-backend", "--env"])
     assert pu.returncode == 1 and pu.stdout == "" and cu == []
+
+
+@pytest.mark.parametrize(
+    "legacy_rel",
+    [
+        "dashboard/Dockerfile.support",
+        "dashboard/cloudbuild.support.yaml",
+        "dashboard/web/support.html",
+        "dashboard/web/vite.support.config.ts",
+        "dashboard/web/dist-support/app.js",
+    ],
+)
+def test_platform_deploy_inputs_rejects_legacy_dashboard_support_files(
+    di: Any, tmp_path: Path, legacy_rel: str
+) -> None:
+    """Relocated M14.3 check: platform deploy_inputs.py rejects removed dashboard support files."""
+    repo = _make_repo(tmp_path / "repo")
+    target = repo / legacy_rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("legacy\n", encoding="utf-8")
+    with pytest.raises(di.InputError):
+        di.compute_image_specs(repo, ["dashboard"])
+
+
+def test_platform_build_and_inputs_reject_removed_portal_targets(di: Any, tmp_path: Path) -> None:
+    """Relocated M14.2 check: platform deploy_inputs.py and build-images.sh reject portal targets."""
+    real_dash = di.compute_image_specs(REPO_ROOT, ["dashboard"])["dashboard"]["files"]
+    assert not any(
+        f.endswith(
+            (
+                "Dockerfile.support",
+                "cloudbuild.support.yaml",
+                "support.html",
+                "vite.support.config.ts",
+            )
+        )
+        or "/src/support/" in f
+        for f in real_dash
+    )
+    repo = _make_repo(tmp_path / "repo", with_scripts=True)
+    for bad_img in ("portal-backend", "portal-web"):
+        with pytest.raises(di.InputError):
+            di.compute_image_specs(repo, [bad_img])
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(DEPLOY_INPUTS_SRC),
+                "fingerprint",
+                "--repo-root",
+                str(repo),
+                "--images",
+                bad_img,
+            ],
+            env=_clean_env(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2, (bad_img, proc.returncode, proc.stderr)
+
+    for idx, args in enumerate(
+        (
+            ["--with-portal", "--env"],
+            ["--portal-only", "--env"],
+            ["--images", "portal-backend", "--env"],
+            ["--images", "portal-web", "--env"],
+            ["--images", "mcp", "--with-portal"],
+            ["--images", "mcp", "--portal-only"],
+        )
+    ):
+        bd, ld = tmp_path / f"pbin-{idx}", tmp_path / f"plog-{idx}"
+        _write_fake_gcloud(bd, ld)
+        env = _clean_env(
+            tmp_path,
+            {
+                "PATH": f"{bd}:{os.environ.get('PATH', '')}",
+                "RETCON_SPANNER_PROJECT": "test-proj",
+                "RETCON_IMAGE_TAG": "abc1234",
+            },
+        )
+        proc = subprocess.run(
+            [str(repo / "infra/build-images.sh"), *args],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        cf = ld / "calls.jsonl"
+        calls = [json.loads(ln) for ln in cf.read_text().splitlines() if ln] if cf.exists() else []
+        assert proc.returncode == 2 and calls == [], (args, proc.returncode, proc.stderr)

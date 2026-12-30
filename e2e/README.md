@@ -34,27 +34,34 @@ The integration and deployed suites exercise `retcon-mcp`, the support swarm and
 
 ## Running
 
-Run from the repository root with Go, `uv`, Node.js/npm and Terraform. Install both frontends from their own lockfiles. Run `make check` before each commit; use all three gates for implementation changes:
+Run from the repository root with Git, GNU Make, Bash, Go, Python, `uv` and Node.js/npm. **Use the full gates for implementation changes.** Platform targets also work without `demo/` or `repo_checks/`. The demo consumes platform tools, so its checks need the platform source. Each gate fails when required directories are missing rather than skipping a suite.
+
+| Scope | Offline checks | Terraform validation | Real Spanner integration |
+| :--- | :--- | :--- | :--- |
+| Full checkout | `make check` | `make check-terraform` | `make check-integration` |
+| Platform | `make check-platform` | `make check-terraform-platform` | `make check-integration-platform` |
+| Demo | `make check-demo-offline` | `make check-terraform-demo` | `make check-integration-demo` |
+
+### Offline checks
+
+Install each frontend from its own lockfile. The platform target only needs the operator frontend. For the full checkout:
 
 ```bash
 (cd dashboard/web && npm ci)
 (cd demo/portal/web && npm ci)
-
-# Offline checks, including independent operator and portal Go and frontend builds
 make check
-# Or run independent offline groups concurrently (no shared writes):
-make -j2 check
-
-# Validate all eight Terraform configurations (requires provider download access)
-make check-terraform
-
-# After the cloud preflight below: three sequential phases, even under -j
-make check-integration
 ```
 
-**Cloud preflight:** Follow the [project and backend checks](../infra/README.md#prerequisites--environment-variables) first. Integration requires Application Default Credentials and exported `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE` for the verified Enterprise instance. `withdb` supplies temporary databases and drops them on exit; do not point pytest at an existing database. No emulator or local Docker is used.
+Run `make check` before every commit. `make -j2 check` can run platform and demo checks in parallel; both must finish before `make check-repo` starts. The latter runs two steps:
 
-Focused iteration targets reuse the same recipes but do not replace full gates. Avoid running `check-portal` or `check-deploy` concurrently with `check-python` under `-j`:
+1. `make check-repo-tests` runs Ruff and the Markdown, import and [platform boundary tests](../repo_checks/test_platform_boundary.py). The tests reject reverse imports even in disabled branches, workload paths and build rules, and verify that missing required trees stop the gates before tool execution.
+2. [verify_platform_checkout.py](../repo_checks/verify_platform_checkout.py) creates a disposable Git tree from current source, including uncommitted edits and unignored additions. It excludes the demo, repository checks, prior virtual environments and build outputs, and known private files such as `.env` and Terraform variable files. It clears inherited Python paths, Git and Make settings and cloud variables, installs dependencies from caches, verifies `retcon_demo` cannot be imported, collects MCP and end-to-end tests and runs `make check-platform` without recursing into full gates. It stages exactly `controlplane`, `dashboard` and `mcp`, then records a two-database `--plan-only` preview using stand-ins for cloud commands. It makes no real cloud calls and checks that no ownership directory is created. This is not a real Terraform plan or a deployment test.
+
+**Cache prerequisites.** The disposable check uses `uv sync --offline` in `mcp/` and `e2e/`, `npm ci --offline` in `dashboard/web/`, the local Go toolchain and `GOPROXY=file://<GOMODCACHE>/cache/download` when available (otherwise `off`, no network fallback). Have the dependencies and pinned Go tools cached first. If a package is missing, populate the caches during dependency setup: run `uv sync` in each Python project, `npm ci` in the web projects and `make check-platform` with dependency access. Then rerun the full check. An existing virtual environment or installed frontend alone cannot supply a missing cache entry.
+
+### Focused offline checks
+
+These reuse the full recipes but do not replace the gates. Avoid running `check-portal` or `check-deploy` concurrently with `check-python` under `-j`:
 
 ```bash
 make check-dashboard           # Operator Go checks + check-web
@@ -65,12 +72,27 @@ make check-portal-web          # Portal build and Vitest, then disposable TypeSc
 make check-portal              # Ruff in demo/ + demo/tests/test_portal_offline.py
 make check-python              # All offline Python checks, including both sets of deployment helpers and tests
 make check-deploy              # Both shell groups, ruff on helpers/tests, offline deploy suites in e2e/ and demo/ (not test_deployed*.py)
-make check-integration-core    # Phase 1: Go (-p 1), mcp/, core e2e/ on --secondary generic fixture
-make check-integration-demo    # Phase 2: demo/ swarm integration including multi-run isolation
-make check-integration-portal  # Phase 3: demo/ portal_integration on layered portal fixture
+make check-repo-tests          # Repository tests only, without the disposable checkout
+make check-repo                # Repository tests followed by the disposable platform proof
 ```
 
 `make check-portal-web` requires both sets of `node_modules`. After testing the portal, it introduces a type error in a disposable copy, verifies the portal typecheck fails and confirms the operator still builds. [Deployment tests](../demo/tests/test_deploy_inputs.py) also break portal Go and staging inputs in a disposable fixture and verify the operator still builds and stages independently. Neither app imports the other.
+
+`make check-python` runs `check-python-platform`, `check-python-demo` and `check-repo-tests` in sequence, not the disposable proof. For one side's deployment checks use `make check-deploy-platform` or `make check-deploy-demo`.
+
+### Terraform validation
+
+`make check-terraform` validates six platform configurations followed by two demo roots. It requires Terraform and provider download access. Each root gets a fresh temporary `TF_DATA_DIR` for backend-disabled initialization and validation. This does not apply infrastructure. See the [Terraform guide](../infra/README.md#validating-terraform-locally).
+
+### Real Spanner integration
+
+Follow the [project and backend checks](../infra/README.md#prerequisites--environment-variables) first. Integration needs Application Default Credentials and exported `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE` for the verified Enterprise instance. `withdb` supplies temporary databases and drops them on exit; do not point pytest at an existing database. No emulator or local Docker is used.
+
+`make check-integration` runs the following phases serially, even under `-j`. `make check-integration-demo` runs phases 2 and 3 in that order.
+
+1. `make check-integration-platform` — Go (`-p 1`), `mcp/` and `e2e/` on the generic fixture with `--secondary`.
+2. `make check-integration-swarm` — scripted swarm and multi-run isolation on the swarm fixture.
+3. `make check-integration-portal` — `portal_integration` on the layered portal fixture.
 
 For the five M5.2 acceptance checks, `make check-demo` uses a fresh temporary database and **paid** Vertex AI Gemini calls. It requires Vertex AI access in the same verified project, not a deployed stack.
 

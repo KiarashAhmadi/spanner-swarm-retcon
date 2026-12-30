@@ -908,12 +908,12 @@ def test_workflow_validators_and_hardening(plan_mod: Any, tmp_path: Path) -> Non
     of.write_text(json.dumps({"BadKey": {"value": "x"}}), encoding="utf-8")
     assert plan_mod.main(["read-outputs", str(of), "BadKey"]) == 2
 
-    # Platform deploy_plan.py rejects portal-only subcommands and non-runtime --stack with exit 2.
+    # Platform deploy_plan.py rejects unknown subcommands and non-runtime --stack with exit 2.
     plan_py = str(INFRA_DIR / "deploy_plan.py")
     for argv in (
-        ["catalog-marker", "read"],
-        ["catalog-decide"],
-        ["invoke-seed"],
+        ["unknown-subcmd", "read"],
+        ["extra-subcmd"],
+        ["invalid-action"],
         ["inspect-live", "--stack", "foreign-stack", "--outputs-file", str(of)],
         ["resolve-preview", "--stack", "foreign-stack", "--outputs-file", str(of)],
         ["validate-images", "--stack", "foreign-stack"],
@@ -1786,9 +1786,9 @@ def test_workflow_runtime_isolated_state_and_smoke_b(harness: DeployHarness) -> 
 
 
 def test_i12_standalone_runtime_without_demo_tree(tmp_path: Path, repo_template: Path) -> None:
-    """I12 (preview) + workflow: runtime works without demo/; no external stack root is read."""
+    """I12 (preview) + workflow: runtime works standalone; no external stack root is read."""
     h = DeployHarness(tmp_path, repo_template)
-    assert not (h.repo / "demo").exists()
+    assert not (h.repo / "external-workload").exists()
     # Lingering unrelated Terraform dir (even with a broken symlink) must never be read or touched.
     stale_dir = h.repo / "infra/terraform/live/unrelated-stack"
     (stale_dir / ".terraform").mkdir(parents=True)
@@ -1801,7 +1801,9 @@ def test_i12_standalone_runtime_without_demo_tree(tmp_path: Path, repo_template:
                     str(h.repo / "infra/terraform/live/build"),
                     str(h.repo / "infra/terraform/live/runtime"),
                 }, c["args"]
-            assert not any("demo" in a or "unrelated-stack" in a for a in c["args"]), c["args"]
+            assert not any("external-workload" in a or "unrelated-stack" in a for a in c["args"]), (
+                c["args"]
+            )
 
     # Read-only --plan-only preview (default and explicit --config).
     h.update(buckets={BUCKET: True}, outputs={"runtime": _rt_outs("a")})
@@ -1839,7 +1841,7 @@ def test_i12_standalone_runtime_without_demo_tree(tmp_path: Path, repo_template:
     assert len(_tf(cmds, "apply", "runtime")) == 1
     _assert_only_platform_roots(cmds)
 
-    # Teardown works without demo/.
+    # Teardown works without an external workload tree.
     proc, cmds = h.run("infra/teardown.sh", "--yes", "--runtime-only", env=_rt_env())
     assert proc.returncode == 0, proc.stderr
     assert len(_tf(cmds, "destroy", "runtime")) == 1 and _tf(cmds, "destroy", "build") == []

@@ -117,7 +117,11 @@ make check-demo
 
 The harness creates a temporary database, installs the core and demo schemas, and loads just the two demo queries from the [demo manifest](infra/support-swarm.example.yaml). It starts a local coordinator and loopback `retcon-mcp`, verifies the query tools, plays the story, prints the measurements, and drops the database even on failure. You do not need a running deployment or a separate `retcon apply`.
 
-For a scripted integration run without Gemini, use `make check-integration-demo` instead. It still uses real Spanner and includes [multi-run isolation](tests/test_multi_run_isolation.py), but does not run the five paid acceptance checks. Offline [metrics](tests/test_metrics_offline.py) and [manifest and named-query checks](tests/test_manifests.py) run under `make check`.
+To check the demo without paying for Gemini:
+
+- `make check-demo-offline` runs the demo Python, portal app and shell checks, including [metrics](tests/test_metrics_offline.py) and [manifest and named-query checks](tests/test_manifests.py). It needs platform sources and both [frontend installs](../e2e/README.md#running), not a cloud deployment.
+- `make check-integration-swarm` runs the scripted swarm and [multi-run isolation](tests/test_multi_run_isolation.py) on real temporary Spanner databases. `make check-integration-demo` runs that phase and then `make check-integration-portal` serially. Neither runs the five paid M5.2 checks.
+- `make check-terraform-demo` validates the two demo roots separately. It needs the reusable Retcon module and provider access, but deploys nothing.
 
 ### Verify a deployed swarm
 
