@@ -6,7 +6,7 @@ Milestone files preserve the original acceptance criteria, paths and verificatio
 
 ## Current scope
 
-| Milestone | What changed | Upgrade guidance |
+| Milestone | What changed | Historical runbooks |
 | :--- | :--- | :--- |
 | [M13 · Tracked access](m13-fold-sdk-into-mcp.md) | `retcon-mcp` is the only tracked gateway for `AGENT`, `IMPORT` and `HUMAN` callers. The Python engine is private to the server; there is no standalone SDK (D38). | [Migrate callers and portal writers](../infra/README.md#folding-the-sdk-into-mcp-m13-cutover-runbook) |
 | [M12 · Drift removal](m12-remove-drift-detector.md) | Recovery uses committed lineage and Spanner version history, not a Change Stream. Retcon does not monitor untracked direct writes (D36–D37). | [Retire the detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook) |

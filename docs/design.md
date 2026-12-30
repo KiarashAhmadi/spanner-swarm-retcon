@@ -115,7 +115,7 @@ Replaying an incoming handoff causes an agent to run again against current datab
 - **Missing rows.** `retcon-mcp` records query scopes in `retcon.StepScopes`, but containment and the commit check do not yet use them to infer dependencies on absent results (deferred in M2.4). Messages exchanged outside tracked channels are also invisible.
 - **History and retention.** The schema configures seven days of MVCC row versions (`version_retention_period = '7d'`). Expired versions route to `RETENTION_EXPIRED` human review; forensic replay (M5.3) remains deferred.
 
-See the [milestone index](../tasks/README.md) for upgrade paths and deferred work. The [invariants](invariants.md) link each guarantee to its tests; the [contracts](contracts.md) specify the schema and APIs.
+See the [milestone index](../tasks/README.md) for current scope and deferred work. The [invariants](invariants.md) link each guarantee to its tests; the [contracts](contracts.md) specify the schema and APIs.
 
 ## 8. Support swarm acceptance checks
 

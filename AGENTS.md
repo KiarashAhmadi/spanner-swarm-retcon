@@ -35,6 +35,7 @@ Status: M0–M13 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.
 
 ## Rules
 
+- **No backward compatibility (D39).** Retcon is a prototype. When changing a contract, update all affected components, tests, and docs together. Do not keep old interfaces, add compatibility shims, or maintain upgrade paths solely for earlier revisions.
 - Preserve all invariants in [docs/invariants.md](docs/invariants.md); never weaken a check to make a test pass.
 - `schema/` is the only contract shared between Go and Python (D4). Any schema change must update [schema/README.md](schema/README.md) and both sides in the same commit.
 - Never answer items in [docs/open-questions.md](docs/open-questions.md) yourself; ask the owner, then move answered items to [docs/decisions.md](docs/decisions.md).

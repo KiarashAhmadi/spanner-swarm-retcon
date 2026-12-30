@@ -1,6 +1,6 @@
 # Retcon: You can't PITR a hallucination
 
-> **Note:** This is not an official Google product and is not ready for production use. It is a proof of concept (PoC) that can be used for further development.
+> **Note:** Retcon is a work-in-progress prototype, not an official Google product. It is not ready for production use and does not maintain backward compatibility.
 
 Retcon helps AI agents that share a Google Cloud Spanner database recover from mistakes. You can undo a bad decision and the changes it caused without stopping unrelated work.
 
@@ -35,14 +35,6 @@ These screenshots use fictional sample data.
 **Review a conflict.** The customer started on Standard. The agent changed the tier to VIP, then someone changed it again to Plus. The dashboard shows all three values so a reviewer can decide whether to keep Plus or restore Standard.
 
 ![Incident VIP-1042 with one open review comparing the original Standard tier, the mistaken VIP tier, and the current Plus tier.](docs/images/dashboard-incident.png)
-
-## Upgrading an existing installation
-
-The latest completed milestone is [M13.6](tasks/m13-fold-sdk-into-mcp.md). If you’re coming from an older checkout, follow the applicable runbooks in order:
-
-- **[M11: External actions](infra/README.md#removing-external-actions-m11-cutover-runbook).** Reconcile pending actions before retiring escrow and the dispatcher. Applications now handle external effects.
-- **[M12: Drift detector](infra/README.md#removing-the-drift-detector-m12-cutover-runbook).** Recovery no longer requires a Change Stream. Direct writes outside Retcon aren’t monitored. Check for other subscribers before removing a legacy stream.
-- **[M13: Tracked access](infra/README.md#folding-the-sdk-into-mcp-m13-cutover-runbook).** Move agents, imports, and human edits that need lineage to `retcon-mcp`. The standalone Python SDK is gone. This change requires no Spanner data migration.
 
 ## Where to go next
 
