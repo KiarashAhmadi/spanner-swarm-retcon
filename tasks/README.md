@@ -15,6 +15,10 @@ Milestone files preserve the original acceptance criteria, paths and verificatio
 | [M12 · Drift removal](m12-remove-drift-detector.md) | Recovery uses committed lineage and Spanner version history, not a Change Stream. Retcon does not monitor untracked direct writes (D36–D37). | [Retire the detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook) |
 | [M11 · External action removal](m11-remove-external-actions.md) | Retcon repairs tracked rows and manages internal handoffs. Applications own external delivery and compensation. Escrow, the Dispatcher and I9 were retired (D34–D35). | [Reconcile legacy actions](../infra/README.md#removing-external-actions-m11-cutover-runbook) |
 
+## Planned after M14
+
+[M15 · Make verification proportional to the change](m15-faster-verification.md) — replace blanket per-commit gates with fast, targeted checks. Run expensive integration and deployment checks once per affected candidate.
+
 ## Deferred and closed work
 
 These three tasks remain **deferred** under [D13](../docs/decisions.md). Do not start them without a scope change.
