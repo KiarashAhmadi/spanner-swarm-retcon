@@ -1,6 +1,8 @@
 # Task Backlog
 
-**M0–M13 are complete through [M13.6](m13-fold-sdk-into-mcp.md).** The [maintenance track](maintenance-iteration.md) is also complete. No unblocked tasks remain.
+**Next: [M14 · Make the demo a one-way consumer of Retcon](m14-decouple-demo.md).** Start with M14.1 (independent platform test clients and fixtures). The milestone is planned, not implemented.
+
+M0–M13 are complete through [M13.6](m13-fold-sdk-into-mcp.md). The [maintenance track](maintenance-iteration.md) is also complete.
 
 Milestone files preserve the original acceptance criteria, paths and verification results. A checked box means the task was delivered at that point, not that every feature still ships. For current behavior, start with the [design](../docs/design.md), [contracts](../docs/contracts.md) and [invariants](../docs/invariants.md).
 
