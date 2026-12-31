@@ -20,9 +20,9 @@ Agents and trusted backend writers use [Retcon’s Model Context Protocol (MCP) 
 
 ![Recovery flowchart: flag a mistake, contain affected work, repair records or request human review, then optionally replay tasks.](docs/images/recovery.png)
 
-In the [support demo](demo/README.md), Retcon deleted two newly inserted refund rows, merged the third (restoring its amount and status while keeping a rep’s independent review note), cancelled the pending handoff, and left an overlapping customer edit for human review while unrelated agents kept working. Retcon recovers agent state in Spanner; applications own external payments and side effects.
+In the [support demo](demo/README.md), you start this incident yourself and recover from it in the dashboard. Retcon deletes the refund requests the agents created, restores the rows they changed, cancels the handoff still waiting in the queue, and leaves a support rep’s overlapping edit to the customer record for a person to review. Unrelated cases keep moving. Retcon recovers agent state in Spanner; applications own external payments and side effects.
 
-[See the measured results](docs/demo-details.md#results) · [View the architecture diagram](docs/images/architecture.png)
+[Walk through the incident](docs/demo-details.md#run-the-vip-incident) · [View the architecture diagram](docs/images/architecture.png)
 
 ## Inside the dashboard
 

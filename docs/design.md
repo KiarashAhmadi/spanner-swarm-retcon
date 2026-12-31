@@ -162,4 +162,4 @@ The [invariants](invariants.md) list the guarantees and how each is enforced. Th
 
 ## 9. See it run
 
-The [support swarm demo](../demo/README.md) runs the VIP incident on real Cloud Spanner with Gemini agents, and the Cloud Support Portal lets you drive it interactively. [docs/demo-details.md](demo-details.md) has the scenario and measured results; [docs/demo-portal.md](demo-portal.md) describes the portal's internals.
+The [support swarm demo](../demo/README.md) runs the VIP incident on real Cloud Spanner with Gemini agents, and the Cloud Support Portal lets you drive it interactively. [docs/demo-details.md](demo-details.md) has the scenario and the walkthroughs; [docs/demo-portal.md](demo-portal.md) describes the portal's internals.
