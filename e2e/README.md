@@ -2,6 +2,10 @@
 
 The integration and deployed suites exercise `retcon-mcp`, the support swarm and the Go control plane against real Cloud Spanner. All tracked turns, including `HUMAN` and `IMPORT`, go through MCP. Direct Spanner access is limited to inspection, fixture/control setup and deliberately untracked edits. Offline tests require no cloud credentials.
 
+## Everyday verification
+
+[Active policy](../AGENTS.md#definition-of-done): demonstrate the task once on the [persistent dev stack](../demo/infra/README.md#persistent-development-stack). For a portal edit, try the live interaction; for a recovery fix, reproduce the incident and inspect the affected and unaffected records. Record the candidate, action, expected result and observation. Use a focused local check or disposable fixture for behavior unavailable there. Docs stay offline. The suites below are optional during [M15](../tasks/m15-faster-verification.md), not commit or release requirements.
+
 ## Test Suites
 
 `retcon-e2e` installs and collects tests without the demo package. Its [test-only HTTP client](src/retcon_e2e/mcp_client.py) uses public MCP tools on loopback and Cloud Run. Demo tests use [their own client](../demo/src/retcon_demo/portal/mcp_client.py) and may reuse the generic test harness. Runtime deployment tests run without the demo tree. Full repository checks also require the separate portal suite.
@@ -33,7 +37,7 @@ The integration and deployed suites exercise `retcon-mcp`, the support swarm and
 
 ## Running
 
-Run from the repository root with Git, GNU Make, Bash, Go, Python, `uv` and Node.js/npm. **Use the full gates for implementation changes.** Platform targets also work without `demo/`. The demo consumes platform tools, so its checks need the platform source. Each gate fails when required directories are missing rather than skipping a suite.
+Run from the repository root with Git, GNU Make, Bash, Go, Python, `uv` and Node.js/npm. Platform targets also work without `demo/`. The demo consumes platform tools, so its checks need the platform source. Each gate fails when required directories are missing rather than skipping a suite.
 
 | Scope | Offline checks | Terraform validation | Real Spanner integration |
 | :--- | :--- | :--- | :--- |
@@ -51,11 +55,11 @@ Install each frontend from its own lockfile. The platform target only needs the 
 make check
 ```
 
-Run `make check` before every commit. `make -j2 check` can run the platform and demo checks in parallel.
+`make -j2 check` can run the platform and demo checks in parallel.
 
 ### Focused offline checks
 
-These reuse the full recipes but do not replace the gates. Avoid running `check-portal` or `check-deploy` concurrently with `check-python` under `-j`:
+Select only useful checks. Avoid running `check-portal` or `check-deploy` concurrently with `check-python` under `-j`:
 
 ```bash
 make check-dashboard           # Operator Go checks + check-web
@@ -90,7 +94,7 @@ For the five M5.2 acceptance checks, `make check-demo` uses a fresh temporary da
 
 ## Deployed smoke tests
 
-These targets **mutate live data** but do not provision or drop databases. Use separate shells for the standalone runtime, swarm fixture and portal. A skipped check is not a pass. Use only [isolated run-owned stacks](../infra/README.md#isolated-run-owned-verification-stacks-m132m136). Verify serving revisions against the built digests before testing. Keep all credentials and tokens private.
+These targets **mutate live data** but do not provision or drop databases. Use separate shells for the standalone runtime, swarm fixture and portal. A skipped check is not a pass. Use the dedicated dev stack for the portal and [isolated run-owned stacks](../infra/README.md#isolated-run-owned-verification-stacks-m132m136) for other topologies. Verify serving revisions against the built digests before testing. Keep all credentials and tokens private.
 
 For the runtime and portal, read outputs with the wrapper's root-specific `TF_DATA_DIR`, not the default workspace. The runtime and portal roots live in separate trees (`infra/terraform/live/runtime` and `demo/infra/terraform/live/support-portal`), while `deploy_tf_data_dir` still keys on the root name (`runtime` or `support-portal`). In the same shell with the verified bucket and isolated `RETCON_TFSTATE_PREFIX`, set `root` to `runtime` or `support-portal` as appropriate:
 
@@ -128,13 +132,13 @@ The tests mint service-account tokens for the respective MCP audiences. If the o
 
 Use the [single-database swarm fixture](../demo/infra/README.md#isolated-swarm-smoke-fixture), not the runtime above. Read its [outputs](../demo/infra/terraform/live/swarm-smoke/outputs.tf) with the same backend and root-specific `TF_DATA_DIR` used for its reviewed apply. Export the verified `RETCON_SPANNER_PROJECT`. Map this stack's `spanner_instance`, `spanner_database`, `coordinator_url` and `mcp_url` outputs to `RETCON_SPANNER_INSTANCE`, `RETCON_DATABASE`, `RETCON_COORDINATOR_URL` and `RETCON_MCP_URL` respectively. Supply a fresh coordinator `RETCON_ID_TOKEN`. Set **`RETCON_SMOKE_DEMO_EMAIL`** from `smoke_demo_email` (required; no fallback). Use an authorized invoker with permission to mint an ID token for that caller and MCP audience.
 
-- `make smoke-demo-scripted` is required for deployment verification. Only model decisions are scripted; Gemini generation and embedding calls are blocked. The test still checks containment under 1,000 ms, healthy traffic, queued handoff cancellation, surgical undo, merge and review.
+- `make smoke-demo-scripted` exercises the swarm without paid calls. Only model decisions are scripted; Gemini generation and embedding calls are blocked. The test still checks containment under 1,000 ms, healthy traffic, queued handoff cancellation, surgical undo, merge and review.
 - `RETCON_DEMO_ALLOW_PAID=true make smoke-demo-gemini` is a separate paid opt-in, requiring Vertex AI. Without opt-in it skips. It requires real generation and embedding calls and never substitutes the scripted client.
 
 ### Portal — `make smoke-support-portal`
 
-From the isolated portal [outputs](../demo/infra/terraform/live/support-portal/outputs.tf), export `PORTAL_CONTROLLER_URL` (`controller_url`), `PORTAL_COORDINATOR_URL` (`coordinator_url`) and optionally `PORTAL_WEB_URL` (`portal_web_url`) for the IAP check. Set `PORTAL_DATABASE_ID` to the run-owned `RETCON_PORTAL_DATABASE` and check that it matches `spanner_database`. Verify the URLs independently: the test uses them to select services and does not enforce a database ID match.
+From the isolated portal [outputs](../demo/infra/terraform/live/support-portal/outputs.tf), export `PORTAL_CONTROLLER_URL` (`controller_url`), `PORTAL_COORDINATOR_URL` (`coordinator_url`) and optionally `PORTAL_WEB_URL` (`portal_web_url`) for the IAP check. Set `PORTAL_DATABASE_ID` to the verified, owned `RETCON_PORTAL_DATABASE` and check that it matches `spanner_database`. Verify the URLs independently: the test uses them to select services and does not enforce a database ID match.
 
 - Set `PORTAL_IMPERSONATE_SA` to `web_service_account_email` for desk operations and internal-route rejection checks. Use the isolated deployment opt-in `PORTAL_ALLOW_WEB_IMPERSONATION=true` to grant the deployer impersonation rights.
 - To check successful reconcile, supply `PORTAL_SCHEDULER_IMPERSONATE_SA` (`scheduler_service_account_email`) with appropriate impersonation rights. For idempotent seed verification use the allowlisted `PORTAL_SEED_IMPERSONATE_SA` or set `PORTAL_TEST_CHECK_SEED=true` as the authorized deployer. Without any of these identity or seed settings, the internal authorization test skips.
-- With intake enabled and the queue running, use `PORTAL_TEST_ALLOW_PAID=true make smoke-support-portal` for the real-Gemini case. Without this opt-in that test skips; an unpaid run does not verify the full flow.
+- With intake enabled and the queue running, use `PORTAL_TEST_ALLOW_PAID=true make smoke-support-portal` for the real-Gemini case. D43 permits this small budgeted case when the changed behavior needs it. Without the flag that test skips; an unpaid run does not verify the full flow.

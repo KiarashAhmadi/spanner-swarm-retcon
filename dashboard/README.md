@@ -89,7 +89,7 @@ make check-dashboard  # Operator Go checks plus make check-web (typecheck, Vite 
 
 This binary serves only the operator application. The [Cloud Support Portal](../demo/README.md#cloud-support-portal-m10) has its own proxy, dependencies, tests and UI. A change to one does not update the other.
 
-For auth or proxy fixes, review both copies of `auth.go`, `config.go` and `server.go` and add regression tests in each affected app. Check IAP signature and audience validation, outbound OIDC audience, credential stripping and denied requests in both. Keep actor stamping and both trigger refusals here; verify role, CSRF and route enforcement in the portal. In a full checkout install each frontend's dependencies separately, then run `make check-dashboard check-portal-app` before the full gates. See the [test guide](../e2e/README.md#running).
+For auth or proxy fixes, review both copies of `auth.go`, `config.go` and `server.go` and demonstrate the fix in each affected app. Check IAP signature and audience validation, outbound OIDC audience, credential stripping and denied requests in both. Keep actor stamping and both trigger refusals here; verify role, CSRF and route enforcement in the portal. The combined `make check-dashboard check-portal-app` is optional and requires both frontend installs. See the [test guide](../e2e/README.md#running).
 
 ## Container Build
 

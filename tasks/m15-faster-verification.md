@@ -1,76 +1,52 @@
-# M15 — Make verification proportional to the change
+# M15 — Keep Retcon and the demo live on main
 
-**Proposal, not yet active.** Replace the blanket gates in [AGENTS.md](../AGENTS.md) and the [testing contract](../docs/contracts.md#13-testing-conventions) only after owner approval and validation. Until then the current rules apply, including to M15 itself.
+**Policy active; tooling and cleanup pending.** [D43](../docs/decisions.md) and [AGENTS.md](../AGENTS.md) apply now, including to M15. The first deployable task establishes the environment. Until the workflow is automated, use the [portal runbook](../demo/infra/README.md#persistent-development-stack). This policy change alone does not provision anything.
 
-**Goal:** Get feedback on the code being edited in seconds. A routine commit needs one focused offline check. Finish the task by running only the additional checks justified by the combined change. Keep the full suites intact.
+**Goal:** Change one thing, deploy only what changed, and show it working once. Leave a usable Retcon dashboard and Cloud Support Portal running on the latest deployable contents of pushed `main`. M14 spent about 143 minutes on repeated real-Spanner runs, including a roughly 17-minute recovery pass for a teardown change. Stop paying that cost for unrelated work.
 
-**Where the time goes:** M14 spent about 143 minutes on real Spanner across six full runs, two platform runs and an extra core end-to-end pass. On [two recorded candidates](m14-decouple-demo.md#revisions-and-gates), the platform phase alone took 946 of 1,063 seconds and 936 of 1,065 seconds. The second change fixed an IAP path in a teardown plan. It needed wrapper regressions and a verified teardown, not another 17-minute recovery run.
+## Working agreement
 
-## Proposed developer workflow
-
-| When | What to do | What not to repeat |
-| :--- | :--- | :--- |
-| While editing | Run the failing test, package or app directly. | No mandatory sequence after each edit. |
-| Before committing | `make check-changed` runs the affected offline checks and prints any work deferred to completion. | No cloud calls, provider downloads, unrelated installs or full-suite prerequisite. |
-| At task completion | `make check-plan BASE=<task-start-sha>` reports the cumulative requirements. Run the listed checks not already satisfied on this candidate. | No automatic `make check` after focused checks. No integration run per intermediate commit. |
-
-Both targets are proposed. `check-plan` is read-only: it explains selections and omissions, never provisions resources and never counts as a test pass. Capture the last verified revision **before** starting work; `HEAD~1` or a moving `origin/main` can miss earlier commits on `main`.
-
-## Minimum required coverage
-
-Combine matching rows. A broader suite satisfies its subsets; run each check once. **None** means the commit checks are sufficient, not that the task needs a second offline pass.
-
-| Change | Before commit (offline) | Additional work at completion |
-| :--- | :--- | :--- |
-| Documentation only | Check the changed text for whitespace errors. | None. No installs, link crawler or builds. |
-| Presentation, styles or assets in one app | That app's `npm run build` (includes typecheck) and `npm test`. | None. No other app or disposable isolation build. |
-| Isolated unit test or package-local logic with no external behavior change | Format/lint the affected code and run the relevant test file or package, building as needed. | None. No module-wide analysis for a test-only edit. |
-| Dependency, packaging or build boundary | Build and test affected consumers; run affected module checks, including Go analysis where applicable. | Run the two-app isolation proof if app independence could change. Test changed image staging or rollout as below. |
-| Proxy auth, headers or routing | Build and regression-test **both** Go proxies (D42). | Verify affected live routes if deployed behavior changes. |
-| Deployment scripts or image staging | Syntax-check affected scripts and run the relevant wrapper lint and tests. Shared helpers require both consumers. | Exercise changed build, rollout or teardown behavior on isolated infrastructure. No recovery suite for wrapper-only changes. |
-| Terraform | Format-check changed Terraform and run affected offline contract tests. | Backend-disabled validation of changed roots and all consumers of changed modules. Verify changed deployed behavior on the affected stack only. |
-| Database query, MCP operation, workload or integration fixture | Affected package and [invariant regressions](../docs/invariants.md). | Run the affected real-Spanner suites, including consumers of changed fixtures or behavior. |
-| Shared schema, commit gate, containment, recovery semantics or cross-component contract | Affected offline and contract tests. | Full `make check` and `make check-integration` once on the combined candidate. Terraform and deployment checks only if independently triggered. |
-
-**Examples:** A portal CSS edit must work without the dashboard installed. A change to the swarm fixture needs both swarm and portal integration because the portal layers its schema on that fixture. A one-root portal Terraform edit does not validate all eight configurations. A docs-only last commit does not erase a commit-gate change earlier in the task.
-
-## Selection and safety rules
-
-- **Use one small, reviewable mapping.** Prefer existing Make targets and whole affected suites. Split a target only when it pulls in unrelated work. For example, separate the portal's own build/tests from the disposable two-app proof. Do not run `check-deploy` after Python and shell checks that already covered it.
-- **Inspect the whole change.** Before commit include staged, unstaged and non-ignored untracked files; at completion also include committed changes since `BASE`. Include deletions and both sides of renames. Never credit a working-tree pass to a different staged snapshot. Treat shared helpers, lockfiles, test setup and fixture changes as inputs to their consumers, not isolated test edits.
-- **Widen on uncertainty.** A path alone cannot prove a behavior change is low risk. Allow adding coverage, not suppressing required checks. For unknown scope, show the conservative checks and why. An invalid base, missing suite, empty required test selection or failed command must not produce a pass. Block completion if required evidence is unavailable.
-- **Reuse evidence within a task, not across tasks.** Record the successful command and candidate. Rerun only checks whose source, dependencies, tests, fixtures, command or environment changed. A prose follow-up does not invalidate runtime results. If unsure, rerun. No persistent results cache, new CI, scheduled jobs or separate repository-wide check suite.
-- **Keep existing safeguards.** Preserve named invariants and both commit/quarantine orderings. Keep real-Spanner phases serial with run-owned `withdb` databases and cleanup on failure. Follow the [cloud rules](../AGENTS.md) for project verification, isolated ownership, reviewed plans, immutable Cloud Run revisions and cleanup. No local Docker. Paid Gemini stays opt-in. Full offline, Terraform and integration gates remain available on demand and required for release verification.
-
-## Acceptance and rollout
-
-Measure end-to-end wall time, including selection, on the same machine with warm dependencies. Report the median of three runs per example, the commands run and any deferred checks. Do not count a dry run as measured execution.
-
-| Example | Target |
+| Change across the whole task | Enough to finish |
 | :--- | :--- |
-| Docs only | ≤10 seconds, no toolchain setup |
-| Operator UI, portal UI, isolated unit test (each measured separately) | ≤60 seconds each, no cloud resources |
-| Five commits touching one integration-dependent subsystem | Zero required Spanner runs before completion; one affected pass on the final candidate |
-| M14 historical replay | ≥80% less required Spanner time than the six full runs |
+| Documentation only | Review the changed text offline. No cloud status check, deployment or test suite. |
+| Portal or dashboard UI | Update the affected service and demonstrate the changed interaction through its live URL. No unrelated build or model call. |
+| Core behavior, including schema, commit gate or recovery | Exercise the changed path on the dev stack. For example, quarantine a read before commit and observe the rejection and absence of writes. A focused live result is sufficient. |
+| Non-deployed tools or behavior the portal cannot show | Use a focused local check (for example, a CLI invocation or a rejected unsafe plan). For standalone deployment, multi-database or swarm behavior that needs its own topology, use a disposable fixture and clean it up. |
+| Mixed changes | Cover each changed behavior, sharing a scenario where possible. A final docs commit does not erase pending deployment work. |
 
-For the replay, plan each diff against its parent: M14.1–M14.5 (`5b9771f`, `20d4071`, `f7c64c2`, `d9f3529`, `d7ceee5`) and the empty-state fix (`90a6e20`). Publish per-diff selections and timing sources. Compare selected seconds with **six full runs**, not the 143-minute total including extra passes. Use recorded phase timings; label estimates and gaps explicitly. Do not drop required coverage to meet the budget.
+No per-commit checks, automatic deployment on push, mandatory new regression tests, full-suite fallback or release gate. Developers choose additional checks. Keep [the invariants](../docs/invariants.md) intact. A successful build, plan, health check unrelated to the change, skipped scenario or old revision does not prove the change.
 
-- [ ] **M15.1 Make the common offline paths cheap**
-  - **Needs:** M14.6 and owner agreement on the proposed policy.
-  - **Files:** [Makefile](../Makefile), [platform tests](../e2e/tests/), [demo tests](../demo/tests/), this milestone.
-  - **Done when:** Each app can build and test with only its own dependencies. The full gates still run the isolation proof and existing suites. Focused package and wrapper checks work independently. Record baseline and focused timings.
+## One persistent environment
 
-- [ ] **M15.2 Select and explain the minimum checks**
-  - **Needs:** M15.1.
-  - **Files:** [Makefile](../Makefile), a small selection helper if needed, [platform tests](../e2e/tests/), [demo tests](../demo/tests/), this milestone.
-  - **Done when:** `check-changed` and `check-plan` share one mapping. Table-driven tests record commands run **and omitted** for every row, mixed diffs, renames, partial staging, unknown inputs and failures. Platform checks still work without `demo/`. Meet the offline budgets above.
+- Use **one** privately designated, isolated [portal stack](../demo/infra/README.md#isolated-portal-ownership). It includes the Retcon coordinator, guard, MCP, dashboard, portal backend and web app. Do not run a second permanent runtime or swarm fixture. Keep platform tooling independent of the demo (D42).
+- Verify the approved project and instance from ignored configuration and the backend. Match the private ownership record, state, identifiers and actual resources before mutation. Never infer ownership from a name or the default project. Keep real identifiers, URLs, credentials and state out of Git.
+- Reuse this stack across tasks. Its data is disposable. Reset, reseed, drop its database or replace the whole stack when necessary without another approval. Downtime and new URLs are acceptable. Use reviewed, scoped plans and existing ownership and deletion safeguards. Never adopt or destroy an unrelated stack, shared build resources, bucket or Spanner instance.
+- Leave the demo seeded and usable, with intake, queue and schedules working. Report changed URLs privately. Use real Gemini without another prompt only for a small scenario that needs it, within configured attempt budgets. No routine paid acceptance run.
 
-- [ ] **M15.3 Verify once on the combined candidate**
+## Development loop
+
+1. **Inspect.** Compare deployable inputs with the verified baseline and live state, including all five image digests, configuration, schema, catalog and seed inputs. Show what differs and why. Distinguish unverified state from a match. Serialize updates to the shared dev target.
+2. **Update.** Iterate live from a working copy if useful. Prefer the existing incremental path for image changes. Reuse verified artifacts; when nothing changed, submit no build and apply nothing. For bootstrap, drift or non-image changes, explain why a reviewed full rollout or reset is needed. Never silently escalate an incremental refusal.
+3. **Demonstrate.** Use a manual action or runnable scenario. Record the candidate, action, expected and observed result, and relevant invariant IDs in the task report. Keep deployment details private. Reuse evidence if the inputs and serving revisions still match; repeat only affected work.
+4. **Finish on main.** Confirm the serving revisions, guard job and applied configuration correspond to the latest deployable inputs on pushed `main`, not a dirty tree or an intermediate commit. If `main` moved, reconcile relevant changes first. If rollout or demonstration fails, restore a usable deployment when safe, report the mismatch and leave the task open. A rollback is not completion.
+
+## Delivery
+
+- [x] **M15.1 Adopt the live-first policy**
+  - **Files:** [AGENTS.md](../AGENTS.md), [contracts](../docs/contracts.md#13-testing-conventions), [decisions](../docs/decisions.md), [invariants](../docs/invariants.md), contributor guides, command help and backlog.
+  - **Done when:** Active instructions agree on the task-level evidence, first deployment, ownership exception and cleanup boundary. No tooling or infrastructure change required.
+
+- [ ] **M15.2 Establish the persistent dev stack and fast update path**
+  - **Needs:** M15.1. Reuse the designated stack if an earlier task already established it.
+  - **Files:** [Makefile](../Makefile), [portal deployment tools](../demo/infra/), [generic deployment helpers](../infra/) only for generic changes, [developer guide](../README.md), this milestone.
+  - **Done when:** A short documented workflow shows status without mutation, updates the intended target and reports live results. Demonstrate a first or existing verified deployment, one image-only edit and an unchanged rerun. Record elapsed time and build/apply counts: one changed image builds once; an unchanged rerun builds and applies nothing. Show that mismatched ownership blocks mutation. Leave the stack current and running.
+
+- [ ] **M15.3 Keep a small set of everyday scenarios**
   - **Needs:** M15.2.
-  - **Files:** [Makefile](../Makefile), selection helper and tests, [integration harness](../controlplane/internal/testdb/) only if needed, [test guide](../e2e/README.md), this milestone.
-  - **Done when:** Demonstrate the five-commit example, relevant versus unrelated follow-ups, the layered fixture and the shared-schema full fallback. Publish the M14 replay and check the proposed selections against full-gate results before switching defaults.
+  - **Files:** [platform](../e2e/), [demo](../demo/), affected component checks, [invariants](../docs/invariants.md), [test guide](../e2e/README.md), this milestone.
+  - **Done when:** Document a short menu by behavior, not a suite to run together. Reuse runnable examples for common live work such as a tracked turn, containment and recovery, and a portal case. Include focused checks for gaps such as CLI behavior, safe targeting and standalone deployment. Identify which everyday change each retained check serves, how to run it and what success looks like. Demonstrate the live path without provisioning a duplicate stack.
 
-- [ ] **M15.4 Adopt the verified policy**
-  - **Needs:** M15.3 and owner review of coverage and timings.
-  - **Files:** [AGENTS.md](../AGENTS.md), [Makefile](../Makefile), [README](../README.md), [test guide](../e2e/README.md), [contracts](../docs/contracts.md), [decisions](../docs/decisions.md), affected component guides, [backlog](README.md), this milestone.
-  - **Done when:** Update the Definition of Done, `make help` and active instructions together. Publish before/after commands, times and cloud-run counts. No routine change still requires the blanket sequence. Preserve historical records and leave any blocked required gate open.
+- [ ] **M15.4 Delete tests outside the everyday workflow**
+  - **Needs:** M15.3.
+  - **Files:** Test trees and build metadata across [controlplane](../controlplane/), [dashboard](../dashboard/), [MCP](../mcp/), [e2e](../e2e/), [demo](../demo/), [infra](../infra/) and [schema](../schema/); [Makefile](../Makefile), active docs, backlog and this milestone.
+  - **Done when:** Remove tests outside the M15.3 menu, **even those with unique coverage**, and retire unused full-suite and release targets. Delete orphan fixtures, harnesses, dependencies, flags and instructions. Keep runtime safeguards, shared contracts, platform independence and the invariants themselves. Update the coverage map honestly, noting lost coverage without inventing replacement tests. Check the retained entry points and references; preserve historical milestone records. No replacement gate, test selector, CI pipeline or benchmark project.

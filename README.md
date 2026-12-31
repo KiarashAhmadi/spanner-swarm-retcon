@@ -36,11 +36,15 @@ These screenshots use fictional sample data.
 
 ![Incident VIP-1042 with one open review comparing the original Standard tier, the mistaken VIP tier, and the current Plus tier.](docs/images/dashboard-incident.png)
 
+## Everyday development
+
+Use [one persistent development stack](demo/infra/README.md#persistent-development-stack) for Retcon and the Cloud Support Portal. Demonstrate the change once and leave the stack current with pushed `main`. For work the portal cannot show, use a focused check. Docs stay offline. See the [active rules](AGENTS.md#definition-of-done) and [M15 rollout](tasks/m15-faster-verification.md).
+
 ## Verify Retcon without the demo
 
 For a platform-only checkout, install the operator frontend with `(cd dashboard/web && npm ci)` and run `make check-platform`. Neither the demo package nor its sources are required. `make check-terraform-platform` validates six Terraform configurations. `make check-integration-platform` uses real temporary Spanner databases and requires [cloud preflight](infra/README.md#prerequisites--environment-variables).
 
-In a full checkout, `make check` runs `make check-platform` and `make check-demo-offline`. **`make check-demo` is different:** it runs the paid Gemini acceptance suite. See the [test guide](e2e/README.md#running) for setup, the full Terraform and integration gates, and separate live verification.
+In a full checkout, `make check` runs `make check-platform` and `make check-demo-offline`. **`make check-demo` is different:** it runs the paid Gemini acceptance suite. See the [test guide](e2e/README.md#running) for setup, optional Terraform and integration commands, and separate live verification.
 
 ## Where to go next
 

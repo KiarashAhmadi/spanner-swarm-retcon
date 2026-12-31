@@ -1,6 +1,6 @@
 # Invariants
 
-These rules come from [design.md](design.md) and must hold in every change. Each active invariant requires a test that names its ID; update the **Test** column in the same commit that adds the test. There are 12 active invariants. I9 stays in the table so historical references keep their meaning.
+These rules come from [design.md](design.md) and must hold in every change. Under [D43](decisions.md), the **Test** column records available coverage, not a mandatory suite. Keep it current as tests change or are retired. A missing automated test does not retire an invariant. There are 12 active invariants. I9 stays in the table so historical references keep their meaning.
 
 **Where to verify tracked turns:** [MCP engine tests](../mcp/tests/) exercise the commit gate and atomic lineage (I1–I2), including tests whose filenames still say `sdk`. [Platform import checks](../e2e/tests/test_import_boundary.py) enforce the private engine boundary in platform code. [Caller isolation tests](../mcp/tests/test_mcp_integration.py) cover turn ownership (I13). See the [test guide](../e2e/README.md) for the separate offline, real-Spanner and deployed checks.
 

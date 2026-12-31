@@ -80,6 +80,15 @@ Preview with `./demo/infra/portal-deploy.sh --plan-only` and five immutable dige
 
 On a fresh GCS prefix, `terraform init` during `--plan-only` can write an empty `default.tfstate` with `serial: 1`; repeat previews leave it unchanged. `--reserve-ownership` accepts an empty prefix or only this initial file (`version: 4`, `serial: 0` or `1`, `resources: []`, `outputs: {}`). It rejects serials of 2 or higher, nonempty resources or outputs, extra objects or locks, and unreadable state.
 
+## Persistent development stack
+
+[D43](../../docs/decisions.md) designates **one isolated, non-default portal stack** for everyday development. It includes Retcon and the demo. Keep it running between tasks. This is not permission to take over an existing deployment or use the default database. Until [M15](../../tasks/m15-faster-verification.md) adds tooling, use the existing wrappers manually:
+
+1. **First deployable task:** Complete [prerequisites](#prerequisites--shared-dependencies). Choose unused names and a private state prefix as in [isolated portal ownership](#isolated-portal-ownership). Keep the designation, inputs, state directory and ownership record private and stable. Preview, review and reserve once. Complete the [full deployment](#full-deployment-sequence), including bootstrap and seed. Missing or conflicting evidence for an existing target is a stop, not permission to re-reserve.
+2. **Repeat:** Coordinate one updater at a time. Verify the project, instance, backend, private record, live outputs and database. Inspect `./demo/infra/portal-deploy.sh --plan-only` and the source inputs. For a verified image-only change use `./demo/infra/portal-deploy.sh --incremental`. If already current, do nothing. For non-image changes or stale baselines, inspect the reason and review the full rollout separately. Do not force an incremental update.
+3. **Reset if needed:** Data, the dedicated database and even this stack may be replaced without another owner approval. Follow [teardown](#pause-resume--teardown) including ownership checks, plan review, confirmation, cleanup verification and release before a fresh reservation. Do not touch the shared build root, state bucket, instance, default targets or unrelated resources. Restore seed data, intake, queue and schedules; communicate any changed URLs privately.
+4. **Verify:** Match the five immutable images to live serving revisions and guard job, check the applied schema and configuration, and demonstrate the changed behavior. A small real-Gemini scenario within configured budgets is authorized when needed, not on every update. Before finishing confirm the live inputs match pushed `main`. Report failures and leave the task open until reconciled. Do not pause or destroy this stack after ordinary verification.
+
 ## Commands
 
 Run from the repository root (or invoke the scripts directly from any working directory):

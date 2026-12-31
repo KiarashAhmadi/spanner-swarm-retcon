@@ -91,7 +91,7 @@ Containment took two search passes in every run. Retcon keeps searching for affe
 <details>
 <summary>Historical deployed-service numbers before M13 (<code>make smoke-deployed</code>, 2026-12-29)</summary>
 
-These measurements predate the migration of the smoke clients to MCP. The [current swarm tests](tests/test_deployed_smoke.py) use the deployed coordinator and `retcon-mcp` on Cloud Run and a dedicated Spanner database. They do not create or drop databases. The required test uses scripted decisions; only the opt-in test uses real Gemini.
+These measurements predate the migration of the smoke clients to MCP. The [current swarm tests](tests/test_deployed_smoke.py) use the deployed coordinator and `retcon-mcp` on Cloud Run and a dedicated Spanner database. They do not create or drop databases. The scripted test makes no model calls; only the opt-in test uses real Gemini.
 
 | Metric | Post-M12 (2026-12-29) | Post-M11 (2026-12-29) | Pre-M11 Run 1 | Pre-M11 Run 2 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -127,7 +127,7 @@ To check the demo without paying for Gemini:
 
 Use the [isolated swarm fixture](infra/README.md#isolated-swarm-smoke-fixture) and export its [smoke inputs](../e2e/README.md#deployed-swarm), including `RETCON_SMOKE_DEMO_EMAIL`. `make smoke-demo-scripted` runs the incident on real authenticated Cloud Run and Spanner with `ScriptedLLMClient`. It blocks Gemini calls and still checks containment under 1,000 ms, healthy traffic, handoff cancellation, undo, merge and human review. This verifies deployment behavior, not model quality.
 
-Only with explicit approval, `RETCON_DEMO_ALLOW_PAID=true make smoke-demo-gemini` runs the same checks with real generation and embedding calls. Model failures never fall back to scripted decisions. `make smoke-deployed` is the separate generic platform suite; it does not run this workload.
+With explicit paid opt-in, `RETCON_DEMO_ALLOW_PAID=true make smoke-demo-gemini` runs the same checks with real generation and embedding calls. Model failures never fall back to scripted decisions. `make smoke-deployed` is the separate generic platform suite; it does not run this workload.
 
 ### Run only the agents
 
