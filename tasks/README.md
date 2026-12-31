@@ -1,8 +1,8 @@
 # Task Backlog
 
-**Next: [M14 · Make the demo a one-way consumer of Retcon](m14-decouple-demo.md).** Continue with M14.6 (verify both deployments and publish the evidence).
+**Next: [M15 · Make verification proportional to the change](m15-faster-verification.md).**
 
-M0–M13 are complete through [M13.6](m13-fold-sdk-into-mcp.md). The [maintenance track](maintenance-iteration.md) is also complete.
+M0–M14 are complete through [M14.6](m14-decouple-demo.md#verification-evidence). The [maintenance track](maintenance-iteration.md) is also complete.
 
 Milestone files preserve the original acceptance criteria, paths and verification results. A checked box means the task was delivered at that point, not that every feature still ships. For current behavior, start with the [design](../docs/design.md), [contracts](../docs/contracts.md) and [invariants](../docs/invariants.md).
 
@@ -10,6 +10,7 @@ Milestone files preserve the original acceptance criteria, paths and verificatio
 
 | Milestone | What changed | Runbooks & guides |
 | :--- | :--- | :--- |
+| [M14 · One-way demo dependency](m14-decouple-demo.md) | Retcon builds, tests and deploys without the demo. The demo owns its portal, rollout rules and swarm smoke identity (D42). | [Verification gates](../e2e/README.md#running) · [Isolated stack ownership](../infra/README.md#private-ownership-and-cleanup) |
 | [MI.8 · Deployment split](maintenance-iteration.md#deployment-separation-after-m13) | Standalone platform infra and a generic onboarding sample stay under `infra/`; the Cloud Support Portal Terraform root, wrappers, and demo manifests live under `demo/infra/` (D41). | [Portal deployment guide](../demo/infra/README.md) |
 | [M13 · Tracked access](m13-fold-sdk-into-mcp.md) | `retcon-mcp` is the only tracked gateway for `AGENT`, `IMPORT` and `HUMAN` callers. The Python engine is private to the server; there is no standalone SDK (D38). | [Migrate callers and portal writers](../infra/README.md#folding-the-sdk-into-mcp-m13-cutover-runbook) |
 | [M12 · Drift removal](m12-remove-drift-detector.md) | Recovery uses committed lineage and Spanner version history, not a Change Stream. Retcon does not monitor untracked direct writes (D36–D37). | [Retire the detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook) |

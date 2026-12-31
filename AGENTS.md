@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Retcon implements live, zero-stop-the-world causal recovery for AI agent swarms on Cloud Spanner: every agent turn records lineage transactionally so a poisoned causal cone can be contained, undone, replayed, and audited without stopping healthy traffic.
-Status: M0–M13 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 withdrawn and M4.3 dropped by D28; external actions and the dispatcher removed in M11 per D34/D35; drift detector and Change Stream requirement removed in M12 per D36/D37; standalone Python SDK folded into private `mcp/src/retcon_mcp/_internal/` in M13 per D38, superseding the standalone-SDK clauses of D1, D4, D25, and D29, with `retcon-mcp` as the sole tracked-access gateway and the standalone package removed).
+Status: M0–M14 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 withdrawn and M4.3 dropped by D28; external actions and the dispatcher removed in M11 per D34/D35; drift detector and Change Stream requirement removed in M12 per D36/D37; standalone Python SDK folded into private `mcp/src/retcon_mcp/_internal/` in M13 per D38, superseding the standalone-SDK clauses of D1, D4, D25, and D29, with `retcon-mcp` as the sole tracked-access gateway and the standalone package removed). [M14](tasks/m14-decouple-demo.md) verified that Retcon builds, tests and deploys without the demo (D42).
 
 ## Read First
 
@@ -22,7 +22,7 @@ Status: M0–M13 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.
 - `repo_checks/` — Repository-wide Markdown, import and source-boundary checks plus the offline disposable platform proof, outside platform test collection.
 - `infra/` — Reusable Terraform modules (`infra/terraform/modules/`), basic/private examples, shared `live/build` and standalone `live/runtime` roots, generic `retcon.example.yaml` onboarding sample, three-image build command and generic build and deploy helpers, Spanner setup scripts, runtime deploy/teardown wrappers, and the documented pre-Terraform `infra/teardown-legacy.sh` tool.
 - `docs/` — High-level design, invariants, binding contracts, guardrails guide, Spanner notes, decisions, and open questions.
-- `tasks/` — Milestone task backlog (M0–M13 complete; deferred items noted per file; cleanup and faster-iteration work tracked in `tasks/maintenance-iteration.md`) with dependencies, owned files, and done criteria.
+- `tasks/` — Milestone task backlog (M0–M14 complete; deferred items noted per file; cleanup and faster-iteration work tracked in `tasks/maintenance-iteration.md`) with dependencies, owned files, and done criteria.
 
 ## Commands
 
