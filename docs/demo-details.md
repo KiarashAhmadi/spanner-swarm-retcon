@@ -33,7 +33,7 @@ After `agent-08` commits, an independent human step blind-updates only `ReviewNo
 
 ## Results
 
-These numbers come from one passing run of an acceptance test that is not part of this repository. They are not a performance guarantee or a Cloud Run benchmark. The run took place on 2026-12-29 at commit `8bd4310`, with `retcon-mcp` on loopback, Spanner Enterprise at 200 processing units, and `gemini-3.8-flash`. It took 121.0 s in total. The affected agents made 15 LLM and 2 embedding calls; the [scenario counters](../demo/src/retcon_demo/scenario.py) exclude the separate embedding used to seed healthy traffic.
+These numbers come from a single run of this scenario on 2026-12-29, at commit `8bd4310`. In that run `agent-07`'s step was flagged and the incident was contained and resolved while the unrelated agents kept working. The setup was `retcon-mcp` on loopback, Spanner Enterprise at 200 processing units, and `gemini-3.8-flash`. This is one measurement of an earlier revision, not a performance guarantee or a Cloud Run benchmark. The [agent-only CLI](#run-only-the-agents) runs the same agents but does not flag, repair or measure. The run took 121.0 s in total. The affected agents made 15 LLM and 2 embedding calls; the [scenario counters](../demo/src/retcon_demo/scenario.py) exclude the separate embedding used to seed healthy traffic.
 
 Containment time is the interval between incident creation and containment in Spanner. Throughput compares healthy commits per second in the 10 seconds before the flag with the rate from the flag through 2 seconds after containment. Latency measures the `commit_turn` call, not the whole turn.
 
