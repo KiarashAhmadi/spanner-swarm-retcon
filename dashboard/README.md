@@ -5,9 +5,9 @@ Standalone operator dashboard for Retcon: a Go HTTP server/reverse proxy in `das
 ## Operator workflow
 
 1. **Select the database.** A registered `?db=<id>` takes precedence over a saved choice, then the registry default. Confirm the selector before changing anything. Use the logical registry ID, not necessarily the Spanner database name.
-2. **Investigate.** Find the suspect turn in **Steps**, follow dependencies in **Lineage**, and compare row versions in **Tables**. **Policies** opens the read-only **Policies & alerts** view. It shows effective recovery policies (default `MVCC_RESTORE`), guard breaches, and any historical pre-M12 alerts. Configure rules and policies with [retcon apply](../controlplane/README.md), not in the dashboard.
+2. **Investigate.** Find the suspect turn in **Steps**, follow dependencies in **Lineage**, and compare row versions in **Tables**. **Policies** opens the read-only **Policies & alerts** view. It shows effective recovery policies (default `MVCC_RESTORE`) and guard breaches. Configure rules and policies with [retcon apply](../controlplane/README.md), not in the dashboard.
 3. **Preview and contain.** In **Flag & contain step**, run the dry-run preview, enter a reason and confirm **Contain incident**. Preview makes no changes. Containment quarantines affected steps and cancels pending handoffs; it does not yet repair the business rows.
-4. **Repair and review.** Open the incident and select **Resolve incident**. Inspect any open reviews before deciding whether to keep current values, restore the base, or apply a supported reversal or delta policy. The [review contract](../docs/contracts.md) restricts these choices: for example, `APPEND_REVERSAL` and `READ_ONLY_TRACKED` reject base restoration.
+4. **Repair and review.** Open the incident and select **Resolve incident**. Inspect any open reviews before deciding whether to keep current values, restore the base, or apply a supported reversal or delta policy. The [review rules](../docs/contracts.md#resolution-and-review) restrict these choices: for example, `APPEND_REVERSAL` and `READ_ONLY_TRACKED` reject base restoration.
 5. **Replay only if needed.** After `RESOLVED`, **Healing replay** requeues eligible incoming handoffs from outside the cone. The flagged step's own input is excluded by default. Applications remain responsible for external effects.
 
 ## Architecture
@@ -83,13 +83,13 @@ Exercise the changed interaction in the live dashboard on the [persistent dev st
 
 ### Security fixes across both proxies
 
-This binary serves only the operator application. The [Cloud Support Portal](../docs/demo-details.md#cloud-support-portal-m10) has its own proxy, dependencies, tests and UI. A change to one does not update the other.
+This binary serves only the operator application. The [Cloud Support Portal](../docs/demo-portal.md#desk-proxy) has its own proxy, dependencies, tests and UI. A change to one does not update the other.
 
 For auth or proxy fixes, review both copies of `auth.go`, `config.go` and `server.go` and demonstrate the fix in each affected app. Check IAP signature and audience validation, outbound OIDC audience, credential stripping and denied requests in both. Keep actor stamping and both trigger refusals here; verify role, CSRF and route enforcement in the portal. See the [independent proxy checks](../e2e/README.md#running).
 
 ## Container Build
 
-`Dockerfile` performs a multi-stage build (Node 24 builds `web/dist`, Go 1.27 builds a static binary, final image is `gcr.io/distroless/static-debian12:nonroot`). Per the standing cloud-only policy ([D38](../docs/decisions.md)), build and push images in Google Cloud Build (no local Docker) via [the platform command](../infra/build-images.sh) for `dashboard/cloudbuild.yaml` with `_IMAGE` and `_IMAGE_LATEST` substitutions and `CLOUD_LOGGING_ONLY` logging, publishing immutable `@sha256:...` digests to Artifact Registry:
+`Dockerfile` performs a multi-stage build (Node 24 builds `web/dist`, Go 1.27 builds a static binary, final image is `gcr.io/distroless/static-debian12:nonroot`). Build and push images in Google Cloud Build (no local Docker) via [the platform command](../infra/build-images.sh) for `dashboard/cloudbuild.yaml` with `_IMAGE` and `_IMAGE_LATEST` substitutions and `CLOUD_LOGGING_ONLY` logging, publishing immutable `@sha256:...` digests to Artifact Registry:
 
 ```bash
 ./infra/build-images.sh --images dashboard

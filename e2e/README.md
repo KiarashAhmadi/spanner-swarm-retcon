@@ -1,6 +1,12 @@
-# Everyday verification
+# Verifying a change
 
-[Active policy](../AGENTS.md#definition-of-done): choose the [example](#running) that shows the change. These are not a suite to run together. Demonstrate the combined task once. Record the candidate, action, expected and observed results, and relevant [invariant IDs](../docs/invariants.md). Verify deployed changes on the persistent dev stack and leave it serving pushed `main`. Use a focused local check or disposable fixture for behavior unavailable there. Docs stay offline.
+Pick the [example](#running) that shows your change. These examples are not a suite to run together. Demonstrate the change once and record what you ran, what you expected, what you saw and which [invariants](../docs/invariants.md) it touches.
+
+- **Deployable changes:** verify on the persistent dev stack and leave it serving pushed `main`.
+- **Behavior the dev stack cannot show:** use a focused local check or a disposable fixture.
+- **Docs only:** review the text. No cloud calls.
+
+The full policy is in [AGENTS.md](../AGENTS.md).
 
 ## Running
 

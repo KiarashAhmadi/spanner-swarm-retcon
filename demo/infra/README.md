@@ -1,6 +1,6 @@
 # Demo & Cloud Support Portal Infrastructure
 
-The interactive Cloud Support Portal deploys its own isolated Retcon services by calling the reusable [Retcon Terraform module](../../infra/terraform/modules/retcon) directly ([D33, D41, D42](../../docs/decisions.md)). It does **not** deploy `infra/terraform/live/runtime` first or consume its state.
+The interactive Cloud Support Portal deploys its own isolated Retcon services by calling the reusable [Retcon Terraform module](../../infra/terraform/modules/retcon) directly. It does **not** deploy `infra/terraform/live/runtime` first or consume its state.
 
 Never commit real GCP project IDs, instance names, emails, credentials, or internal URLs. Keep local settings in git-ignored `.env`, `retcon.yaml`, and `*.tfvars` files.
 
@@ -29,16 +29,14 @@ For standalone customer onboarding, use the generic [infra/retcon.example.yaml](
 
 1. Follow [Prerequisites & Environment Variables](../../infra/README.md#prerequisites--environment-variables) and [Step 1: Cloud Spanner Enterprise Instance](../../infra/README.md#step-1-cloud-spanner-enterprise-instance) first. You need Bash, `gcloud`, Terraform (`>= 1.10.0`), Go, Python 3, and `uv`, plus Application Default Credentials and the project's OAuth consent screen for Cloud Run IAP.
 2. Verify `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE` against your private `.env` and backend configuration, export `CLOUDSDK_CORE_PROJECT="$RETCON_SPANNER_PROJECT"`, and pass `--project="$RETCON_SPANNER_PROJECT"` to `gcloud`. Never rely on an ambient CLI default project.
-3. The portal uses the shared build root and generic helpers directly, not the standalone runtime build command. Default portal runs reuse and guard-apply `infra/terraform/live/build`. Isolated runs (non-default `RETCON_TFSTATE_PREFIX`) require that shared build infrastructure to already exist and never modify it; see [isolated run-owned verification stacks](../../infra/README.md#isolated-run-owned-verification-stacks-m132m136).
-4. The build, deploy and teardown commands can run from any working directory: they resolve shared tooling from the repository root and portal files (`terraform/live/support-portal` and `support-portal.example.yaml`) from `demo/infra/`. No forwarding scripts or symlinks remain under `infra/`.
+3. The portal uses the shared build root and generic helpers directly, not the standalone runtime build command. Default portal runs reuse and guard-apply `infra/terraform/live/build`. Isolated runs (non-default `RETCON_TFSTATE_PREFIX`) require that shared build infrastructure to already exist and never modify it; see [isolated verification stacks](../../infra/README.md#isolated-verification-stacks).
+4. The build, deploy and teardown commands can run from any working directory: they resolve shared tooling from the repository root and portal files (`terraform/live/support-portal` and `support-portal.example.yaml`) from `demo/infra/`.
 
 Default targets (`name_prefix = "portal"`, database `support-portal`, state prefix `retcon/support-portal`) are **not** a disposable test stack.
 
-> **Relocated Terraform root (D41):** Moving the root out of `infra/terraform/` into `demo/infra/terraform/live/support-portal` preserves the `retcon/support-portal` GCS backend prefix, `module "retcon"` label, provider constraints, service names, resource addresses, and outputs. Do not rename modules, move state, or import resources. When operating an existing stack from the relocated directory, reinitialize Terraform with its intended `-backend-config` bucket and prefix; do **not** copy an old `.terraform/` cache. If you previously used git-ignored root-local variable files (such as `terraform.tfvars` or `*.auto.tfvars`), supply those inputs explicitly at the new location.
-
 ## Container Images
 
-The portal deploys five digest-pinned images built in Google Cloud Build (no local Docker, [D38](../../docs/decisions.md)): the three core Retcon images (`controlplane`, `dashboard`, `mcp`) plus `portal-backend` (`demo/cloudbuild.yaml`) and `portal-web` ([demo/portal/cloudbuild.yaml](../portal/cloudbuild.yaml), built from the independent Go proxy and SPA in `demo/portal/`). The companion operator dashboard uses the standard `dashboard` image. The two web services have separate binaries and do not select a mode at startup.
+The portal deploys five digest-pinned images built in Google Cloud Build (no local Docker): the three core Retcon images (`controlplane`, `dashboard`, `mcp`) plus `portal-backend` (`demo/cloudbuild.yaml`) and `portal-web` ([demo/portal/cloudbuild.yaml](../portal/cloudbuild.yaml), built from the independent Go proxy and SPA in `demo/portal/`). The companion operator dashboard uses the standard `dashboard` image. The two web services have separate binaries and do not select a mode at startup.
 
 ```bash
 # Choose one command from the repository root:
@@ -70,7 +68,7 @@ On a fresh GCS prefix, `terraform init` during `--plan-only` can write an empty 
 
 ## Persistent development stack
 
-[D43](../../docs/decisions.md) designates **one isolated, non-default portal stack** for Retcon and the demo. Keep it seeded and running between tasks. Reuse its private inputs, state directory and ownership record. Never adopt another deployment or infer ownership from its name. For documentation-only work, stay offline.
+The repository designates **one isolated, non-default portal stack** for Retcon and the demo. Keep it seeded and running between tasks. Reuse its private inputs, state directory and ownership record. Never adopt another deployment or infer ownership from its name. For documentation-only work, stay offline.
 
 ### Everyday loop
 
@@ -158,8 +156,7 @@ Both `portal-deploy.sh` and `portal-teardown.sh` share the repository-relative d
 Shared rules live in [Preview, Incremental Updates, and Rollback](../../infra/README.md#preview-incremental-updates-and-rollback). Portal-specific rules:
 
 - **Preview:** Supply all five immutable digests or use live Terraform outputs. `--plan-only` never submits builds, applies changes, seeds data, resumes the queue or clears a pending refresh.
-- **First incremental after the split (D41–D42):** Moving the portal root, wrappers, manifest and build rules changes deployment inputs, so the first `--incremental` run may refuse an older baseline. Run a reviewed full `./demo/infra/portal-deploy.sh` to establish a new baseline rather than forcing an incremental update.
-- **Prerequisites:** `--incremental` requires a live stack exposing `mcp_catalog_revision` (non-empty), `intake_enabled`, `schedules_paused`, `queue_name`, and all five immutable `*_image` outputs, with no pending catalog-refresh marker. Older stacks missing those outputs need one reviewed full rollout first.
+- **Prerequisites:** `--incremental` requires a live stack exposing `mcp_catalog_revision` (non-empty), `intake_enabled`, `schedules_paused`, `queue_name`, and all five immutable `*_image` outputs, with no pending catalog-refresh marker. Otherwise run one reviewed full rollout first.
 - **Flags & schedule state:** `--incremental` rejects `--skip-build`, `--skip-bootstrap`, `--enable-intake`, `--allow-deletions`, and `--plan-only`. Omit `PORTAL_SCHEDULES_PAUSED` during `--incremental` to preserve paused or unpaused state; passing an override that differs from live outputs fails closed.
 - **Image-only updates:** A `portal-backend` change must update both controller and worker. The saved plan must contain only expected in-place image changes, matching image outputs and permitted status fields. A change to the manifest, schema or bootstrap/seed inputs requires a full rollout. A full `--skip-build` deployment clears the baseline; supplied digests alone do not verify source inputs.
 - **Baseline handling with `--skip-bootstrap`:** A full deploy with `--skip-bootstrap` keeps the local baseline only when `bootstrap_seed` and `schema` inputs already match a verified baseline; otherwise it clears the baseline so unexecuted bootstrap or seed edits cannot later use `--incremental`.
