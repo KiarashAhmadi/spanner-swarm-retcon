@@ -1,6 +1,6 @@
 # Support swarm demo
 
-A customer falsely claims VIP status in an email. One AI support agent upgrades the account, and others [approve refunds based on that mistake](details.md#what-happens). In the operator dashboard, you can trace the mistake and undo the affected changes in Cloud Spanner while other agents keep helping customers.
+A customer falsely claims VIP status in an email. One AI support agent upgrades the account, and others [approve refunds based on that mistake](../docs/demo-details.md#what-happens). In the operator dashboard, you can trace the mistake and undo the affected changes in Cloud Spanner while other agents keep helping customers.
 
 ## Deploy to Google Cloud
 

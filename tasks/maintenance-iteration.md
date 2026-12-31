@@ -2,7 +2,9 @@
 
 ## Documentation after M15
 
-- [x] **MI.10** Shorten the [demo README](../demo/README.md) to a summary and Google Cloud deployment steps. Keep the [detailed reference](../demo/details.md) available separately.
+- [x] **MI.11** Keep the [demo reference](../docs/demo-details.md) outside the Python package so portal deployment checks can validate the build inputs without relaxing the file list.
+
+- [x] **MI.10** Shorten the [demo README](../demo/README.md) to a summary and Google Cloud deployment steps. Keep the [detailed reference](../docs/demo-details.md) available separately.
 
 ## Verification after M14
 

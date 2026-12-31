@@ -1,6 +1,6 @@
 # M10 — Cloud Support Portal
 
-M10 introduced the [Solstice Supply portal](../demo/details.md#cloud-support-portal-m10) on an isolated database and Terraform stack. Refunds are tracked rows, not payment deliveries (M11); no drift stream is required (M12).
+M10 introduced the [Solstice Supply portal](../docs/demo-details.md#cloud-support-portal-m10) on an isolated database and Terraform stack. Refunds are tracked rows, not payment deliveries (M11); no drift stream is required (M12).
 
 Under the [M13 controller protocol](../docs/contracts.md#16-m13-tracked-gateway-contracts-d38), workers have no Spanner IAM and use `AGENT` turns. The controller uses `IMPORT` or `HUMAN` turns through MCP for tracked writes and limits direct mutations to untracked `portal.*` tables.
 

@@ -6,7 +6,7 @@ On Cloud Run, give agents `roles/run.invoker` on the MCP service and a [caller b
 
 ## A turn over MCP
 
-After MCP initialization, use `tools/list` to discover available tools. The [agent-only demo](../demo/details.md#run-only-the-agents) seeds `trial1-c42` with `--prefix trial1-`. To read that customer's tier, send these `tools/call` parameters **one call at a time** as a caller allowed to use `agent-10`. Replace `<turn_id>` with the value returned by `begin_turn`.
+After MCP initialization, use `tools/list` to discover available tools. The [agent-only demo](../docs/demo-details.md#run-only-the-agents) seeds `trial1-c42` with `--prefix trial1-`. To read that customer's tier, send these `tools/call` parameters **one call at a time** as a caller allowed to use `agent-10`. Replace `<turn_id>` with the value returned by `begin_turn`.
 
 ```json
 {"name":"begin_turn","arguments":{"agent_id":"agent-10"}}

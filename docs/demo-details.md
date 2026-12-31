@@ -1,6 +1,6 @@
 # Support swarm demo reference
 
-For the interactive demo, [deploy the Cloud Support Portal](README.md).
+For the interactive demo, [deploy the Cloud Support Portal](../demo/README.md).
 
 ## What happens
 
@@ -33,7 +33,7 @@ After `agent-08` commits, an independent human step blind-updates only `ReviewNo
 
 ## Results
 
-**Historical measurements.** These results come from one passing run of the retired acceptance test, not a performance guarantee or a Cloud Run benchmark. M13.2 run #5 at `8bd4310` (2026-12-29) used loopback `retcon-mcp`, Spanner Enterprise at 200 processing units, and `gemini-3.8-flash`. It took 121.0 s total. The affected agents made 15 LLM and 2 embedding calls; the [scenario counters](src/retcon_demo/scenario.py) exclude the separate embedding used to seed healthy traffic.
+**Historical measurements.** These results come from one passing run of the retired acceptance test, not a performance guarantee or a Cloud Run benchmark. M13.2 run #5 at `8bd4310` (2026-12-29) used loopback `retcon-mcp`, Spanner Enterprise at 200 processing units, and `gemini-3.8-flash`. It took 121.0 s total. The affected agents made 15 LLM and 2 embedding calls; the [scenario counters](../demo/src/retcon_demo/scenario.py) exclude the separate embedding used to seed healthy traffic.
 
 Containment time is the interval between incident creation and containment in Spanner. The acceptance test compared healthy commits per second in the 10 seconds before the flag with the rate from the flag through 2 seconds after containment. Latency measures the `commit_turn` call, not the whole turn.
 
@@ -65,7 +65,7 @@ Five of these results need a word of explanation:
 
 - Attempts 1 and 2 failed when Gemini non-deterministically returned `approve_refund=False` (`agent-09`, then `agent-08`; prompts were left untouched).
 - Attempt 3 (`783.8 ms`, `12.70 → 10.06` commits/s, ratio `79.2%`, `p50` `370.4 → 358.8 ms`, `0 / 1243` errors) and attempt 4 (`870.5 ms`, `12.70 → 9.41` commits/s, ratio `74.1%`, `p50` `361.0 → 331.2 ms`, `0 / 1246` errors) fell below the `80%` healthy-rate threshold because the original fixed think schedule phase-locked the 20 healthy workers into a lockstep convoy.
-- Attempt 5 (reported in the table above) added deterministic, mean-preserving per-worker dephasing in [src/retcon_demo/healthy.py](src/retcon_demo/healthy.py) (fixed initial stagger over `4.0 × think_seconds` plus per-worker `uniform(0.25x, 1.75x)` think jitter seeded by 1-based worker index, preserving exact mean `1.0x` and applied identically across baseline and incident) with unchanged 20 workers, work, prompts, and thresholds.
+- Attempt 5 (reported in the table above) added deterministic, mean-preserving per-worker dephasing in [src/retcon_demo/healthy.py](../demo/src/retcon_demo/healthy.py) (fixed initial stagger over `4.0 × think_seconds` plus per-worker `uniform(0.25x, 1.75x)` think jitter seeded by 1-based worker index, preserving exact mean `1.0x` and applied identically across baseline and incident) with unchanged 20 workers, work, prompts, and thresholds.
 
 **Pre-M11 runs (before external action removal in M11 and drift detector removal in M12):** retained for reference only; see the current table above for post-M13 results.
 
@@ -104,7 +104,7 @@ These measurements predate the migration of the deployed tests to MCP. Those tes
 
 ## Run it
 
-For everyday development, use the [persistent portal stack](infra/README.md#persistent-development-stack). The [live examples](../e2e/README.md#running) show how to inspect a tracked turn, preview its effects, contain and resolve an incident, or create a portal case. Use a paid case only when the change needs Gemini.
+For everyday development, use the [persistent portal stack](../demo/infra/README.md#persistent-development-stack). The [live examples](../e2e/README.md#running) show how to inspect a tracked turn, preview its effects, contain and resolve an incident, or create a portal case. Use a paid case only when the change needs Gemini.
 
 ### Run only the agents
 
@@ -112,7 +112,7 @@ The CLI seeds data, runs the 15 affected agents and unrelated traffic, prints th
 
 **This writes to real Spanner, even in scripted mode.** [Verify the project, instance and backend](../infra/README.md#prerequisites--environment-variables) first. Use a fresh database you created for this run, never the portal database. Keep a private record of what you create and clean it up even on failure. Use `--llm scripted` to avoid Vertex AI charges; the CLI defaults to paid Gemini.
 
-Before starting [the MCP server](../mcp/README.md#running), install the [core schema](../schema/migrations) and [demo tables and graph](schema/support_swarm.sql). Register the following bounded queries from the `support-swarm` entry of the [demo manifest](infra/support-swarm.example.yaml). Confirm both tools appear in `tools/list`:
+Before starting [the MCP server](../mcp/README.md#running), install the [core schema](../schema/migrations) and [demo tables and graph](../demo/schema/support_swarm.sql). Register the following bounded queries from the `support-swarm` entry of the [demo manifest](../demo/infra/support-swarm.example.yaml). Confirm both tools appear in `tools/list`:
 
 | Tool | Required string parameters | Maximum rows | Used by |
 | :--- | :--- | ---: | :--- |
@@ -164,27 +164,27 @@ If Gemini reports a tier other than VIP, or declines a refund, the run fails. Th
 
 ## Files
 
-- [src/retcon_demo/seed.py](src/retcon_demo/seed.py): starting data, including the email.
-- [src/retcon_demo/scenario.py](src/retcon_demo/scenario.py): `agent-07`, the fourteen agents after it, and both independent support-rep edits.
-- [src/retcon_demo/healthy.py](src/retcon_demo/healthy.py): the unrelated background agents and their throughput report.
-- [src/retcon_demo/llm.py](src/retcon_demo/llm.py): the Gemini client and its scripted stand-in.
-- [src/retcon_demo/cli.py](src/retcon_demo/cli.py): the command-line runner.
-- [schema/support_swarm.sql](schema/support_swarm.sql): the store's tables and the customer graph.
-- [infra/README.md](infra/README.md): portal Terraform root, build, deployment and teardown commands, and demo manifests (`support-swarm.example.yaml` and `support-portal.example.yaml`).
+- [src/retcon_demo/seed.py](../demo/src/retcon_demo/seed.py): starting data, including the email.
+- [src/retcon_demo/scenario.py](../demo/src/retcon_demo/scenario.py): `agent-07`, the fourteen agents after it, and both independent support-rep edits.
+- [src/retcon_demo/healthy.py](../demo/src/retcon_demo/healthy.py): the unrelated background agents and their throughput report.
+- [src/retcon_demo/llm.py](../demo/src/retcon_demo/llm.py): the Gemini client and its scripted stand-in.
+- [src/retcon_demo/cli.py](../demo/src/retcon_demo/cli.py): the command-line runner.
+- [schema/support_swarm.sql](../demo/schema/support_swarm.sql): the store's tables and the customer graph.
+- [infra/README.md](../demo/infra/README.md): portal Terraform root, build, deployment and teardown commands, and demo manifests (`support-swarm.example.yaml` and `support-portal.example.yaml`).
 
-For how containment, undo, and review work, see the [design](../docs/design.md).
+For how containment, undo, and review work, see the [design](design.md).
 
 ## Cloud Support Portal (M10)
 
-The interactive portal runs behind Cloud Run IAP in an [isolated stack](infra/terraform/live/support-portal) with its own database. It layers [support_portal.sql](schema/support_portal.sql) after [support_swarm.sql](schema/support_swarm.sql). Its [manifest](infra/support-portal.example.yaml) registers `customer_links`, exposed as `run_customer_links` (`cid`, up to 200 rows), not the two M5 demo queries.
+The interactive portal runs behind Cloud Run IAP in an [isolated stack](../demo/infra/terraform/live/support-portal) with its own database. It layers [support_portal.sql](../demo/schema/support_portal.sql) after [support_swarm.sql](../demo/schema/support_swarm.sql). Its [manifest](../demo/infra/support-portal.example.yaml) registers `customer_links`, exposed as `run_customer_links` (`cid`, up to 200 rows), not the two M5 demo queries.
 
-The [desk proxy](portal/server.go) and [React/Vite UI](portal/web/src/support/) live in `demo/portal/`, independent of the [operator dashboard](../dashboard/README.md). The proxy verifies IAP identity, assigns staff or supervisor access, and forwards only allowed desk operations to `RETCON_CONTROLLER_URL`. It cannot access Spanner or the coordinator. The UI shows restricted placeholders for quarantined records. `RETCON_DASHBOARD_URL` and `RETCON_DATABASE_ID` point step and incident links at the companion operator dashboard and its database (`?db=`); recovery happens there.
+The [desk proxy](../demo/portal/server.go) and [React/Vite UI](../demo/portal/web/src/support) live in `demo/portal/`, independent of the [operator dashboard](../dashboard/README.md). The proxy verifies IAP identity, assigns staff or supervisor access, and forwards only allowed desk operations to `RETCON_CONTROLLER_URL`. It cannot access Spanner or the coordinator. The UI shows restricted placeholders for quarantined records. `RETCON_DASHBOARD_URL` and `RETCON_DATABASE_ID` point step and incident links at the companion operator dashboard and its database (`?db=`); recovery happens there.
 
 **Maintaining both proxies:** For auth or proxy changes, review both implementations. Apply and demonstrate the fix independently in each affected app. Follow the [security checklist](../dashboard/README.md#security-fixes-across-both-proxies). For a focused offline check of the portal proxy, run `(cd demo/portal && go test .)` from the repository root.
 
-The [two HTTP clients](src/retcon_demo/portal/mcp_client.py) use separate [caller bindings](infra/terraform/live/support-portal/main.tf):
+The [two HTTP clients](../demo/src/retcon_demo/portal/mcp_client.py) use separate [caller bindings](../demo/infra/terraform/live/support-portal/main.tf):
 
 - **Workers** use `StreamableHTTPMCPClient` (async), have no Spanner IAM, and can start only `AGENT` turns. They handle Cloud Tasks, call metered Gemini, and read and write business records, including `Refunds` and `WorkReceipts`, through MCP.
 - **The controller** uses `SyncStreamableHTTPMCPClient` (also used by the M5 CLI). It writes tracked imports as `portal-seed`, `portal-intake`, `portal-rush-seed`, or `portal-vip-seed` and human edits as `human-*`. Its MCP binding permits `IMPORT` and `HUMAN`, not `AGENT`. Direct mutations are limited to untracked `portal.*` tables; operational reads such as quarantine masking do not replace tracked inputs.
 
-Bootstrap prepares the database; the controller owns seeding via `POST /internal/seed`. For each [pending operation](src/retcon_demo/portal/pending_ops.py), the controller reserves work in `portal.Meta`, commits one fully staged MCP turn per batch, then finalizes portal state. `/internal/reconcile` resumes interrupted operations. See the [portal deployment guide](infra/README.md) for setup. From the repository root, `./demo/infra/build-images.sh` builds all five images in Cloud Build by default; use `--portal-only` for just the backend and web images.
+Bootstrap prepares the database; the controller owns seeding via `POST /internal/seed`. For each [pending operation](../demo/src/retcon_demo/portal/pending_ops.py), the controller reserves work in `portal.Meta`, commits one fully staged MCP turn per batch, then finalizes portal state. `/internal/reconcile` resumes interrupted operations. See the [portal deployment guide](../demo/infra/README.md) for setup. From the repository root, `./demo/infra/build-images.sh` builds all five images in Cloud Build by default; use `--portal-only` for just the backend and web images.
