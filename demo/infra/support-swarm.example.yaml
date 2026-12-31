@@ -1,9 +1,7 @@
-# Example declarative Retcon manifest for the two demo and smoke-test databases
-# (support-swarm and brownfield-db).
-# Copy this file to a git-ignored path (for example retcon.yaml or a run-specific
-# manifest for isolated smoke runs), replace both id and database when targeting
-# temporary databases, and set RETCON_SPANNER_PROJECT and RETCON_SPANNER_INSTANCE
-# before running:
+# Example declarative Retcon manifest for the demo support-swarm database.
+# Copy this file to a git-ignored path (for example retcon.yaml), replace both
+# id and database when targeting a separate database, and set
+# RETCON_SPANNER_PROJECT and RETCON_SPANNER_INSTANCE before running:
 #   retcon apply -f retcon.yaml --dry-run
 #   retcon apply -f retcon.yaml --apply
 #   retcon registry -f retcon.yaml
@@ -96,48 +94,3 @@ databases:
           - {table: CustomerLinks, key: [SrcCustomerId, DstCustomerId], step: LinkStepId}
           - {table: Customers, key: [DstCustomerId], step: DstStepId}
         max_rows: 200
-
-  - id: brownfield-db
-    project: ${RETCON_SPANNER_PROJECT}
-    instance: ${RETCON_SPANNER_INSTANCE}
-    database: brownfield-db
-    # service_account: retcon-runtime-brownfield-db@${RETCON_SPANNER_PROJECT}.iam.gserviceaccount.com
-    retention: 7d
-    tables:
-      - name: Accounts
-        tracking: inline
-        policy: DELTA_RECONCILE
-        delta_columns: [Balance]
-        clean_view: true
-      - name: AccountHolds
-        tracking: inline
-        policy: MVCC_RESTORE
-      - name: Transfers
-        tracking: inline
-        policy: REVIEW_ALWAYS
-      - name: ledger.LedgerEntries
-        tracking: sidecar
-        policy: APPEND_REVERSAL
-        reversal:
-          mode: ROW
-          negate_columns: [Delta]
-          key_columns:
-            EntryId: GENERATE_UUID
-            PostedAt: COMMIT_TIMESTAMP
-          set_columns:
-            Memo: REVERSAL
-      - name: ledger.ComplianceTags
-        tracking: sidecar
-        policy: READ_ONLY_TRACKED
-    guards:
-      - name: negative-balance-guard
-        sql: >-
-          SELECT rw.StepId
-          FROM retcon.RowWrites AS rw
-          JOIN retcon.AgentSteps AS s ON s.StepId = rw.StepId
-          JOIN Accounts AS a ON LOWER(CAST(a.AccountId AS STRING)) = JSON_VALUE(PARSE_JSON(rw.RowKey), '$[0]')
-          WHERE rw.TableName = 'Accounts'
-            AND s.Status = 'CLEAN'
-            AND a.Balance < 0
-        interval: 60s
-        mode: contain

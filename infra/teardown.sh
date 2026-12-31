@@ -33,7 +33,6 @@ Environment:
   RETCON_DEPLOY_STATE_DIR  Override local deploy-state directory (default: <repo>/.retcon/deploy-state)
   RETCON_OWNERSHIP_FILE    Override private ownership record path for isolated state (resolved relative to caller cwd)
   RETCON_MCP_DATABASE_ID   Logical database ID for primary retcon-mcp (default: first entry in registry)
-  RETCON_MCP_DATABASE_ID_B Secondary smoke DB ID (used with --pause on a smoke-fixture stack)
 EOF
 }
 
@@ -54,10 +53,6 @@ CALLER_TF_DATABASES="${TF_VAR_databases:-}"
 CALLER_TF_DEFAULT_DB="${TF_VAR_default_database_id:-}"
 CALLER_TF_MCP_DB_SET=$([[ -n "${TF_VAR_mcp_database_id+x}" ]] && echo true || echo false)
 CALLER_TF_MCP_DB="${TF_VAR_mcp_database_id:-}"
-CALLER_TF_MCP_DB_B_SET=$([[ -n "${TF_VAR_mcp_database_id_b+x}" ]] && echo true || echo false)
-CALLER_TF_MCP_DB_B="${TF_VAR_mcp_database_id_b:-}"
-CALLER_TF_SMOKE_SET=$([[ -n "${TF_VAR_smoke_fixtures+x}" ]] && echo true || echo false)
-CALLER_TF_SMOKE="${TF_VAR_smoke_fixtures:-}"
 CALLER_TF_PAUSED_SET=$([[ -n "${TF_VAR_schedules_paused+x}" ]] && echo true || echo false)
 CALLER_TF_PAUSED="${TF_VAR_schedules_paused:-}"
 
@@ -123,12 +118,6 @@ DEFAULT_RUNTIME_PREFIX="retcon/runtime"
 RUNTIME_PREFIX="${RETCON_TFSTATE_PREFIX-${DEFAULT_RUNTIME_PREFIX}}"
 STATE_DIR="$(deploy_state_dir)"
 MCP_DATABASE_ID="${RETCON_MCP_DATABASE_ID:-}"
-MCP_DATABASE_ID_B="${RETCON_MCP_DATABASE_ID_B:-}"
-RETCON_SMOKE_SET=$([[ -n "${RETCON_SMOKE_FIXTURES+x}" ]] && echo true || echo false)
-RETCON_SMOKE_VAL="${RETCON_SMOKE_FIXTURES:-}"
-if [[ "${RETCON_SMOKE_SET}" == true ]]; then
-  deploy_validate_bool "${RETCON_SMOKE_VAL}" "RETCON_SMOKE_FIXTURES"
-fi
 
 if [[ ! "${NAME_PREFIX}" =~ ^[a-z][a-z0-9-]{0,14}$ ]]; then
   echo "Error: RETCON_NAME_PREFIX must match ^[a-z][a-z0-9-]{0,14}$ (got '${NAME_PREFIX}')." >&2; exit 2
@@ -253,10 +242,6 @@ PY
     python3 "${DEPLOY_PLAN_PY}" compare-databases --project "${PROJECT}" "${CALLER_TF_DATABASES}" "${DATABASES_CANON}"
   fi
   deploy_check_tf_var_conflict "mcp_database_id" "${CALLER_TF_MCP_DB_SET}" "${CALLER_TF_MCP_DB}" "${MCP_DATABASE_ID}"
-  deploy_check_tf_var_conflict "mcp_database_id_b" "${CALLER_TF_MCP_DB_B_SET}" "${CALLER_TF_MCP_DB_B}" "${MCP_DATABASE_ID_B}"
-  if [[ "${CALLER_TF_SMOKE_SET}" == true && "${RETCON_SMOKE_SET}" == true ]]; then
-    deploy_check_tf_var_conflict "smoke_fixtures" true "${CALLER_TF_SMOKE}" "${RETCON_SMOKE_VAL}"
-  fi
   if [[ "${PAUSE_ONLY}" == true ]]; then
     deploy_check_tf_var_conflict "schedules_paused" "${CALLER_TF_PAUSED_SET}" "${CALLER_TF_PAUSED}" "true"
   fi
@@ -283,8 +268,7 @@ PY
 fi
 
 build_partial_extras_json() {
-  python3 - "${DATABASES_CANON}" "${CALLER_TF_DEFAULT_DB}" "${MCP_DATABASE_ID}" "${MCP_DATABASE_ID_B}" \
-    "${RETCON_SMOKE_SET}" "${RETCON_SMOKE_VAL}" "${CALLER_TF_SMOKE_SET}" "${CALLER_TF_SMOKE}" <<'PY'
+  python3 - "${DATABASES_CANON}" "${CALLER_TF_DEFAULT_DB}" "${MCP_DATABASE_ID}" <<'PY'
 import json, sys
 dbs = json.loads(sys.argv[1])
 ids = [d.get("id", "") for d in dbs]
@@ -295,15 +279,6 @@ if sys.argv[2] and default_db not in ids:
 extras = {"default_database_id": default_db}
 if sys.argv[3]:
     extras["mcp_database_id"] = sys.argv[3]
-if sys.argv[4]:
-    extras["mcp_database_id_b"] = sys.argv[4]
-if sys.argv[5] == "true":
-    extras["smoke_fixtures"] = sys.argv[6] == "true"
-elif sys.argv[7] == "true":
-    if sys.argv[8] not in ("true", "false"):
-        print(f"Error: TF_VAR_smoke_fixtures must be 'true' or 'false', got {sys.argv[8]!r}.", file=sys.stderr)
-        sys.exit(2)
-    extras["smoke_fixtures"] = sys.argv[8] == "true"
 print(json.dumps(extras, sort_keys=True, separators=(",", ":")))
 PY
 }
@@ -321,7 +296,7 @@ if [[ "${PAUSE_ONLY}" == true ]]; then
 
   OUT_FILE="$(mktemp "${DEPLOY_TMP_DIR}/runtime-out.XXXXXX")"
   deploy_tf_read_outputs_file "${RUNTIME_DIR}" "${OUT_FILE}"
-  deploy_load_py read-outputs "${OUT_FILE}" "controlplane_image,dashboard_image,mcp_image,smoke_agent_email"
+  deploy_load_py read-outputs "${OUT_FILE}" "controlplane_image,dashboard_image,mcp_image"
 
   export TF_VAR_controlplane_image="${OUT_CONTROLPLANE_IMAGE}"
   export TF_VAR_dashboard_image="${OUT_DASHBOARD_IMAGE}"
@@ -330,24 +305,15 @@ if [[ "${PAUSE_ONLY}" == true ]]; then
     echo "Error: could not read deployed image digests (controlplane, dashboard, mcp) from Terraform state outputs. Re-run ./infra/deploy.sh first." >&2
     exit 1
   fi
-  SMOKE_FIXTURES="$( [[ -n "${OUT_SMOKE_AGENT_EMAIL}" ]] && echo true || echo false )"
   if [[ "${ISOLATED_STATE}" == true ]]; then
-    deploy_check_tf_var_conflict "smoke_fixtures" "${CALLER_TF_SMOKE_SET}" "${CALLER_TF_SMOKE}" "${SMOKE_FIXTURES}"
-    if [[ "${RETCON_SMOKE_SET}" == true && "${RETCON_SMOKE_VAL}" != "${SMOKE_FIXTURES}" ]]; then
-      echo "Error: conflicting RETCON_SMOKE_FIXTURES ('${RETCON_SMOKE_VAL}') does not match live state ('${SMOKE_FIXTURES}')." >&2
-      exit 2
-    fi
-    PAUSE_EXTRAS_JSON="$(python3 - "${DATABASES_CANON}" "${CALLER_TF_DEFAULT_DB}" "${MCP_DATABASE_ID}" "${MCP_DATABASE_ID_B}" "${SMOKE_FIXTURES}" <<'PY'
+    PAUSE_EXTRAS_JSON="$(python3 - "${DATABASES_CANON}" "${CALLER_TF_DEFAULT_DB}" "${MCP_DATABASE_ID}" <<'PY'
 import json, sys
 dbs = json.loads(sys.argv[1])
 ids = [d.get("id", "") for d in dbs]
 default_db = sys.argv[2] or (ids[0] if ids else "")
-smoke = sys.argv[5] == "true"
 print(json.dumps({
     "default_database_id": default_db,
     "mcp_database_id": sys.argv[3] or default_db,
-    "mcp_database_id_b": sys.argv[4] if smoke else "",
-    "smoke_fixtures": smoke,
 }, sort_keys=True, separators=(",", ":")))
 PY
 )"
@@ -356,13 +322,7 @@ PY
       --expect-status active --outputs-file "${OUT_FILE}" "${ALLOW_MISSING_ARGS[@]}" --kv
   fi
 
-  export TF_VAR_smoke_fixtures="${SMOKE_FIXTURES}"
   export TF_VAR_mcp_database_id="${MCP_DATABASE_ID}"
-  if [[ "${SMOKE_FIXTURES}" == true ]]; then
-    export TF_VAR_mcp_database_id_b="${MCP_DATABASE_ID_B}"
-  else
-    export TF_VAR_mcp_database_id_b=""
-  fi
   if [[ "${ISOLATED_STATE}" == true ]]; then
     export TF_VAR_databases="${DATABASES_JSON}"
   else
@@ -436,9 +396,7 @@ if [[ "${ISOLATED_STATE}" == true ]]; then
   export TF_VAR_controlplane_image="${OUT_CONTROLPLANE_IMAGE:-${RETCON_CONTROLPLANE_IMAGE:-placeholder}}"
   export TF_VAR_dashboard_image="${OUT_DASHBOARD_IMAGE:-${RETCON_DASHBOARD_IMAGE:-placeholder}}"
   export TF_VAR_mcp_image="${OUT_MCP_IMAGE:-${RETCON_MCP_IMAGE:-placeholder}}"
-  export TF_VAR_smoke_fixtures="false"
   export TF_VAR_mcp_database_id="${MCP_DATABASE_ID}"
-  export TF_VAR_mcp_database_id_b=""
   export TF_VAR_databases="${DATABASES_JSON}"
 
   deploy_tf_plan_capture "${RUNTIME_DIR}" "infra/terraform/live/runtime" -destroy
@@ -536,8 +494,6 @@ if [[ "${PLAN_ONLY}" == true ]]; then
   export TF_VAR_controlplane_image="${RETCON_CONTROLPLANE_IMAGE:-placeholder}"
   export TF_VAR_dashboard_image="${RETCON_DASHBOARD_IMAGE:-placeholder}"
   export TF_VAR_mcp_image="${RETCON_MCP_IMAGE:-placeholder}"
-  export TF_VAR_smoke_fixtures="false"
-  export TF_VAR_mcp_database_id_b=""
   export TF_VAR_databases="$(resolve_databases_json)"
   deploy_tf_plan_preview "${RUNTIME_DIR}" "infra/terraform/live/runtime" -destroy
   if [[ "${RUNTIME_ONLY}" != true ]]; then
@@ -576,8 +532,6 @@ init_runtime
 export TF_VAR_controlplane_image="${RETCON_CONTROLPLANE_IMAGE:-placeholder}"
 export TF_VAR_dashboard_image="${RETCON_DASHBOARD_IMAGE:-placeholder}"
 export TF_VAR_mcp_image="${RETCON_MCP_IMAGE:-placeholder}"
-export TF_VAR_smoke_fixtures="false"
-export TF_VAR_mcp_database_id_b=""
 export TF_VAR_databases="$(resolve_databases_json)"
 terraform -chdir="${RUNTIME_DIR}" destroy -auto-approve -input=false
 

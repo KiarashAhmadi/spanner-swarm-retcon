@@ -93,11 +93,6 @@ With the [build infrastructure](../infra/README.md) configured and target projec
 
 [deploy_inputs.py](../infra/deploy_inputs.py) stages the self-contained `mcp/` context for [cloudbuild.yaml](cloudbuild.yaml) and [Dockerfile](Dockerfile). Building does not deploy the service. Follow the [rollout guide](../infra/README.md#folding-the-sdk-into-mcp-m13-cutover-runbook) to deploy the pinned digest and verify the catalog and bindings.
 
-## Development & Tests
+## Verification
 
-```bash
-cd mcp
-uv run ruff check .
-uv run ruff format --check .
-uv run pytest -q -m "not integration"
-```
+Demonstrate changed turn behavior on the [persistent dev stack](../demo/infra/README.md#persistent-development-stack). For row-key changes, run `(cd mcp && uv run pytest -q tests/test_rowkey.py::test_rowkey_golden_vectors)` from the repository root and compare with the [Go check](../e2e/README.md#running). Both codecs must match the [shared vectors](../schema/rowkey_vectors.json).

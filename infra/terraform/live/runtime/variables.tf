@@ -41,17 +41,6 @@ variable "mcp_database_id" {
   default     = ""
 }
 
-variable "mcp_database_id_b" {
-  description = "Logical database ID (from var.databases, distinct from primary mcp_database_id) for the smoke-fixture secondary retcon-mcp service. Required when smoke_fixtures = true; must be empty otherwise."
-  type        = string
-  default     = ""
-
-  validation {
-    condition     = var.smoke_fixtures || trimspace(var.mcp_database_id_b) == ""
-    error_message = "mcp_database_id_b may only be set when smoke_fixtures = true."
-  }
-}
-
 variable "mcp_invokers" {
   description = "Principals granted roles/run.invoker on retcon-mcp."
   type        = list(string)
@@ -205,11 +194,4 @@ variable "vpc_sc_perimeter_name" {
   description = "Optional existing VPC Service Controls perimeter name."
   type        = string
   default     = ""
-}
-
-# Smoke-test-only fixtures (disabled by default for customer deployments).
-variable "smoke_fixtures" {
-  description = "When true, creates the test-only Spanner-less smoke-agent and smoke-bf service accounts plus the secondary mcp-b service pinned to mcp_database_id_b."
-  type        = bool
-  default     = false
 }

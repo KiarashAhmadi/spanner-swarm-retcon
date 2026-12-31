@@ -1,6 +1,5 @@
 locals {
   default_database_id = var.default_database_id != "" ? var.default_database_id : var.databases[0].id
-  primary_mcp_db_id   = var.mcp_database_id != "" ? var.mcp_database_id : local.default_database_id
   databases_map = {
     for db in var.databases : db.id => {
       project            = db.project
@@ -12,7 +11,6 @@ locals {
       guard_env          = db.guard_env
     }
   }
-  effective_mcp_agent_bindings = merge(local.smoke_agent_bindings, var.mcp_agent_bindings)
 }
 
 module "retcon" {
@@ -26,7 +24,7 @@ module "retcon" {
   mcp_image             = var.mcp_image
   mcp_database_id       = var.mcp_database_id
   mcp_invokers          = length(var.mcp_invokers) > 0 ? var.mcp_invokers : var.coordinator_invokers
-  mcp_agent_bindings    = local.effective_mcp_agent_bindings
+  mcp_agent_bindings    = var.mcp_agent_bindings
   databases             = local.databases_map
   default_database_id   = local.default_database_id
   coordinator_invokers  = var.coordinator_invokers
@@ -38,9 +36,4 @@ module "retcon" {
   vpc_egress            = var.vpc_egress
   psc_google_apis       = var.psc_google_apis
   vpc_sc_perimeter_name = var.vpc_sc_perimeter_name
-
-  depends_on = [
-    google_service_account.smoke_agent,
-    google_service_account.smoke_bf,
-  ]
 }

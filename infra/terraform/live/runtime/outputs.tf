@@ -45,19 +45,3 @@ output "dashboard_image" {
 output "mcp_image" {
   value = var.mcp_image
 }
-
-output "smoke_agent_email" {
-  value = var.smoke_fixtures ? google_service_account.smoke_agent[0].email : null
-}
-
-output "smoke_bf_email" {
-  value = var.smoke_fixtures ? google_service_account.smoke_bf[0].email : null
-}
-
-output "mcp_url_b" {
-  value = var.smoke_fixtures ? google_cloud_run_v2_service.mcp_b[0].uri : null
-}
-
-output "mcp_b_service_account_email" {
-  value = var.smoke_fixtures ? google_service_account.mcp_b[0].email : null
-}

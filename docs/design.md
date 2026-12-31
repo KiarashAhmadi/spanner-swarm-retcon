@@ -115,13 +115,13 @@ Replaying an incoming handoff causes an agent to run again against current datab
 - **Missing rows.** `retcon-mcp` records query scopes in `retcon.StepScopes`, but containment and the commit check do not yet use them to infer dependencies on absent results (deferred in M2.4). Messages exchanged outside tracked channels are also invisible.
 - **History and retention.** The schema configures seven days of MVCC row versions (`version_retention_period = '7d'`). Expired versions route to `RETENTION_EXPIRED` human review; forensic replay (M5.3) remains deferred.
 
-See the [milestone index](../tasks/README.md) for current scope and deferred work. The [invariants](invariants.md) link each guarantee to its tests; the [contracts](contracts.md) specify the schema and APIs.
+See the [milestone index](../tasks/README.md) for current scope and deferred work. The [invariants](invariants.md) describe the available evidence and gaps for each guarantee; the [contracts](contracts.md) specify the schema and APIs.
 
-## 8. Support swarm acceptance checks
+## 8. Historical support swarm acceptance checks
 
 The [support swarm demo](../demo/README.md) exercises the VIP incident through a loopback `retcon-mcp` server on real Cloud Spanner with Gemini on the affected path. Fourteen downstream agents produce 60 derived rows (including three tracked `Refunds` rows) using the named query tools `run_demo_customer_tier` (SQL) and `run_demo_support_links` (GQL), vector memory, and handoffs. Twenty simulated agents generate unrelated traffic.
 
-`make check-demo` runs the [five end-to-end checks](../demo/tests/test_m5_2_demo_acceptance.py):
+The [original acceptance run](../demo/README.md) measured five outcomes. These are historical results, not a current test or a deployment requirement:
 
 1. Containment finishes in under one second, healthy throughput stays at or above 80% of baseline, no healthy work is blocked by quarantine, and other healthy-worker errors stay at or below 1%.
 2. An agent paused after reading the bad data cannot commit once quarantine takes effect.
@@ -129,7 +129,7 @@ The [support swarm demo](../demo/README.md) exercises the VIP incident through a
 4. Recovery restores uncontested data and sends an overlapping human edit to review.
 5. Under `MVCC_RESTORE`, a direct Spanner edit during quarantine on an independent field survives the merge while an overlapping edit routes to human review, with zero alerts emitted.
 
-The performance thresholds apply to this workload, not to every deployment. The [demo results](../demo/README.md) report measured latency and throughput; the [commit race tests](../e2e/tests/test_m2_2_commit_gate_race.py) exercise both transaction orders from §4; `e2e/tests/test_m6_6_brownfield_attach_e2e.py`, `e2e/tests/test_m8_1_mcp_e2e.py`, and `e2e/tests/test_deployed_m7_m8.py` cover multi-domain brownfield attach, MCP recovery, policies, clean views, guardrails, and multi-database isolation.
+The thresholds were specific to this workload. [M15](../tasks/m15-faster-verification.md) retired the benchmark and specialized integration suites, not the underlying guarantees. See the [scenario guide](../e2e/README.md#running) for focused checks and [invariants](invariants.md) for coverage limits.
 
 ## 9. Cloud Support Portal (M10)
 

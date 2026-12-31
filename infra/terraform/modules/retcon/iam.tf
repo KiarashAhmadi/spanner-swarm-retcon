@@ -156,7 +156,7 @@ resource "google_cloud_run_v2_service_iam_member" "mcp_invokers" {
   member   = each.value
 }
 
-# Guard job invokers: scheduler + operator/smoke principals.
+# Guard job invokers: scheduler + operator principals.
 resource "google_cloud_run_v2_job_iam_member" "guard_scheduler_invoker" {
   for_each = local.guard_databases
 

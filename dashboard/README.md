@@ -79,17 +79,13 @@ Open `http://localhost:5173` for Vite. To serve a production frontend build dire
 
 ## Verification
 
-From the repository root, after `npm ci` in `dashboard/web`:
-
-```bash
-make check-dashboard  # Operator Go checks plus make check-web (typecheck, Vite build, Vitest)
-```
+Exercise the changed interaction in the live dashboard on the [persistent dev stack](../demo/infra/README.md#persistent-development-stack). For a focused offline check of the Go proxy, run `(cd dashboard && go test .)` from the repository root. No frontend install is needed for this check.
 
 ### Security fixes across both proxies
 
 This binary serves only the operator application. The [Cloud Support Portal](../demo/README.md#cloud-support-portal-m10) has its own proxy, dependencies, tests and UI. A change to one does not update the other.
 
-For auth or proxy fixes, review both copies of `auth.go`, `config.go` and `server.go` and demonstrate the fix in each affected app. Check IAP signature and audience validation, outbound OIDC audience, credential stripping and denied requests in both. Keep actor stamping and both trigger refusals here; verify role, CSRF and route enforcement in the portal. The combined `make check-dashboard check-portal-app` is optional and requires both frontend installs. See the [test guide](../e2e/README.md#running).
+For auth or proxy fixes, review both copies of `auth.go`, `config.go` and `server.go` and demonstrate the fix in each affected app. Check IAP signature and audience validation, outbound OIDC audience, credential stripping and denied requests in both. Keep actor stamping and both trigger refusals here; verify role, CSRF and route enforcement in the portal. See the [independent proxy checks](../e2e/README.md#running).
 
 ## Container Build
 

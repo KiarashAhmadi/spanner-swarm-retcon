@@ -11,8 +11,6 @@ Usage: ./infra/deploy.sh [OPTIONS]
 
 Options:
   --config <path>      Path to retcon.yaml (resolved relative to caller cwd; defaults to ./retcon.yaml if present).
-  --smoke-fixtures     Enable test-only smoke fixtures (Spanner-less smoke-agent and
-                       smoke-bf SAs plus secondary mcp-b endpoint; requires RETCON_MCP_DATABASE_ID_B).
   --skip-build         Skip building images (requires RETCON_CONTROLPLANE_IMAGE, RETCON_DASHBOARD_IMAGE, and RETCON_MCP_IMAGE).
   --incremental        Opt-in repeat image-only update against a verified baseline (conflicts with --skip-build, --allow-deletions, --plan-only, --reserve-ownership).
   --plan-only          Read-only preview of live/runtime using real digests without provisioning, building, or applying.
@@ -39,11 +37,8 @@ Environment:
   RETCON_INVOKER_EMAIL     Principal granted run.invoker on coordinator/guard/MCP (default: gcloud account)
   RETCON_DASHBOARD_USERS   Comma-separated IAP principals (default: RETCON_INVOKER_EMAIL)
   RETCON_MCP_DATABASE_ID   Logical database ID for retcon-mcp (default: first entry in registry)
-  RETCON_MCP_DATABASE_ID_B Distinct logical database ID for secondary smoke retcon-mcp-b
-                           (required with --smoke-fixtures; must be unset otherwise)
   RETCON_MCP_AGENT_BINDINGS Optional JSON object mapping serviceAccount:<email> or user:<email>
                            to {"agents":[...],"kinds":["AGENT"]} for retcon-mcp (default: {})
-  RETCON_SMOKE_FIXTURES    Enable smoke fixtures (default: false)
   RETCON_SCHEDULES_PAUSED  Pause Cloud Scheduler jobs (default: false; pass true when paused during --incremental)
   RETCON_ALLOW_DELETIONS   Allow terraform apply to destroy or replace resources (default: false)
 EOF
@@ -55,7 +50,6 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 source "${SCRIPT_DIR}/deploy-common.sh"
 
 CONFIG_PATH="${RETCON_CONFIG:-}"
-SMOKE_FIXTURES="${RETCON_SMOKE_FIXTURES:-false}"
 SKIP_BUILD="${RETCON_SKIP_BUILD:-false}"
 INCREMENTAL=false
 PLAN_ONLY=false
@@ -75,10 +69,6 @@ CALLER_TF_DATABASES="${TF_VAR_databases:-}"
 CALLER_TF_DEFAULT_DB="${TF_VAR_default_database_id:-}"
 CALLER_TF_MCP_DB_SET=$([[ -n "${TF_VAR_mcp_database_id+x}" ]] && echo true || echo false)
 CALLER_TF_MCP_DB="${TF_VAR_mcp_database_id:-}"
-CALLER_TF_MCP_DB_B_SET=$([[ -n "${TF_VAR_mcp_database_id_b+x}" ]] && echo true || echo false)
-CALLER_TF_MCP_DB_B="${TF_VAR_mcp_database_id_b:-}"
-CALLER_TF_SMOKE_SET=$([[ -n "${TF_VAR_smoke_fixtures+x}" ]] && echo true || echo false)
-CALLER_TF_SMOKE="${TF_VAR_smoke_fixtures:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -87,7 +77,6 @@ while [[ $# -gt 0 ]]; do
         echo "Error: --config requires a non-empty file path." >&2; exit 2
       fi
       CONFIG_PATH="$2"; shift 2 ;;
-    --smoke-fixtures) SMOKE_FIXTURES=true; shift ;;
     --skip-build) SKIP_BUILD=true; shift ;;
     --incremental) INCREMENTAL=true; shift ;;
     --plan-only) PLAN_ONLY=true; shift ;;
@@ -103,7 +92,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-deploy_validate_bool "${SMOKE_FIXTURES}" "RETCON_SMOKE_FIXTURES"
 deploy_validate_bool "${SKIP_BUILD}" "RETCON_SKIP_BUILD"
 deploy_validate_bool "${ALLOW_DELETIONS}" "RETCON_ALLOW_DELETIONS"
 deploy_validate_concurrency "${BUILD_CONCURRENCY}" "--concurrency / RETCON_BUILD_CONCURRENCY"
@@ -160,17 +148,6 @@ fi
 export CLOUDSDK_CORE_PROJECT="${PROJECT}"
 
 MCP_DATABASE_ID="${RETCON_MCP_DATABASE_ID:-}"
-MCP_DATABASE_ID_B="${RETCON_MCP_DATABASE_ID_B:-}"
-if [[ "${SMOKE_FIXTURES}" == true ]]; then
-  if [[ -z "${MCP_DATABASE_ID_B}" ]]; then
-    echo "Error: --smoke-fixtures requires RETCON_MCP_DATABASE_ID_B (distinct secondary database ID)." >&2; exit 2
-  fi
-  if [[ -n "${MCP_DATABASE_ID}" && "${MCP_DATABASE_ID_B}" == "${MCP_DATABASE_ID}" ]]; then
-    echo "Error: RETCON_MCP_DATABASE_ID_B ('${MCP_DATABASE_ID_B}') must differ from RETCON_MCP_DATABASE_ID." >&2; exit 2
-  fi
-elif [[ -n "${MCP_DATABASE_ID_B}" ]]; then
-  echo "Error: RETCON_MCP_DATABASE_ID_B may only be set when --smoke-fixtures is enabled." >&2; exit 2
-fi
 MCP_AGENT_BINDINGS="${RETCON_MCP_AGENT_BINDINGS:-}"
 [[ -n "${MCP_AGENT_BINDINGS//[[:space:]]/}" ]] || MCP_AGENT_BINDINGS="{}"
 MCP_AGENT_BINDINGS_CANON="$(python3 "${DEPLOY_PLAN_PY}" validate-json object RETCON_MCP_AGENT_BINDINGS "${MCP_AGENT_BINDINGS}")"
@@ -239,27 +216,9 @@ if [[ "${ISOLATED_STATE}" == true ]]; then
   deploy_check_tf_var_conflict "region" "${CALLER_TF_REGION_SET}" "${CALLER_TF_REGION}" "${REGION}"
   deploy_check_tf_var_conflict "name_prefix" "${CALLER_TF_NAME_PREFIX_SET}" "${CALLER_TF_NAME_PREFIX}" "${NAME_PREFIX}"
   deploy_check_tf_var_conflict "mcp_database_id" "${CALLER_TF_MCP_DB_SET}" "${CALLER_TF_MCP_DB}" "${MCP_DATABASE_ID}"
-  deploy_check_tf_var_conflict "mcp_database_id_b" "${CALLER_TF_MCP_DB_B_SET}" "${CALLER_TF_MCP_DB_B}" "${MCP_DATABASE_ID_B}"
-  deploy_check_tf_var_conflict "smoke_fixtures" "${CALLER_TF_SMOKE_SET}" "${CALLER_TF_SMOKE}" "${SMOKE_FIXTURES}"
   if [[ "${CALLER_TF_DATABASES_SET}" == true ]]; then
     python3 "${DEPLOY_PLAN_PY}" compare-databases --project "${PROJECT}" "${CALLER_TF_DATABASES}" "${DATABASES_CANON}"
   fi
-fi
-
-if [[ "${SMOKE_FIXTURES}" == true ]]; then
-  python3 - "${DATABASES_CANON}" "${MCP_DATABASE_ID}" "${MCP_DATABASE_ID_B}" <<'PY'
-import json, sys
-dbs = json.loads(sys.argv[1])
-ids = [d.get("id") for d in dbs]
-primary = sys.argv[2] or (ids[0] if ids else "")
-secondary = sys.argv[3]
-if secondary not in ids:
-    print(f"Error: RETCON_MCP_DATABASE_ID_B ({secondary!r}) is not in resolved registry IDs {ids!r}.", file=sys.stderr)
-    sys.exit(2)
-if secondary == primary:
-    print(f"Error: RETCON_MCP_DATABASE_ID_B ({secondary!r}) must differ from primary MCP database ({primary!r}).", file=sys.stderr)
-    sys.exit(2)
-PY
 fi
 
 if [[ "${PLAN_ONLY}" != true && "${SKIP_BUILD}" == true ]]; then
@@ -283,7 +242,7 @@ CONFIG_EVAL_ARGS=()
 OWNERSHIP_LOC_ARGS=()
 OWNERSHIP_SCOPE_ARGS=()
 if [[ "${ISOLATED_STATE}" == true ]]; then
-  RUNTIME_EXTRAS_JSON="$(python3 - "${DATABASES_CANON}" "${CALLER_TF_DEFAULT_DB}" "${MCP_DATABASE_ID}" "${MCP_DATABASE_ID_B}" "${SMOKE_FIXTURES}" <<'PY'
+  RUNTIME_EXTRAS_JSON="$(python3 - "${DATABASES_CANON}" "${CALLER_TF_DEFAULT_DB}" "${MCP_DATABASE_ID}" <<'PY'
 import json, sys
 dbs = json.loads(sys.argv[1])
 ids = [d.get("id", "") for d in dbs]
@@ -291,12 +250,9 @@ default_db = sys.argv[2] or (ids[0] if ids else "")
 if sys.argv[2] and default_db not in ids:
     print(f"Error: TF_VAR_default_database_id ({default_db!r}) is not in resolved registry IDs {ids!r}.", file=sys.stderr)
     sys.exit(2)
-smoke = sys.argv[5] == "true"
 print(json.dumps({
     "default_database_id": default_db,
     "mcp_database_id": sys.argv[3] or default_db,
-    "mcp_database_id_b": sys.argv[4] if smoke else "",
-    "smoke_fixtures": smoke,
 }, sort_keys=True, separators=(",", ":")))
 PY
 )"
@@ -327,21 +283,21 @@ SETTINGS_FILE="$(mktemp "${DEPLOY_TMP_DIR}/settings.XXXXXX")"
 python3 "${DEPLOY_PLAN_PY}" write-settings --out "${SETTINGS_FILE}" \
   --exclude-tf-var project_id --exclude-tf-var region --exclude-tf-var name_prefix --exclude-tf-var repository_id \
   --exclude-tf-var source_bucket_name --exclude-tf-var controlplane_image --exclude-tf-var dashboard_image \
-  --exclude-tf-var mcp_image --exclude-tf-var mcp_database_id --exclude-tf-var mcp_database_id_b --exclude-tf-var mcp_agent_bindings \
+  --exclude-tf-var mcp_image --exclude-tf-var mcp_database_id --exclude-tf-var mcp_agent_bindings \
   --exclude-tf-var databases --exclude-tf-var coordinator_invokers --exclude-tf-var dashboard_iap_members \
-  --exclude-tf-var schedules_paused --exclude-tf-var smoke_fixtures \
+  --exclude-tf-var schedules_paused \
   --kv "project=${PROJECT}" --kv "region=${REGION}" --kv "name_prefix=${NAME_PREFIX}" --kv "ar_repo=${AR_REPO}" --kv "build_bucket=${BUILD_BUCKET}" \
-  --kv "mcp_database_id=${MCP_DATABASE_ID}" --kv "mcp_database_id_b=${MCP_DATABASE_ID_B}" --kv "mcp_agent_bindings=${MCP_AGENT_BINDINGS_CANON}" \
+  --kv "mcp_database_id=${MCP_DATABASE_ID}" --kv "mcp_agent_bindings=${MCP_AGENT_BINDINGS_CANON}" \
   --kv "databases=${DATABASES_CANON}" --kv "coordinator_invokers=${COORDINATOR_INVOKERS_JSON}" \
-  --kv "dashboard_iap_members=${DASHBOARD_MEMBERS_JSON}" --kv "smoke_fixtures=${SMOKE_FIXTURES}" \
+  --kv "dashboard_iap_members=${DASHBOARD_MEMBERS_JSON}" \
   --kv "schedules_paused=${SCHEDULES_PAUSED}" \
   --kv "has_config=$([[ -n "${CONFIG_PATH}" ]] && echo true || echo false)"
 
 export TF_VAR_project_id="${PROJECT}" TF_VAR_region="${REGION}" TF_VAR_name_prefix="${NAME_PREFIX}" \
-  TF_VAR_mcp_database_id="${MCP_DATABASE_ID}" TF_VAR_mcp_database_id_b="${MCP_DATABASE_ID_B}" \
+  TF_VAR_mcp_database_id="${MCP_DATABASE_ID}" \
   TF_VAR_mcp_agent_bindings="${MCP_AGENT_BINDINGS}" \
   TF_VAR_databases="${DATABASES_JSON}" TF_VAR_coordinator_invokers="${COORDINATOR_INVOKERS_JSON}" \
-  TF_VAR_dashboard_iap_members="${DASHBOARD_MEMBERS_JSON}" TF_VAR_smoke_fixtures="${SMOKE_FIXTURES}" \
+  TF_VAR_dashboard_iap_members="${DASHBOARD_MEMBERS_JSON}" \
   TF_VAR_schedules_paused="${SCHEDULES_PAUSED}"
 
 run_evaluate() {

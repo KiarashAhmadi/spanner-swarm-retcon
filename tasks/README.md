@@ -1,8 +1,6 @@
 # Task Backlog
 
-**Next: [M15.2 · Establish the persistent dev stack and fast update path](m15-faster-verification.md#delivery).**
-
-M0–M14 are complete through [M14.6](m14-decouple-demo.md#verification-evidence). The [maintenance track](maintenance-iteration.md) is also complete.
+**M0–M15 and the [maintenance track](maintenance-iteration.md) are complete.** See [M15 verification evidence](m15-faster-verification.md#verification-evidence) for the persistent stack and measured update costs.
 
 Milestone files preserve the original acceptance criteria, paths and verification results. A checked box means the task was delivered at that point, not that every feature still ships. For current behavior, start with the [design](../docs/design.md), [contracts](../docs/contracts.md) and [invariants](../docs/invariants.md).
 
@@ -10,15 +8,12 @@ Milestone files preserve the original acceptance criteria, paths and verificatio
 
 | Milestone | What changed | Runbooks & guides |
 | :--- | :--- | :--- |
-| [M14 · One-way demo dependency](m14-decouple-demo.md) | Retcon builds, tests and deploys without the demo. The demo owns its portal, rollout rules and swarm smoke identity (D42). | [Verification commands](../e2e/README.md#running) · [Isolated stack ownership](../infra/README.md#private-ownership-and-cleanup) |
+| [M15 · Live-first verification](m15-faster-verification.md) | Compare one private development stack with pushed `main`, update changed images, and demonstrate the affected behavior once (D43). | [Development loop](../demo/infra/README.md#persistent-development-stack) · [Scenarios](../e2e/README.md#running) · [Coverage gaps](../docs/invariants.md) |
+| [M14 · One-way demo dependency](m14-decouple-demo.md) | Retcon builds, tests and deploys without the demo. The demo owns its portal and rollout rules (D42). | [Verification commands](../e2e/README.md#running) · [Isolated stack ownership](../infra/README.md#private-ownership-and-cleanup) |
 | [MI.8 · Deployment split](maintenance-iteration.md#deployment-separation-after-m13) | Standalone platform infra and a generic onboarding sample stay under `infra/`; the Cloud Support Portal Terraform root, wrappers, and demo manifests live under `demo/infra/` (D41). | [Portal deployment guide](../demo/infra/README.md) |
 | [M13 · Tracked access](m13-fold-sdk-into-mcp.md) | `retcon-mcp` is the only tracked gateway for `AGENT`, `IMPORT` and `HUMAN` callers. The Python engine is private to the server; there is no standalone SDK (D38). | [Migrate callers and portal writers](../infra/README.md#folding-the-sdk-into-mcp-m13-cutover-runbook) |
 | [M12 · Drift removal](m12-remove-drift-detector.md) | Recovery uses committed lineage and Spanner version history, not a Change Stream. Retcon does not monitor untracked direct writes (D36–D37). | [Retire the detector](../infra/README.md#removing-the-drift-detector-m12-cutover-runbook) |
 | [M11 · External action removal](m11-remove-external-actions.md) | Retcon repairs tracked rows and manages internal handoffs. Applications own external delivery and compensation. Escrow, the Dispatcher and I9 were retired (D34–D35). | [Reconcile legacy actions](../infra/README.md#removing-external-actions-m11-cutover-runbook) |
-
-## In progress
-
-[M15 · Keep Retcon and the demo live on main](m15-faster-verification.md) — the [live-first rules](../AGENTS.md#definition-of-done) apply now. Next, streamline updates to one persistent portal stack, keep a small set of everyday scenarios and remove unused tests and suites.
 
 ## Deferred and closed work
 

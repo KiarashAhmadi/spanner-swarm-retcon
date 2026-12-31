@@ -38,17 +38,30 @@ These screenshots use fictional sample data.
 
 ## Everyday development
 
-Use [one persistent development stack](demo/infra/README.md#persistent-development-stack) for Retcon and the Cloud Support Portal. Demonstrate the change once and leave the stack current with pushed `main`. For work the portal cannot show, use a focused check. Docs stay offline. See the [active rules](AGENTS.md#definition-of-done) and [M15 rollout](tasks/m15-faster-verification.md).
+Use [one persistent development stack](demo/infra/README.md#persistent-development-stack) for Retcon and the Cloud Support Portal. After the [one-time private setup](demo/infra/README.md#private-setup), run these from the repository root for deployable changes:
+
+```bash
+make dev-status       # Inspect the target, inputs and live deployment without changing it.
+make dev-update       # Build and roll out only changed images; do nothing if current.
+# Demonstrate the changed behavior live, then commit and push to main.
+make dev-verify-main  # Check the running stack against pushed main.
+```
+
+If an update needs a full rollout or reset, stop and follow the [runbook](demo/infra/README.md#full-rollout-or-reset). Demonstrate the change once per task, not once per commit. Use a [focused check](e2e/README.md#running) for work the portal cannot show. **Docs only?** Review offline; skip all three commands. See the [active rules](AGENTS.md#definition-of-done) and [M15 workflow](tasks/m15-faster-verification.md).
 
 ## Verify Retcon without the demo
 
-For a platform-only checkout, install the operator frontend with `(cd dashboard/web && npm ci)` and run `make check-platform`. Neither the demo package nor its sources are required. `make check-terraform-platform` validates six Terraform configurations. `make check-integration-platform` uses real temporary Spanner databases and requires [cloud preflight](infra/README.md#prerequisites--environment-variables).
+For a platform-only checkout, choose a [focused local check](e2e/README.md#focused-local-checks). For example, this simulates a standalone deployment without the demo package, its sources or cloud credentials:
 
-In a full checkout, `make check` runs `make check-platform` and `make check-demo-offline`. **`make check-demo` is different:** it runs the paid Gemini acceptance suite. See the [test guide](e2e/README.md#running) for setup, optional Terraform and integration commands, and separate live verification.
+```bash
+(cd e2e && uv run pytest -q tests/test_deploy.py::test_i12_standalone_runtime_without_demo_tree)
+```
+
+Expect a read-only preview, a three-image build, no rebuild on an unchanged update and one rebuild after an MCP edit. For a real standalone deployment, follow the [infrastructure guide](infra/README.md).
 
 ## Where to go next
 
-- **Try the example:** [Run the support demo](demo/README.md#run-it) with Cloud Spanner and Gemini.
+- **Try the example:** [Run the support demo](demo/README.md#run-it) or [run just the agents](demo/README.md#run-only-the-agents).
 - **Try the interactive portal:** [Deploy the Cloud Support Portal](demo/infra/README.md) in its own database.
 - **Connect your agents:** [Run a tracked turn](mcp/README.md#a-turn-over-mcp) and bind each caller to the agent IDs and step kinds it can use. Deployed agents need permission to invoke the service, not direct Spanner access.
 - **Set up Retcon:** [Connect a database and deploy](infra/README.md), [configure guardrails](docs/guardrails.md), or [run the dashboard locally](dashboard/README.md#local-development).
@@ -58,7 +71,7 @@ In a full checkout, `make check` runs `make check-platform` and `make check-demo
 <summary>Developer references</summary>
 
 - [Go control plane](controlplane/README.md) and [Spanner schema](schema/README.md)
-- [API and MCP contracts](docs/contracts.md) and [end-to-end tests](e2e/README.md)
+- [API and MCP contracts](docs/contracts.md) and [everyday verification examples](e2e/README.md#running)
 - [Repository guidelines](AGENTS.md) and [project backlog](tasks/README.md)
 
 </details>

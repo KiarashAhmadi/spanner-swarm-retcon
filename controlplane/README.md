@@ -37,7 +37,6 @@ For multiple databases, set **one** of `RETCON_REGISTRY` (JSON array) or `RETCON
 - `guard` — read-only SQL rule evaluator (`retcon.GuardRules`), idempotent trigger service (`retcon.GuardTriggers`, `retcon.Alerts`, step/conversation/row locators), and Slack/PagerDuty/webhook alert delivery ([docs/guardrails.md](../docs/guardrails.md)).
 - `dashboard` — lock-free strong read-only Spanner queries backing `/v1/overview`, `/v1/incidents`, `/v1/steps`, `/v1/lineage/{step_id}`, `/v1/tables/*`, `/v1/policies`, and `/v1/alerts` (`D15`).
 - `api` — HTTP router, multi-database top-level mux (`/v1/databases`, `/v1/db/{id}/*`), and JSON handlers for all coordinator endpoints.
-- `testdb` & `testdb/withdb` — real-Spanner integration test harness supporting `--extra-ddl` and `--secondary` (creates and drops isolated temporary databases on exit or signal, `D5`).
 
 ## Running Locally
 
@@ -68,21 +67,7 @@ Pass `--json` to `retcon apply` (with `--dry-run` or `--apply`) for a machine-re
 
 ## Verification
 
-```bash
-cd controlplane
-
-# Offline formatting, vet (including integration tag), build, and unit tests
-gofmt -l .
-go vet ./...
-go vet -tags integration ./...
-go build ./...
-go test ./...
-
-# Real-Spanner integration tests inside isolated temporary databases
-go run ./internal/testdb/withdb --secondary --extra-ddl ./internal/testdb/testdata/generic_fixture.sql -- go test -p 1 -tags integration ./...
-```
-
-From the repository root, `make check` runs all offline checks and `make check-integration` runs Go, MCP, demo, and end-to-end integration tests together in temporary databases.
+Demonstrate recovery changes on the [persistent dev stack](../demo/infra/README.md#persistent-development-stack). For CLI or row-key work, the [scenario guide](../e2e/README.md#running) shows how to check registry output offline and compare the Go and Python codecs against the same vectors.
 
 ## Container Build
 

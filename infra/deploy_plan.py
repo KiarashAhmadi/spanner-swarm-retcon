@@ -83,16 +83,6 @@ CORE_TARGETS: dict[str, tuple[str, str, str, str, str]] = {
         "mcp",
     ),
 }
-RUNTIME_OPTIONAL_TARGETS: dict[str, tuple[str, str, str, str, str, int]] = {
-    "google_cloud_run_v2_service.mcp_b[0]": (
-        "mcp",
-        "service",
-        "",
-        "google_cloud_run_v2_service",
-        "mcp_b",
-        0,
-    ),
-}
 
 _IMAGE_PATHS: dict[str, tuple[str | int, ...]] = {
     "service": ("template", 0, "containers", 0, "image"),
@@ -491,7 +481,7 @@ def validate_incremental_plan(
         specs = CORE_IMAGE_SPECS
         req_targets: Mapping[str, tuple[str, str, str, str, str]] = CORE_TARGETS
         opt_targets: Mapping[str, tuple[str, str, str, str, str, int]] = (
-            RUNTIME_OPTIONAL_TARGETS if optional_targets is None else optional_targets
+            {} if optional_targets is None else optional_targets
         )
     else:
         if image_specs is None or targets is None:
@@ -1388,22 +1378,8 @@ def _verify_live_outputs(record: Mapping[str, Any], outputs: Mapping[str, Any]) 
                 raise ValueError(
                     f"live database service account {email!r} is outside {proj}/{pfx}-*."
                 )
-    if "smoke_fixtures" in record["extras"]:
-        exp_smoke = bool(record["extras"]["smoke_fixtures"])
-        if "smoke_agent_email" in outputs:
-            hs, sv = tf_out_value(outputs, "smoke_agent_email")
-            if hs and sv and not exp_smoke:
-                raise ValueError("live smoke_agent_email present when smoke_fixtures=false.")
-            if (not hs or not sv) and exp_smoke and record["status"] == "active":
-                raise ValueError("live smoke_agent_email missing when smoke_fixtures=true.")
-        if "mcp_url_b" in outputs:
-            hm, mv = tf_out_value(outputs, "mcp_url_b")
-            if hm and mv and not exp_smoke:
-                raise ValueError("live mcp_url_b present when smoke_fixtures=false.")
     for key in outputs:
-        if key.endswith("_service_account_email") or (
-            key.startswith("smoke_") and key.endswith("_email")
-        ):
+        if key.endswith("_service_account_email"):
             hv, val = tf_out_value(outputs, key)
             if (
                 hv

@@ -1,11 +1,11 @@
 # Schema
 
-This directory holds the core Cloud Spanner DDL that serves as the sole contract between the Go control plane (`controlplane/`) and the Python engine in `retcon-mcp` (`mcp/src/retcon_mcp/_internal/`, [D38](../docs/decisions.md); D4). Domain schemas live outside `schema/`. Load [support_swarm.sql](../demo/schema/support_swarm.sql) after the core migration for the e-commerce demo, then [support_portal.sql](../demo/schema/support_portal.sql) for the Cloud Support Portal. The portal adds four tracked tables and an untracked `portal` schema. Core integration tests use [generic_fixture.sql](../controlplane/internal/testdb/testdata/generic_fixture.sql) instead.
+This directory holds the core Cloud Spanner DDL that serves as the sole contract between the Go control plane (`controlplane/`) and the Python engine in `retcon-mcp` (`mcp/src/retcon_mcp/_internal/`, [D38](../docs/decisions.md); D4). Domain schemas live outside `schema/`. Load [support_swarm.sql](../demo/schema/support_swarm.sql) after the core migration for the e-commerce demo, then [support_portal.sql](../demo/schema/support_portal.sql) for the Cloud Support Portal. The portal adds four tracked tables and an untracked `portal` schema.
 
-- Core migrations live in `migrations/` (`0001_<name>.sql`, ...) and are applied in lexical order in a single create-database operation (optionally alongside workload DDL passed via `migrate.CreateDatabaseWithExtraDDL` / `withdb --extra-ddl`).
+- Core migrations live in `migrations/` (`0001_<name>.sql`, ...) and are applied in lexical order in a single create-database operation.
 - Statements are `;`-separated with `--` line comments; `${DATABASE}` is substituted with the target database ID by the migration loader.
-- Shared golden test vectors live in [rowkey_vectors.json](rowkey_vectors.json) (7 PK types) and are verified by both Go and Python unit tests.
-- Any migration added or changed here must update this README and affected Go and Python code in the same commit. Keep [core_schema.sql](../controlplane/internal/migrate/core_schema.sql) byte-identical to [0001_retcon_core.sql](migrations/0001_retcon_core.sql) for the self-contained control-plane build (`TestEmbeddedCoreSchemaMatchesMigration`).
+- Shared golden test vectors live in [rowkey_vectors.json](rowkey_vectors.json) (7 PK types) and are verified by [focused Go and Python checks](../e2e/README.md#running).
+- Any migration added or changed here must update this README and affected Go and Python code in the same commit. Keep [core_schema.sql](../controlplane/internal/migrate/core_schema.sql) byte-identical to [0001_retcon_core.sql](migrations/0001_retcon_core.sql) for the self-contained control-plane build.
 
 > **Upgrading pre-M11.5 databases:** Fresh installs omit the retired external-action objects ([D34, D35](../docs/decisions.md)). Existing databases keep them until dropped explicitly via `retcon retire-actions --apply` (see [infra/README.md](../infra/README.md#removing-external-actions-m11-cutover-runbook)); `retcon upgrade` stays additive and never drops them.
 
