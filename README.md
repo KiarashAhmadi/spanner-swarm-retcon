@@ -36,29 +36,6 @@ These screenshots use fictional sample data.
 
 ![Incident VIP-1042 with one open review comparing the original Standard tier, the mistaken VIP tier, and the current Plus tier.](docs/images/dashboard-incident.png)
 
-## Everyday development
-
-Use [one persistent development stack](demo/infra/README.md#persistent-development-stack) for Retcon and the Cloud Support Portal. After the [one-time private setup](demo/infra/README.md#private-setup), run these from the repository root for deployable changes:
-
-```bash
-make dev-status       # Inspect the target, inputs and live deployment without changing it.
-make dev-update       # Build and roll out only changed images; do nothing if current.
-# Demonstrate the changed behavior live, then commit and push to main.
-make dev-verify-main  # Check the running stack against pushed main.
-```
-
-If an update needs a full rollout or reset, stop and follow the [runbook](demo/infra/README.md#full-rollout-or-reset). Demonstrate the change once per task, not once per commit. Use a [focused check](e2e/README.md#running) for work the portal cannot show. **Docs only?** Review offline; skip all three commands. See the [active rules](AGENTS.md#definition-of-done) and [M15 workflow](tasks/m15-faster-verification.md).
-
-## Verify Retcon without the demo
-
-For a platform-only checkout, choose a [focused local check](e2e/README.md#focused-local-checks). For example, this simulates a standalone deployment without the demo package, its sources or cloud credentials:
-
-```bash
-(cd e2e && uv run pytest -q tests/test_deploy.py::test_i12_standalone_runtime_without_demo_tree)
-```
-
-Expect a read-only preview, a three-image build, no rebuild on an unchanged update and one rebuild after an MCP edit. For a real standalone deployment, follow the [infrastructure guide](infra/README.md).
-
 ## Where to go next
 
 - **Try the example:** [Run the support demo](demo/README.md#run-it) or [run just the agents](demo/README.md#run-only-the-agents).
