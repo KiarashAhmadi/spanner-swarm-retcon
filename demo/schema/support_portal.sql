@@ -1,5 +1,5 @@
 -- support_portal.sql
--- Cloud Support Portal (M10) schema extension layered strictly AFTER
+-- Cloud Support Portal schema extension layered strictly AFTER
 -- schema/migrations/0001_retcon_core.sql and demo/schema/support_swarm.sql.
 --
 -- Does NOT alter Customers or remove existing columns/indexes.

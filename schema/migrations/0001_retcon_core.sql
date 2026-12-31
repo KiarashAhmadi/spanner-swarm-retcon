@@ -4,7 +4,7 @@
 -- Core tables, indexes, and the property graph live inside the `retcon` named schema.
 -- The queue (`retcon_HandoffQueue`) remains at top level because Cloud Spanner does
 -- not currently support queues inside named schemas, nor cross-schema interleaving
--- (see docs/spanner-notes.md and D18).
+-- (see docs/spanner-notes.md).
 
 ALTER DATABASE `${DATABASE}` SET OPTIONS (version_retention_period = '7d');
 
@@ -17,7 +17,7 @@ CREATE TABLE retcon.AgentSteps (
   TurnSeq INT64 NOT NULL,
   Kind STRING(16) NOT NULL,            -- AGENT | HUMAN | RETCON | IMPORT
   PrevStepId STRING(36),
-  SnapshotTs TIMESTAMP,                -- snapshot the step read (D6)
+  SnapshotTs TIMESTAMP,                -- snapshot the step read
   CommitTs TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true),
   Status STRING(16) NOT NULL,          -- CLEAN | QUARANTINED
   IncidentId STRING(36),
@@ -143,7 +143,7 @@ CREATE TABLE retcon.TablePolicies (
 
 CREATE TABLE retcon.Alerts (
   AlertId STRING(64) NOT NULL,         -- deterministic hash, so re-detection is idempotent
-  Kind STRING(40) NOT NULL,            -- GUARD_BREACH (plus legacy QUARANTINED_ROW_MUTATED_EXTERNALLY)
+  Kind STRING(40) NOT NULL,            -- GUARD_BREACH
   Severity STRING(8) NOT NULL,
   TableName STRING(260),
   RowKey STRING(1024),
@@ -176,7 +176,7 @@ CREATE TABLE retcon.GuardTriggers (
   FiredAt TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (Source, DedupeKey);
 
-CREATE TABLE retcon.PendingTurns (     -- in-flight MCP turn state (D31); not lineage
+CREATE TABLE retcon.PendingTurns (     -- in-flight MCP turn state; not lineage
   TurnId STRING(36) NOT NULL,
   Principal STRING(320) NOT NULL,      -- verified caller, or 'local' when auth is off
   AgentId STRING(64) NOT NULL,
