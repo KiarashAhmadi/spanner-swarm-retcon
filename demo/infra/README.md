@@ -2,7 +2,7 @@
 
 The interactive Cloud Support Portal deploys its own isolated Retcon services by calling the reusable [Retcon Terraform module](../../infra/terraform/modules/retcon) directly. It does **not** deploy `infra/terraform/live/runtime` first or consume its state.
 
-Never commit real GCP project IDs, instance names, emails, credentials, or internal URLs. Keep local settings in git-ignored `.env`, `retcon.yaml`, and `*.tfvars` files.
+Keep your settings in the git-ignored `.env`, `retcon.yaml` and `*.tfvars` files, so that project IDs, instance names, emails and credentials stay out of Git. For the short version of this guide, see the [demo README](../README.md).
 
 ## Layout
 
@@ -16,23 +16,23 @@ demo/infra/
   build-images.sh                 Five-image Cloud Build command
   portal_inputs.py                Image staging, fingerprints, manifest and bootstrap inputs
   portal_plan.py                  Portal targets, operational outputs, catalog refresh and seeding
-  portal-dev.sh                   Inspect, update and verify the designated development stack
+  portal-dev.sh                   Maintainers' helper for a long-lived development stack (docs/maintaining.md)
   portal-deploy.sh                Full, preview, and incremental portal deployment wrapper
   portal-teardown.sh              Pause and destroy wrapper (with optional verified DB drop)
   support-portal.example.yaml     Declarative manifest for the 10 portal tables + customer_links
   support-swarm.example.yaml      Standalone support swarm manifest for the demo CLI
 ```
 
-For standalone customer onboarding, use the generic [infra/retcon.example.yaml](../../infra/retcon.example.yaml) and [infra/README.md](../../infra/README.md) instead of the demo manifests here.
+To deploy Retcon for your own database, use the generic [infra/retcon.example.yaml](../../infra/retcon.example.yaml) and [infra/README.md](../../infra/README.md) instead of the demo manifests here.
 
 ## Prerequisites & Shared Dependencies
 
 1. Follow [Prerequisites & Environment Variables](../../infra/README.md#prerequisites--environment-variables) and [Step 1: Cloud Spanner Enterprise Instance](../../infra/README.md#step-1-cloud-spanner-enterprise-instance) first. You need Bash, `gcloud`, Terraform (`>= 1.10.0`), Go, Python 3, and `uv`, plus Application Default Credentials and the project's OAuth consent screen for Cloud Run IAP.
-2. Verify `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE` against your private `.env` and backend configuration, export `CLOUDSDK_CORE_PROJECT="$RETCON_SPANNER_PROJECT"`, and pass `--project="$RETCON_SPANNER_PROJECT"` to `gcloud`. Never rely on an ambient CLI default project.
-3. The portal uses the shared build root and generic helpers directly, not the standalone runtime build command. Default portal runs reuse and guard-apply `infra/terraform/live/build`. Isolated runs (non-default `RETCON_TFSTATE_PREFIX`) require that shared build infrastructure to already exist and never modify it; see [isolated verification stacks](../../infra/README.md#isolated-verification-stacks).
+2. Set `RETCON_SPANNER_PROJECT` and `RETCON_SPANNER_INSTANCE`, and check that they name the project and instance you intend. Export `CLOUDSDK_CORE_PROJECT="$RETCON_SPANNER_PROJECT"` and pass `--project="$RETCON_SPANNER_PROJECT"` to any `gcloud` command you run yourself, so that nothing falls back to the CLI's default project.
+3. The portal uses the shared build root and generic helpers directly, not the standalone runtime build command. Default portal runs reuse and guard-apply `infra/terraform/live/build`. Isolated runs (non-default `RETCON_TFSTATE_PREFIX`) require that shared build infrastructure to already exist and never modify it; see [isolated stacks](../../infra/README.md#isolated-stacks).
 4. The build, deploy and teardown commands can run from any working directory: they resolve shared tooling from the repository root and portal files (`terraform/live/support-portal` and `support-portal.example.yaml`) from `demo/infra/`.
 
-Default targets (`name_prefix = "portal"`, database `support-portal`, state prefix `retcon/support-portal`) are **not** a disposable test stack.
+The default targets are `name_prefix = "portal"`, database `support-portal` and state prefix `retcon/support-portal`. To run a second portal beside that one, use an [isolated portal stack](#isolated-portal-stacks).
 
 ## Container Images
 
@@ -56,71 +56,17 @@ When pre-building with `--env` before `--skip-build`, export `CONTROLPLANE_IMAGE
 ## Declarative Manifests
 
 - **[support-portal.example.yaml](support-portal.example.yaml):** Used directly by `portal-deploy.sh`. Declares all 10 tracked portal tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory`, `OrderItems`, `ShipmentEvents`, `CaseMessages`, `WorkReceipts`) with `tracking: inline`, `policy: MVCC_RESTORE`, and `clean_view: true`; the `refund-velocity` preview guard; and the `customer_links` named query (`run_customer_links`, `max_rows: 200`).
-- **[support-swarm.example.yaml](support-swarm.example.yaml):** Separate `support-swarm` database for [running just the agents](../../docs/demo-details.md#run-only-the-agents). Includes the `demo_customer_tier` and `demo_support_links` named queries used by the CLI. Do not point this workload at the portal database.
+- **[support-swarm.example.yaml](support-swarm.example.yaml):** Separate `support-swarm` database for [running just the agents](../../docs/demo-details.md#run-only-the-agents). Includes the `demo_customer_tier` and `demo_support_links` named queries used by the CLI. That workload seeds its own data and leaves it in place, so give it a database of its own, not the portal's.
 
-## Isolated portal ownership
+## Isolated portal stacks
 
-Use the [private ownership procedure](../../infra/README.md#private-ownership-and-cleanup) with a separate `RETCON_TFSTATE_PREFIX`, `RETCON_PORTAL_PREFIX`, `RETCON_PORTAL_DATABASE` and explicit `RETCON_SPANNER_INSTANCE`. Reject default or overlapping backend prefixes, including `retcon/build`, `retcon/runtime` and `retcon/support-portal`, and never target the default `support-portal` database. Set the seed invoker list explicitly and keep it identical across pause and resume. If a custom queue is needed, set `TF_VAR_work_queue_name` at reservation; later runs can omit it to retain the live queue. A conflicting value must stop the operation.
+A second portal beside the default one follows the [isolated stack procedure](../../infra/README.md#isolated-stacks) and is protected by an [ownership record](../../infra/README.md#ownership-records-and-cleanup). Give it its own `RETCON_TFSTATE_PREFIX`, `RETCON_PORTAL_PREFIX` and `RETCON_PORTAL_DATABASE`, and set `RETCON_SPANNER_INSTANCE` explicitly. The state prefix must not equal or overlap `retcon/build`, `retcon/runtime` or `retcon/support-portal`, and the database must not be the default `support-portal`. Set the seed invoker list explicitly and keep it identical across pause and resume. If you need a custom queue, set `TF_VAR_work_queue_name` when you reserve. Later runs can omit it to keep the live queue, and a conflicting value stops the operation.
 
-Preview with `./demo/infra/portal-deploy.sh --plan-only` and five immutable digests. After review, clear preview-only overrides and run `./demo/infra/portal-deploy.sh --reserve-ownership` for the first full isolated rollout. It checks for an unused GCS prefix, records `reserved` and verifies empty state. With bootstrap enabled, reservation and reserved retries also require `gcloud spanner databases describe` to confirm `NOT_FOUND` before proceeding. An existing database, a 403 or an uncertain result stops the deployment. The record becomes `active` before bootstrap or the first apply, not after success. Never use `--skip-bootstrap` to adopt an unowned database. Do not combine reservation with `--plan-only` or `--incremental` or repeat it for an active stack. Keep the same state directory and, if supplied, `RETCON_OWNERSHIP_FILE` for reruns and cleanup. Preview never writes an ownership record.
+Preview with `./demo/infra/portal-deploy.sh --plan-only` and five immutable digests. Preview never writes an ownership record. After reviewing it, clear the preview-only overrides and run `./demo/infra/portal-deploy.sh --reserve-ownership` for the first full rollout. The wrapper checks for an unused GCS prefix, records `reserved` and verifies empty state. With bootstrap enabled, reservation and reserved retries also require `gcloud spanner databases describe` to confirm `NOT_FOUND`: an existing database, a 403 or an uncertain result stops the deployment. The record becomes `active` before bootstrap or the first apply, not after success.
+
+`--reserve-ownership` cannot be combined with `--plan-only` or `--incremental`, or repeated for an active stack. `--skip-bootstrap` is for a database this stack already bootstrapped, not a way to adopt an existing one. Keep the same state directory and, if you supplied one, the same `RETCON_OWNERSHIP_FILE` for reruns and cleanup.
 
 On a fresh GCS prefix, `terraform init` during `--plan-only` can write an empty `default.tfstate` with `serial: 1`; repeat previews leave it unchanged. `--reserve-ownership` accepts an empty prefix or only this initial file (`version: 4`, `serial: 0` or `1`, `resources: []`, `outputs: {}`). It rejects serials of 2 or higher, nonempty resources or outputs, extra objects or locks, and unreadable state.
-
-## Persistent development stack
-
-The repository designates **one isolated, non-default portal stack** for Retcon and the demo. Keep it seeded and running between tasks. Reuse its private inputs, state directory and ownership record. Never adopt another deployment or infer ownership from its name. For documentation-only work, stay offline.
-
-### Everyday loop
-
-Run from the repository root after [private setup](#private-setup). Keep output private. `dev-update` locks the target in this checkout. Coordinate one updater at a time across checkouts, machines and lower-level wrappers.
-
-```bash
-make dev-status       # Read-only inspection, not a deployment or a reservation.
-make dev-update       # Use the current working tree; no automatic full rollout.
-```
-
-Read the status report before updating. It compares the working tree and settings against the private deployment baseline, Terraform outputs and live resources. Use `./demo/infra/portal-dev.sh status --json` for details. A successful inspection alone does not mean the deployment matches.
-
-- `current`: No build or apply. `paused` is also a no-op, but you must [resume](#pause-resume--teardown) before finishing.
-- `incremental_ready`: The update runs the [incremental deployment](#preview-incremental-updates-and-rollback) and checks the result. A portal UI edit should build just `portal-web`; one `portal-backend` image serves both controller and worker. Check the reported build and apply counts and elapsed time.
-- `unverified` or `ownership_error`: Stop. Resolve conflicting or missing evidence before any mutation. Never change the designation to make the check pass.
-- `bootstrap_required`, `drift` or `full_rollout_required`: Inspect the reason before considering [first deployment](#private-setup) or a [full rollout or reset](#full-rollout-or-reset).
-
-Demonstrate the changed behavior live, manually or with a [focused scenario](../../e2e/README.md#running). Record the candidate, action, expected and observed result, and relevant [invariant IDs](../../docs/invariants.md). A small real-Gemini case within configured budgets is authorized when needed, not on every update. A successful deployment alone does not demonstrate the change.
-
-After pushing, run `make dev-verify-main` from clean `main`. This requires an HTTPS GitHub `origin`, authenticated `gh` and a current `origin/main`; checking a local ref alone is not enough. Confirm the five immutable images on the serving revisions and guard job, applied settings, schema and catalog, and a seeded demo with intake, queue and schedules running. If `main` moved, reconcile relevant changes and repeat only affected work. If rollout or demonstration fails, restore a usable deployment when safe, report the mismatch and leave the task open. [Rollback](#preview-incremental-updates-and-rollback) is not completion.
-
-### Private setup
-
-Verify the approved project and instance against the ignored `.env` and intended Terraform backend. Follow the [prerequisites](#prerequisites--shared-dependencies) for credentials and explicit project selection. **Shared resources must already exist:** the Enterprise Spanner instance, versioned state bucket, IAP service identity and `infra/terraform/live/build` infrastructure. If missing, stop and ask the owner; an isolated rollout must not create or change them.
-
-[portal-dev.sh](portal-dev.sh) reads both `.env` and the private designation `.retcon/dev-stack.env` at the repository root. Use regular files, not symlinks, with literal `KEY=VALUE` lines, not shell commands. Keep the designation private (`0600`); preserve it and the original deploy state across tasks. Pin any custom state paths, IAM settings and `TF_VAR_*` inputs in the designation, not just the shell. Resolve conflicting project or quota-project environment settings before proceeding.
-
-Example `.retcon/dev-stack.env` (replace every placeholder and include any other original [stack settings](#access-environment-variables--iam)):
-
-```text
-RETCON_SPANNER_PROJECT=<same as .env>
-RETCON_SPANNER_INSTANCE=<same as .env>
-RETCON_REGION=<region>
-RETCON_TFSTATE_BUCKET=<verified backend bucket>
-RETCON_TFSTATE_PREFIX=<isolated state prefix>
-RETCON_PORTAL_PREFIX=<unique resource prefix up to 15 characters>
-RETCON_PORTAL_DATABASE=<dedicated database>
-RETCON_INVOKER_EMAIL=<operator email>
-PORTAL_SEED_INVOKERS=user:<authorized seed operator email>
-```
-
-Keep `<prefix>-db-<database>` within 30 characters to avoid truncating the service account ID. Only the dev commands read this designation. Before running `portal-deploy.sh` or `portal-teardown.sh` directly, explicitly export the verified original inputs, including any state path overrides. Do not rely on defaults.
-
-**First deployment only:** Choose unused targets per [isolated portal ownership](#isolated-portal-ownership). Supply five immutable [image digests](#container-images) and preview with `./demo/infra/portal-dev.sh update --plan-only`. Review the plan, clear preview-only overrides and run `./demo/infra/portal-dev.sh update --full --reserve-ownership` once. This runs the [full deployment](#full-deployment-sequence), including bootstrap and seed. Missing or conflicting evidence for an existing target is a stop, not permission to re-reserve.
-
-### Full rollout or reset
-
-For changed deployment settings, catalog or interrupted operations, inspect `./demo/infra/portal-dev.sh update --plan-only`. Verify the target and review the changes before explicitly running `./demo/infra/portal-dev.sh update --full`. A full rollout rebuilds all five images. Never force through an incremental refusal.
-
-`schema_reset_required` means the schema inputs changed but the database still exists. Bootstrap verifies ownership on existing databases; it does not apply changed DDL. Reset the designated stack rather than bypassing the check. For seed changes verify the actual data, not only the version marker.
-
-Only this designated stack, its data and dedicated database may be replaced without another approval. Follow [teardown](#pause-resume--teardown) with the original inputs, including ownership checks, plan review, confirmation, cleanup verification and release before a fresh reservation. Do not touch the shared build root, state bucket, instance, default targets or unrelated resources. Restore seed data, intake, queue and schedules; communicate changed URLs privately.
 
 ## Commands
 
@@ -178,7 +124,7 @@ In addition to `RETCON_SPANNER_PROJECT`, `RETCON_SPANNER_INSTANCE`, `RETCON_REGI
 | `PORTAL_OPERATOR_USERS` | `PORTAL_STAFF_USERS` | Comma-separated IAP principals for companion `portal-dashboard`. |
 | `PORTAL_SEED_INVOKERS` | `PORTAL_SEED_IMPERSONATE_SA` or `RETCON_INVOKER_EMAIL` | Comma-separated `user:` or `serviceAccount:` principals allowed to invoke `POST /internal/seed` (empty fails closed; neither web nor worker may seed). |
 | `PORTAL_SEED_IMPERSONATE_SA` | *(unset)* | Optional service account email impersonated when calling `POST /internal/seed`. |
-| `PORTAL_ALLOW_WEB_IMPERSONATION` | `false` | Grants `extra_invokers` Token Creator on `<prefix>-web` if enabled. Leave off for everyday development; use IAP. |
+| `PORTAL_ALLOW_WEB_IMPERSONATION` | `false` | Grants `extra_invokers` Token Creator on `<prefix>-web` if enabled. Off by default; IAP is the normal way in. |
 
 Additional Terraform inputs (such as `work_queue_name` for overriding `<prefix>-work` within GCP's 7-day queue-name tombstone window, attempt budgets, concurrency, and Gemini model IDs) are documented in [variables.tf](terraform/live/support-portal/variables.tf).
 
@@ -198,8 +144,8 @@ For an isolated target, preview first with `./demo/infra/portal-teardown.sh --pa
 
 - **Pause:** Run `./demo/infra/portal-teardown.sh --pause` (or `make portal-pause`). It applies `schedules_paused = true` and `intake_enabled = false`, pauses the Cloud Tasks queue, and retains the deployed `mcp_catalog_revision` so pausing and resuming do not trigger an unrelated MCP restart. Pausing does not stop Cloud Spanner provisioned capacity charges.
 - **Resume:** Re-run `./demo/infra/portal-deploy.sh` (or `./demo/infra/portal-deploy.sh --skip-bootstrap --enable-intake` on a verified, already-seeded database) to restore schedules, intake, and the Cloud Tasks queue.
-- **Destroy:** Run `./demo/infra/portal-teardown.sh --destroy`. It destroys only `demo/infra/terraform/live/support-portal` and never touches `infra/terraform/live/runtime`, `infra/terraform/live/build`, the state bucket, or the Spanner instance. Pass `--drop-database` to also drop the portal database after verifying `portal.Meta` has `owner = 'support-portal'`. Do not skip confirmation during verification. The database must match the record before Terraform destruction; `portal.Meta` must confirm the owner before dropping. The `destroying` record remains for retries. Only after reconciling all run-owned resources, use [ownership release](../../infra/README.md#private-ownership-and-cleanup) with `--stack support-portal` and this stack’s bucket, prefix and private state paths.
+- **Destroy:** Run `./demo/infra/portal-teardown.sh --destroy`. It destroys only `demo/infra/terraform/live/support-portal` and never touches `infra/terraform/live/runtime`, `infra/terraform/live/build`, the state bucket, or the Spanner instance. Pass `--drop-database` to also drop the portal database after verifying `portal.Meta` has `owner = 'support-portal'`. The database must match the record before Terraform destruction; `portal.Meta` must confirm the owner before dropping. The `destroying` record remains for retries. For an isolated stack, once everything it created is confirmed gone, run [ownership release](../../infra/README.md#ownership-records-and-cleanup) with `--stack support-portal` and this stack’s bucket, prefix and state paths.
 
-## Verification
+## After Deploying
 
-Choose a [live example](../../e2e/README.md#on-the-persistent-dev-stack) that demonstrates the change: inspect seeded lineage and preview from the CLI, add and recover a note through IAP, or create a paid case only when worker behavior matters. For targeting and ownership changes, the [focused local checks](../../e2e/README.md#focused-local-checks) cover rejected plans without touching cloud resources.
+Open the `portal_web_url` and `dashboard_url` Terraform outputs, sign in through IAP and [walk through a recovery](../../docs/demo-details.md#try-a-recovery). The [local checks](../../e2e/README.md#running) cover the wrappers' targeting and ownership rules without touching cloud resources.

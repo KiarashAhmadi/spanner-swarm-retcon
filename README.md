@@ -38,7 +38,7 @@ These screenshots use fictional sample data.
 
 ## Where to go next
 
-- **Try the demo:** [Deploy the Cloud Support Portal](demo/README.md) or [run just the agents](docs/demo-details.md#run-only-the-agents).
+- **Try the demo:** [Deploy the Cloud Support Portal](demo/README.md), then [walk through a recovery](docs/demo-details.md#try-a-recovery). You can also [run just the agents](docs/demo-details.md#run-only-the-agents).
 - **Connect your agents:** [Run a tracked turn](mcp/README.md#a-turn-over-mcp) and bind each caller to the agent IDs and step kinds it can use. Deployed agents need permission to invoke the service, not direct Spanner access.
 - **Set up Retcon:** [Connect a database and deploy](infra/README.md), [configure guardrails](docs/guardrails.md), or [run the dashboard locally](dashboard/README.md#local-development).
 - **Explore the design:** Read [how recovery works and where its limits are](docs/design.md) or see the [safety guarantees and how they are enforced](docs/invariants.md).
@@ -47,8 +47,8 @@ These screenshots use fictional sample data.
 <summary>Developer references</summary>
 
 - [Go control plane](controlplane/README.md) and [Spanner schema](schema/README.md)
-- [API and MCP contracts](docs/contracts.md) and [verification examples](e2e/README.md#running)
-- [Repository guidelines](AGENTS.md) and [design decisions](docs/decisions.md)
+- [API and MCP contracts](docs/contracts.md) and [local checks](e2e/README.md#running)
+- [Design decisions](docs/decisions.md), [repository guidelines](AGENTS.md) and the [maintainer guide](docs/maintaining.md)
 
 </details>
 

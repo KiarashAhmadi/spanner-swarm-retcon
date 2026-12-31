@@ -10,7 +10,7 @@ CHECK_REQUIRED_DIRS = for d in $(1); do if [ ! -d "$$d" ]; then echo "Error: req
 help: ## Show available targets
 	@echo "Retcon workflow targets:"
 	@echo ""
-	@echo "Persistent dev stack workflow (see demo/infra/README.md):"
+	@echo "Persistent dev stack workflow (see docs/maintaining.md):"
 	@echo "  make dev-status       Inspect dev stack ownership, inputs, baseline, and live state (read-only)"
 	@echo "  make dev-update       Update changed images on the dev stack (no-op if current; pass DEV_ARGS=...)"
 	@echo "  make dev-verify-main  Verify the live dev stack matches pushed GitHub main (catalog, seed, plan, running)"

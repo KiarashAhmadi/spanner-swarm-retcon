@@ -50,7 +50,7 @@ All responses include `X-Content-Type-Options: nosniff`, `Referrer-Policy: stric
 
 ## Local Development
 
-Run these operator components in separate terminals from the repository root. Use an isolated, already-configured test database and Application Default Credentials. Keep the development services private: local IAP-disabled mode does not authenticate callers, and recovery operations are real.
+Run these operator components in separate terminals from the repository root. Use Application Default Credentials and a test database that already has Retcon attached. Do not expose these local ports: IAP-disabled mode does not authenticate callers, and recovery operations change real data.
 
 1. **Coordinator** (on `:8080`):
    ```bash
@@ -77,15 +77,11 @@ Run these operator components in separate terminals from the repository root. Us
 
 Open `http://localhost:5173` for Vite. To serve a production frontend build directly from the Go proxy instead, run `npm run build` in `dashboard/web` before starting the proxy, then open `http://localhost:8081`.
 
-## Verification
+## Tests
 
-Exercise the changed interaction in the live dashboard on the [persistent dev stack](../demo/infra/README.md#persistent-development-stack). For a focused offline check of the Go proxy, run `(cd dashboard && go test .)` from the repository root. No frontend install is needed for this check.
+`(cd dashboard && go test .)` from the repository root checks the Go proxy offline: IAP assertion validation, header stripping, actor stamping and the trigger refusals. No frontend install is needed. The React app has no automated tests.
 
-### Security fixes across both proxies
-
-This binary serves only the operator application. The [Cloud Support Portal](../docs/demo-portal.md#desk-proxy) has its own proxy, dependencies, tests and UI. A change to one does not update the other.
-
-For auth or proxy fixes, review both copies of `auth.go`, `config.go` and `server.go` and demonstrate the fix in each affected app. Check IAP signature and audience validation, outbound OIDC audience, credential stripping and denied requests in both. Keep actor stamping and both trigger refusals here; verify role, CSRF and route enforcement in the portal. See the [independent proxy checks](../e2e/README.md#running).
+This binary serves only the operator application. The [Cloud Support Portal](../docs/demo-portal.md#desk-proxy) has its own proxy, dependencies, tests and UI, so a change to one does not update the other. Maintainers follow a [checklist for auth and proxy fixes](../docs/maintaining.md#auth-and-proxy-fixes).
 
 ## Container Build
 

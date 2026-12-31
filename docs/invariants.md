@@ -2,7 +2,7 @@
 
 These guarantees come from the [design](design.md) and must hold after every change. A missing test never retires an invariant.
 
-**Most invariants have no automated test in the tree today.** The repository's automated tests cover row-key encoding, the two web proxies and deployment safeguards, not recovery transactions. Recovery behavior is checked by hand on the persistent dev stack with the [examples in e2e/README.md](../e2e/README.md#running), which name the invariants they observe. The table says where a check exists and is silent otherwise.
+**Most invariants have no automated test in the tree today.** The repository's automated tests cover row-key encoding, the two web proxies and deployment safeguards, not recovery transactions. Recovery behavior is checked by hand on a live deployment. The [recovery walkthrough](demo-details.md#try-a-recovery) shows it end to end, and the maintainers' [verification steps](maintaining.md#verifying-a-change) name the invariants each one observes. The table says where a check exists and is silent otherwise.
 
 Paths are relative to the repository root. ID `I9` is unused; the numbering is kept so existing references stay stable.
 

@@ -1,6 +1,6 @@
 # Cloud Spanner Notes
 
-Verified Cloud Spanner behavior that Retcon relies on. Record a fact here before building on it, and say how it was checked.
+Verified Cloud Spanner behavior that Retcon relies on. Each note says how it was checked.
 
 For the current DDL, read [schema/README.md](../schema/README.md) and the [core migration](../schema/migrations/0001_retcon_core.sql). SQL in these notes shows what was probed, not necessarily today's schema.
 

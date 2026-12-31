@@ -69,7 +69,7 @@ Tool failures return `CallToolResult(is_error=True)` with `error`, `retryable`, 
 
 ## Running
 
-Use [uv](https://docs.astral.sh/uv/) with Python 3.11+ and Application Default Credentials for the **server**. Set the target explicitly: `RETCON_SPANNER_PROJECT` (`--project`), `RETCON_SPANNER_INSTANCE` (`--instance`), and `RETCON_DATABASE` (`--database`). Use an isolated, run-owned database with the [core schema](../schema/README.md) and tracked tables already configured.
+Use [uv](https://docs.astral.sh/uv/) with Python 3.11+ and Application Default Credentials for the **server**. Set the target explicitly: `RETCON_SPANNER_PROJECT` (`--project`), `RETCON_SPANNER_INSTANCE` (`--instance`), and `RETCON_DATABASE` (`--database`). The database needs the [core schema](../schema/README.md) and its tracked tables configured first. Use a test database while you experiment.
 
 Optional environment variables (or equivalent CLI flags):
 
@@ -92,7 +92,7 @@ Connect to `http://127.0.0.1:8082/mcp`; `GET /health` returns `{"status":"ok"}`.
 
 ## Container Build
 
-With the [build infrastructure](../infra/README.md) configured and target project verified, run [build-images.sh](../infra/build-images.sh) from the repository root. It builds in Google Cloud Build (no local Docker) and publishes an immutable `@sha256:...` digest to Artifact Registry:
+With the [build infrastructure](../infra/README.md) in place, run [build-images.sh](../infra/build-images.sh) from the repository root. It builds in Google Cloud Build (no local Docker) and publishes an immutable `@sha256:...` digest to Artifact Registry:
 
 ```bash
 ./infra/build-images.sh --images mcp
@@ -100,6 +100,6 @@ With the [build infrastructure](../infra/README.md) configured and target projec
 
 [deploy_inputs.py](../infra/deploy_inputs.py) stages the self-contained `mcp/` context for [cloudbuild.yaml](cloudbuild.yaml) and [Dockerfile](Dockerfile). Building does not deploy the service. Follow the [deployment guide](../infra/README.md#step-4-building-images--deploying-deploysh--teardownsh) to deploy the pinned digest. After a catalog change, roll a new revision and check `tools/list` and caller bindings before switching clients.
 
-## Verification
+## Tests
 
-Demonstrate changed turn behavior on the [persistent dev stack](../demo/infra/README.md#persistent-development-stack). For row-key changes, run `(cd mcp && uv run pytest -q tests/test_rowkey.py::test_rowkey_golden_vectors)` from the repository root and compare with the [Go check](../e2e/README.md#running). Both codecs must match the [shared vectors](../schema/rowkey_vectors.json).
+`(cd mcp && uv run pytest -q)` from the repository root checks the row-key codec against the [shared vectors](../schema/rowkey_vectors.json). The [Go codec](../e2e/README.md#running) is checked against the same file, and the two must agree. Turn, commit-gate and authorization behavior has no automated tests yet; [docs/invariants.md](../docs/invariants.md) records what is and is not checked.

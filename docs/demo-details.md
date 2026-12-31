@@ -56,15 +56,29 @@ Containment took two search passes: Retcon keeps searching for affected work unt
 - **The row left for review.** The 63rd row is the `c42` customer record. A support rep edited `Notes` after `agent-07` did (same column). Retcon won't overwrite a person's overlapping change, so it leaves that row alone, still showing VIP, and opens a review item.
 - **Direct edits during quarantine.** Retcon does not monitor writes made outside `retcon-mcp`. The run applied two raw Spanner updates to quarantined customer rows under `MVCC_RESTORE`. The independent `Email` edit survived the 3-way merge. The overlapping `Tier` edit was left untouched and routed to human review. No alerts were emitted.
 
-## Run it
+## Try a recovery
 
-For everyday development, use the [persistent portal stack](../demo/infra/README.md#persistent-development-stack). The [live examples](../e2e/README.md#running) show how to inspect a tracked turn, preview its effects, contain and resolve an incident, or create a portal case. Use a paid case only when the change needs Gemini.
+After [deploying the portal](../demo/README.md), sign in through IAP at `portal_web_url` (the support desk) and `dashboard_url` (the Retcon operator dashboard). This walkthrough adds a note to a seeded case and then uses Retcon to undo it. It makes no Gemini calls, but it changes real data in your portal database. Use a case nobody else is editing.
 
-### Run only the agents
+1. **Add a note.** In the portal, open **Inbox → Resolved**. Look at the existing messages on the seeded ear-cushion case (`tkt-base-01`) and on the invoice case (`tkt-base-02`), which serves as a control. On the ear-cushion case choose **Internal note**, enter text you will recognize and choose **Add note**. After a refresh the note appears once.
+2. **Find its step.** Follow the case-level **Open in Retcon** link to the dashboard and check that the database selector shows the portal database. The new step is `CLEAN` with kind `HUMAN`. **Row writes** lists a `CaseMessages` insert and a `Tickets` update for this case: the lineage was committed together with the data.
+3. **Preview.** Choose **Preview / flag**. The preview lists this step and its two rows and nothing else. It changes nothing: the note is still visible and no incident has opened.
+4. **Contain.** Enter a reason and confirm **Contain incident**. When the incident reaches `CONTAINED`, refresh the portal. The note is masked and the invoice case is unchanged.
+5. **Resolve.** In the dashboard, choose **Resolve incident**. At `RESOLVED` the note is gone, the earlier thread is visible again and the invoice case is still unchanged.
 
-The CLI seeds data, runs the 15 affected agents and unrelated traffic, prints the root step ID, and **leaves the data in place**. It does not flag, undo, measure recovery, or clean up. Use this separate workload only when needed.
+Retcon repairs tracked data only. The portal's own untracked state, such as its activity feed and `portal.CaseControl`, can still reflect that the note was added.
 
-**This writes to real Spanner, even in scripted mode.** [Verify the project, instance and backend](../infra/README.md#prerequisites--environment-variables) first. Use a fresh database you created for this run, never the portal database. Keep a private record of what you create and clean it up even on failure. Use `--llm scripted` to avoid Vertex AI charges; the CLI defaults to paid Gemini.
+Leave the seed import step alone. Containing it would quarantine the seeded cases the demo depends on.
+
+### Watch agents work a case
+
+This calls Gemini and incurs Vertex AI charges. It needs intake enabled, the queue running and budget available. In the portal choose **New case**, select a sample order and issue, then choose **Create case** once. A new ticket alone does not show that the agents ran: check that the work completes without failures, then follow **Open in Retcon** on an AI reply to reach its `AGENT` step.
+
+## Run only the agents
+
+The CLI seeds data, runs the 15 affected agents and unrelated traffic, prints the root step ID, and **leaves the data in place**. It does not flag, undo, measure recovery, or clean up.
+
+**This writes to real Spanner, even in scripted mode.** Give it a fresh database of its own, not the portal database, and check the [project and instance settings](../infra/README.md#prerequisites--environment-variables) first. Drop the database when you are done. Pass `--llm scripted` to avoid Vertex AI charges: the CLI defaults to paid Gemini.
 
 Before starting [the MCP server](../mcp/README.md#running), install the [core schema](../schema/migrations) and [demo tables and graph](../demo/schema/support_swarm.sql). Register the following bounded queries from the `support-swarm` entry of the [demo manifest](../demo/infra/support-swarm.example.yaml). Confirm both tools appear in `tools/list`. The [portal reference](demo-portal.md#named-queries-and-mcp-client) has their full definitions:
 
@@ -81,7 +95,7 @@ With the local server listening on loopback, run this from the repository root i
   --llm scripted --prefix trial1-)
 ```
 
-For an approved Gemini run, replace `--llm scripted` with `--llm gemini --project "$RETCON_SPANNER_PROJECT"`. For Cloud Run, use the deployed URL and `--auth-mode cloud-run`. The CLI fetches a Google OIDC ID token or accepts `RETCON_MCP_ID_TOKEN` via the environment. Its single demo identity must be allowed to invoke MCP and run the importer (`demo-importer`, `IMPORT`), agents (`agent-07` through `agent-21` and `healthy-??`, `AGENT`), and reps (`human-ops-1` and `human-ops-2`, `HUMAN`). Keep this combined binding confined to the isolated demo. Never grant it to production or portal workers.
+To use Gemini, which incurs Vertex AI charges, replace `--llm scripted` with `--llm gemini --project "$RETCON_SPANNER_PROJECT"`. For Cloud Run, use the deployed URL and `--auth-mode cloud-run`. The CLI fetches a Google OIDC ID token or accepts `RETCON_MCP_ID_TOKEN` via the environment. Its single demo identity must be allowed to invoke MCP and run the importer (`demo-importer`, `IMPORT`), agents (`agent-07` through `agent-21` and `healthy-??`, `AGENT`), and reps (`human-ops-1` and `human-ops-2`, `HUMAN`). One identity holding all three kinds is a shortcut for this demo only. In a real deployment, and for the portal's workers, bind agents, importers and human writers to separate identities.
 
 | Option | Default | What it does |
 | :--- | :--- | :--- |
@@ -132,6 +146,6 @@ For how containment, undo, and review work, see the [design](design.md).
 
 The interactive portal runs behind Cloud Run IAP in an [isolated stack](../demo/infra/terraform/live/support-portal) with its own database. It layers [support_portal.sql](../demo/schema/support_portal.sql) after [support_swarm.sql](../demo/schema/support_swarm.sql). Its [manifest](../demo/infra/support-portal.example.yaml) registers `customer_links`, exposed as `run_customer_links` (`cid`, up to 200 rows), not the two agent-only demo queries above.
 
-The [desk proxy](../demo/portal/server.go) and [React/Vite UI](../demo/portal/web/src/support) live in `demo/portal/`, independent of the [operator dashboard](../dashboard/README.md). Recovery happens in the dashboard; portal links open the matching step or incident there. For auth or proxy changes, follow the [security checklist](../dashboard/README.md#security-fixes-across-both-proxies) and fix each app independently.
+The [desk proxy](../demo/portal/server.go) and [React/Vite UI](../demo/portal/web/src/support) live in `demo/portal/`, independent of the [operator dashboard](../dashboard/README.md). Recovery happens in the dashboard; portal links open the matching step or incident there. The two apps share no code, so a fix to one proxy does not reach the other.
 
 Workers start only `AGENT` turns. The controller writes tracked imports and human edits as `IMPORT` and `HUMAN` turns, and seeds the database through `POST /internal/seed`. The [portal reference](demo-portal.md) covers the services, desk proxy rules, two-phase writes and MCP clients. The [portal deployment guide](../demo/infra/README.md) covers build, deployment and teardown.

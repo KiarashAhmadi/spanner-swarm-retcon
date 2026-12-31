@@ -36,7 +36,7 @@ A projection never stands in for a tracked input when deriving a tracked write. 
 
 ## Desk proxy
 
-`demo/portal/` is independent of the operator dashboard: its own Go module, Node lockfile and image, no shared code. Review `auth.go`, `config.go` and `server.go` in **both** apps whenever identity or proxy handling changes, and demonstrate the fix, including denied requests, in each.
+`demo/portal/` is independent of the operator dashboard: its own Go module, Node lockfile and image, no shared code. A fix to identity or proxy handling in one app therefore does not reach the other. Maintainers follow a [checklist](maintaining.md#auth-and-proxy-fixes) that covers both.
 
 | Route | Behavior |
 | :--- | :--- |
@@ -76,8 +76,8 @@ Every tracked portal write runs as an MCP turn. Business data and lineage commit
 
 Two rules hold throughout:
 
-- Do not report success or dispatch Cloud Tasks before finalization commits.
-- Never call MCP inside a retryable Spanner transaction.
+- Success is not reported, and Cloud Tasks are not dispatched, before finalization commits.
+- MCP is never called inside a retryable Spanner transaction.
 
 ### Write paths
 

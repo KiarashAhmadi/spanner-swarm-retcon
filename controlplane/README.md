@@ -63,9 +63,9 @@ Open the [operator dashboard](../dashboard/README.md) against that coordinator. 
 
 Pass `--json` to `retcon apply` (with `--dry-run` or `--apply`) for a machine-readable JSON summary on stdout without altering default text output or exit codes (`0` on success including no-op, `1` on runtime error, `2` on usage or unknown `--database` error; nonzero exits emit errors to stderr and leave stdout empty). The JSON object contains `mode` (`dry-run` or `apply`), `changed`, `applied` (always `false` on `--dry-run`), `mcp_catalog_changed` (true for any DDL or `retcon.TrackedTables`, `retcon.TablePolicies`, or `retcon.NamedQueries` change; `retcon.GuardRules`-only edits stay `false`), `mcp_catalog_digest` (16-character lowercase hex SHA-256 prefix of the canonical post-plan MCP-visible catalog, excluding guard rules; non-PK columns are tracked by name only, so out-of-band type-only `ALTER COLUMN` changes do not alter it), `ddl_count`, `metadata_change_count`, and a `databases` array carrying the same per-database fields plus `id`, `database`, and `warnings`.
 
-## Verification
+## Tests
 
-Demonstrate recovery changes on the [persistent dev stack](../demo/infra/README.md#persistent-development-stack). For CLI or row-key work, the [scenario guide](../e2e/README.md#running) shows how to check registry output offline and compare the Go and Python codecs against the same vectors.
+`(cd controlplane && go test ./...)` currently covers the row-key codec in `internal/store`, which must agree with the Python codec on the [shared vectors](../schema/rowkey_vectors.json). The recovery packages have no automated tests yet; [docs/invariants.md](../docs/invariants.md) records what is and is not checked. The [checks guide](../e2e/README.md#running) also shows how to render a registry offline with `retcon registry`.
 
 ## Container Build
 

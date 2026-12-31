@@ -16,6 +16,7 @@ Retcon is a prototype. Only the current revision is supported.
 | [docs/contracts.md](docs/contracts.md) | Schema, row keys, HTTP API and MCP tools |
 | [docs/spanner-notes.md](docs/spanner-notes.md) | Verified Spanner behavior. Read before schema, query or queue work |
 | [docs/decisions.md](docs/decisions.md) | Why the system is shaped this way |
+| [docs/maintaining.md](docs/maintaining.md) | How to verify a change, run the dev stack and use a disposable stack |
 
 ## Layout
 
@@ -27,7 +28,7 @@ Retcon is a prototype. Only the current revision is supported.
 | [schema/](schema/README.md) | Core DDL and row-key golden vectors |
 | [infra/](infra/README.md) | Terraform modules and roots, image build, deploy and teardown scripts |
 | [demo/](demo/README.md) | Support swarm demo and Cloud Support Portal, with their own infra in `demo/infra/` |
-| [e2e/](e2e/README.md) | Verification scenarios and offline deployment checks |
+| [e2e/](e2e/README.md) | Offline deployment checks and the list of local checks |
 
 ## Rules
 
@@ -46,6 +47,9 @@ Retcon is a prototype. Only the current revision is supported.
   and say how you checked them (real instance or public docs).
 - Ask the owner before settling an open design question. Record the answer in
   [docs/decisions.md](docs/decisions.md).
+- READMEs and `docs/` are written for visitors: describe what the system and
+  its tools do. Procedures for maintainers and agents go in
+  [docs/maintaining.md](docs/maintaining.md) or this file.
 
 **Cloud**
 - Real Cloud Spanner only. There is no emulator. Use the dev database for live
@@ -62,7 +66,7 @@ Retcon is a prototype. Only the current revision is supported.
   project, and ask them to refresh credentials if authentication fails.
 - Never commit project IDs, instance names, credentials or internal URLs.
 - Deploy and tear down through the wrappers and follow the
-  [ownership procedure](infra/README.md#private-ownership-and-cleanup):
+  [ownership procedure](infra/README.md#ownership-records-and-cleanup):
   `--reserve-ownership` starts a new isolated stack, `--plan-only` never
   reserves, teardown applies a reviewed saved plan with the original inputs,
   and `ownership release` comes only after verified cleanup.
@@ -76,7 +80,7 @@ Retcon is a prototype. Only the current revision is supported.
 **Owner permissions** (in the configured project only)
 - Billable infrastructure, including temporary databases, Cloud Build and
   Cloud Run, may be created without asking each time.
-- The designated [dev stack](demo/infra/README.md#persistent-development-stack)
+- The designated [dev stack](docs/maintaining.md#persistent-development-stack)
   may be reset, have its database removed or be replaced, with downtime and new
   URLs. Verify its designation, ownership record, backend and live targets
   before use, and leave it seeded and working. Report new URLs privately.
@@ -91,7 +95,7 @@ once per task and cover all of it, not just the last commit.
 
 - **Docs only:** review the text. No cloud calls.
 - **Deployable:** use the
-  [persistent dev stack](demo/infra/README.md#persistent-development-stack):
+  [persistent dev stack](docs/maintaining.md#persistent-development-stack):
   `make dev-status`, then `make dev-update` (building only changed images),
   demonstrate the changed behavior live, push, then `make dev-verify-main`.
 - **Anything else:** a focused local check from
