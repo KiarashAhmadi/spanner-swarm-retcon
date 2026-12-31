@@ -918,6 +918,7 @@ _SA_PATH_RE = re.compile(
 )
 _SA_EMAIL_RE = re.compile(r"^([^/@]+)@([^/]+)\.iam\.gserviceaccount\.com$")
 _LOC_PATH_RE = re.compile(r"^projects/([^/]+)/locations/([^/]+)/(services|jobs|queues)/([^/]+)$")
+_IAP_RUN_PATH_RE = re.compile(r"^projects/([^/]+)/iap_web/cloud_run-([^/]+)/services/([^/]+)$")
 _FORBIDDEN_ISOLATED_RESOURCE_TYPES = frozenset(
     {
         "google_spanner_database",
@@ -936,6 +937,7 @@ _REGIONAL_RESOURCE_TYPES = frozenset(
         "google_cloud_run_v2_job_iam_binding",
         "google_iap_web_cloud_run_service_iam_member",
         "google_iap_web_cloud_run_service_iam_binding",
+        "google_iap_web_cloud_run_service_iam_policy",
         "google_cloud_tasks_queue",
         "google_cloud_tasks_queue_iam_member",
         "google_cloud_tasks_queue_iam_binding",
@@ -1433,6 +1435,32 @@ def _check_loc_path(
     return None
 
 
+def _check_iap_run_service_name(raw: Any, proj: str, reg: str, pfx: str) -> str | None:
+    if not isinstance(raw, str) or not _TOKEN_RE.fullmatch(raw):
+        return f"cloud_run_service_name must be a non-empty string without whitespace, got {raw!r}"
+    if "/" not in raw:
+        short = raw
+    elif m := _IAP_RUN_PATH_RE.fullmatch(raw):
+        if m.group(1) != proj:
+            return f"path project {m.group(1)!r} != {proj!r}"
+        if m.group(2) != reg:
+            return f"path location {m.group(2)!r} != {reg!r}"
+        short = m.group(3)
+    elif m := _LOC_PATH_RE.fullmatch(raw):
+        if m.group(3) != "services":
+            return f"unexpected resource path {raw!r}"
+        if m.group(1) != proj:
+            return f"path project {m.group(1)!r} != {proj!r}"
+        if m.group(2) != reg:
+            return f"path location {m.group(2)!r} != {reg!r}"
+        short = m.group(4)
+    else:
+        return f"unexpected resource path {raw!r}"
+    if not short.startswith(f"{pfx}-"):
+        return f"name {short!r} does not start with '{pfx}-'"
+    return None
+
+
 def _check_sa_path(raw: str, proj: str, pfx: str) -> str | None:
     m = _SA_PATH_RE.fullmatch(raw)
     if not m:
@@ -1554,8 +1582,11 @@ def _check_plan_resource_obj(
         if isinstance(nm, str) and nm and (err := _check_loc_path(nm, proj, reg, prefix=f"{pfx}-")):
             errs.append(f"{addr} ({side}): {err}.")
     elif rtype.startswith("google_iap_web_cloud_run_service_iam_"):
-        sn = obj.get("cloud_run_service_name")
-        if isinstance(sn, str) and sn and (err := _check_loc_path(sn, proj, reg, prefix=f"{pfx}-")):
+        if (
+            "cloud_run_service_name" in obj
+            and obj["cloud_run_service_name"] is not None
+            and (err := _check_iap_run_service_name(obj["cloud_run_service_name"], proj, reg, pfx))
+        ):
             errs.append(f"{addr} ({side}): {err}.")
     elif rtype in _QUEUE_RESOURCE_TYPES:
         nm = obj.get("name")

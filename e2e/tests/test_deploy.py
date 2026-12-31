@@ -2477,3 +2477,130 @@ def test_workflow_runtime_empty_initial_tfstate_and_rejections(
         assert proc.returncode == 1, (label, proc.returncode, proc.stderr)
         _assert_no_mutations(cmds)
         assert not rej_own.exists(), f"ownership record created on rejected case {label}"
+
+
+def test_workflow_runtime_iap_cloud_run_iam_paths(plan_mod: Any) -> None:
+    """Workflow test: IAP Cloud Run IAM accepts canonical iap_web/locations/bare paths; rejects others."""
+    pfx = "m14r-iap"
+    record = {
+        "schema_version": 1,
+        "stack": "runtime",
+        "project": PROJECT,
+        "instance": INSTANCE,
+        "region": REGION,
+        "root": "infra/terraform/live/runtime",
+        "bucket": BUCKET,
+        "state_prefix": "verify/m14-iap/runtime",
+        "name_prefix": pfx,
+        "databases": [
+            {"id": f"{pfx}-a", "project": PROJECT, "instance": INSTANCE, "database": f"{pfx}-a"}
+        ],
+        "extras": {},
+        "status": "active",
+        "timestamps": {
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "activated_at": "2026-01-01T00:00:00Z",
+            "destroying_at": None,
+        },
+    }
+
+    def _plan(
+        rtype: str, actions: list[str], before: Any, after: Any, after_unknown: Any = None
+    ) -> dict[str, Any]:
+        return {
+            "format_version": "1.2",
+            "resource_changes": [
+                {
+                    "address": f'module.retcon.{rtype}.dashboard_users["user:op@example.com"]',
+                    "module_address": "module.retcon",
+                    "mode": "managed",
+                    "type": rtype,
+                    "name": "dashboard_users",
+                    "change": {
+                        "actions": actions,
+                        "before": before,
+                        "after": after,
+                        "after_unknown": after_unknown or {},
+                    },
+                }
+            ],
+        }
+
+    valid_names = (
+        f"projects/{PROJECT}/iap_web/cloud_run-{REGION}/services/{pfx}-dashboard",
+        f"projects/{PROJECT}/locations/{REGION}/services/{pfx}-dashboard",
+        f"{pfx}-dashboard",
+    )
+    bad_names: list[tuple[str, Any]] = [
+        (
+            "wrong_project",
+            f"projects/other-proj/iap_web/cloud_run-{REGION}/services/{pfx}-dashboard",
+        ),
+        (
+            "wrong_region",
+            f"projects/{PROJECT}/iap_web/cloud_run-us-central1/services/{pfx}-dashboard",
+        ),
+        ("wrong_prefix", f"projects/{PROJECT}/iap_web/cloud_run-{REGION}/services/other-dashboard"),
+        ("compute_backend", f"projects/{PROJECT}/iap_web/compute/services/{pfx}-dashboard"),
+        ("appengine_backend", f"projects/{PROJECT}/iap_web/appengine/services/{pfx}-dashboard"),
+        ("app_engine_backend", f"projects/{PROJECT}/iap_web/app_engine/services/{pfx}-dashboard"),
+        ("locations_jobs", f"projects/{PROJECT}/locations/{REGION}/jobs/{pfx}-dashboard"),
+        ("iap_jobs", f"projects/{PROJECT}/iap_web/cloud_run-{REGION}/jobs/{pfx}-dashboard"),
+        (
+            "extra_segment",
+            f"projects/{PROJECT}/iap_web/cloud_run-{REGION}/services/{pfx}-dashboard/extra",
+        ),
+        ("empty_service", f"projects/{PROJECT}/iap_web/cloud_run-{REGION}/services/"),
+        ("empty_project", f"projects//iap_web/cloud_run-{REGION}/services/{pfx}-dashboard"),
+        ("bare_wrong_prefix", "other-dashboard"),
+        ("int_val", 123),
+        ("bool_val", True),
+        ("list_val", [f"{pfx}-dashboard"]),
+        ("dict_val", {"name": f"{pfx}-dashboard"}),
+    ]
+
+    for rtype in (
+        "google_iap_web_cloud_run_service_iam_member",
+        "google_iap_web_cloud_run_service_iam_binding",
+    ):
+        for sn in valid_names:
+            obj = {"project": PROJECT, "location": REGION, "cloud_run_service_name": sn}
+            assert (
+                plan_mod.validate_ownership_plan(
+                    _plan(rtype, ["delete"], obj, None), record, mode="destroy"
+                )
+                == []
+            ), (rtype, sn)
+            bare_after = {
+                "project": PROJECT,
+                "location": REGION,
+                "cloud_run_service_name": f"{pfx}-dashboard",
+            }
+            assert (
+                plan_mod.validate_ownership_plan(
+                    _plan(rtype, ["update"], obj, bare_after), record, mode="deploy"
+                )
+                == []
+            ), (rtype, sn)
+
+        unknown_after = {"project": PROJECT, "location": REGION, "cloud_run_service_name": None}
+        assert (
+            plan_mod.validate_ownership_plan(
+                _plan(rtype, ["create"], None, unknown_after, {"cloud_run_service_name": True}),
+                record,
+                mode="deploy",
+            )
+            == []
+        ), rtype
+
+        for label, bad_sn in bad_names:
+            bad_obj = {"project": PROJECT, "location": REGION, "cloud_run_service_name": bad_sn}
+            errs_d = plan_mod.validate_ownership_plan(
+                _plan(rtype, ["delete"], bad_obj, None), record, mode="destroy"
+            )
+            assert errs_d, f"destroy should reject {rtype} {label}: {bad_sn!r}"
+            errs_c = plan_mod.validate_ownership_plan(
+                _plan(rtype, ["create"], None, bad_obj), record, mode="deploy"
+            )
+            assert errs_c, f"deploy should reject {rtype} {label}: {bad_sn!r}"

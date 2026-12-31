@@ -2906,3 +2906,120 @@ def test_workflow_portal_empty_initial_tfstate_and_rejections(harness: DeployHar
         assert proc.returncode == 1, (label, proc.returncode, proc.stderr)
         _assert_no_mutations(cmds)
         assert not rej_own.exists(), f"ownership record created on rejected case {label}"
+
+
+def test_workflow_portal_iap_cloud_run_iam_paths() -> None:
+    """Workflow test: portal destroy accepts canonical iap_web paths for web and dashboard; rejects others."""
+    plan_mod = _load_mod("retcon_deploy_plan_iap_test", INFRA_DIR / "deploy_plan.py")
+    pfx = "m14p-iap"
+    record = {
+        "schema_version": 1,
+        "stack": "support-portal",
+        "project": PROJECT,
+        "instance": INSTANCE,
+        "region": REGION,
+        "root": "demo/infra/terraform/live/support-portal",
+        "bucket": BUCKET,
+        "state_prefix": "verify/m14-iap/portal",
+        "name_prefix": pfx,
+        "databases": [
+            {"id": f"{pfx}-db", "project": PROJECT, "instance": INSTANCE, "database": f"{pfx}-db"}
+        ],
+        "extras": {"queue_name": f"{pfx}-work"},
+        "status": "active",
+        "timestamps": {
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "activated_at": "2026-01-01T00:00:00Z",
+            "destroying_at": None,
+        },
+    }
+
+    def _destroy_plan(entries: list[tuple[str, str, str, Any]]) -> dict[str, Any]:
+        return {
+            "format_version": "1.2",
+            "resource_changes": [
+                {
+                    "address": addr,
+                    "module_address": mod,
+                    "mode": "managed",
+                    "type": rtype,
+                    "name": "iap",
+                    "change": {
+                        "actions": ["delete"],
+                        "before": {
+                            "project": PROJECT,
+                            "location": REGION,
+                            "cloud_run_service_name": sn,
+                        },
+                        "after": None,
+                        "after_unknown": {},
+                    },
+                }
+                for addr, mod, rtype, sn in entries
+            ],
+        }
+
+    # Exact canonical provider 8.x state paths for both portal web and dashboard IAM bindings/members.
+    for rtype in (
+        "google_iap_web_cloud_run_service_iam_member",
+        "google_iap_web_cloud_run_service_iam_binding",
+    ):
+        for web_sn, dash_sn in (
+            (
+                f"projects/{PROJECT}/iap_web/cloud_run-{REGION}/services/{pfx}-web",
+                f"projects/{PROJECT}/iap_web/cloud_run-{REGION}/services/{pfx}-dashboard",
+            ),
+            (
+                f"projects/{PROJECT}/locations/{REGION}/services/{pfx}-web",
+                f"projects/{PROJECT}/locations/{REGION}/services/{pfx}-dashboard",
+            ),
+            (f"{pfx}-web", f"{pfx}-dashboard"),
+        ):
+            plan = _destroy_plan(
+                [
+                    (f'{rtype}.web_staff["user:op@example.com"]', "", rtype, web_sn),
+                    (
+                        f'module.retcon.{rtype}.dashboard_users["user:op@example.com"]',
+                        "module.retcon",
+                        rtype,
+                        dash_sn,
+                    ),
+                ]
+            )
+            assert plan_mod.validate_ownership_plan(plan, record, mode="destroy") == [], (
+                rtype,
+                web_sn,
+                dash_sn,
+            )
+
+    bad_names: list[tuple[str, Any]] = [
+        ("wrong_prefix_web", f"projects/{PROJECT}/iap_web/cloud_run-{REGION}/services/other-web"),
+        (
+            "foreign_runtime_dash",
+            f"projects/{PROJECT}/iap_web/cloud_run-{REGION}/services/m14r-iap-dashboard",
+        ),
+        ("wrong_project", f"projects/other-proj/iap_web/cloud_run-{REGION}/services/{pfx}-web"),
+        ("wrong_region", f"projects/{PROJECT}/iap_web/cloud_run-us-central1/services/{pfx}-web"),
+        ("compute_backend", f"projects/{PROJECT}/iap_web/compute/services/{pfx}-web"),
+        ("appengine_backend", f"projects/{PROJECT}/iap_web/appengine/services/{pfx}-web"),
+        (
+            "extra_segment",
+            f"projects/{PROJECT}/iap_web/cloud_run-{REGION}/services/{pfx}-web/extra",
+        ),
+        ("non_string", 42),
+    ]
+    for label, bad_sn in bad_names:
+        plan = _destroy_plan(
+            [
+                (
+                    'google_iap_web_cloud_run_service_iam_member.web_staff["user:op@example.com"]',
+                    "",
+                    "google_iap_web_cloud_run_service_iam_member",
+                    bad_sn,
+                )
+            ]
+        )
+        assert plan_mod.validate_ownership_plan(plan, record, mode="destroy"), (
+            f"portal destroy should reject {label}: {bad_sn!r}"
+        )
