@@ -1,54 +1,114 @@
 # AGENTS.md
 
-Retcon implements live, zero-stop-the-world causal recovery for AI agent swarms on Cloud Spanner: every agent turn records lineage transactionally so a poisoned causal cone can be contained, undone, replayed, and audited without stopping healthy traffic.
-Status: M0–M15 complete (deferred post-MVP tasks are M0.3, M2.4, and M5.3; M4.2 withdrawn and M4.3 dropped by D28; external actions and the dispatcher removed in M11 per D34/D35; drift detector and Change Stream requirement removed in M12 per D36/D37; standalone Python SDK folded into private `mcp/src/retcon_mcp/_internal/` in M13 per D38, superseding the standalone-SDK clauses of D1, D4, D25, and D29, with `retcon-mcp` as the sole tracked-access gateway and the standalone package removed). [M14](tasks/m14-decouple-demo.md) verified that Retcon builds, tests and deploys without the demo (D42).
+Retcon is live causal recovery for AI agent swarms on Cloud Spanner. Each agent
+turn records its lineage in the same transaction as its writes, so the work that
+depended on a bad step can be contained, repaired and replayed while healthy
+traffic keeps running.
 
-## Read First
+Retcon is a prototype. Only the current revision is supported.
 
-1. [docs/design.md](docs/design.md) — high-level design (source of truth).
-2. [docs/invariants.md](docs/invariants.md) — system invariants (I1–I13; I9 retired in M11.4 without renumbering) that every change must preserve.
-3. [docs/contracts.md](docs/contracts.md) — binding schema, row-key, Go package, HTTP API, MCP server, and operational contracts.
-4. [tasks/README.md](tasks/README.md) and your assigned milestone file in `tasks/`.
-5. Before any Spanner schema, query, or queue work: [docs/spanner-notes.md](docs/spanner-notes.md).
+## Read first
 
-## Repository Layout
+| Doc | Read it for |
+| :--- | :--- |
+| [docs/design.md](docs/design.md) | How recovery works and where its limits are |
+| [docs/invariants.md](docs/invariants.md) | The guarantees every change must preserve |
+| [docs/contracts.md](docs/contracts.md) | Schema, row keys, HTTP API and MCP tools |
+| [docs/spanner-notes.md](docs/spanner-notes.md) | Verified Spanner behavior. Read before schema, query or queue work |
+| [docs/decisions.md](docs/decisions.md) | Why the system is shaped this way |
 
-- `controlplane/` — Go control plane: multi-database `coordinator`, SQL rule `guard`, onboarding/declarative `retcon` CLI (`inspect`, `attach`, `detach`, `upgrade`, `retire-actions`, `views`, `apply`, `registry`), `migrate` CLI, and internal packages.
-- `dashboard/` — Standalone operator dashboard: Go IAP-verifying reverse proxy (with multi-DB routing, server-side identity stamping, and 403 trigger restriction) and React/Vite/TypeScript SPA (`dashboard/web/`).
-- `mcp/` — Python MCP server (`retcon-mcp`, D25, D29–D32, D38) — the sole tracked-access gateway — embedding the private Python snapshot, lineage, read-only policy, and commit-gate engine under `mcp/src/retcon_mcp/_internal/` (never re-exported) and exposing Retcon-tracked Spanner tables, durable pending turns, caller identity bindings, and operator-registered named queries over stdio and streamable HTTP (`/mcp` and `GET /health`).
-- `schema/` — Cloud Spanner DDL migrations (`0001_retcon_core.sql`) and shared golden vectors (`rowkey_vectors.json`); the sole contract shared between Go and Python.
-- `demo/` — E-commerce support swarm proof-of-concept workload, Cloud Support Portal (M10, with an independent Go proxy and React/Vite app in `demo/portal/` since M14.3), and demo deployment infrastructure (`demo/infra/`: portal Terraform root, `portal-dev.sh`, `build-images.sh`, `portal_inputs.py`, `portal_plan.py`, `portal-deploy.sh` / `portal-teardown.sh`, `support-portal.example.yaml`, and `support-swarm.example.yaml`, D41–D42).
-- `e2e/` — [Everyday scenarios](e2e/README.md#running) and focused offline checks for standalone deployment and ownership. Portal-specific targeting checks stay in `demo/tests/` (D42).
-- `infra/` — Reusable Terraform modules (`infra/terraform/modules/`), basic/private examples, shared `live/build` and standalone `live/runtime` roots, generic `retcon.example.yaml` onboarding sample, three-image build command and generic build and deploy helpers, Spanner setup scripts, runtime deploy/teardown wrappers, and the documented pre-Terraform `infra/teardown-legacy.sh` tool.
-- `docs/` — High-level design, invariants, binding contracts, guardrails guide, Spanner notes, decisions, and open questions.
-- `tasks/` — Milestone task backlog (M0–M14 complete; deferred items noted per file; cleanup and faster-iteration work tracked in `tasks/maintenance-iteration.md`) with dependencies, owned files, and done criteria.
+## Layout
 
-## Everyday verification (D43, active now)
-
-- **No per-commit gate.** Demonstrate the combined change once per task. No mandatory automated regression, full suite, Terraform validation sweep or release gate. Additional checks in the [test guide](e2e/README.md#running) are optional. Coverage limits are recorded in [the invariant map](docs/invariants.md). Preserve the invariants regardless of test selection.
-- **Deployable changes:** Use the [persistent development stack](demo/infra/README.md#persistent-development-stack), including for core recovery or schema work. Start with `make dev-status`, use `make dev-update` for image changes and finish with `make dev-verify-main`; build only changed images when possible. Demonstrate the changed behavior live, manually or with a focused scenario. A build or unrelated health check is not evidence.
-- **Other changes:** For work the stack cannot demonstrate, use a focused local check or, only when needed, a disposable standalone, multi-database or swarm deployment. Cover all changed behavior, not just the last commit. Documentation-only tasks stay offline (D40): review the text, no cloud calls or suites.
-- **Finish on main:** Leave one usable portal stack (Retcon plus demo) matching the latest deployable inputs on pushed `main`. Check live revisions, job images and applied configuration against those inputs for deployable tasks. Reuse a matching live iteration; do not redeploy unchanged inputs. If `main` moves, reconcile any relevant difference. Do not mark a blocked, failed or rolled-back change complete.
+| Path | Contents |
+| :--- | :--- |
+| [controlplane/](controlplane/README.md) | Go: coordinator, guard job, `retcon` CLI (`inspect`, `attach`, `detach`, `views`, `apply`, `registry`) and `migrate` CLI |
+| [mcp/](mcp/README.md) | Python `retcon-mcp` server, the only tracked path to Spanner. Its engine in `mcp/src/retcon_mcp/_internal/` is private |
+| [dashboard/](dashboard/README.md) | Operator dashboard: Go IAP proxy and React app |
+| [schema/](schema/README.md) | Core DDL and row-key golden vectors |
+| [infra/](infra/README.md) | Terraform modules and roots, image build, deploy and teardown scripts |
+| [demo/](demo/README.md) | Support swarm demo and Cloud Support Portal, with their own infra in `demo/infra/` |
+| [e2e/](e2e/README.md) | Verification scenarios and offline deployment checks |
 
 ## Rules
 
-- **No backward compatibility (D39).** Retcon is a prototype. When changing a contract, update all affected components, tests, and docs together. Do not keep old interfaces, add compatibility shims, or maintain upgrade paths solely for earlier revisions.
-- **Independent proxies (D42).** For auth or proxy security fixes, review both `dashboard/` and `demo/portal/`, apply fixes independently and demonstrate the relevant behavior in each affected app. Do not introduce cross-app imports, shared UI packages, symlinks or a combined typecheck.
-- Preserve all invariants in [docs/invariants.md](docs/invariants.md); never weaken a check to make a test pass.
-- `schema/` is the only contract shared between Go and Python (D4). Any schema change must update [schema/README.md](schema/README.md) and both sides in the same commit.
-- Never answer items in [docs/open-questions.md](docs/open-questions.md) yourself; ask the owner, then move answered items to [docs/decisions.md](docs/decisions.md).
-- When you learn something new about Cloud Spanner, record it in [docs/spanner-notes.md](docs/spanner-notes.md) and say how it was checked (real instance or public docs).
-- Tests run on a real Cloud Spanner instance; there is no emulator (D5). Use the dedicated dev database for live development. For separate integration fixtures use run-owned temporary databases and drop them even on failure.
-- Never commit project IDs, instance names, credentials, or internal URLs (private doc links, internal package proxies). The repo is public.
-- **No local Docker (standing cloud policy, D38).** Build container images in Google Cloud Build via `infra/build-images.sh` (three core images only) or `demo/infra/build-images.sh` (all five by default, `--portal-only` for the two portal images), publish them to Artifact Registry, and verify deployments only against live Cloud Run revisions pinned to immutable `@sha256:...` digests. Local Docker is neither a prerequisite nor a fallback; a successful build alone does not prove a deployment works.
-- **Current Retcon project only (D38).** Creating and deploying billable Google Cloud infrastructure (including temporary databases, Cloud Build, Cloud Run, real-Gemini acceptance, and deployed smoke runs) is authorized in the single GCP project already configured for Retcon, without repeated cost prompts. Always verify the target from the repository's private ignored configuration (`.env` and Terraform backend config) before provisioning, and pass `--project="$RETCON_SPANNER_PROJECT"` (and export `CLOUDSDK_CORE_PROJECT`); never treat an arbitrary ambient/default `gcloud` project as approved, and stop immediately if the target is ambiguous or differs. Other GCP projects remain out of scope — ask the owner before touching or creating resources in any other project. If Google Cloud authentication fails, ask the owner to refresh it.
-- **Isolated stack ownership (D42).** Follow the [runtime ownership procedure](infra/README.md#private-ownership-and-cleanup) and [demo guide](demo/infra/README.md) for deployment and cleanup. `--reserve-ownership` begins a new isolated runtime or portal deployment; `--plan-only` never reserves. Preserve the private record and original inputs through saved-plan teardown. Use `ownership release` only after verifying cleanup. For any exceptional disposable topology, keep a private run inventory and review plans before applying them.
-- **One persistent exception (D43).** Reuse the designated non-default portal stack and database; keep the private ownership record and original inputs across tasks. Verify the designation, ownership, backend and live targets before reuse. This stack alone may be reset, have its data or database removed, or be entirely replaced as needed without another approval. Downtime and URL changes are acceptable. Follow the [portal runbook](demo/infra/README.md#persistent-development-stack), restore a seeded working demo and report any new URLs privately.
-- **Stay within scope.** Review saved plans and respect deletion safeguards. Use unique prefixes (≤15 characters), isolated Terraform state and root-specific `TF_DATA_DIR`. Never modify unrelated stacks, shared build infrastructure, the bucket or the Spanner instance as part of dev verification. Clean up all disposable resources and report leftovers. Stop if ownership is unclear.
-- **Paid models.** A small real-Gemini demonstration within the configured budgets is authorized without another prompt when the behavior needs it. Use explicit paid flags where required. Avoid unrelated model calls; larger paid runs need separate approval.
+**Design**
+- Preserve every invariant. Never weaken a check to make a test pass.
+- `schema/` is the only contract shared by Go and Python. Change
+  [schema/README.md](schema/README.md) and both sides in the same commit.
+- No backward compatibility. When a contract changes, update every caller,
+  test and doc together. No shims, no upgrade paths.
+- The demo depends on Retcon, never the reverse. Platform code, fixtures, tests
+  and tooling must not import, discover or special-case the demo.
+- `dashboard/` and `demo/portal/` are independent apps with no shared code,
+  symlinks or combined typecheck. Review both for auth and proxy fixes, apply
+  them separately and show the behavior in each.
+- Record new Spanner findings in [docs/spanner-notes.md](docs/spanner-notes.md)
+  and say how you checked them (real instance or public docs).
+- Ask the owner before settling an open design question. Record the answer in
+  [docs/decisions.md](docs/decisions.md).
 
-## Definition of Done
+**Cloud**
+- Real Cloud Spanner only. There is no emulator. Use the dev database for live
+  work. Integration fixtures use run-owned temporary databases, dropped even on
+  failure.
+- No local Docker. Build in Cloud Build with `infra/build-images.sh` (three core
+  images) or `demo/infra/build-images.sh` (all five, or `--portal-only`).
+  Deploy images pinned to `@sha256:` digests and verify against the live Cloud
+  Run revisions. A successful build proves nothing about a deployment.
+- Work only in the project named in the private `.env` and Terraform backend
+  config. Pass `--project="$RETCON_SPANNER_PROJECT"` and export
+  `CLOUDSDK_CORE_PROJECT`. Never rely on the ambient `gcloud` project. Stop if
+  the target is ambiguous or differs. Ask the owner before touching any other
+  project, and ask them to refresh credentials if authentication fails.
+- Never commit project IDs, instance names, credentials or internal URLs.
+- Deploy and tear down through the wrappers and follow the
+  [ownership procedure](infra/README.md#private-ownership-and-cleanup):
+  `--reserve-ownership` starts a new isolated stack, `--plan-only` never
+  reserves, teardown applies a reviewed saved plan with the original inputs,
+  and `ownership release` comes only after verified cleanup.
+- Isolated stacks use a unique prefix of at most 15 characters, their own
+  Terraform state and a root-specific `TF_DATA_DIR`. Keep a private inventory
+  for any unusual disposable topology.
+- Never touch shared build infrastructure, the state bucket, the Spanner
+  instance or a stack you do not own. Stop if ownership is unclear. Clean up
+  disposable resources and report leftovers.
 
-1. Meet the task's **Done when** condition and the everyday verification policy above.
-2. Report the candidate, action, expected and observed behavior, and relevant invariant IDs. Keep private deployment details out of Git. Update [docs/invariants.md](docs/invariants.md) when guarantees or listed coverage change.
-3. Tick the task in `tasks/` in the same commit as the work, commit on `main` and push. For deployable work confirm the final live match before declaring completion.
+**Owner permissions** (in the configured project only)
+- Billable infrastructure, including temporary databases, Cloud Build and
+  Cloud Run, may be created without asking each time.
+- The designated [dev stack](demo/infra/README.md#persistent-development-stack)
+  may be reset, have its database removed or be replaced, with downtime and new
+  URLs. Verify its designation, ownership record, backend and live targets
+  before use, and leave it seeded and working. Report new URLs privately.
+- A small real-Gemini run within the configured budgets is allowed when the
+  behavior needs it. Pass explicit paid flags where a command requires them
+  and avoid unrelated model calls. Larger paid runs need approval.
+
+## Verifying a change
+
+There is no per-commit gate or mandatory suite. Demonstrate the combined change
+once per task and cover all of it, not just the last commit.
+
+- **Docs only:** review the text. No cloud calls.
+- **Deployable:** use the
+  [persistent dev stack](demo/infra/README.md#persistent-development-stack):
+  `make dev-status`, then `make dev-update` (building only changed images),
+  demonstrate the changed behavior live, push, then `make dev-verify-main`.
+- **Anything else:** a focused local check from
+  [e2e/README.md](e2e/README.md#running), or a disposable deployment only when
+  nothing else can show the behavior.
+
+A build or an unrelated health check is not evidence.
+
+## Done
+
+1. The changed behavior was demonstrated. Report what you ran, what you
+   expected, what you saw, and which invariants it touches. Keep private
+   deployment details out of Git.
+2. Docs match the change, including [docs/invariants.md](docs/invariants.md)
+   if a guarantee or its coverage moved.
+3. Committed on `main` and pushed. For deployable work, the dev stack's live
+   revisions, job images and applied configuration match pushed `main`. Reuse a
+   matching stack instead of redeploying unchanged inputs; if `main` moves,
+   reconcile the difference. A blocked, failed or rolled-back change is not
+   done.
