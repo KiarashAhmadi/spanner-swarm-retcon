@@ -1,7 +1,7 @@
 import React from 'react';
 
 /**
- * Quiet brand-palette backdrop artwork (real-glass.md §5):
+ * Quiet brand-palette backdrop artwork:
  * - Dark mode: Night grid (fine 36px lines over deep slate-blue with soft violet/blue corner glows).
  * - Light mode: Contours (calm topographic concentric rings + delicate seam lines in Retcon blue/teal).
  */

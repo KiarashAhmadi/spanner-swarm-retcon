@@ -1,6 +1,6 @@
 // Package config implements declarative retcon.yaml parsing, strict validation,
 // registry export, and Spanner metadata diffing/application for `retcon apply`
-// and `retcon registry` (M8.2).
+// and `retcon registry`.
 package config
 
 import "github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
@@ -27,7 +27,7 @@ const (
 	GuardModeContain = store.GuardModeContain
 	GuardModePreview = store.GuardModePreview
 
-	// Named query max_rows defaults and bounds (retcon.NamedQueries, D32).
+	// Named query max_rows defaults and bounds (retcon.NamedQueries).
 	DefaultQueryMaxRows int64 = 200
 	MinQueryMaxRows     int64 = 1
 	MaxQueryMaxRows     int64 = 1000

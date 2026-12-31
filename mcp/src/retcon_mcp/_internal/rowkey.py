@@ -1,4 +1,4 @@
-"""Canonical RowKey encoding matching docs/contracts.md §1 and schema/rowkey_vectors.json.
+"""Canonical RowKey encoding matching docs/contracts.md, "Row key encoding", and schema/rowkey_vectors.json.
 
 Supports all 7 Cloud Spanner scalar primary-key types:
 STRING, INT64, BOOL, UUID, DATE, TIMESTAMP, and BYTES.

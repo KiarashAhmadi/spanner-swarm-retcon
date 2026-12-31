@@ -1,6 +1,6 @@
 // Command guard evaluates enabled SQL invariant rules in retcon.GuardRules,
 // posts triggers to the Retcon coordinator, and delivers alerts to configured
-// Slack, PagerDuty, or generic webhook channels (M7.4).
+// Slack, PagerDuty, or generic webhook channels.
 package main
 
 import (

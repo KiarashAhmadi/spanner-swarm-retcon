@@ -155,7 +155,7 @@ def _deterministic_embedding(seed_text: str, dims: int = EMBEDDING_DIMENSIONS) -
 
 
 class ScriptedLLMClient:
-    """Deterministic scripted client for M2.2 race tests and offline debugging.
+    """Deterministic scripted client for race tests and offline debugging.
 
     Never claims to be Gemini (`mode == 'scripted'`).
     """

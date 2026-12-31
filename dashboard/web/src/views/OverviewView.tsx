@@ -187,7 +187,7 @@ export function OverviewView() {
           >
             {loading && !data ? '—' : formatNumber(data?.open_alerts ?? 0)}
           </div>
-          <div className="kpi-sub">Guard & historical alerts</div>
+          <div className="kpi-sub">Guard alerts</div>
         </Link>
       </div>
 

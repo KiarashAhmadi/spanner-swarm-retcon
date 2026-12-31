@@ -1,8 +1,8 @@
-"""Spanner-backed store for the Cloud Support Portal controller (M10, M13.3).
+"""Spanner-backed store for the Cloud Support Portal controller.
 
 Executes all tracked business writes and handoffs through ``retcon-mcp``
 (``SyncMCPClient``) using the two-phase reserve/stage/commit/finalize protocol
-in ``docs/contracts.md`` §16.1 (implemented by ``pending_ops.py``), and uses
+in ``docs/demo-portal.md``, "Two-phase writes" (implemented by ``pending_ops.py``), and uses
 ``spanner.Database`` strictly for untracked operational state in ``portal.*``,
 read-only operational projections, and quarantine-aware desk reads.
 

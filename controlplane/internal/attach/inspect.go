@@ -38,37 +38,6 @@ const (
 	EditionUnknown        = "UNKNOWN"
 )
 
-// legacyCoreRawNames are default-schema table names that strongly indicate a
-// pre-M6.1 un-namespaced Retcon installation.
-var legacyCoreRawNames = map[string]bool{
-	"AgentSteps":       true,
-	"RowWrites":        true,
-	"StepInputs":       true,
-	"StepScopes":       true,
-	"Handoffs":         true,
-	"EscrowPolicies":   true,
-	"Incidents":        true,
-	"QuarantinedRows":  true,
-	"ReviewItems":      true,
-	"DriftEvents":      true,
-	"StreamPartitions": true,
-	"TrackedTables":    true,
-	"RowHeads":         true,
-}
-
-// legacyDriftTables are pre-M12.4 drift-detector tables in the retcon schema
-// omitted from fresh installs (D37). They are preserved during additive upgrades
-// and reported by Inspect for informational visibility.
-var legacyDriftTables = map[string]bool{
-	"retcon.DriftEvents":      true,
-	"retcon.DriftRules":       true,
-	"retcon.StreamPartitions": true,
-}
-
-// isolatedSameNameCoreRawNames are core table raw names that commonly appear in
-// customer schemas and coexist cleanly with retcon.<Name>.
-var isolatedSameNameCoreRawNames = map[string]bool{}
-
 // PKColumnInfo describes one primary-key column in an InspectReport.
 type PKColumnInfo struct {
 	Name        string `json:"name"`
@@ -94,52 +63,6 @@ type TableReport struct {
 	ColumnsHidden   bool               `json:"columns_hidden"`
 }
 
-// CoreColumnInfo describes one column of a retcon.* table from INFORMATION_SCHEMA.
-type CoreColumnInfo struct {
-	Name        string `json:"name"`
-	SpannerType string `json:"spanner_type"`
-	Nullable    bool   `json:"nullable"`
-}
-
-// LegacyActionObjects describes pre-M11.5 external-action schema objects still
-// present in a database (D35).
-type LegacyActionObjects struct {
-	Tables         []string `json:"tables,omitempty"`
-	Indexes        []string `json:"indexes,omitempty"`
-	Queues         []string `json:"queues,omitempty"`
-	GraphHasAction bool     `json:"graph_has_action,omitempty"`
-	ChangeStreams  []string `json:"change_streams,omitempty"`
-}
-
-// Any reports whether at least one legacy external-action schema object exists.
-func (l *LegacyActionObjects) Any() bool {
-	return l != nil && (len(l.Tables) > 0 || len(l.Indexes) > 0 || len(l.Queues) > 0 || l.GraphHasAction || len(l.ChangeStreams) > 0)
-}
-
-// Summary returns a concise, deterministic description of present legacy objects.
-func (l *LegacyActionObjects) Summary() string {
-	if !l.Any() {
-		return ""
-	}
-	var parts []string
-	if len(l.Tables) > 0 {
-		parts = append(parts, "tables: "+strings.Join(l.Tables, ", "))
-	}
-	if len(l.Indexes) > 0 {
-		parts = append(parts, "indexes: "+strings.Join(l.Indexes, ", "))
-	}
-	if len(l.Queues) > 0 {
-		parts = append(parts, "queues: "+strings.Join(l.Queues, ", "))
-	}
-	if l.GraphHasAction {
-		parts = append(parts, "property graph: "+store.GraphRetcon+" (Action/QueuedAction)")
-	}
-	if len(l.ChangeStreams) > 0 {
-		parts = append(parts, "change streams: "+strings.Join(l.ChangeStreams, ", "))
-	}
-	return strings.Join(parts, "; ")
-}
-
 // ChangeStreamDependency describes a Cloud Spanner change stream explicitly
 // watching one or more retcon.* tables (which blocks retcon detach --all).
 type ChangeStreamDependency struct {
@@ -158,32 +81,13 @@ type TrackingColumnStreamDependency struct {
 
 // RetconStatus summarizes the current state of Retcon objects in a database.
 type RetconStatus struct {
-	SchemaExists                bool                                 `json:"schema_exists"`
-	ExistingTables              []string                             `json:"existing_tables"`
-	ExistingColumns             map[string][]string                  `json:"existing_columns,omitempty"`
-	ExistingColumnDefs          map[string]map[string]CoreColumnInfo `json:"existing_column_defs,omitempty"`
-	ExistingIndexes             []string                             `json:"existing_indexes"`
-	ExistingQueues              []string                             `json:"existing_queues"`
-	GraphExists                 bool                                 `json:"graph_exists"`
-	LegacyDriftTables           []string                             `json:"legacy_drift_tables,omitempty"`
-	BlockingChangeStreams       []ChangeStreamDependency             `json:"blocking_change_streams,omitempty"`
-	TrackingColumnChangeStreams []TrackingColumnStreamDependency     `json:"tracking_column_change_streams,omitempty"`
-	LegacyCollisions            []string                             `json:"legacy_collisions,omitempty"`
-	IsolatedSameNameTables      []string                             `json:"isolated_same_name_tables,omitempty"`
-	LegacyActionObjects         *LegacyActionObjects                 `json:"legacy_action_objects,omitempty"`
-}
-
-// HasLegacyActionObjects reports whether the database still contains any
-// pre-M11.5 external-action schema objects (D35).
-func (r *RetconStatus) HasLegacyActionObjects() bool {
-	return r != nil && r.LegacyActionObjects.Any()
-}
-
-func (r *RetconStatus) ensureLegacyActionObjects() *LegacyActionObjects {
-	if r.LegacyActionObjects == nil {
-		r.LegacyActionObjects = &LegacyActionObjects{}
-	}
-	return r.LegacyActionObjects
+	SchemaExists                bool                             `json:"schema_exists"`
+	ExistingTables              []string                         `json:"existing_tables"`
+	ExistingIndexes             []string                         `json:"existing_indexes"`
+	ExistingQueues              []string                         `json:"existing_queues"`
+	GraphExists                 bool                             `json:"graph_exists"`
+	BlockingChangeStreams       []ChangeStreamDependency         `json:"blocking_change_streams,omitempty"`
+	TrackingColumnChangeStreams []TrackingColumnStreamDependency `json:"tracking_column_change_streams,omitempty"`
 }
 
 // InspectReport captures everything needed to inspect a target Spanner database
@@ -231,11 +135,9 @@ func Inspect(ctx context.Context, project, instanceID, databaseID string) (*Insp
 		Schemas:          []string{},
 		Tables:           []TableReport{},
 		Retcon: RetconStatus{
-			ExistingTables:     []string{},
-			ExistingColumns:    map[string][]string{},
-			ExistingColumnDefs: map[string]map[string]CoreColumnInfo{},
-			ExistingIndexes:    []string{},
-			ExistingQueues:     []string{},
+			ExistingTables:  []string{},
+			ExistingIndexes: []string{},
+			ExistingQueues:  []string{},
 		},
 	}
 
@@ -316,9 +218,6 @@ func Inspect(ctx context.Context, project, instanceID, databaseID string) (*Insp
 		return nil, err
 	}
 	if err := inspectTablesAndColumns(ctx, ro, report); err != nil {
-		return nil, err
-	}
-	if err := inspectRetconColumns(ctx, ro, report); err != nil {
 		return nil, err
 	}
 	if err := inspectForeignKeys(ctx, ro, report); err != nil {
@@ -422,9 +321,6 @@ func inspectTablesAndColumns(ctx context.Context, ro *spanner.ReadOnlyTransactio
 		if tableType == "QUEUE" {
 			if canonical == store.QueueHandoff {
 				report.Retcon.ExistingQueues = append(report.Retcon.ExistingQueues, canonical)
-			} else if canonical == legacyQueueAction {
-				legacy := report.Retcon.ensureLegacyActionObjects()
-				legacy.Queues = append(legacy.Queues, canonical)
 			}
 			continue
 		}
@@ -434,25 +330,10 @@ func inspectTablesAndColumns(ctx context.Context, ro *spanner.ReadOnlyTransactio
 
 		if schema == store.SchemaRetcon {
 			report.Retcon.ExistingTables = append(report.Retcon.ExistingTables, canonical)
-			if legacyDriftTables[canonical] {
-				report.Retcon.LegacyDriftTables = append(report.Retcon.LegacyDriftTables, canonical)
-			}
-			if canonical == legacyTableActions || canonical == legacyTableEscrowPolicies {
-				legacy := report.Retcon.ensureLegacyActionObjects()
-				legacy.Tables = append(legacy.Tables, canonical)
-			}
 			if canonical == store.TableTrackedTables {
 				hasTrackedTablesTable = true
 			}
 			continue
-		}
-
-		if schema == "" {
-			if legacyCoreRawNames[name] {
-				report.Retcon.LegacyCollisions = append(report.Retcon.LegacyCollisions, name)
-			} else if isolatedSameNameCoreRawNames[name] {
-				report.Retcon.IsolatedSameNameTables = append(report.Retcon.IsolatedSameNameTables, name)
-			}
 		}
 
 		tr := &TableReport{
@@ -474,16 +355,6 @@ func inspectTablesAndColumns(ctx context.Context, ro *spanner.ReadOnlyTransactio
 
 	sort.Strings(report.Retcon.ExistingTables)
 	sort.Strings(report.Retcon.ExistingQueues)
-	sort.Strings(report.Retcon.LegacyDriftTables)
-	sort.Strings(report.Retcon.LegacyCollisions)
-	sort.Strings(report.Retcon.IsolatedSameNameTables)
-	if report.Retcon.LegacyActionObjects != nil {
-		sort.Strings(report.Retcon.LegacyActionObjects.Tables)
-		sort.Strings(report.Retcon.LegacyActionObjects.Queues)
-	}
-	if len(report.Retcon.LegacyCollisions) > 0 {
-		report.Warnings = append(report.Warnings, fmt.Sprintf("default-schema legacy Retcon-named table(s) detected: %s", strings.Join(report.Retcon.LegacyCollisions, ", ")))
-	}
 
 	// Read retcon.TrackedTables only if it exists.
 	trackedMode := make(map[string]string)
@@ -714,48 +585,6 @@ func inspectForeignKeys(ctx context.Context, ro *spanner.ReadOnlyTransaction, re
 	return nil
 }
 
-func inspectRetconColumns(ctx context.Context, ro *spanner.ReadOnlyTransaction, report *InspectReport) error {
-	if !report.Retcon.SchemaExists {
-		return nil
-	}
-	if report.Retcon.ExistingColumns == nil {
-		report.Retcon.ExistingColumns = make(map[string][]string)
-	}
-	if report.Retcon.ExistingColumnDefs == nil {
-		report.Retcon.ExistingColumnDefs = make(map[string]map[string]CoreColumnInfo)
-	}
-	iter := ro.Query(ctx, spanner.Statement{
-		SQL: `SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, SPANNER_TYPE, IS_NULLABLE
-		      FROM INFORMATION_SCHEMA.COLUMNS
-		      WHERE TABLE_SCHEMA = 'retcon'
-		      ORDER BY TABLE_NAME, ORDINAL_POSITION`,
-	})
-	defer iter.Stop()
-	for {
-		row, err := iter.Next()
-		if err == iterator.Done {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("inspect retcon columns: %w", err)
-		}
-		var schema, tblName, colName, spannerType, isNullable string
-		if err := row.Columns(&schema, &tblName, &colName, &spannerType, &isNullable); err != nil {
-			return fmt.Errorf("scan retcon column: %w", err)
-		}
-		canonical := store.CanonicalTableName(schema, tblName)
-		report.Retcon.ExistingColumns[canonical] = append(report.Retcon.ExistingColumns[canonical], colName)
-		if report.Retcon.ExistingColumnDefs[canonical] == nil {
-			report.Retcon.ExistingColumnDefs[canonical] = make(map[string]CoreColumnInfo)
-		}
-		report.Retcon.ExistingColumnDefs[canonical][colName] = CoreColumnInfo{
-			Name:        colName,
-			SpannerType: spannerType,
-			Nullable:    strings.EqualFold(strings.TrimSpace(isNullable), "YES"),
-		}
-	}
-}
-
 func inspectRetconIndexes(ctx context.Context, ro *spanner.ReadOnlyTransaction, report *InspectReport) error {
 	if !report.Retcon.SchemaExists {
 		return nil
@@ -772,9 +601,6 @@ func inspectRetconIndexes(ctx context.Context, ro *spanner.ReadOnlyTransaction, 
 		row, err := iter.Next()
 		if err == iterator.Done {
 			sort.Strings(report.Retcon.ExistingIndexes)
-			if report.Retcon.LegacyActionObjects != nil {
-				sort.Strings(report.Retcon.LegacyActionObjects.Indexes)
-			}
 			return nil
 		}
 		if err != nil {
@@ -786,16 +612,12 @@ func inspectRetconIndexes(ctx context.Context, ro *spanner.ReadOnlyTransaction, 
 		}
 		canonical := store.CanonicalTableName(schema, idxName)
 		report.Retcon.ExistingIndexes = append(report.Retcon.ExistingIndexes, canonical)
-		if canonical == legacyIndexActionsByStep || canonical == legacyIndexActionsByStatus {
-			legacy := report.Retcon.ensureLegacyActionObjects()
-			legacy.Indexes = append(legacy.Indexes, canonical)
-		}
 	}
 }
 
 func inspectPropertyGraphs(ctx context.Context, ro *spanner.ReadOnlyTransaction, report *InspectReport) error {
 	iter := ro.Query(ctx, spanner.Statement{
-		SQL: `SELECT PROPERTY_GRAPH_SCHEMA, PROPERTY_GRAPH_NAME, PROPERTY_GRAPH_METADATA_JSON
+		SQL: `SELECT PROPERTY_GRAPH_SCHEMA, PROPERTY_GRAPH_NAME
 		      FROM INFORMATION_SCHEMA.PROPERTY_GRAPHS
 		      WHERE PROPERTY_GRAPH_SCHEMA = 'retcon'`,
 	})
@@ -809,19 +631,11 @@ func inspectPropertyGraphs(ctx context.Context, ro *spanner.ReadOnlyTransaction,
 			return fmt.Errorf("inspect property graphs: %w", err)
 		}
 		var schema, name string
-		var metaJSON spanner.NullJSON
-		if err := row.Columns(&schema, &name, &metaJSON); err != nil {
+		if err := row.Columns(&schema, &name); err != nil {
 			return fmt.Errorf("scan property graph: %w", err)
 		}
 		if store.CanonicalTableName(schema, name) == store.GraphRetcon {
 			report.Retcon.GraphExists = true
-			hasAction, err := graphMetadataHasAction(metaJSON)
-			if err != nil {
-				return fmt.Errorf("decode %s metadata: %w", store.GraphRetcon, err)
-			}
-			if hasAction {
-				report.Retcon.ensureLegacyActionObjects().GraphHasAction = true
-			}
 		}
 	}
 }
@@ -836,7 +650,6 @@ func inspectChangeStreams(ctx context.Context, ro *spanner.ReadOnlyTransaction, 
 		      ORDER BY CHANGE_STREAM_NAME, TABLE_NAME`,
 	})
 	byStream := make(map[string]map[string]bool)
-	seenActionStream := make(map[string]bool)
 	for {
 		row, err := retconIter.Next()
 		if err == iterator.Done {
@@ -856,10 +669,6 @@ func inspectChangeStreams(ctx context.Context, ro *spanner.ReadOnlyTransaction, 
 			byStream[streamName] = make(map[string]bool)
 		}
 		byStream[streamName][canonical] = true
-		if canonical == legacyTableActions && !seenActionStream[streamName] {
-			seenActionStream[streamName] = true
-			report.Retcon.ensureLegacyActionObjects().ChangeStreams = append(report.Retcon.ensureLegacyActionObjects().ChangeStreams, streamName)
-		}
 	}
 	retconIter.Stop()
 
@@ -880,9 +689,6 @@ func inspectChangeStreams(ctx context.Context, ro *spanner.ReadOnlyTransaction, 
 				Tables:     tables,
 			})
 		}
-	}
-	if report.Retcon.LegacyActionObjects != nil {
-		sort.Strings(report.Retcon.LegacyActionObjects.ChangeStreams)
 	}
 
 	// Discover change streams explicitly tracking Retcon tracking columns on customer tables.

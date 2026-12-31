@@ -152,24 +152,3 @@ func ApplyDetach(ctx context.Context, project, instanceID, databaseID string, pl
 	}
 	return nil
 }
-
-// ApplyUpgrade executes an additive UpgradePlan against the target Spanner
-// database via UpdateDatabaseDdl.
-func ApplyUpgrade(ctx context.Context, project, instanceID, databaseID string, plan *UpgradePlan) error {
-	if plan == nil || plan.IsNoop() {
-		return nil
-	}
-	batches := plan.DDLBatches
-	if len(batches) == 0 && len(plan.DDL) > 0 {
-		batches = [][]string{plan.DDL}
-	}
-	for _, batch := range batches {
-		if len(batch) == 0 {
-			continue
-		}
-		if err := migrate.UpdateDatabaseDDL(ctx, project, instanceID, databaseID, batch); err != nil {
-			return fmt.Errorf("apply upgrade ddl: %w", err)
-		}
-	}
-	return nil
-}

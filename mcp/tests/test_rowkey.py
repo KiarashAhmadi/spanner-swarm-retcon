@@ -1,4 +1,4 @@
-"""Offline golden-vector tests for canonical RowKey encoding (docs/contracts.md §1)."""
+"""Offline golden-vector tests for canonical RowKey encoding (docs/contracts.md, "Row key encoding")."""
 
 from __future__ import annotations
 

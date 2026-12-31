@@ -51,7 +51,7 @@ def is_commit_timestamp_marker(value: Any) -> bool:
 
 
 def is_commit_timestamp_writable(col: ColumnSchema, pk_names: Collection[str] = ()) -> bool:
-    """Return True if ``col`` accepts the write-only ``$commit_timestamp`` marker (§14.1)."""
+    """Return True if ``col`` accepts the write-only ``$commit_timestamp`` marker (docs/contracts.md, "MCP server")."""
     return (
         col.base_type == "TIMESTAMP"
         and col.allow_commit_timestamp

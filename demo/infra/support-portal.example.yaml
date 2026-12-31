@@ -1,4 +1,4 @@
-# Example declarative Retcon manifest for the isolated Cloud Support Portal database (M10).
+# Example declarative Retcon manifest for the isolated Cloud Support Portal database.
 # Copy to a git-ignored file (or let ./demo/infra/portal-deploy.sh render it) and set:
 #   RETCON_SPANNER_PROJECT   GCP project ID
 #   RETCON_SPANNER_INSTANCE  Cloud Spanner Enterprise instance ID

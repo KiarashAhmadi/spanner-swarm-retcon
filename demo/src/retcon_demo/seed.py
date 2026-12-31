@@ -161,7 +161,7 @@ def seed_scenario(
 ) -> SeedResult:
     """Seed all initial business rows (including one pending Refund) via IMPORT turn(s).
 
-    Returns the exact pre-poison business row images so M5.2 Check #4 can assert
+    Returns the exact pre-poison business row images so the restoration check can assert
     byte-for-byte restoration after resolve. `import_step_id` identifies the
     handoff-producing final batch, while `import_step_ids` lists all committed
     seed batch step IDs in commit order (ending with `import_step_id`).

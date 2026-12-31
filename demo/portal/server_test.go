@@ -840,7 +840,7 @@ func TestI13_ServerAllowlistAndHeaderStripping(t *testing.T) {
 		}
 	}
 
-	// Removed receipts route must return 404 without forwarding upstream.
+	// Unlisted desk routes such as receipts return 404 without forwarding upstream.
 	before := cap.count()
 	req := httptest.NewRequest(http.MethodGet, "https://portal.example.test/api/desk/receipts", nil)
 	req.Host = "portal.example.test"

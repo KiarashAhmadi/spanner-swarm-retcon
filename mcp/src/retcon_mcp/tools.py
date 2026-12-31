@@ -53,7 +53,6 @@ from retcon_mcp.schema import (
 )
 from retcon_mcp.turns import (
     DEFAULT_PRINCIPAL,
-    LegacyActionTurnError,
     TurnConflictError,
     TurnStore,
     TurnTooLargeError,
@@ -77,14 +76,10 @@ def load_table_policies(database: Any, catalog: Catalog) -> dict[str, str]:
     if database is None:
         return policies
 
-    try:
-        with database.snapshot() as snap:
-            rows = list(snap.execute_sql(f"SELECT TableName, Policy FROM {TABLE_POLICIES_NAME}"))
-        for table_name, policy in rows:
-            policies[str(table_name)] = str(policy).upper()
-    except Exception as exc:  # noqa: BLE001
-        # Tolerate databases that have not applied M7 schema yet (e.g. offline mocks).
-        _logger.debug("Skipping retcon.TablePolicies lookup: %s", exc)
+    with database.snapshot() as snap:
+        rows = list(snap.execute_sql(f"SELECT TableName, Policy FROM {TABLE_POLICIES_NAME}"))
+    for table_name, policy in rows:
+        policies[str(table_name)] = str(policy).upper()
     return policies
 
 
@@ -680,7 +675,7 @@ class ToolRegistry:
                 handler=_handle_vector_search,
             )
 
-        # 5. Write tools: NOT generated for READ_ONLY_TRACKED tables (M7.1 / M8.1)
+        # 5. Write tools: NOT generated for READ_ONLY_TRACKED tables
         if policy == POLICY_READ_ONLY_TRACKED:
             return
 
@@ -781,7 +776,7 @@ class ToolRegistry:
         )
 
     # ------------------------------------------------------------------
-    # Operator-registered named query tools (retcon.NamedQueries, D32)
+    # Operator-registered named query tools (retcon.NamedQueries)
     # ------------------------------------------------------------------
 
     def _register_named_query_tools(self) -> None:
@@ -934,13 +929,6 @@ class ToolRegistry:
                 message=str(exc),
                 retryable=False,
                 stop=False,
-            )
-        except LegacyActionTurnError as exc:
-            return error_result(
-                code="LEGACY_ACTION_TURN",
-                message=str(exc),
-                retryable=False,
-                stop=True,
             )
         except (Aborted, DeadlineExceeded, ServiceUnavailable) as exc:
             return error_result(

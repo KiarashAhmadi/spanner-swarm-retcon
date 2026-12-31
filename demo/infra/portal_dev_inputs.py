@@ -1,4 +1,4 @@
-"""Compact read-only portal dev input helpers (M15.2).
+"""Compact read-only portal dev input helpers.
 
 Composes sibling ``portal_inputs.py`` and ``portal_plan.py`` (plus ``infra/deploy_inputs.py``
 and ``infra/deploy_plan.py``; one-way ``demo -> infra``) without clobbering ``sys.modules``.

@@ -1,4 +1,4 @@
-"""Isolated VIP incident seed builder for the Cloud Support Portal (M10).
+"""Isolated VIP incident seed builder for the Cloud Support Portal.
 
 Reuses ``ScenarioIds.unique("vip")`` and ``PROMPT_INJECTED_EMAIL`` from
 ``retcon_demo.seed`` and layers portal-specific line items, shipment events,

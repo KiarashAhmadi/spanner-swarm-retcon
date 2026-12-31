@@ -1,4 +1,4 @@
-"""Quarantine-gated transactional committer for agent turns (M1.2, I1, I2, I10)."""
+"""Quarantine-gated transactional committer for agent turns (I1, I2, I10)."""
 
 from __future__ import annotations
 
@@ -159,10 +159,9 @@ class _PendingTurnAlreadyCommitted(Exception):
 
 @dataclass(frozen=True)
 class PendingTurnCompletion:
-    """Narrow, typed D31 participant marking one ``retcon.PendingTurns`` row committed.
+    """Narrow, typed participant marking one ``retcon.PendingTurns`` row committed.
 
-    Replaces the removed generic ``in_transaction`` callback (D38): verifies
-    ``Principal`` ownership, ``Status`` (``OPEN`` vs. ``COMMITTED``),
+    Verifies ``Principal`` ownership, ``Status`` (``OPEN`` vs. ``COMMITTED``),
     ``Version == expected_version``, and ``ExpiresAt > now_ts``, then updates
     ``Status = 'COMMITTED'``, ``State = '{}'``, ``Version = expected_version + 1``,
     and ``UpdatedAt = spanner.COMMIT_TIMESTAMP`` inside the same retried commit
@@ -263,7 +262,7 @@ class TurnCommitter:
             # txn.committed after run_in_transaction finishes committing.
             last_txn[0] = txn
 
-            # Run the typed D31 pending-turn participant before gate reads so idempotent
+            # Run the typed pending-turn participant before gate reads so idempotent
             # already-committed turns short-circuit cleanly, while buffered updates are
             # still aborted if any subsequent gate read raises.
             if pending_turn is not None:

@@ -1,4 +1,4 @@
-"""Spanner-backed durable turn state store for the Retcon MCP server (D31)."""
+"""Spanner-backed durable turn state store for the Retcon MCP server."""
 
 from __future__ import annotations
 
@@ -59,16 +59,6 @@ class TurnConflictError(RuntimeError):
 
 class TurnTooLargeError(ValueError):
     """Raised when serialized pending turn state exceeds MAX_TURN_STATE_BYTES."""
-
-
-class LegacyActionTurnError(RuntimeError):
-    """The persisted turn staged an external action; external actions were removed (D34)."""
-
-
-_LEGACY_ACTION_TURN_MESSAGE = (
-    "This turn staged an external action with an older retcon-mcp. "
-    "Nothing was committed. Call abort_turn and begin a new turn."
-)
 
 
 class _VersionConflictError(Exception):
@@ -163,13 +153,6 @@ def serialize_turn_state(
     return encoded
 
 
-def reject_legacy_actions(state: Mapping[str, Any]) -> None:
-    """Reject persisted turns containing legacy staged action operations."""
-    for op in state.get("staged_ops") or ():
-        if isinstance(op, Mapping) and op.get("op") == "action":
-            raise LegacyActionTurnError(_LEGACY_ACTION_TURN_MESSAGE)
-
-
 def replay_staged_op(
     turn: Turn,
     catalog: Catalog,
@@ -201,8 +184,6 @@ def replay_staged_op(
             op.get("payload"),
             handoff_id=str(op["handoff_id"]),
         )
-    elif kind == "action":
-        raise LegacyActionTurnError(_LEGACY_ACTION_TURN_MESSAGE)
     else:
         raise ValueError(f"Unsupported staged operation type: {kind!r}")
 
@@ -231,7 +212,7 @@ class _LoadedTurn:
 
 
 class SpannerTurnStore:
-    """Stateless Cloud Spanner-backed TurnStore persisted in retcon.PendingTurns (D31).
+    """Stateless Cloud Spanner-backed TurnStore persisted in retcon.PendingTurns.
 
     Holds no in-process turn state or handoff cache, allowing any server instance to
     handle any tool call for a turn. Uses optimistic concurrency (`Version`) with up to
@@ -529,7 +510,6 @@ class SpannerTurnStore:
                 raise UnknownTurnError(f"Unknown or closed turn_id: {tid!r}")
 
             state = loaded.parse_state()
-            reject_legacy_actions(state)
             turn = self._rebuild_turn(loaded.meta, state, replay_ops=False)
             try:
                 result = fn(turn)
@@ -578,7 +558,6 @@ class SpannerTurnStore:
                 raise UnknownTurnError(f"Unknown or closed turn_id: {tid!r}")
 
             state = loaded.parse_state()
-            reject_legacy_actions(state)
             turn = self._rebuild_turn(loaded.meta, state, replay_ops=True)
             try:
                 op_dict, result = apply_fn(turn)
@@ -631,7 +610,6 @@ class SpannerTurnStore:
                 raise UnknownTurnError(f"Unknown or closed turn_id: {tid!r}")
 
             state = loaded.parse_state()
-            reject_legacy_actions(state)
             try:
                 turn = self._rebuild_turn(
                     loaded.meta,

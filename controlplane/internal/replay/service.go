@@ -12,7 +12,7 @@ import (
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
-// Replay performs healing replay (M5.4, D6) for a RESOLVED incident by computing
+// Replay performs healing replay for a RESOLVED incident by computing
 // its contaminated cone via lineage.BlastRadius and atomically re-queuing legitimate
 // external handoffs consumed by contaminated steps.
 func Replay(ctx context.Context, client *spanner.Client, incidentID string, includeRoot bool) (*ReplayResult, error) {

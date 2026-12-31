@@ -1,4 +1,4 @@
-"""Metered Gemini wrapper and ordinary store-support agent roles (M10, I1, I3, I11, I13).
+"""Metered Gemini wrapper and ordinary store-support agent roles (I1, I3, I11, I13).
 
 All business data reads, writes, and handoffs flow strictly
 through ``MCPClient``. Every single Gemini or embedding call must reserve an
@@ -21,27 +21,11 @@ from retcon_demo.llm import (
     DEFAULT_EMBEDDING_MODEL,
     DEFAULT_GEMINI_MODEL,
     VIP_REFUND_POLICY,
+    JsonCallResult,
+    RateLimitError,
+    UsageStats,
 )
 from retcon_demo.portal.mcp_client import MCPClient
-
-try:
-    from retcon_demo.llm import JsonCallResult, RateLimitError, UsageStats
-except ImportError:
-    # Contract-compatible fallbacks until portal-core's llm.py extension is merged.
-    @dataclass(frozen=True)
-    class UsageStats:  # type: ignore[no-redef]
-        input_tokens: int = 0
-        output_tokens: int = 0
-
-    @dataclass(frozen=True)
-    class JsonCallResult:  # type: ignore[no-redef]
-        data: dict[str, Any]
-        usage: UsageStats
-        model: str
-
-    class RateLimitError(RuntimeError):  # type: ignore[no-redef]
-        pass
-
 
 __all__ = [
     "DEFAULT_EMBEDDING_MODEL",

@@ -19,10 +19,6 @@ type reversalMutations struct {
 	needRetconStep bool
 }
 
-func legacyActionReversalErr(tableName string) error {
-	return fmt.Errorf("table %s: APPEND_REVERSAL mode ACTION is no longer supported (external actions were removed in M11, D34); migrate to mode ROW or another recovery policy (see infra/README.md)", tableName)
-}
-
 func readTxnCurrentTimestamp(ctx context.Context, txn *spanner.ReadWriteTransaction) (time.Time, error) {
 	iter := txn.Query(ctx, spanner.Statement{SQL: "SELECT CURRENT_TIMESTAMP()"})
 	defer iter.Stop()
@@ -38,7 +34,7 @@ func readTxnCurrentTimestamp(ctx context.Context, txn *spanner.ReadWriteTransact
 }
 
 // buildReversalMutations constructs the atomic mutations for an APPEND_REVERSAL
-// row: inserting a compensating reversal row (mode="ROW"), plus D22's tracking
+// row: inserting a compensating reversal row (mode="ROW"), plus a tracking
 // re-stamp on the original poisoned row without altering any business columns.
 func buildReversalMutations(
 	incidentID, stepID string,
@@ -57,7 +53,7 @@ func buildReversalMutations(
 	sidecar := table.IsSidecar()
 	var res reversalMutations
 
-	// D22 re-stamp on the original poisoned row (never mutates business columns).
+	// Re-stamp the original poisoned row (never mutates business columns).
 	if sidecar {
 		res.needRetconStep = true
 		res.metaMuts = append(res.metaMuts, store.RowHeadUpsert(table.Name, origRowKey, stepID))
@@ -77,9 +73,6 @@ func buildReversalMutations(
 	}
 
 	switch mode {
-	case store.ReversalModeAction:
-		return reversalMutations{}, legacyActionReversalErr(table.Name)
-
 	case store.ReversalModeRow:
 		colMap := make(map[string]any, len(currentSnap.Columns)+2)
 		for col, cv := range currentSnap.Columns {

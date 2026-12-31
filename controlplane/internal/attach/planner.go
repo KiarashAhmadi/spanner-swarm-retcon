@@ -16,8 +16,6 @@ import (
 const (
 	// DefaultAttachRetention is the default version_retention_period requested by attach.
 	DefaultAttachRetention = "7d"
-
-	legacyDriftUpgradeWarning = "legacy drift tables or change streams watching retcon.* detected; retcon upgrade stays additive and leaves them untouched — drop them explicitly via SQL after verifying ownership (D37; see infra/README.md, \"Removing the drift detector (M12 cutover runbook)\")"
 )
 
 var (
@@ -34,7 +32,6 @@ var (
 	reCreateIndex  = regexp.MustCompile(`(?is)^CREATE\s+(?:UNIQUE\s+)?(?:NULL_FILTERED\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)`)
 	reCreateQueue  = regexp.MustCompile(`(?is)^CREATE\s+QUEUE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)`)
 	reCreateGraph  = regexp.MustCompile(`(?is)^CREATE\s+(?:OR\s+REPLACE\s+)?PROPERTY\s+GRAPH\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)`)
-	reCreateStream = regexp.MustCompile(`(?is)^CREATE\s+CHANGE\s+STREAM\s+([A-Za-z_][A-Za-z0-9_]*)`)
 )
 
 // AttachOptions configures BuildAttachPlan.
@@ -93,23 +90,6 @@ func (p *DetachPlan) IsNoop() bool {
 	return p == nil || (len(p.DDL) == 0 && len(p.DeleteTrackedTables) == 0)
 }
 
-// UpgradeOptions configures BuildUpgradePlan.
-type UpgradeOptions struct {
-	DatabaseID string
-}
-
-// UpgradePlan is the deterministic, additive-only DDL plan returned by BuildUpgradePlan.
-type UpgradePlan struct {
-	DDL        []string   `json:"ddl"`
-	DDLBatches [][]string `json:"ddl_batches,omitempty"`
-	Warnings   []string   `json:"warnings,omitempty"`
-}
-
-// IsNoop reports whether applying plan requires zero DDL statements.
-func (p *UpgradePlan) IsNoop() bool {
-	return p == nil || len(p.DDL) == 0
-}
-
 // ParseRetentionDuration parses a Spanner retention duration string using
 // minutes (m), hours (h), or days (d), such as "60m", "1h", "24h", or "7d".
 func ParseRetentionDuration(raw string) (time.Duration, error) {
@@ -139,9 +119,6 @@ func ParseRetentionDuration(raw string) (time.Duration, error) {
 func BuildAttachPlan(report *InspectReport, opts AttachOptions) (*AttachPlan, error) {
 	if report == nil {
 		return nil, fmt.Errorf("attach: inspect report is required")
-	}
-	if report.Retcon.HasLegacyActionObjects() {
-		return nil, LegacyActionObjectsError(report.Retcon.LegacyActionObjects)
 	}
 	if strings.EqualFold(report.Dialect, DialectPostgreSQL) {
 		return nil, fmt.Errorf("attach: PostgreSQL-dialect Spanner database %q is not supported", report.Database)
@@ -259,14 +236,14 @@ func BuildAttachPlan(report *InspectReport, opts AttachOptions) (*AttachPlan, er
 		}
 	}
 
-	// 1. Version retention upgrade (never downgrade).
+	// 1. Raise version retention if needed (never lower it).
 	curRetStr := strings.TrimSpace(report.VersionRetention)
 	if curRetStr == "" {
 		curRetStr = DefaultVersionRetention
 	}
 	curRetention, err := ParseRetentionDuration(curRetStr)
 	if err != nil {
-		// Unparseable existing retention: warn and emit requested upgrade conservatively.
+		// Unparseable existing retention: warn and emit the requested value.
 		plan.Warnings = append(plan.Warnings, fmt.Sprintf("could not parse existing version_retention_period %q; emitting requested %s", curRetStr, retentionStr))
 		plan.DDL = append(plan.DDL, fmt.Sprintf("ALTER DATABASE `%s` SET OPTIONS (version_retention_period = '%s')", dbID, retentionStr))
 	} else if curRetention < reqRetention {
@@ -281,7 +258,7 @@ func BuildAttachPlan(report *InspectReport, opts AttachOptions) (*AttachPlan, er
 	for _, stmt := range migrate.EmbeddedCoreStatements(dbID) {
 		kind, name := classifyCoreStatement(stmt)
 		switch kind {
-		case "ALTER_DATABASE", "CHANGE_STREAM":
+		case "ALTER_DATABASE":
 			continue
 		case "SCHEMA":
 			if report.Retcon.SchemaExists {
@@ -289,13 +266,6 @@ func BuildAttachPlan(report *InspectReport, opts AttachOptions) (*AttachPlan, er
 			}
 		case "TABLE":
 			if existingTables[name] {
-				if cols, ok := report.Retcon.ExistingColumns[name]; ok {
-					addStmts, err := planMissingCoreColumns(name, stmt, cols, nil, false)
-					if err != nil {
-						return nil, fmt.Errorf("attach: %w", err)
-					}
-					plan.DDL = append(plan.DDL, addStmts...)
-				}
 				continue
 			}
 		case "INDEX":
@@ -357,9 +327,6 @@ func BuildDetachPlan(report *InspectReport, opts DetachOptions, queueCounts Queu
 	if report == nil {
 		return nil, fmt.Errorf("detach: inspect report is required")
 	}
-	if report.Retcon.HasLegacyActionObjects() {
-		return nil, LegacyActionObjectsError(report.Retcon.LegacyActionObjects)
-	}
 	if opts.All && len(opts.Tables) > 0 {
 		return nil, fmt.Errorf("detach: --all and --tables are mutually exclusive")
 	}
@@ -388,7 +355,7 @@ func BuildDetachPlan(report *InspectReport, opts DetachOptions, queueCounts Queu
 				deps = append(deps, fmt.Sprintf("%s (%s)", cs.StreamName, strings.Join(cs.Tables, ", ")))
 			}
 			return nil, fmt.Errorf(
-				"detach: refusing full detach because change stream(s) watch retcon.* tables: %s; inspect subscribers and alter or drop each stream explicitly — see infra/README.md, \"Removing the drift detector (M12 cutover runbook)\"",
+				"detach: refusing full detach because change stream(s) watch retcon.* tables: %s; inspect subscribers and alter or drop each stream explicitly",
 				strings.Join(deps, ", "),
 			)
 		}
@@ -452,7 +419,7 @@ func BuildDetachPlan(report *InspectReport, opts DetachOptions, queueCounts Queu
 			addBatch([]string{fmt.Sprintf("DROP SCHEMA %s", store.SchemaRetcon)})
 		}
 
-		// Batch 4 (optional): drop inline tracking columns from previously tracked inline tables.
+		// Batch 4 (optional): drop tracking columns from inline-tracked tables.
 		if opts.DropColumns {
 			var dropCols []string
 			for _, tr := range inlineTargets {
@@ -522,473 +489,6 @@ func BuildDetachPlan(report *InspectReport, opts DetachOptions, queueCounts Queu
 	return plan, nil
 }
 
-// BuildUpgradePlan diffs the embedded declarative Retcon core schema against
-// report and emits additive-only DDL: CREATE TABLE, CREATE INDEX, and
-// ALTER TABLE ... ADD COLUMN of nullable columns. Any other required schema
-// difference is refused with a descriptive error (D20).
-func BuildUpgradePlan(report *InspectReport, opts UpgradeOptions) (*UpgradePlan, error) {
-	if report == nil {
-		return nil, fmt.Errorf("upgrade: inspect report is required")
-	}
-	if strings.EqualFold(report.Dialect, DialectPostgreSQL) {
-		return nil, fmt.Errorf("upgrade: PostgreSQL-dialect Spanner database %q is not supported", report.Database)
-	}
-	dbID := strings.TrimSpace(opts.DatabaseID)
-	if dbID == "" {
-		dbID = report.Database
-	}
-	if dbID == "" {
-		return nil, fmt.Errorf("upgrade: database ID is required")
-	}
-	return buildUpgradePlanFromStatements(report, migrate.EmbeddedCoreStatements(dbID))
-}
-
-func buildUpgradePlanFromStatements(report *InspectReport, stmts []string) (*UpgradePlan, error) {
-	if !report.Retcon.SchemaExists {
-		return nil, fmt.Errorf("upgrade: schema %q does not exist (upgrade only emits CREATE TABLE, CREATE INDEX, and nullable ADD COLUMN; run retcon attach first)", store.SchemaRetcon)
-	}
-
-	existingTables := toStringSet(report.Retcon.ExistingTables)
-	existingIndexes := toStringSet(report.Retcon.ExistingIndexes)
-	existingQueues := toStringSet(report.Retcon.ExistingQueues)
-
-	plan := &UpgradePlan{
-		DDL:      []string{},
-		Warnings: append([]string(nil), report.Warnings...),
-	}
-	if report.Retcon.HasLegacyActionObjects() {
-		plan.Warnings = append(plan.Warnings, legacyActionUpgradeWarning)
-	}
-	if len(report.Retcon.LegacyDriftTables) > 0 || len(report.Retcon.BlockingChangeStreams) > 0 {
-		plan.Warnings = append(plan.Warnings, legacyDriftUpgradeWarning)
-	}
-
-	for _, stmt := range stmts {
-		kind, name := classifyCoreStatement(stmt)
-		switch kind {
-		case "ALTER_DATABASE", "CHANGE_STREAM", "SCHEMA":
-			continue
-		case "QUEUE":
-			if !existingQueues[name] {
-				return nil, fmt.Errorf("upgrade: missing queue %s cannot be expressed (upgrade only allows CREATE TABLE, CREATE INDEX, and nullable ADD COLUMN)", name)
-			}
-		case "PROPERTY_GRAPH":
-			if !report.Retcon.GraphExists {
-				return nil, fmt.Errorf("upgrade: missing property graph %s cannot be expressed (upgrade only allows CREATE TABLE, CREATE INDEX, and nullable ADD COLUMN)", name)
-			}
-		case "INDEX":
-			if !existingIndexes[name] {
-				plan.DDL = append(plan.DDL, stmt)
-			}
-		case "TABLE":
-			if !existingTables[name] {
-				plan.DDL = append(plan.DDL, stmt)
-				continue
-			}
-			existingCols, ok := report.Retcon.ExistingColumns[name]
-			if !ok {
-				return nil, fmt.Errorf("upgrade: missing inspected column metadata for existing table %s", name)
-			}
-			var existingDefs map[string]CoreColumnInfo
-			if report.Retcon.ExistingColumnDefs != nil {
-				existingDefs = report.Retcon.ExistingColumnDefs[name]
-			}
-			addStmts, err := planMissingCoreColumns(name, stmt, existingCols, existingDefs, true)
-			if err != nil {
-				return nil, fmt.Errorf("upgrade: %w", err)
-			}
-			plan.DDL = append(plan.DDL, addStmts...)
-		default:
-			return nil, fmt.Errorf("upgrade: unsupported statement in target schema cannot be expressed: %s", summarizeStmt(stmt))
-		}
-	}
-
-	if len(plan.DDL) > 0 {
-		plan.DDLBatches = [][]string{slices.Clone(plan.DDL)}
-	}
-	return plan, nil
-}
-
-type parsedColumnDef struct {
-	Name        string
-	SpannerType string
-	NotNull     bool
-	RawDef      string
-}
-
-func planMissingCoreColumns(tableName, createTableStmt string, existingCols []string, existingDefs map[string]CoreColumnInfo, strict bool) ([]string, error) {
-	wantCols, err := parseCreateTableColumns(createTableStmt)
-	if err != nil {
-		return nil, fmt.Errorf("parse columns of %s: %w", tableName, err)
-	}
-
-	existingSet := make(map[string]bool, len(existingCols))
-	for _, c := range existingCols {
-		existingSet[strings.ToLower(c)] = true
-	}
-
-	wantByLower := make(map[string]parsedColumnDef, len(wantCols))
-	for _, wc := range wantCols {
-		wantByLower[strings.ToLower(wc.Name)] = wc
-	}
-
-	if strict {
-		// Detect columns present in DB but absent from target schema (DROP COLUMN not allowed).
-		for _, ec := range existingCols {
-			if _, ok := wantByLower[strings.ToLower(ec)]; !ok {
-				return nil, fmt.Errorf("table %s has column %s not present in target schema (DROP COLUMN is not allowed)", tableName, ec)
-			}
-		}
-		// Detect type or nullability drift on existing columns (ALTER COLUMN not allowed).
-		if len(existingDefs) > 0 {
-			for _, wc := range wantCols {
-				ed, ok := existingDefs[wc.Name]
-				if !ok {
-					for k, v := range existingDefs {
-						if strings.EqualFold(k, wc.Name) {
-							ed = v
-							ok = true
-							break
-						}
-					}
-				}
-				if !ok {
-					continue
-				}
-				wantNullable := !wc.NotNull
-				if normalizeColumnType(ed.SpannerType) != normalizeColumnType(wc.SpannerType) || ed.Nullable != wantNullable {
-					return nil, fmt.Errorf(
-						"column %s.%s differs from target schema (existing: %s nullable=%t, target: %s nullable=%t; ALTER COLUMN is not allowed)",
-						tableName, wc.Name, ed.SpannerType, ed.Nullable, wc.SpannerType, wantNullable,
-					)
-				}
-			}
-		}
-	}
-
-	var stmts []string
-	for _, wc := range wantCols {
-		if existingSet[strings.ToLower(wc.Name)] {
-			continue
-		}
-		if wc.NotNull {
-			return nil, fmt.Errorf("cannot add NOT NULL column %s.%s (only nullable ADD COLUMN is allowed)", tableName, wc.Name)
-		}
-		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s", tableName, wc.RawDef))
-	}
-	return stmts, nil
-}
-
-// parseCreateTableColumns extracts top-level column definitions from a Spanner
-// CREATE TABLE statement (ignoring CONSTRAINT/CHECK/FOREIGN/PRIMARY clauses).
-func parseCreateTableColumns(stmt string) ([]parsedColumnDef, error) {
-	openIdx := strings.IndexByte(stmt, '(')
-	if openIdx == -1 {
-		return nil, fmt.Errorf("missing opening '(' in CREATE TABLE statement")
-	}
-	closeIdx := findMatchingParen(stmt, openIdx)
-	if closeIdx == -1 {
-		return nil, fmt.Errorf("unmatched '(' in CREATE TABLE statement")
-	}
-	body := stmt[openIdx+1 : closeIdx]
-	items := splitTopLevelCSV(body)
-
-	var cols []parsedColumnDef
-	for _, rawItem := range items {
-		norm := collapseWhitespace(rawItem)
-		if norm == "" {
-			continue
-		}
-		firstTok := firstSQLToken(norm)
-		switch strings.ToUpper(strings.Trim(firstTok, "`")) {
-		case "CONSTRAINT", "CHECK", "FOREIGN", "PRIMARY", "SYNONYM":
-			continue
-		}
-		col, err := parseColumnDefinition(norm)
-		if err != nil {
-			return nil, err
-		}
-		cols = append(cols, col)
-	}
-	if len(cols) == 0 {
-		return nil, fmt.Errorf("no columns parsed from CREATE TABLE statement")
-	}
-	return cols, nil
-}
-
-func parseColumnDefinition(raw string) (parsedColumnDef, error) {
-	tokens := tokenizeTopLevel(raw)
-	if len(tokens) < 2 {
-		return parsedColumnDef{}, fmt.Errorf("invalid column definition %q", raw)
-	}
-	name := strings.Trim(tokens[0], "`")
-
-	// Collect type tokens until a column attribute keyword.
-	var typeParts []string
-	i := 1
-	for i < len(tokens) {
-		up := strings.ToUpper(tokens[i])
-		if up == "NOT" || up == "NULL" || up == "HIDDEN" || up == "DEFAULT" || up == "AS" || up == "OPTIONS" || up == "PRIMARY" {
-			break
-		}
-		typeParts = append(typeParts, tokens[i])
-		i++
-	}
-	if len(typeParts) == 0 {
-		return parsedColumnDef{}, fmt.Errorf("missing type in column definition %q", raw)
-	}
-
-	notNull := false
-	for j := i; j < len(tokens)-1; j++ {
-		if strings.EqualFold(tokens[j], "NOT") && strings.EqualFold(tokens[j+1], "NULL") {
-			notNull = true
-			break
-		}
-	}
-
-	return parsedColumnDef{
-		Name:        name,
-		SpannerType: strings.Join(typeParts, ""),
-		NotNull:     notNull,
-		RawDef:      raw,
-	}, nil
-}
-
-func findMatchingParen(s string, openIdx int) int {
-	depth := 0
-	inSingle, inDouble, inBacktick := false, false, false
-	for i := openIdx; i < len(s); i++ {
-		ch := s[i]
-		if inSingle {
-			if ch == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if ch == '\'' {
-				if i+1 < len(s) && s[i+1] == '\'' {
-					i++
-				} else {
-					inSingle = false
-				}
-			}
-			continue
-		}
-		if inDouble {
-			if ch == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if ch == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inBacktick {
-			if ch == '`' {
-				inBacktick = false
-			}
-			continue
-		}
-		switch ch {
-		case '\'':
-			inSingle = true
-		case '"':
-			inDouble = true
-		case '`':
-			inBacktick = true
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return -1
-}
-
-func splitTopLevelCSV(s string) []string {
-	var parts []string
-	parenDepth, angleDepth := 0, 0
-	inSingle, inDouble, inBacktick := false, false, false
-	start := 0
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if inSingle {
-			if ch == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if ch == '\'' {
-				if i+1 < len(s) && s[i+1] == '\'' {
-					i++
-				} else {
-					inSingle = false
-				}
-			}
-			continue
-		}
-		if inDouble {
-			if ch == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if ch == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inBacktick {
-			if ch == '`' {
-				inBacktick = false
-			}
-			continue
-		}
-		switch ch {
-		case '\'':
-			inSingle = true
-		case '"':
-			inDouble = true
-		case '`':
-			inBacktick = true
-		case '(':
-			parenDepth++
-		case ')':
-			if parenDepth > 0 {
-				parenDepth--
-			}
-		case '<':
-			angleDepth++
-		case '>':
-			if angleDepth > 0 {
-				angleDepth--
-			}
-		case ',':
-			if parenDepth == 0 && angleDepth == 0 {
-				parts = append(parts, s[start:i])
-				start = i + 1
-			}
-		}
-	}
-	parts = append(parts, s[start:])
-	return parts
-}
-
-func tokenizeTopLevel(s string) []string {
-	var tokens []string
-	var cur strings.Builder
-	parenDepth, angleDepth := 0, 0
-	inSingle, inDouble, inBacktick := false, false, false
-	flush := func() {
-		if cur.Len() > 0 {
-			tokens = append(tokens, cur.String())
-			cur.Reset()
-		}
-	}
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if inSingle {
-			cur.WriteByte(ch)
-			if ch == '\\' && i+1 < len(s) {
-				i++
-				cur.WriteByte(s[i])
-				continue
-			}
-			if ch == '\'' {
-				if i+1 < len(s) && s[i+1] == '\'' {
-					i++
-					cur.WriteByte(s[i])
-				} else {
-					inSingle = false
-				}
-			}
-			continue
-		}
-		if inDouble {
-			cur.WriteByte(ch)
-			if ch == '\\' && i+1 < len(s) {
-				i++
-				cur.WriteByte(s[i])
-				continue
-			}
-			if ch == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inBacktick {
-			cur.WriteByte(ch)
-			if ch == '`' {
-				inBacktick = false
-			}
-			continue
-		}
-		switch ch {
-		case '\'':
-			inSingle = true
-			cur.WriteByte(ch)
-		case '"':
-			inDouble = true
-			cur.WriteByte(ch)
-		case '`':
-			inBacktick = true
-			cur.WriteByte(ch)
-		case '(':
-			parenDepth++
-			cur.WriteByte(ch)
-		case ')':
-			if parenDepth > 0 {
-				parenDepth--
-			}
-			cur.WriteByte(ch)
-		case '<':
-			angleDepth++
-			cur.WriteByte(ch)
-		case '>':
-			if angleDepth > 0 {
-				angleDepth--
-			}
-			cur.WriteByte(ch)
-		case ' ', '\t', '\n', '\r':
-			if parenDepth == 0 && angleDepth == 0 {
-				flush()
-			} else {
-				cur.WriteByte(' ')
-			}
-		default:
-			cur.WriteByte(ch)
-		}
-	}
-	flush()
-	return tokens
-}
-
-func firstSQLToken(s string) string {
-	for i := 0; i < len(s); i++ {
-		if s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '(' {
-			return s[:i]
-		}
-	}
-	return s
-}
-
-func collapseWhitespace(s string) string {
-	return strings.Join(strings.Fields(s), " ")
-}
-
-func normalizeColumnType(t string) string {
-	return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(t), " ", ""))
-}
-
-func summarizeStmt(stmt string) string {
-	s := collapseWhitespace(stmt)
-	if len(s) > 80 {
-		return s[:80] + "..."
-	}
-	return s
-}
-
 func checkTrackingColumnStreams(targets []TableReport, deps []TrackingColumnStreamDependency) error {
 	if len(deps) == 0 || len(targets) == 0 {
 		return nil
@@ -1018,7 +518,7 @@ func checkTrackingColumnStreams(targets []TableReport, deps []TrackingColumnStre
 	}
 	sort.Strings(blockers)
 	return fmt.Errorf(
-		"detach: refusing --drop-columns because change stream(s) explicitly track column(s) being dropped: %s; inspect subscribers and alter or drop each stream explicitly — see infra/README.md, \"Removing the drift detector (M12 cutover runbook)\"",
+		"detach: refusing --drop-columns because change stream(s) explicitly track column(s) being dropped: %s; inspect subscribers and alter or drop each stream explicitly",
 		strings.Join(blockers, ", "),
 	)
 }
@@ -1061,9 +561,6 @@ func classifyCoreStatement(stmt string) (kind, name string) {
 	if m := reCreateGraph.FindStringSubmatch(s); m != nil {
 		return "PROPERTY_GRAPH", m[1]
 	}
-	if m := reCreateStream.FindStringSubmatch(s); m != nil {
-		return "CHANGE_STREAM", m[1]
-	}
 	return "OTHER", ""
 }
 
@@ -1073,13 +570,4 @@ func toStringSet(items []string) map[string]bool {
 		set[s] = true
 	}
 	return set
-}
-
-func sortedStringKeys(set map[string]bool) []string {
-	out := make([]string, 0, len(set))
-	for k := range set {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }

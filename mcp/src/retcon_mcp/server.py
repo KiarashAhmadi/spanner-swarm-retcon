@@ -1,4 +1,4 @@
-"""MCP low-level Server wiring for stdio and streamable HTTP transports (M8.1, M9.1–M9.3, D25, D30–D32)."""
+"""MCP low-level Server wiring for stdio and streamable HTTP transports."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Caller identity extraction and agent-binding authorization for retcon-mcp (M9.2, D30, I13)."""
+"""Caller identity extraction and agent-binding authorization for retcon-mcp (I13)."""
 
 from __future__ import annotations
 
@@ -139,7 +139,7 @@ def parse_agent_bindings(raw: str | None) -> dict[str, AgentBinding]:
 
 
 def extract_cloud_run_principal(headers: Mapping[str, str] | None) -> str:
-    """Extract and normalize the caller email from a Cloud Run-validated ID token (D30).
+    """Extract and normalize the caller email from a Cloud Run-validated ID token.
 
     Prefers ``X-Serverless-Authorization`` over ``Authorization`` when both are present,
     matching Cloud Run's own validation precedence. If ``X-Serverless-Authorization`` is

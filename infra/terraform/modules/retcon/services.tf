@@ -303,23 +303,6 @@ resource "google_cloud_run_v2_service" "mcp" {
   ]
 }
 
-# retcon-mcp used to be optional (count = var.enable_mcp ? 1 : 0). These keep existing
-# deployments from destroying and recreating the service, its service account, and its Spanner grant.
-moved {
-  from = google_cloud_run_v2_service.mcp[0]
-  to   = google_cloud_run_v2_service.mcp
-}
-
-moved {
-  from = google_service_account.mcp[0]
-  to   = google_service_account.mcp
-}
-
-moved {
-  from = google_spanner_database_iam_member.mcp_db_user[0]
-  to   = google_spanner_database_iam_member.mcp_db_user
-}
-
 resource "google_cloud_run_v2_job" "guard" {
   for_each = local.guard_databases
 

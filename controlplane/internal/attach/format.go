@@ -3,8 +3,6 @@ package attach
 import (
 	"fmt"
 	"strings"
-
-	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
 // FormatInspectReport renders an InspectReport as a concise human-readable summary.
@@ -26,9 +24,6 @@ func FormatInspectReport(report *InspectReport) string {
 		len(report.Retcon.ExistingQueues),
 		report.Retcon.GraphExists,
 	)
-	if len(report.Retcon.LegacyDriftTables) > 0 {
-		fmt.Fprintf(&b, "  Legacy drift tables: %s\n", strings.Join(report.Retcon.LegacyDriftTables, ", "))
-	}
 	if len(report.Retcon.BlockingChangeStreams) > 0 {
 		b.WriteString("  Change streams watching retcon.* (block detach --all):\n")
 		for _, cs := range report.Retcon.BlockingChangeStreams {
@@ -40,33 +35,6 @@ func FormatInspectReport(report *InspectReport) string {
 		for _, dep := range report.Retcon.TrackingColumnChangeStreams {
 			fmt.Fprintf(&b, "    - %s: %s.%s\n", dep.StreamName, dep.Table, dep.Column)
 		}
-	}
-	if len(report.Retcon.IsolatedSameNameTables) > 0 {
-		fmt.Fprintf(&b, "  isolated same-name default-schema tables: %s\n", strings.Join(report.Retcon.IsolatedSameNameTables, ", "))
-	}
-	if len(report.Retcon.LegacyCollisions) > 0 {
-		fmt.Fprintf(&b, "  legacy collisions: %s\n", strings.Join(report.Retcon.LegacyCollisions, ", "))
-	}
-
-	if report.Retcon.HasLegacyActionObjects() {
-		leg := report.Retcon.LegacyActionObjects
-		b.WriteString("\nLegacy action objects:\n")
-		if len(leg.Tables) > 0 {
-			fmt.Fprintf(&b, "  tables: %s\n", strings.Join(leg.Tables, ", "))
-		}
-		if len(leg.Indexes) > 0 {
-			fmt.Fprintf(&b, "  indexes: %s\n", strings.Join(leg.Indexes, ", "))
-		}
-		if len(leg.Queues) > 0 {
-			fmt.Fprintf(&b, "  queues: %s\n", strings.Join(leg.Queues, ", "))
-		}
-		if leg.GraphHasAction {
-			fmt.Fprintf(&b, "  property graph: %s (Action/QueuedAction)\n", store.GraphRetcon)
-		}
-		if len(leg.ChangeStreams) > 0 {
-			fmt.Fprintf(&b, "  change streams watching %s: %s\n", legacyTableActions, strings.Join(leg.ChangeStreams, ", "))
-		}
-		b.WriteString("  action: run 'retcon retire-actions' to inspect and drop them\n")
 	}
 
 	fmt.Fprintf(&b, "\nCustomer tables (%d):\n", len(report.Tables))
@@ -159,12 +127,4 @@ func FormatDetachPlan(plan *DetachPlan) string {
 		}
 	}
 	return b.String()
-}
-
-// FormatUpgradePlan renders an UpgradePlan as semicolon-terminated SQL.
-func FormatUpgradePlan(plan *UpgradePlan) string {
-	if plan == nil {
-		return "-- No DDL changes required.\n"
-	}
-	return FormatPlanSQL(plan.DDL, plan.Warnings)
 }

@@ -3,7 +3,7 @@
 package store
 
 const (
-	// Tracking columns carried by every business table (D2).
+	// Tracking columns carried by every business table.
 	ColRetconStepID   = "RetconStepId"
 	ColRetconCommitTs = "RetconCommitTs"
 
@@ -97,10 +97,7 @@ const (
 
 // ReversalConfig mode and key_columns directive values (APPEND_REVERSAL).
 const (
-	ReversalModeRow = "ROW"
-	// ReversalModeAction is legacy-only (external actions were removed in M11, D34);
-	// retained solely for the stored-policy safety net in internal/resolve.
-	ReversalModeAction         = "ACTION"
+	ReversalModeRow            = "ROW"
 	ReversalKeyGenerateUUID    = "GENERATE_UUID"
 	ReversalKeyCommitTimestamp = "COMMIT_TIMESTAMP"
 )
@@ -116,10 +113,7 @@ const (
 
 // Alerts.Kind values.
 const (
-	// AlertKindQuarantinedRowMutated is retained for historical pre-M12
-	// readability in retcon.Alerts (the drift detector was removed in M12, D36).
-	AlertKindQuarantinedRowMutated = "QUARANTINED_ROW_MUTATED_EXTERNALLY"
-	AlertKindGuardBreach           = "GUARD_BREACH"
+	AlertKindGuardBreach = "GUARD_BREACH"
 )
 
 // Alerts.Severity values.

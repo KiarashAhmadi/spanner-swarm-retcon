@@ -1,4 +1,4 @@
-# Isolated Cloud Support Portal Terraform root (M10, D33).
+# Isolated Cloud Support Portal Terraform root.
 # Wraps infra/terraform/modules/retcon with distinct names and service accounts so it
 # never collides with or alters infra/terraform/live/runtime.
 # Never creates, drops, or runs DDL against any Cloud Spanner database.

@@ -1,4 +1,4 @@
-"""Consistent-snapshot reader, query-scope capture, and early quarantine checks (M1.1)."""
+"""Consistent-snapshot reader, query-scope capture, and early quarantine checks."""
 
 from __future__ import annotations
 
@@ -288,7 +288,7 @@ class SnapshotReader:
     - Every subsequent read in the turn opens a single-use snapshot at that exact timestamp,
       so all reads see one consistent snapshot while never holding a transaction open during
       LLM calls (I3).
-    - Every read runs a strong quarantine check and raises QuarantinedError early (D8).
+    - Every read runs a strong quarantine check and raises QuarantinedError early.
     - Only IDs, query scopes, and timestamps are captured in lineage (I10).
     """
 
@@ -530,7 +530,7 @@ class SnapshotReader:
         row_pairs: Sequence[tuple[str, str]],
         snapshot_ts: datetime.datetime,
     ) -> None:
-        """Perform a strong single-use quarantine check on read inputs (D8)."""
+        """Perform a strong single-use quarantine check on read inputs."""
         unique_steps = sorted(
             {
                 sid

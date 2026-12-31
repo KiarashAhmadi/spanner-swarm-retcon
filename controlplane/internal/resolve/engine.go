@@ -32,7 +32,7 @@ type ConeInput struct {
 	Handoffs []HandoffPreview
 }
 
-// PreviewResult is returned by dry-run blast-radius preview (M3.1, I12).
+// PreviewResult is returned by dry-run blast-radius preview (I12).
 type PreviewResult struct {
 	StepID   string           `json:"step_id"`
 	Steps    []string         `json:"steps"`
@@ -41,7 +41,7 @@ type PreviewResult struct {
 	Summary  PlanSummary      `json:"summary"`
 }
 
-// ResolveResult is returned by surgical resolve (M3.2–M3.3, I6, I7, I8).
+// ResolveResult is returned by surgical resolve (I6, I7, I8).
 type ResolveResult struct {
 	IncidentID   string      `json:"incident_id"`
 	Phase        string      `json:"phase"`
@@ -134,7 +134,7 @@ func fetchHistoricalRow(ctx context.Context, client *spanner.Client, table store
 }
 
 // PreviewFromCone computes the complete dry-run plan for a blast-radius cone using only
-// read-only transactions, leaving database state completely unchanged (M3.1, I12).
+// read-only transactions, leaving database state completely unchanged (I12).
 func PreviewFromCone(
 	ctx context.Context,
 	client *spanner.Client,
@@ -204,7 +204,7 @@ func PreviewFromCone(
 }
 
 // ResolveFromCone executes surgical MVCC undo for a contained incident in idempotent batches,
-// reading current rows inside each write transaction and recording RETCON lineage (D7, D9, I6, I7, I8).
+// reading current rows inside each write transaction and recording RETCON lineage (I6, I7, I8).
 func ResolveFromCone(
 	ctx context.Context,
 	client *spanner.Client,

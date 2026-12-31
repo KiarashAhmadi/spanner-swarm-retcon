@@ -55,9 +55,6 @@ func BuildApplyPlan(
 	if db == nil {
 		return nil, fmt.Errorf("config apply: database config is required")
 	}
-	if report.Retcon.HasLegacyActionObjects() {
-		return nil, attach.LegacyActionObjectsError(report.Retcon.LegacyActionObjects)
-	}
 	if snap == nil {
 		snap = &DatabaseSnapshot{
 			Metadata:     NewMetadataState(),
@@ -123,14 +120,6 @@ func BuildApplyPlan(
 		}
 	}
 
-	if len(inlineTables) == 0 && len(sidecarTables) == 0 && report.Retcon.SchemaExists {
-		up, err := attach.BuildUpgradePlan(report, attach.UpgradeOptions{DatabaseID: db.Database})
-		if err != nil {
-			return nil, fmt.Errorf("config apply (%s): %w", db.ID, err)
-		}
-		appendUniqueDDL(up.DDL)
-		appendUniqueWarnings(up.Warnings)
-	}
 	if len(inlineTables) > 0 {
 		ap, err := attach.BuildAttachPlan(report, attach.AttachOptions{
 			DatabaseID:    db.Database,
@@ -267,8 +256,8 @@ func normalizeSQLWhitespace(s string) string {
 
 // ReadDatabaseState reads current metadata table rows, existing view
 // definitions, and customer table non-tracking column lists from Spanner using
-// a single strong ReadOnlyTransaction. Missing retcon.* tables or pre-upgrade
-// columns are handled gracefully.
+// a single strong ReadOnlyTransaction. Retcon metadata tables that do not exist
+// yet (database not attached) read as empty.
 func ReadDatabaseState(
 	ctx context.Context,
 	client *spanner.Client,
@@ -289,7 +278,7 @@ func ReadDatabaseState(
 	ro := client.ReadOnlyTransaction().WithTimestampBound(spanner.StrongRead())
 	defer ro.Close()
 
-	// Discover existing retcon.* columns so pre-upgrade DBs do not fail querying new columns.
+	// Discover which retcon.* tables exist so an unattached database reads as empty.
 	retconCols, err := readRetconColumns(ctx, ro)
 	if err != nil {
 		return nil, err

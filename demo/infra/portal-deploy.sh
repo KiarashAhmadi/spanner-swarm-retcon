@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent deployment wrapper for the isolated Cloud Support Portal stack (M10, D33).
+# Idempotent deployment wrapper for the isolated Cloud Support Portal stack.
 # Never modifies infra/terraform/live/runtime or existing non-portal Spanner databases.
 # Supports full (default), read-only --plan-only preview, and opt-in --incremental image-only updates.
 
@@ -63,7 +63,7 @@ source "${REPO_ROOT}/infra/deploy-common.sh"
 PORTAL_BUILD_SH="${SCRIPT_DIR}/build-images.sh"
 PORTAL_INPUTS_PY="${SCRIPT_DIR}/portal_inputs.py"
 PORTAL_PLAN_PY="${SCRIPT_DIR}/portal_plan.py"
-PORTAL_KV_ALLOW_REGEX='^(LEGACY_MISSING_CSV|EXISTING_QUEUE|EXPECTED_IMAGES_JSON|REFRESH_NEEDED|TARGET_REV|(PREVIEW|CURRENT|LIVE|CHANGED|EVAL|MARKER|OUT|OWNERSHIP)_[A-Z0-9_]+|TF_VAR_[a-z][a-z0-9_]*)$'
+PORTAL_KV_ALLOW_REGEX='^(EXISTING_QUEUE|EXPECTED_IMAGES_JSON|REFRESH_NEEDED|TARGET_REV|(PREVIEW|CURRENT|LIVE|CHANGED|EVAL|MARKER|OUT|OWNERSHIP)_[A-Z0-9_]+|TF_VAR_[a-z][a-z0-9_]*)$'
 
 portal_load_py() {
   local _plp_tmp _plp_rc=0
@@ -200,9 +200,6 @@ if [[ -n "${RETCON_OWNERSHIP_FILE:-}" ]]; then
 fi
 ENABLE_IAP="${PORTAL_ENABLE_IAP:-true}"
 ALLOW_WEB_IMPERSONATION="${PORTAL_ALLOW_WEB_IMPERSONATION:-false}"
-if [[ -n "${PORTAL_WORKER_INSTANCES+x}" ]]; then
-  echo "Error: PORTAL_WORKER_INSTANCES is no longer supported; the drift detector worker pool was removed in M12 (D36). Unset it." >&2; exit 1
-fi
 SCHEDULES_PAUSED="${PORTAL_SCHEDULES_PAUSED:-false}"
 deploy_validate_bool "${ENABLE_IAP}" "PORTAL_ENABLE_IAP"
 deploy_validate_bool "${ALLOW_WEB_IMPERSONATION}" "PORTAL_ALLOW_WEB_IMPERSONATION"
@@ -439,9 +436,6 @@ if [[ "${PLAN_ONLY}" == true ]]; then
   EVAL_FILE="$(mktemp "${DEPLOY_TMP_DIR}/portal-eval.XXXXXX")"
   run_evaluate "${OUT_FILE}" "${EVAL_FILE}"
   deploy_print_eval_summary
-  if [[ -n "${LEGACY_MISSING_CSV}" ]]; then
-    echo "Note: stack is missing newer Terraform output(s): ${LEGACY_MISSING_CSV} (run a reviewed full deploy before using --incremental)."
-  fi
 
   portal_load_py catalog-marker read "${MARKER_ARGS[@]}"
   PLANNED_REV="${CURRENT_REV}"

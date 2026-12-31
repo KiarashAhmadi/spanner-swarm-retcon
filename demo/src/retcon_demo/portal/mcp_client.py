@@ -1,7 +1,7 @@
-"""Stateless Streamable HTTP clients (async and sync) for ``retcon-mcp`` (M10, M13, D29–D32, D38).
+"""Stateless Streamable HTTP clients (async and sync) for ``retcon-mcp``.
 
-Workers and migrated callers hold zero Cloud Spanner IAM and reach all business
-data, lineage, and handoffs exclusively through these clients (I1, I2, I13).
+Callers reach all business data, lineage, and handoffs exclusively through these
+clients (I1, I2, I13). Workers hold zero Cloud Spanner IAM.
 """
 
 from __future__ import annotations
@@ -222,7 +222,7 @@ def _validate_positive_int(name: str, value: Any) -> int:
 def encode_wire_value(value: Any) -> Any:
     """Encode a Python value into a JSON-safe ``retcon-mcp`` wire value (no client catalog).
 
-    Follows ``docs/contracts.md`` §1: ``bytes`` values must already be valid padded
+    Follows ``docs/contracts.md``, "Row key encoding": ``bytes`` values must already be valid padded
     standard RFC 4648 base64 (never double-encoded), timezone-aware ``datetime``
     values format to UTC RFC3339Nano ``Z`` (preserving ``.nanosecond`` when present
     and trimming trailing fractional zeros), non-finite floats/``Decimal`` and naive
@@ -950,7 +950,7 @@ class StreamableHTTPMCPClient:
         return await self.call_tool("begin_turn", args, retry_conflicts=False)
 
     async def commit_turn(self, turn_id: str) -> dict[str, Any]:
-        # commit_turn is idempotent per D31; retrying TURN_CONFLICT is safe.
+        # commit_turn is idempotent; retrying TURN_CONFLICT is safe.
         return await self.call_tool("commit_turn", {"turn_id": turn_id}, retry_conflicts=True)
 
     async def abort_turn(self, turn_id: str) -> dict[str, Any]:
@@ -1129,7 +1129,7 @@ class SyncStreamableHTTPMCPClient:
     """Thread-safe sync MCP Streamable HTTP client over a pooled ``httpx.Client``.
 
     Exposes a flat 1:1 tool surface with no client-side snapshots, turn cache,
-    SQL, lineage, or transaction emulation (``docs/contracts.md`` §16.2). Retries
+    SQL, lineage, or transaction emulation (``docs/demo-portal.md``, "Named queries and MCP client"). Retries
     ``TURN_CONFLICT`` only on reads and idempotent ``commit_turn`` (never on
     staging calls, transport errors, or non-conflict HTTP/MCP failures).
     """
@@ -1413,7 +1413,7 @@ class SyncStreamableHTTPMCPClient:
         return self.call_tool("begin_turn", args, retry_conflicts=False)
 
     def commit_turn(self, turn_id: str) -> dict[str, Any]:
-        # commit_turn is idempotent per D31; retrying TURN_CONFLICT is safe.
+        # commit_turn is idempotent; retrying TURN_CONFLICT is safe.
         return self.call_tool("commit_turn", {"turn_id": turn_id}, retry_conflicts=True)
 
     def abort_turn(self, turn_id: str) -> dict[str, Any]:

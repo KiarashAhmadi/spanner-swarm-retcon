@@ -1,5 +1,5 @@
-// Command retcon manages Cloud Spanner Retcon onboarding, schema upgrades,
-// views, and declarative configuration.
+// Command retcon manages Cloud Spanner Retcon onboarding, clean views, and
+// declarative configuration.
 package main
 
 import (
@@ -32,7 +32,7 @@ type subcommandEntry struct {
 var subcommandRegistry = map[string]subcommandEntry{}
 
 // registerSubcommand adds a CLI subcommand to the dispatch table. Subcommand
-// files (upgrade.go, views.go, apply.go, registry.go) call this from init().
+// files (views.go, apply.go, registry.go) call this from init().
 func registerSubcommand(name, summary string, fn subcommandFunc) {
 	subcommandRegistry[name] = subcommandEntry{
 		name:    name,
@@ -168,15 +168,6 @@ func parseArgs(args []string, getenv func(string) string) (*cliConfig, error) {
 		force = fs.Bool("force", false, "allow full detach even if Retcon queues are non-empty")
 		dryRunFlag = fs.Bool("dry-run", true, "print planned SQL without modifying the database")
 		applyFlag = fs.Bool("apply", false, "apply planned DDL and metadata changes")
-	}
-
-	for _, a := range args[1:] {
-		if a == "--" {
-			break
-		}
-		if a == "-stream" || a == "--stream" || strings.HasPrefix(a, "-stream=") || strings.HasPrefix(a, "--stream=") {
-			return nil, errors.New(`--stream is no longer supported; the drift detector and Change Stream requirement were removed in M12 (D36); remove --stream — see infra/README.md, "Removing the drift detector (M12 cutover runbook)"`)
-		}
 	}
 
 	if err := fs.Parse(args[1:]); err != nil {

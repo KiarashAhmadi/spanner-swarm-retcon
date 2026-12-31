@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent Terraform wrapper for deploying the Retcon control plane on Google Cloud (D27).
+# Idempotent Terraform wrapper for deploying the Retcon control plane on Google Cloud.
 # Supports full (default), read-only --plan-only preview, and opt-in --incremental image-only updates.
 # Never creates, drops, or runs DDL against any Cloud Spanner database (use `retcon attach` / `retcon apply`).
 
@@ -118,13 +118,6 @@ TFSTATE_BUCKET="${RETCON_TFSTATE_BUCKET:-${PROJECT}-retcon-tfstate}"
 DEFAULT_RUNTIME_PREFIX="retcon/runtime"
 RUNTIME_PREFIX="${RETCON_TFSTATE_PREFIX-${DEFAULT_RUNTIME_PREFIX}}"
 STATE_DIR="$(deploy_state_dir)"
-
-if [[ "${RETCON_ENABLE_MCP:-true}" != true ]]; then
-  echo "Error: RETCON_ENABLE_MCP is no longer supported; retcon-mcp is always deployed. Unset it." >&2; exit 1
-fi
-if [[ -n "${RETCON_WORKER_INSTANCES+x}" ]]; then
-  echo "Error: RETCON_WORKER_INSTANCES is no longer supported; the drift detector worker pool was removed in M12 (D36). Unset it." >&2; exit 1
-fi
 
 if [[ ! "${NAME_PREFIX}" =~ ^[a-z][a-z0-9-]{0,14}$ ]]; then
   echo "Error: RETCON_NAME_PREFIX must match ^[a-z][a-z0-9-]{0,14}$ (got '${NAME_PREFIX}')." >&2; exit 2

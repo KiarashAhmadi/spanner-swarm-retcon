@@ -45,7 +45,7 @@ type AlertList struct {
 // ValidateAlertKind validates an optional alert kind filter.
 func ValidateAlertKind(kind string) error {
 	switch kind {
-	case "", store.AlertKindQuarantinedRowMutated, store.AlertKindGuardBreach:
+	case "", store.AlertKindGuardBreach:
 		return nil
 	default:
 		return fmt.Errorf("%w: invalid alert kind %q", ErrInvalidInput, kind)

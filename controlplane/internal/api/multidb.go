@@ -29,8 +29,7 @@ type DatabaseList struct {
 }
 
 // MultiResumeResult reports resume outcomes across every registered database.
-// Top-level slices aggregate across all databases for backward compatibility,
-// while Databases holds each database's individual ResumeResult keyed by ID.
+// Top-level slices aggregate across all databases, while Databases holds each database's individual ResumeResult keyed by ID.
 type MultiResumeResult struct {
 	Databases map[string]*contain.ResumeResult `json:"databases"`
 	Resumed   []string                         `json:"resumed"`
@@ -40,7 +39,7 @@ type MultiResumeResult struct {
 }
 
 // MultiServer is the top-level coordinator HTTP router that wraps one
-// unmodified api.Server per registered database (D24):
+// unmodified api.Server per registered database:
 //   - GET /health -> 200 {"status":"ok"}
 //   - GET /v1/databases -> {"databases":[{"id":"...","default":true|false}, ...]}
 //   - POST /v1/resume -> resumes every registered database and reports per database

@@ -1,5 +1,5 @@
 // Package guard implements Retcon anomaly and guardrail triggers, scheduled
-// SQL invariant rule evaluation, and at-least-once alert webhook delivery (M7.4).
+// SQL invariant rule evaluation, and at-least-once alert webhook delivery.
 package guard
 
 import (
@@ -31,7 +31,7 @@ const (
 	SeverityCritical = "CRITICAL"
 )
 
-// Table names for M7.4 metadata tables.
+// Table names for guard metadata tables.
 const (
 	tableAlerts        = store.TableAlerts
 	tableGuardRules    = store.TableGuardRules

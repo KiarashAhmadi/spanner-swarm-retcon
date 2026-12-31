@@ -1,4 +1,4 @@
-"""Environment-driven configuration dataclasses for the Cloud Support Portal (M10)."""
+"""Environment-driven configuration dataclasses for the Cloud Support Portal."""
 
 from __future__ import annotations
 

@@ -1,7 +1,7 @@
 """Poisoned support swarm scenario (Agent #7 -> 14 downstream agents -> 60 derived rows).
 
 All tracked reads, writes, named queries, and handoffs execute strictly through
-`SyncMCPClient` (`retcon-mcp`, D38).
+`SyncMCPClient` (`retcon-mcp`).
 
 Channels exercised by the 14 downstream agents:
   1. SQL on Customers (4 agents: agent-08..agent-11 -> 17 rows, 2 refund writes;
@@ -983,7 +983,7 @@ def run_human_overlapping_edit(
     """Apply a clean HUMAN blind update overlapping Agent #7's Notes edit on c42.
 
     Because the human does not read poisoned state before updating, the human step
-    is NOT contaminated (contracts.md §4), so resolve must route Customers[c42] to
+    is NOT contaminated (docs/contracts.md, "Contamination rules"), so resolve must route Customers[c42] to
     retcon.ReviewItems with Reason='OVERLAP' and leave the row untouched (I7).
     """
     effective_run_id = run_id if run_id is not None else ids.human_run_id

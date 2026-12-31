@@ -140,7 +140,7 @@ func LoadFile(path string) ([]Entry, error) {
 }
 
 // LoadFromEnv loads registry entries from the process environment using
-// RETCON_REGISTRY, RETCON_REGISTRY_FILE, or the legacy single-database triplet
+// RETCON_REGISTRY, RETCON_REGISTRY_FILE, or the single-database triplet
 // RETCON_SPANNER_PROJECT / RETCON_SPANNER_INSTANCE / RETCON_DATABASE.
 func LoadFromEnv() ([]Entry, error) {
 	return LoadFromLookup(os.Getenv)
@@ -197,7 +197,7 @@ type Database struct {
 }
 
 // Registry holds open, isolated Cloud Spanner clients for all registered
-// databases. The first entry is the default database (D24).
+// databases. The first entry is the default database.
 type Registry struct {
 	order     []string
 	databases map[string]*Database

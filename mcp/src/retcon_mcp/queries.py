@@ -1,4 +1,4 @@
-"""Operator-registered named queries stored in retcon.NamedQueries (M9.3, D32)."""
+"""Operator-registered named queries stored in retcon.NamedQueries."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from google.api_core import exceptions as google_exceptions
 from google.cloud.spanner_v1.data_types import JsonObject
 
 from retcon_mcp._internal.catalog import Catalog, spanner_param_type
@@ -143,8 +142,7 @@ def _parse_sources(raw: Any) -> tuple[RowSource, ...]:
 def load_named_queries(database: Any) -> list[NamedQuerySpec]:
     """Load enabled named queries from retcon.NamedQueries ordered by QueryName.
 
-    Returns an empty list with a warning when retcon.NamedQueries does not exist yet
-    (pre-M9.3 schema). Individual malformed rows are logged as errors and skipped.
+    Individual malformed rows are logged as errors and skipped.
     """
     if database is None:
         return []
@@ -155,14 +153,8 @@ def load_named_queries(database: Any) -> list[NamedQuerySpec]:
         "WHERE Enabled = TRUE "
         "ORDER BY QueryName"
     )
-    try:
-        with database.snapshot() as snap:
-            rows = list(snap.execute_sql(sql))
-    except (google_exceptions.NotFound, google_exceptions.InvalidArgument) as exc:
-        if "namedqueries" in str(exc).lower():
-            _logger.warning("Skipping %s lookup (table not found): %s", TABLE_NAMED_QUERIES, exc)
-            return []
-        raise
+    with database.snapshot() as snap:
+        rows = list(snap.execute_sql(sql))
 
     specs: list[NamedQuerySpec] = []
     for row in rows:

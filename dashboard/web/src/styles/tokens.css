@@ -46,7 +46,7 @@
   --md-warning-container: #5c4300;
   --md-on-warning-container: #feefc3;
 
-  /* Glass tints (dark, from design-values.md §2) */
+  /* Glass tints (dark) */
   --lg-tint-clear: rgba(33, 41, 56, 0.34);
   --lg-tint-lens: rgba(41, 54, 74, 0.28);
   --lg-tint-card: rgba(33, 41, 54, 0.56);

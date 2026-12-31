@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Pause or tear down Retcon cloud resources managed by Terraform (D27).
+# Pause or tear down Retcon cloud resources managed by Terraform.
 # Never deletes the Cloud Spanner instance (use infra/spanner-delete.sh explicitly for that)
 # and never drops Spanner databases unless --delete-database is passed.
 

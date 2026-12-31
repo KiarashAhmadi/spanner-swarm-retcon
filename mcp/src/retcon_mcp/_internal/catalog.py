@@ -1,4 +1,4 @@
-"""Dynamic INFORMATION_SCHEMA catalog discovery for business tables (docs/contracts.md §2)."""
+"""Dynamic INFORMATION_SCHEMA catalog discovery for business tables (docs/contracts.md, "Table discovery and tracking modes")."""
 
 from __future__ import annotations
 

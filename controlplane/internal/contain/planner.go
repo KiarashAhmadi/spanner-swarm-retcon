@@ -7,7 +7,7 @@ import (
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
-// Status and phase aliases referencing store constants (docs/contracts.md §3).
+// Status and phase aliases referencing store constants (docs/contracts.md, "Schema").
 const (
 	stepStatusClean       = store.StepStatusClean
 	stepStatusQuarantined = store.StepStatusQuarantined

@@ -46,7 +46,7 @@ func ConeInputFromLineage(c *lineage.Cone) ConeInput {
 }
 
 // Preview computes the full dry-run blast-radius undo plan for stepID using a single
-// strong ReadOnlyTransaction plus immutable MVCC reads, mutating zero rows (M3.1, I12).
+// strong ReadOnlyTransaction plus immutable MVCC reads, mutating zero rows (I12).
 func Preview(ctx context.Context, client *spanner.Client, stepID string) (*PreviewResult, error) {
 	if stepID == "" {
 		return nil, fmt.Errorf("%w: step_id is required", ErrInvalidInput)
@@ -81,7 +81,7 @@ func Preview(ctx context.Context, client *spanner.Client, stepID string) (*Previ
 	return PreviewFromCone(ctx, client, ro, stepID, ConeInputFromLineage(cone))
 }
 
-// Resolve executes surgical MVCC undo for a contained incident with default options (M3.2–M3.3).
+// Resolve executes surgical MVCC undo for a contained incident with default options.
 func Resolve(ctx context.Context, client *spanner.Client, incidentID string) (*ResolveResult, error) {
 	return ResolveWithOptions(ctx, client, incidentID, Options{})
 }

@@ -15,7 +15,7 @@ type Write struct {
 }
 
 // RetconStep returns mutations inserting a Kind='RETCON' step authored by the reserved
-// 'retcon' agent (D7) along with its interleaved RowWrites rows.
+// 'retcon' agent along with its interleaved RowWrites rows.
 //
 // TurnSeq is derived deterministically from stepID (63-bit positive hash) so multiple
 // RETCON transactions sharing the same runID (e.g. an incident ID) never collide on the

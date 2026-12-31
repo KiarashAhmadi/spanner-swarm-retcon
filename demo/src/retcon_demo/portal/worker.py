@@ -1,8 +1,8 @@
-"""Starlette worker HTTP runtime and ``WorkerRunner`` for Retcon M10 (Cloud Support Portal).
+"""Starlette worker HTTP runtime and ``WorkerRunner`` for the Cloud Support Portal.
 
 Entrypoint: ``retcon-portal-worker`` (``retcon_demo.portal.worker:main``).
-Workers hold zero Cloud Spanner IAM and never import ``google.cloud.spanner`` or
-the ``retcon`` SDK; every turn runs through ``retcon-mcp`` (I1–I3, I10–I13) and
+Workers hold zero Cloud Spanner IAM and never import ``google.cloud.spanner``;
+every turn runs through ``retcon-mcp`` (I1–I3, I10–I13) and
 every Gemini call is metered through the portal controller with zero scripted
 fallback.
 """

@@ -80,7 +80,7 @@ export function bevelSlope(distInward: number, bevel: number): number {
 /**
  * Generate a cached PNG displacement map encoding inward convex-bevel shifts in R (X) and G (Y).
  * 128 = zero displacement (flat calm center).
- * Bevel width = clamp(min(w, h) / 4, 7, 24) per real-glass.md §4.
+ * Bevel width = clamp(min(w, h) / 4, 7, 24).
  */
 export function getDisplacementMap(width: number, height: number, radius: number): DisplacementMapResult | null {
   const w = Math.max(16, Math.round(width));

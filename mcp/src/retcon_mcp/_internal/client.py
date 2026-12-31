@@ -1,4 +1,4 @@
-"""High-level Retcon Client, Agent, and Turn APIs (M1.1–M1.3)."""
+"""High-level Retcon Client, Agent, and Turn APIs."""
 
 from __future__ import annotations
 
@@ -148,7 +148,7 @@ class Turn:
         self._reader.restore_state(state)
 
     # ------------------------------------------------------------------
-    # Read phase (single consistent snapshot; early quarantine check D8)
+    # Read phase (single consistent snapshot; early quarantine check)
     # ------------------------------------------------------------------
 
     def get(self, table: str, key: Any) -> dict[str, Any] | None:
@@ -357,7 +357,7 @@ class Turn:
 
 
 class Agent:
-    """Represents a logical agent conversation (AgentId, RunId) chaining turns (M1.3)."""
+    """Represents a logical agent conversation (AgentId, RunId) chaining turns."""
 
     def __init__(
         self,
@@ -461,7 +461,7 @@ class Client:
         run_id: str | None = None,
         kind: str = KIND_AGENT,
     ) -> Agent:
-        """Create or resume an Agent conversation, chaining from its last committed step (M1.3)."""
+        """Create or resume an Agent conversation, chaining from its last committed step."""
         if not agent_id:
             raise ValueError("agent_id must be non-empty")
         if kind not in VALID_STEP_KINDS:

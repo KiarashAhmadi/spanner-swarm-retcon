@@ -6,8 +6,8 @@ unless ``--seed-only`` is supplied), applies the layered DDL files
 writes ownership metadata to ``portal.Meta``, and optionally flips
 ``portal.Meta.intake_enabled`` (``--enable-intake`` / ``--disable-intake``).
 
-Under D38 (M13.3), catalog seeding is controller-owned via ``POST /internal/seed``
-over ``retcon-mcp``; ``--seed`` is rejected so bootstrap stays independent of MCP.
+Catalog seeding is controller-owned via ``POST /internal/seed`` over
+``retcon-mcp``, so bootstrap stays independent of MCP.
 """
 
 from __future__ import annotations
@@ -181,12 +181,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Cloud Spanner database ID (default: $RETCON_DATABASE).",
     )
     parser.add_argument(
-        "--max-slots",
-        type=int,
-        default=int(os.environ.get("PORTAL_MAX_SLOTS", "20")),
-        help="Deprecated no-op (seeding moved to POST /internal/seed on retcon-portal-controller).",
-    )
-    parser.add_argument(
         "--repo-root",
         type=Path,
         default=None,
@@ -196,14 +190,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--seed-only",
         action="store_true",
         help="Skip database creation/DDL and operate on an existing portal-owned database.",
-    )
-    parser.add_argument(
-        "--seed",
-        action="store_true",
-        help=(
-            "Removed in M13.3 (D38): seeding is rejected here and runs via "
-            "POST /internal/seed on retcon-portal-controller after MCP catalog refresh."
-        ),
     )
     intake_group = parser.add_mutually_exclusive_group()
     intake_group.add_argument(
@@ -220,15 +206,6 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def run_bootstrap(args: argparse.Namespace) -> int:
-    if getattr(args, "seed", False):
-        print(
-            "Error: --seed was removed in M13.3 (D38). Trigger controller-owned seeding "
-            "via authenticated POST /internal/seed on retcon-portal-controller after MCP "
-            "catalog refresh.",
-            file=sys.stderr,
-        )
-        return 2
-
     if not args.project or not args.instance or not args.database:
         print(
             "Error: --project, --instance, and --database (or RETCON_SPANNER_PROJECT, "

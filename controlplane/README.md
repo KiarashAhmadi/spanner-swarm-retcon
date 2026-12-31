@@ -1,8 +1,8 @@
 # Retcon Control Plane
 
-Go control plane for Retcon: multi-database recovery coordinator, SQL guardrail evaluator, onboarding & declarative `retcon` CLI, and Spanner DDL migration tool (see [docs/contracts.md](../docs/contracts.md) §6–§11).
+Go control plane for Retcon: multi-database recovery coordinator, SQL guardrail evaluator, onboarding & declarative `retcon` CLI, and Spanner DDL migration tool. The recovery rules and HTTP routes are specified in [docs/contracts.md](../docs/contracts.md): [containment](../docs/contracts.md#containment-protocol), [resolution and review](../docs/contracts.md#resolution-and-review), [healing replay](../docs/contracts.md#healing-replay) and the [coordinator HTTP API](../docs/contracts.md#coordinator-http-api).
 
-All persistent state lives in Cloud Spanner (`I8`). The [MCP server](../mcp/README.md) is the sole gateway for tracked agent, import, and human turns. The control plane manages recovery separately and shares only the [Spanner schema and golden vectors](../schema/README.md) with the private Python engine (`D4`, `D38`). Business tables, columns, primary keys, referential topology, and recovery policies are discovered dynamically from `INFORMATION_SCHEMA` and `retcon.*` metadata tables.
+All persistent state lives in Cloud Spanner (`I8`). The [MCP server](../mcp/README.md) is the sole gateway for tracked agent, import, and human turns. The control plane manages recovery separately and shares only the [Spanner schema and golden vectors](../schema/README.md) with the private Python engine. Business tables, columns, primary keys, referential topology, and recovery policies are discovered dynamically from `INFORMATION_SCHEMA` and `retcon.*` metadata tables.
 
 ## Binaries (`cmd/`)
 
@@ -10,7 +10,7 @@ All persistent state lives in Cloud Spanner (`I8`). The [MCP server](../mcp/READ
 | :--- | :--- | :--- |
 | `cmd/coordinator` | Stateless multi-database HTTP service executing live containment, dry-run preview, policy-driven surgical undo, human review resolution, healing replay, guardrail triggers (`/v1/triggers`), startup and HTTP-triggered resume, and read-only governance/dashboard endpoints (`/v1/*`, `/v1/databases`, `/v1/db/{id}/*`). | `PORT` (default `8080`), `RETCON_REGISTRY` or `RETCON_REGISTRY_FILE` (optional JSON DB registry; defaults to single-DB env vars) |
 | `cmd/guard` | Per-database SQL invariant rule evaluator reading enabled `retcon.GuardRules` in read-only transactions and posting deduplicated `contain` or `preview` triggers to the coordinator (`/v1/triggers` or `/v1/db/{id}/triggers`) with OIDC auth and Slack/PagerDuty/webhook alerting. | `-once`, `RETCON_COORDINATOR_URL`, optional `RETCON_DATABASE_ID`, `RETCON_COORDINATOR_AUTH`, `RETCON_ALERT_CHANNEL_*` |
-| `cmd/retcon` | Self-contained CLI (embeds `0001_retcon_core.sql`) for brownfield onboarding (`inspect`, `attach`, `detach`), additive in-place schema upgrades (`upgrade`), explicit legacy action removal (`retire-actions`), quarantine-filtering `<Table>_Clean` views (`views`), and declarative `retcon.yaml` reconciliation (`apply`, `registry`). | `retcon --help`; `inspect` and `apply` support `--json`; `apply` and `registry` require `-f <manifest>`. |
+| `cmd/retcon` | Self-contained CLI (embeds `0001_retcon_core.sql`) for brownfield onboarding (`inspect`, `attach`, `detach`), quarantine-filtering `<Table>_Clean` views (`views`), and declarative `retcon.yaml` reconciliation (`apply`, `registry`). | `retcon --help`; `inspect` and `apply` support `--json`; `apply` and `registry` require `-f <manifest>`. |
 | `cmd/migrate` | Creates or drops a Spanner database and applies `schema/migrations/*.sql` (or `--dir`) in lexical order. | `migrate <create\|drop> [--project=...] [--instance=...] [--database=...] [--dir=...]` |
 
 For `guard` and the single-database coordinator (both registry variables unset), set the physical Spanner target. These values also supply defaults for `migrate` and the single-database `retcon` commands:
@@ -25,34 +25,32 @@ For multiple databases, set **one** of `RETCON_REGISTRY` (JSON array) or `RETCON
 
 ## Internal Packages (`internal/`)
 
-- `store` — centralized `retcon.*` / top-level queue name (`names.go`), status/policy constants, canonical `RowKey` codec (`schema/rowkey_vectors.json`, 7 PK types), dynamic multi-schema `INFORMATION_SCHEMA` catalog, policy & referential-topology discovery (`LoadCatalog`, `LoadCatalogWithTx`), and `Kind='RETCON'` step mutation builders (`D7`).
+- `store` — centralized `retcon.*` / top-level queue name (`names.go`), status/policy constants, canonical `RowKey` codec (`schema/rowkey_vectors.json`, 7 PK types), dynamic multi-schema `INFORMATION_SCHEMA` catalog, policy & referential-topology discovery (`LoadCatalog`, `LoadCatalogWithTx`), and `Kind='RETCON'` step mutation builders.
 - `migrate` — SQL statement splitter (`${DATABASE}` substitution), embedded byte-for-byte copy of `schema/migrations/0001_retcon_core.sql` (`core_schema.sql`, `CoreSchemaSQL`, `EmbeddedCoreStatements`), and Spanner database create/drop/DDL-update helpers.
-- `attach` — read-only database inspection (`Inspect`), pure offline-testable `AttachPlan`/`DetachPlan`/`UpgradePlan`/`ViewsPlan` planners (`BuildAttachPlan`, `BuildDetachPlan`, `BuildUpgradePlan`, `BuildCleanViewsPlan`), and `UpdateDatabaseDdl` operations powering `cmd/retcon`.
+- `attach` — read-only database inspection (`Inspect`), pure offline-testable `AttachPlan`/`DetachPlan`/`ViewsPlan` planners (`BuildAttachPlan`, `BuildDetachPlan`, `BuildCleanViewsPlan`), and `UpdateDatabaseDdl` operations powering `cmd/retcon`.
 - `config` — strict `retcon.yaml` parser, environment interpolation, validation, metadata diffing (`TrackedTables`, `TablePolicies`, `GuardRules`, `NamedQueries`), and idempotent apply planning (`retcon apply`, `retcon registry`).
-- `registry` — multi-database registry loader (`RETCON_REGISTRY` / `RETCON_REGISTRY_FILE` / single-DB fallback) with per-database Spanner clients and optional IAM Credentials service-account impersonation (`D24`).
+- `registry` — multi-database registry loader (`RETCON_REGISTRY` / `RETCON_REGISTRY_FILE` / single-DB fallback) with per-database Spanner clients and optional IAM Credentials service-account impersonation.
 - `lineage` — concurrent hop-by-hop BFS blast-radius traversal over `retcon.RetconGraph` and row-carry `retcon.StepInputs`.
 - `contain` — idempotent batched live containment, atomic queue cancellation (`I4`), and strong-read convergence loop (`I5`).
-- `resolve` — pure 3-way MVCC + per-table policy planner (`MVCC_RESTORE`, `APPEND_REVERSAL` `ROW` with D22 re-stamp, `DELTA_RECONCILE` with D21 additive subtraction & `CHECK` -> `CONSTRAINT_VIOLATION` review, `REVIEW_ALWAYS`, `READ_ONLY_TRACKED`) shared by dry-run preview (`I12`) and surgical resolve (`I6`, `I7`), FK/interleave-aware 3-phase topological batching and `REFERENTIAL_CONFLICT` guard (`D19`), lossless `GenericColumnValue` read/write-back, and human review resolution (`keep_current`, `restore_base`, `apply_policy`).
-- `replay` — idempotent healing replay (`retcon.HandoffsByReplayOf`) re-queueing clean upstream handoffs for `RESOLVED` incidents (`D6`).
+- `resolve` — pure 3-way MVCC + per-table policy planner (`MVCC_RESTORE`, `APPEND_REVERSAL` `ROW` with re-stamp, `DELTA_RECONCILE` with additive subtraction & `CHECK` -> `CONSTRAINT_VIOLATION` review, `REVIEW_ALWAYS`, `READ_ONLY_TRACKED`) shared by dry-run preview (`I12`) and surgical resolve (`I6`, `I7`), FK/interleave-aware 3-phase topological batching and `REFERENTIAL_CONFLICT` guard, lossless `GenericColumnValue` read/write-back, and human review resolution (`keep_current`, `restore_base`, `apply_policy`).
+- `replay` — idempotent healing replay (`retcon.HandoffsByReplayOf`) re-queueing clean upstream handoffs for `RESOLVED` incidents.
 - `guard` — read-only SQL rule evaluator (`retcon.GuardRules`), idempotent trigger service (`retcon.GuardTriggers`, `retcon.Alerts`, step/conversation/row locators), and Slack/PagerDuty/webhook alert delivery ([docs/guardrails.md](../docs/guardrails.md)).
-- `dashboard` — lock-free strong read-only Spanner queries backing `/v1/overview`, `/v1/incidents`, `/v1/steps`, `/v1/lineage/{step_id}`, `/v1/tables/*`, `/v1/policies`, and `/v1/alerts` (`D15`).
+- `dashboard` — lock-free strong read-only Spanner queries backing `/v1/overview`, `/v1/incidents`, `/v1/steps`, `/v1/lineage/{step_id}`, `/v1/tables/*`, `/v1/policies`, and `/v1/alerts`.
 - `api` — HTTP router, multi-database top-level mux (`/v1/databases`, `/v1/db/{id}/*`), and JSON handlers for all coordinator endpoints.
 
 ## Running Locally
 
-Use Application Default Credentials and an isolated test database. For declarative setup, adapt [retcon.example.yaml](../infra/retcon.example.yaml) to your own tables and targets as `retcon.yaml` at the repository root. `apply --database` selects a **logical manifest ID** (all entries if omitted); `inspect --database` and `upgrade --database` take a **physical Spanner database name**.
+Use Application Default Credentials and an isolated test database. For declarative setup, adapt [retcon.example.yaml](../infra/retcon.example.yaml) to your own tables and targets as `retcon.yaml` at the repository root. `apply --database` selects a **logical manifest ID** (all entries if omitted); `inspect --database` takes a **physical Spanner database name**.
 
 ```bash
 cd controlplane
 go run ./cmd/retcon inspect --database="$RETCON_DATABASE"
-# For an already-attached database:
-go run ./cmd/retcon upgrade --database="$RETCON_DATABASE" --dry-run
 # For declarative onboarding or updates:
 go run ./cmd/retcon apply -f ../retcon.yaml --dry-run
 go run ./cmd/retcon apply -f ../retcon.yaml --dry-run --json
 ```
 
-`attach`, `detach`, `upgrade`, `retire-actions`, `views`, and `apply` default to dry-run. Review the plan before replacing `--dry-run` with `--apply`. Declarative reconciliation leaves omitted metadata alone unless `--prune` is specified. `registry` only renders JSON; it does not install the schema.
+`attach`, `detach`, `views`, and `apply` default to dry-run. Review the plan before replacing `--dry-run` with `--apply`. Declarative reconciliation leaves omitted metadata alone unless `--prune` is specified. `registry` only renders JSON; it does not install the schema.
 
 Once configured, start the coordinator from `controlplane/` with `go run ./cmd/coordinator` for one database, or use the manifest for multiple databases:
 
@@ -71,7 +69,7 @@ Demonstrate recovery changes on the [persistent dev stack](../demo/infra/README.
 
 ## Container Build
 
-[Dockerfile](Dockerfile) builds static Linux binaries for `coordinator`, `guard`, and `retcon` into a single `gcr.io/distroless/static-debian12:nonroot` image. Per the standing cloud-only policy ([D38](../docs/decisions.md)), build and push images in Google Cloud Build (no local Docker) using [infra/build-images.sh](../infra/build-images.sh), which invokes [cloudbuild.yaml](cloudbuild.yaml) with `_IMAGE` and `_IMAGE_LATEST` substitutions and publishes an immutable `@sha256:...` digest to Artifact Registry:
+[Dockerfile](Dockerfile) builds static Linux binaries for `coordinator`, `guard`, and `retcon` into a single `gcr.io/distroless/static-debian12:nonroot` image. Build and push images in Google Cloud Build (no local Docker) using [infra/build-images.sh](../infra/build-images.sh), which invokes [cloudbuild.yaml](cloudbuild.yaml) with `_IMAGE` and `_IMAGE_LATEST` substitutions and publishes an immutable `@sha256:...` digest to Artifact Registry:
 
 ```bash
 ./infra/build-images.sh --images controlplane

@@ -10,7 +10,7 @@ import (
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/store"
 )
 
-// Tracking columns on every business table that are never counted in column diffs (contracts §2, §8).
+// Tracking columns on every business table that are never counted in column diffs (docs/contracts.md, "Table discovery and tracking modes" and "Resolution and review").
 const (
 	ColRetconStepID   = "RetconStepId"
 	ColRetconCommitTs = "RetconCommitTs"
@@ -112,7 +112,7 @@ type RowHistory struct {
 }
 
 // RowPlan is the pure planner's decision for a single affected row.
-// Shared between dry-run preview (M3.1, I12) and surgical resolve (M3.2–M3.3, M7.1, I6, I7).
+// Shared between dry-run preview (I12) and surgical resolve (I6, I7).
 type RowPlan struct {
 	TableName       string         `json:"table"`
 	RowKey          string         `json:"row_key"`
@@ -155,7 +155,7 @@ type PlanSummary struct {
 }
 
 // PlanRow computes the undo plan for a single row from its historical MVCC snapshots,
-// current state, and per-table recovery policy (contracts §8, M7.1, D7, D9, D21, D22, I6, I7, I12).
+// current state, and per-table recovery policy (docs/contracts.md, "Resolution and review"; I6, I7, I12).
 func PlanRow(h RowHistory) RowPlan {
 	ignored := buildIgnoredSet(h.IgnoredColumns)
 	policy := h.Policy.EffectivePolicy()
@@ -279,16 +279,8 @@ func planRowAppendReversal(
 			plan.ConflictColumns = sortedKeys(healthySet)
 			return plan
 		}
-		// Stored legacy APPEND_REVERSAL mode="ACTION" safety net (D34, I12):
-		// route to POLICY_REVIEW instead of PlanReverse so preview and resolve agree
-		// and a legacy row cannot stall an incident in RESOLVING on resume.
-		if h.Policy.ReversalConfig != nil && h.Policy.ReversalConfig.EffectiveMode() == store.ReversalModeAction {
-			plan.Action = PlanReview
-			plan.ReviewReason = ReviewPolicyReview
-			return plan
-		}
 		// Poison inserted the row and it is present and unedited -> REVERSE.
-		// Business columns of the poisoned row remain unchanged (D22).
+		// Business columns of the poisoned row remain unchanged.
 		plan.Action = PlanReverse
 		plan.AfterImage = snapshotToDisplay(current, ignored)
 		return plan

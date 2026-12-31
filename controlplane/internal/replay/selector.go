@@ -21,14 +21,14 @@ type ReplayedHandoff struct {
 	AlreadyExisted    bool   `json:"already_existed"`
 }
 
-// ReplayResult summarizes a healing replay invocation (M5.4, D6).
+// ReplayResult summarizes a healing replay invocation.
 type ReplayResult struct {
 	IncidentID string            `json:"incident_id"`
 	StepID     string            `json:"step_id,omitempty"`
 	Replayed   []ReplayedHandoff `json:"replayed"`
 }
 
-// SelectReplayCandidates filters handoffs consumed by contaminated steps according to contracts §9:
+// SelectReplayCandidates filters handoffs consumed by contaminated steps according to docs/contracts.md, "Healing replay":
 //   - ConsumedByStepID must be inside coneSteps.
 //   - SenderStepID must be outside coneSteps (legitimate external work).
 //   - Handoff consumed by flaggedStepID is excluded unless includeRoot is true.

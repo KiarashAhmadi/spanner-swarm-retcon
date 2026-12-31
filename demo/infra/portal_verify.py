@@ -1,4 +1,4 @@
-"""Read-only target, ownership, backend, and live-resource verifier (M15.2).
+"""Read-only target, ownership, backend, and live-resource verifier.
 
 Inspects a privately designated, isolated Cloud Support Portal stack without
 mutating local state, GCS backend objects, Terraform state, or GCP resources.

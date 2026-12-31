@@ -26,7 +26,7 @@ import {
 type GovernanceTab = 'alerts' | 'policies';
 
 const LIMIT = 50;
-const ALERT_KINDS = ['', 'QUARANTINED_ROW_MUTATED_EXTERNALLY', 'GUARD_BREACH'] as const;
+const ALERT_KINDS = ['', 'GUARD_BREACH'] as const;
 
 function defaultTabForPath(pathname: string): GovernanceTab {
   if (pathname.startsWith('/policies')) return 'policies';
@@ -90,7 +90,7 @@ export function GovernanceView() {
         <div>
           <h1 className="page-title">Policies &amp; alerts</h1>
           <p className="page-subtitle">
-            Inspect read-only guard and historical alerts and review per-table recovery policies
+            Inspect guard alerts and review per-table recovery policies
             {activeDb ? (
               <>
                 {' '}
@@ -152,7 +152,7 @@ export function GovernanceView() {
               <EmptyState
                 icon="notifications_off"
                 title="No alerts recorded"
-                description="Guard-rule breaches appear here alongside any historical pre-M12 alerts."
+                description="Guard-rule breaches appear here."
               />
             </div>
           ) : (

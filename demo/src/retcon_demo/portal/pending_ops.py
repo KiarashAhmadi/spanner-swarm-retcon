@@ -1,11 +1,11 @@
-"""Controller-only two-phase pending operation runner and local helpers (M13.3, D38).
+"""Controller-only two-phase pending operation runner and local helpers.
 
 Implements the reserve -> stage -> READY -> commit -> finalize protocol over
-`portal.Meta` and `portal.IdempotencyKeys` without new DDL or `retcon` SDK
-imports (docs/contracts.md §16.1).
+`portal.Meta` and `portal.IdempotencyKeys` without new DDL
+(docs/demo-portal.md, "Two-phase writes").
 
 Never imported by worker modules (`mcp_client.py`, `agents.py`, `vip_agents.py`,
-`worker.py`) and never imports `store.py` or `retcon`.
+`worker.py`) and never imports `store.py`.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ from retcon_demo.portal.mcp_client import (
     encode_wire_value,
 )
 
-# Core Retcon table/index names (docs/contracts.md §3).
+# Core Retcon table/index names (docs/contracts.md, "Schema").
 TABLE_AGENT_STEPS = "retcon.AgentSteps"
 TABLE_ROW_WRITES = "retcon.RowWrites"
 TABLE_HANDOFFS = "retcon.Handoffs"
@@ -52,7 +52,7 @@ PORTAL_META_TABLE = "portal.Meta"
 PORTAL_IDEMPOTENCY_TABLE = "portal.IdempotencyKeys"
 SEED_BASE_KEY = "seed:base"
 
-# Write-only MCP commit-timestamp marker (docs/contracts.md §14.1); treat read-only.
+# Write-only MCP commit-timestamp marker (docs/contracts.md, "MCP server"); treat read-only.
 COMMIT_TIMESTAMP_MARKER: dict[str, bool] = {"$commit_timestamp": True}
 
 MAX_META_KEY_LEN = 64
@@ -80,7 +80,7 @@ _RFC3339_RE = re.compile(
 )
 
 _TERMINAL_409_CODES = frozenset({"READ_ONLY_TABLE", "HANDOFF_CONSUMED", "DUPLICATE_WRITE"})
-_TERMINAL_503_CODES = frozenset({"TURN_TOO_LARGE", "LEGACY_ACTION_TURN"})
+_TERMINAL_503_CODES = frozenset({"TURN_TOO_LARGE"})
 
 
 class PendingOpError(RuntimeError):
@@ -415,7 +415,7 @@ def _normalize_base64_bytes(value: bytes) -> str:
 
 
 def encode_row_key(parts: Sequence[Any]) -> str:
-    """Encode primary-key parts as a compact JSON array matching docs/contracts.md §1."""
+    """Encode primary-key parts as a compact JSON array matching docs/contracts.md, "Row key encoding"."""
     if isinstance(parts, (str, bytes, bytearray)):
         raise TypeError("parts must be a sequence of key values, not a single str/bytes")
     if len(parts) == 0:
@@ -571,14 +571,18 @@ def pack_idem_response(
 
 def unpack_idem_response(raw: Any) -> tuple[dict[str, Any], str | None]:
     decoded = _decode_json_obj(raw)
-    if not isinstance(decoded, Mapping):
-        return {}, None
-    if decoded.get(_IDEM_ENVELOPE_KEY) == _IDEM_ENVELOPE_VERSION and isinstance(
-        decoded.get("data"), Mapping
+    if (
+        not isinstance(decoded, Mapping)
+        or decoded.get(_IDEM_ENVELOPE_KEY) != _IDEM_ENVELOPE_VERSION
+        or not isinstance(decoded.get("data"), Mapping)
     ):
-        fp = decoded.get("fp")
-        return dict(decoded["data"]), (str(fp) if isinstance(fp, str) else None)
-    return dict(decoded), None
+        raise PendingOpError(
+            "Stored idempotency response is not a valid envelope",
+            status_code=500,
+            code="IDEMPOTENCY_RECORD_INVALID",
+        )
+    fp = decoded.get("fp")
+    return dict(decoded["data"]), (str(fp) if isinstance(fp, str) else None)
 
 
 def get_meta_json(txn_or_snap: Any, key: str) -> dict[str, Any] | None:
@@ -813,7 +817,7 @@ def _classify_terminal_mcp_error(exc: MCPClientError) -> PendingOpError | None:
 
 
 class PendingOpRunner:
-    """Executes and reconciles two-phase MCP-backed portal operations (docs/contracts.md §16.1)."""
+    """Executes and reconciles two-phase MCP-backed portal operations (docs/demo-portal.md, "Two-phase writes")."""
 
     def __init__(
         self,

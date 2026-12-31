@@ -28,4 +28,4 @@ class DuplicateWriteError(RetconError, ValueError):
 
 
 class ReadOnlyTableError(RetconError, PermissionError):
-    """Raised when an agent attempts to write to a READ_ONLY_TRACKED table (M7.1)."""
+    """Raised when an agent attempts to write to a READ_ONLY_TRACKED table."""

@@ -10,7 +10,7 @@ from typing import Any
 
 from google.api_core import datetime_helpers
 
-# Core namespace, tracking modes, and schema-qualified object names (M6.1)
+# Core namespace, tracking modes, and schema-qualified object names
 SCHEMA_RETCON = "retcon"
 SYSTEM_SCHEMAS = frozenset({"INFORMATION_SCHEMA", "SPANNER_SYS", SCHEMA_RETCON})
 
@@ -36,7 +36,7 @@ TABLE_GUARD_TRIGGERS = f"{SCHEMA_RETCON}.GuardTriggers"
 TABLE_PENDING_TURNS = f"{SCHEMA_RETCON}.PendingTurns"
 TABLE_NAMED_QUERIES = f"{SCHEMA_RETCON}.NamedQueries"
 
-# Per-table recovery policies (retcon.TablePolicies.Policy, M7.1)
+# Per-table recovery policies (retcon.TablePolicies.Policy)
 POLICY_MVCC_RESTORE = "MVCC_RESTORE"
 POLICY_APPEND_REVERSAL = "APPEND_REVERSAL"
 POLICY_DELTA_RECONCILE = "DELTA_RECONCILE"
@@ -104,15 +104,15 @@ HANDOFF_QUEUED = "QUEUED"
 HANDOFF_CONSUMED = "CONSUMED"
 HANDOFF_CANCELLED = "CANCELLED"
 
-# Business-table tracking columns (docs/contracts.md §2)
+# Business-table tracking columns (docs/contracts.md, "Table discovery and tracking modes")
 RETCON_STEP_ID_COL = "RetconStepId"
 RETCON_COMMIT_TS_COL = "RetconCommitTs"
 TRACKING_COLUMNS = frozenset({RETCON_STEP_ID_COL, RETCON_COMMIT_TS_COL})
 
-# Sentinel source step ID for rows without a RetconStepId (docs/contracts.md §3)
+# Sentinel source step ID for rows without a RetconStepId (docs/contracts.md, "Schema")
 UNTRACKED_STEP_ID = "untracked"
 
-# Row limit for local aggregate computation (docs/contracts.md §12)
+# Row limit for local aggregate computation (docs/contracts.md, "MCP server")
 AGGREGATE_ROW_LIMIT = 1000
 
 

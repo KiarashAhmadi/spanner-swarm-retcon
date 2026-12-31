@@ -1,10 +1,10 @@
-"""Cloud-native MCP-only VIP incident exercise agents (M10, I1, I2, I3, I11, I13, D32).
+"""Cloud-native MCP-only VIP incident exercise agents (I1, I2, I3, I11, I13).
 
 Mirrors the four causal propagation channels from ``retcon_demo.scenario`` strictly
 through ``MCPClient`` and metered single-attempt Gemini calls:
   1. SQL / row reads on ``Customers`` (``agent-08..agent-11``)
   2. Vector KNN search on ``AgentMemory`` (``agent-12..agent-15``)
-  3. Operator-registered named query ``customer_links`` (``agent-16..agent-18``, D32)
+  3. Operator-registered named query ``customer_links`` (``agent-16..agent-18``)
   4. Inter-agent handoff queue via ``begin_turn(handoff_id=...)`` (``agent-19..agent-21``)
   + Paused mid-thought agent ``agent-23-paused`` (I2, I3)
 

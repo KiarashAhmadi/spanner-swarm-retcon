@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Fast development loop wrapper for the single privately designated, isolated
-# persistent Cloud Support Portal stack (M15.2, D43).
+# persistent Cloud Support Portal stack.
 # Delegates all logic to demo/infra/portal_dev.py (strict env parsing,
 # target/ownership verification, fcntl locking, and read-only status/verify-main).
 

@@ -37,7 +37,7 @@ variable "dashboard_image" {
 }
 
 variable "mcp_image" {
-  description = "Versioned container image reference (preferably digest-pinned) for the Retcon Spanner MCP server, the only path agents have to Spanner (D29)."
+  description = "Versioned container image reference (preferably digest-pinned) for the Retcon Spanner MCP server, the only path agents have to Spanner."
   type        = string
 
   validation {

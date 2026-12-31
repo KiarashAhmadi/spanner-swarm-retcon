@@ -24,7 +24,7 @@ var (
 )
 
 // ReplayWithCone re-queues legitimate handoffs consumed by contaminated steps in coneSteps
-// for a RESOLVED incident (M5.4, D6, contracts §9).
+// for a RESOLVED incident (docs/contracts.md, "Healing replay").
 //
 // In a single transaction it creates a RETCON step, inserts new Handoffs rows with
 // ReplayOf = <original HandoffId>, and sends corresponding HandoffQueue messages.

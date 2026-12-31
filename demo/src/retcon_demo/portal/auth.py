@@ -1,6 +1,6 @@
 """Fail-closed Cloud Run OIDC caller identity extraction and allowlist checks.
 
-Matches ``retcon_mcp.auth`` (D30): prefers ``X-Serverless-Authorization`` over
+Matches ``retcon_mcp.auth``: prefers ``X-Serverless-Authorization`` over
 ``Authorization`` without falling back when present but malformed, requires a
 non-empty verified ``email`` claim, and never includes raw tokens in errors.
 """

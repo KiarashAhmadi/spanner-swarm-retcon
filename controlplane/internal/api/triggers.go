@@ -12,7 +12,7 @@ import (
 	"github.com/KiarashAhmadi/spanner-swarm-retcon/controlplane/internal/lineage"
 )
 
-// TriggerService handles POST /v1/triggers requests (M7.4).
+// TriggerService handles POST /v1/triggers requests.
 type TriggerService interface {
 	Trigger(ctx context.Context, req guard.TriggerRequest) (*guard.TriggerResponse, error)
 }

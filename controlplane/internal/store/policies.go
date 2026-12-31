@@ -11,10 +11,7 @@ import (
 )
 
 // ReversalConfig describes how APPEND_REVERSAL builds a compensating reversal
-// row (mode="ROW") without domain-specific Go code. Legacy stored rows with
-// mode="ACTION" (and obsolete keys such as action_type) are still decoded
-// leniently so LoadCatalog does not fail and resolve can route them to review
-// (D34).
+// row (mode="ROW") without domain-specific Go code.
 type ReversalConfig struct {
 	Mode            string            `json:"mode,omitempty"`
 	NegateColumns   []string          `json:"negate_columns,omitempty"`
@@ -49,8 +46,8 @@ func (p TablePolicy) EffectivePolicy() string {
 	return p.Policy
 }
 
-// IsValidPolicy reports whether policy is one of the five supported M7.1
-// per-table recovery policies.
+// IsValidPolicy reports whether policy is one of the five supported per-table
+// recovery policies.
 func IsValidPolicy(policy string) bool {
 	switch policy {
 	case PolicyMVCCRestore,

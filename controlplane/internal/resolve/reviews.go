@@ -143,7 +143,7 @@ func ListReviews(ctx context.Context, client *spanner.Client, incidentID string)
 
 // ResolveReview resolves a single OPEN ReviewItem with "keep_current", "restore_base",
 // or "apply_policy". When "restore_base" is chosen, the exact MVCC pre-image at
-// PoisonTs - 1µs is applied as a RETCON step (D7) inside the same transaction that
+// PoisonTs - 1µs is applied as a RETCON step inside the same transaction that
 // resolves the review and sets QuarantinedRows.RestoredTs (409 on APPEND_REVERSAL
 // and READ_ONLY_TRACKED tables). When "apply_policy" is chosen, the table's
 // APPEND_REVERSAL or DELTA_RECONCILE action is executed under human approval.
@@ -404,9 +404,6 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 			}
 			switch effPolicy {
 			case store.PolicyAppendReversal:
-				if cfg := table.Policy.ReversalConfig; cfg != nil && cfg.EffectiveMode() == store.ReversalModeAction {
-					return fmt.Errorf("%w: %v", ErrConflict, legacyActionReversalErr(table.Name))
-				}
 				if currentSnap == nil {
 					return fmt.Errorf("%w: cannot apply_policy on absent row %s(%s)", ErrConflict, table.Name, req.RowKey)
 				}
@@ -604,7 +601,7 @@ func ResolveReview(ctx context.Context, client *spanner.Client, incidentID strin
 		default: // keep_current
 			if needCleanStepRestamp {
 				// Keep all business columns verbatim, but replace the quarantined writer step
-				// with a clean RETCON step so future SDK readers are not blocked by commit gate rule 1.
+				// with a clean RETCON step so later tracked reads are not blocked by commit gate rule 1.
 				// For SIDECAR tables, update only retcon.RowHeads without mutating the customer table.
 				stepID := uuid.NewString()
 				if sidecar {

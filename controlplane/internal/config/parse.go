@@ -97,9 +97,6 @@ func Parse(data []byte, getenv func(string) string) (*Config, error) {
 	if err := interpolateNodeValues(&doc, getenv); err != nil {
 		return nil, err
 	}
-	if err := rejectObsoleteFields(&doc); err != nil {
-		return nil, err
-	}
 
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
@@ -121,94 +118,6 @@ func Parse(data []byte, getenv func(string) string) (*Config, error) {
 		return nil, err
 	}
 	return &cfg, nil
-}
-
-func rejectObsoleteFields(doc *yaml.Node) error {
-	root := resolveAlias(doc)
-	if root != nil && root.Kind == yaml.DocumentNode {
-		if len(root.Content) == 0 {
-			return nil
-		}
-		root = resolveAlias(root.Content[0])
-	}
-	if root == nil || root.Kind != yaml.MappingNode {
-		return nil
-	}
-	rawDBs, ok := mappingValue(root, "databases")
-	if !ok {
-		return nil
-	}
-	dbs := resolveAlias(rawDBs)
-	if dbs == nil || dbs.Kind != yaml.SequenceNode {
-		return nil
-	}
-	for i, rawDB := range dbs.Content {
-		dbNode := resolveAlias(rawDB)
-		if dbNode == nil || dbNode.Kind != yaml.MappingNode {
-			continue
-		}
-		if _, ok := mappingValue(dbNode, "escrow"); ok {
-			return fmt.Errorf("retcon.yaml: databases[%d].escrow is no longer supported; external actions were removed in M11 (D34); remove the escrow block — see infra/README.md, \"Removing external actions (M11 cutover runbook)\"", i)
-		}
-		if _, ok := mappingValue(dbNode, "drift"); ok {
-			return fmt.Errorf("retcon.yaml: databases[%d].drift is no longer supported; the drift detector was removed in M12 (D36); remove the drift block — see infra/README.md, \"Removing the drift detector (M12 cutover runbook)\"", i)
-		}
-		if _, ok := mappingValue(dbNode, "stream"); ok {
-			return fmt.Errorf("retcon.yaml: databases[%d].stream is no longer supported; the drift detector and Change Stream requirement were removed in M12 (D36); remove the stream field — see infra/README.md, \"Removing the drift detector (M12 cutover runbook)\"", i)
-		}
-		rawTables, ok := mappingValue(dbNode, "tables")
-		if !ok {
-			continue
-		}
-		tables := resolveAlias(rawTables)
-		if tables == nil || tables.Kind != yaml.SequenceNode {
-			continue
-		}
-		for j, rawTbl := range tables.Content {
-			tblNode := resolveAlias(rawTbl)
-			if tblNode == nil || tblNode.Kind != yaml.MappingNode {
-				continue
-			}
-			rawRev, ok := mappingValue(tblNode, "reversal")
-			if !ok {
-				continue
-			}
-			revNode := resolveAlias(rawRev)
-			if revNode == nil || revNode.Kind != yaml.MappingNode {
-				continue
-			}
-			if _, ok := mappingValue(revNode, "action_type"); ok {
-				return fmt.Errorf("retcon.yaml: databases[%d].tables[%d].reversal.action_type is no longer supported; external actions were removed in M11 (D34); migrate to mode: ROW or another recovery policy — see infra/README.md, \"Removing external actions (M11 cutover runbook)\"", i, j)
-			}
-			if rawMode, ok := mappingValue(revNode, "mode"); ok {
-				modeNode := resolveAlias(rawMode)
-				if modeNode != nil && modeNode.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(modeNode.Value), "ACTION") {
-					return fmt.Errorf("retcon.yaml: databases[%d].tables[%d].reversal.mode \"ACTION\" is no longer supported; external actions were removed in M11 (D34); migrate to mode: ROW or another recovery policy — see infra/README.md, \"Removing external actions (M11 cutover runbook)\"", i, j)
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func resolveAlias(n *yaml.Node) *yaml.Node {
-	for n != nil && n.Kind == yaml.AliasNode {
-		n = n.Alias
-	}
-	return n
-}
-
-func mappingValue(m *yaml.Node, key string) (*yaml.Node, bool) {
-	if m == nil || m.Kind != yaml.MappingNode {
-		return nil, false
-	}
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		k := m.Content[i]
-		if k.Kind == yaml.ScalarNode && k.Value == key {
-			return m.Content[i+1], true
-		}
-	}
-	return nil, false
 }
 
 func checkDuplicateKeys(n *yaml.Node) error {

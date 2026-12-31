@@ -10,7 +10,7 @@ import (
 
 const (
 	// DefaultBatchSize is the maximum number of steps quarantined per
-	// ReadWriteTransaction, per docs/contracts.md §6.
+	// ReadWriteTransaction, per docs/contracts.md, "Containment protocol".
 	DefaultBatchSize = 25
 )
 

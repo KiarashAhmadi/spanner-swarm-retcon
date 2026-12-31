@@ -1,4 +1,4 @@
-"""Retcon Spanner MCP server package (M8.1, M9.1–M9.3, D25, D30–D32)."""
+"""Retcon Spanner MCP server package."""
 
 from retcon_mcp.auth import (
     AUTH_MODE_CLOUD_RUN,
@@ -22,7 +22,6 @@ from retcon_mcp.turns import (
     DEFAULT_TURN_TTL_SECONDS,
     MAX_CONFLICT_RETRIES,
     MAX_TURN_STATE_BYTES,
-    LegacyActionTurnError,
     SpannerTurnStore,
     TurnConflictError,
     TurnMeta,
@@ -41,7 +40,6 @@ __all__ = [
     "AgentBinding",
     "AuthPolicy",
     "ForbiddenAgentError",
-    "LegacyActionTurnError",
     "NamedQueryParam",
     "NamedQuerySpec",
     "RetconMCPServer",

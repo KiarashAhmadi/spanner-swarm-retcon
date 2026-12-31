@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast development-loop CLI for the persistent Cloud Support Portal stack (M15.2, D43).
+"""Fast development-loop CLI for the persistent Cloud Support Portal stack.
 
 Reads strictly ``<repo>/.env`` and ``<repo>/.retcon/dev-stack.env`` (no shell execution,
 no default portal/runtime targets, no ambient ``gcloud`` project fallback), coordinates
@@ -287,8 +287,6 @@ def load_config(
     env = dict(caller_env)
     env.update(file_env)
     env.update(file_paths)
-    if "PORTAL_WORKER_INSTANCES" in env:
-        raise ConfigError("PORTAL_WORKER_INSTANCES was removed in M12 (D36); unset it.")
 
     project = _tok(file_env["RETCON_SPANNER_PROJECT"].strip(), "RETCON_SPANNER_PROJECT")
     instance = _tok(file_env["RETCON_SPANNER_INSTANCE"].strip(), "RETCON_SPANNER_INSTANCE")

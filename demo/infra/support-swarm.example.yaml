@@ -12,7 +12,7 @@ databases:
     project: ${RETCON_SPANNER_PROJECT}
     instance: ${RETCON_SPANNER_INSTANCE}
     database: support-swarm
-    # Optional per-database service account for coordinator IAM isolation (M8.3):
+    # Optional per-database service account for coordinator IAM isolation:
     # service_account: retcon-runtime-support-swarm@${RETCON_SPANNER_PROJECT}.iam.gserviceaccount.com
     retention: 7d
     tables:
@@ -66,7 +66,7 @@ databases:
           - {table: Customers, key: [DstCustomerId], step: DstStepId}
         max_rows: 200
       - name: demo_customer_tier
-        description: Look up a single customer's tier for the M5 demo SQL propagation step.
+        description: Look up a single customer's tier for the swarm demo's SQL propagation step.
         sql: >-
           SELECT CustomerId, Tier, RetconStepId
           FROM Customers
@@ -77,7 +77,7 @@ databases:
           - {table: Customers, key: [CustomerId], step: RetconStepId}
         max_rows: 1
       - name: demo_support_links
-        description: Traverse SupportGraph links filtered by relation for the M5 demo graph propagation step.
+        description: Traverse SupportGraph links filtered by relation for the swarm demo's graph propagation step.
         sql: >-
           GRAPH SupportGraph
           MATCH (src:Customer {CustomerId: @cid})-[e:LinkedTo]->(dst:Customer)

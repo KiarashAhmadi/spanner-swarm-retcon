@@ -1,3 +1,3 @@
-// Package replay implements healing replay (M5.4) for re-queuing legitimate
-// affected work; forensic replay is deferred to v2 (M5.3, see D6).
+// Package replay implements healing replay, which re-queues legitimate
+// affected work. Forensic replay is not implemented.
 package replay

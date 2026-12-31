@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cloud Support Portal deployment plan, catalog marker, and seed helpers (M14.2).
+"""Cloud Support Portal deployment plan, catalog marker, and seed helpers.
 
 Demo-owned rollout policy composing ``infra/deploy_plan.py`` primitives (one-way
 ``demo -> infra`` dependency) with portal image specs, ``controller``/``worker``
@@ -101,7 +101,6 @@ PORTAL_ALLOWED_OUTPUT_KEYS: frozenset[str] = deploy_plan.CORE_ALLOWED_OUTPUT_KEY
         "CURRENT_REV",
         "CURRENT_INTAKE",
         "CURRENT_PAUSED",
-        "LEGACY_MISSING_CSV",
         "EXISTING_QUEUE",
         "LIVE_INSTANCE",
         "LIVE_DATABASE",
@@ -252,7 +251,7 @@ def _cmd_resolve_preview(args: argparse.Namespace) -> int:
     try:
         outputs = deploy_plan.read_outputs_dict(args.outputs_file)
         out, missing = deploy_plan.resolve_preview_images(outputs, PORTAL_IMAGE_SPECS)
-        ops, leg_missing = read_portal_ops(outputs) if not missing else ({}, [])
+        ops = read_portal_ops(outputs)[0] if not missing else {}
     except TypeError as exc:
         return int(deploy_plan.die(str(exc), 2))
     except ValueError as exc:
@@ -264,7 +263,6 @@ def _cmd_resolve_preview(args: argparse.Namespace) -> int:
         )
         return 1
     out.update(ops)
-    out["LEGACY_MISSING_CSV"] = ",".join(leg_missing)
     _emit(out)
     return 0
 
