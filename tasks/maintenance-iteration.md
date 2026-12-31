@@ -1,5 +1,9 @@
 # Maintenance — Cleanup and faster iteration
 
+## Documentation after M15
+
+- [x] **MI.10** Shorten the [demo README](../demo/README.md) to a summary and Google Cloud deployment steps. Keep the [detailed reference](../demo/details.md) available separately.
+
 ## Verification after M14
 
 - [x] **MI.9 Remove the repository-only checks.** Keep the platform and demo suites in `make check` and `make check-python` and remove the separate repository targets and disposable platform checkout.

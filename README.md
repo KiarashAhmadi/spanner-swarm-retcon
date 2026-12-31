@@ -22,7 +22,7 @@ Agents and trusted backend writers use [Retcon’s Model Context Protocol (MCP) 
 
 In the [support demo](demo/README.md), Retcon deleted two newly inserted refund rows, merged the third (restoring its amount and status while keeping a rep’s independent review note), cancelled the pending handoff, and left an overlapping customer edit for human review while unrelated agents kept working. Retcon recovers agent state in Spanner; applications own external payments and side effects.
 
-[See the measured results](demo/README.md#results) · [View the architecture diagram](docs/images/architecture.png)
+[See the measured results](demo/details.md#results) · [View the architecture diagram](docs/images/architecture.png)
 
 ## Inside the dashboard
 
@@ -38,8 +38,7 @@ These screenshots use fictional sample data.
 
 ## Where to go next
 
-- **Try the example:** [Run the support demo](demo/README.md#run-it) or [run just the agents](demo/README.md#run-only-the-agents).
-- **Try the interactive portal:** [Deploy the Cloud Support Portal](demo/infra/README.md) in its own database.
+- **Try the demo:** [Deploy the Cloud Support Portal](demo/README.md) or [run just the agents](demo/details.md#run-only-the-agents).
 - **Connect your agents:** [Run a tracked turn](mcp/README.md#a-turn-over-mcp) and bind each caller to the agent IDs and step kinds it can use. Deployed agents need permission to invoke the service, not direct Spanner access.
 - **Set up Retcon:** [Connect a database and deploy](infra/README.md), [configure guardrails](docs/guardrails.md), or [run the dashboard locally](dashboard/README.md#local-development).
 - **Explore the design:** Read [how recovery works and where its limits are](docs/design.md) or see the [safety guarantees and tests](docs/invariants.md).
