@@ -1,51 +1,117 @@
 # Decisions
 
-This is a chronological record, not a setup guide. When the owner answers an item in [open-questions.md](open-questions.md), move it here. For the current system, see the [design](design.md) and [current scope](../tasks/README.md#current-scope).
+The design choices in force today, each with the reason behind it. For how the pieces fit together, see the [design](design.md). For the guarantees these choices protect, see the [invariants](invariants.md).
 
-Read earlier decisions in light of **D34–D35** (external actions removed), **D36–D37** (drift detector removed), **D38** (tracked access through `retcon-mcp` only), **D41–D42** (independent platform and demo), and **D43** (live-first development). Historical rollout instructions describe those cutovers, not permission to modify existing deployments.
+## Scope
 
-| ID | Decision | Decided by | Date |
-| :--- | :--- | :--- | :--- |
-| D1 | Go for the control plane (coordinator, dispatcher, detector), Python for the agent SDK. *(Dispatcher part superseded by D34; detector part superseded by D36; standalone agent-SDK packaging superseded by D38 — the Python engine folds into private internals of `retcon-mcp`.)* | Owner | 2026-12-25 |
-| D2 | Business tables may carry two small tracking columns. | Owner | 2026-12-24 |
-| D3 | Real Gemini calls for the poisoned path, simulated agents for background load. | Owner | 2026-12-24 |
-| D4 | The Go and Python sides share only the database schema in `schema/`; neither calls the other. *(Standalone-SDK wording updated by D38: `schema/` remains the sole shared contract between the Go control plane and the Python engine inside `retcon-mcp`.)* | Scaffold default (owner can change) | 2026-12-25 |
-| D5 | No Spanner emulator. Tests and verification run on a real Cloud Spanner instance. | Owner | 2026-12-25 |
-| D6 | Healing replay is in v1, as the last task. Forensic replay is deferred past the MVP (see D13). From v1 on, each step records the timestamp of the snapshot it read, so forensic replay can find the original inputs later. | Owner | 2026-12-25 |
-| D7 | Coordinator recovery writes (undo restores and replay handoffs) are recorded as steps authored by a reserved `retcon` agent (`Kind = 'RETCON'`), so the drift detector distinguishes them from rogue writes (Q2). *(Drift-detector rationale superseded by D36; `Kind = 'RETCON'` steps remain for audit attribution only.)* | Owner | 2026-12-25 |
-| D8 | Reading a quarantined row in the SDK fails early with `QuarantinedError`, while keeping the in-transaction commit check as the strict serializable guarantee (Q3). *(Under D38 the exception is private; callers receive the [MCP `QUARANTINED` error](../mcp/README.md#structured-tool-errors).)* | Owner | 2026-12-25 |
-| D9 | When several contaminated steps updated the same row, undo restores from the MVCC pre-image just before the earliest contaminated write, treating any interleaved or subsequent healthy writes as overlapping edits subject to I7 (Q4). | Owner | 2026-12-25 |
-| D10 | Before calling an external API, the escrow dispatcher checks quarantine, marks the action `SENDING`, and acks the queue message in one transaction; anything quarantined after that goes to `COMPENSATION_REQUIRED`, and retries use the action ID as the idempotency key (Q5). *(Superseded by D34.)* | Owner | 2026-12-25 |
-| D11 | Tests and demo run on a regional Cloud Spanner Enterprise edition instance at 200 processing units in `europe-west1`; project and instance names live only in local git-ignored `.env` (Q6). | Owner | 2026-12-25 |
-| D12 | Deploy a BigQuery audit dataset plus the three Go control-plane binaries on Cloud Run (coordinator as a Cloud Run service; dispatcher and detector as Cloud Run worker pools). *(BigQuery part superseded by D28; dispatcher part superseded by D34; detector part superseded by D36.)* | Owner | 2026-12-25 |
-| D13 | MVP scope covers M0–M5 including the five PoC demo checks and healing replay; M0.3 (CI), M2.4 (missing-row scope readers), M4.3 (post-retention archive recovery), and M5.3 (forensic replay) are deferred past the MVP. *(D28 subsequently dropped M4.3; the other three remain deferred.)* | Owner | 2026-12-25 |
-| D14 | Deploy the operator dashboard as a standalone Cloud Run service (`retcon-dashboard`, React + Vite + TypeScript SPA served behind a Go reverse proxy in `dashboard/`) protected by native Cloud Run IAP; the proxy verifies `X-Goog-IAP-JWT-Assertion` in-process and calls `retcon-coordinator` via OIDC with zero Spanner or BigQuery IAM. | Owner | 2026-12-26 |
-| D15 | Expose read-only dashboard inspection endpoints under `/v1/*` on the coordinator, backed exclusively by lock-free strong read-only Spanner transactions (`schema/` untouched, no BigQuery queries, and zero new mutation endpoints). | Owner | 2026-12-26 |
-| D16 | Scope the dashboard to five operator views (Overview, Incidents & recovery, Lineage graph, Steps & runs, Dynamic table browser) reusing existing coordinator mutation endpoints, with the dashboard proxy stamping `flagged_by` and `resolved_by` server-side from the verified operator email. | Owner | 2026-12-26 |
-| D17 | Style the dashboard UI with Google Liquid Glass over a tonal Material 3 Expressive hierarchy (dark mode default, light toggle), targeting live SVG optical refraction on Chromium with an honest solid tonal fallback (never blur-only) for unsupported browsers and `prefers-reduced-transparency: reduce`. | Owner | 2026-12-26 |
-| D18 | Perform a clean cutover of core Retcon tables, indexes, and the property graph into the `retcon` Cloud Spanner named schema, keeping queues (`retcon_HandoffQueue`, `retcon_ActionQueue`, non-interleaved) and the change stream (`RetconChanges`) at top level because Cloud Spanner does not currently support queues or change streams in named schemas (nor cross-schema interleaving; see `docs/spanner-notes.md`). Strictly separate the demo schema and workload inside `demo/` (`demo/schema/support_swarm.sql`) outside core `schema/` and non-demo tests. *(`retcon_ActionQueue` superseded by D34/D35; `RetconChanges` superseded by D36/D37.)* | Owner | 2026-12-26 |
-| D19 | Guard surgical-undo deletes with a `REFERENTIAL_CONFLICT` human review item (reusing `retcon.ReviewItems.Reason STRING(24)`) whenever deleting a poisoned parent row would violate an FK/interleave constraint or trigger `ON DELETE CASCADE` on live or protected child rows (including untracked referencing tables), preserving I6 and I7. | Owner | 2026-12-26 |
-| D20 | Keep `0001_retcon_core.sql` as the single declarative schema and add `retcon upgrade`, which diffs it against `INFORMATION_SCHEMA` and emits additive DDL only. | Owner | 2026-12-27 |
-| D21 | `DELTA_RECONCILE` subtracts the poisoned delta from the live value even when healthy writes touched the same column. I7 gains one clause for columns explicitly designated additive. | Owner | 2026-12-27 |
-| D22 | `APPEND_REVERSAL` never changes business columns of a poisoned row, but re-stamps its tracking metadata to a clean `RETCON` step. For `SIDECAR` tables that touches only `retcon.RowHeads`. | Owner | 2026-12-27 |
-| D23 | Compensation events are sent by a dispatcher sweeper, only for actions with `SentAt` set. Approval-gated actions are not queued until approved. *(Superseded by D34.)* | Owner | 2026-12-27 |
-| D24 | Multi-database routes are `/v1/db/{id}/...`; unprefixed `/v1/...` means the default database. The registry comes from configuration. Dispatcher, detector, and guard stay one deployment per database. *(Dispatcher part superseded by D34; detector part superseded by D36.)* | Owner | 2026-12-27 |
-| D25 | The MCP server is Python on top of the SDK, with explicit `begin_turn` / `commit_turn` tools and turn state held in process. *(In-process turn state superseded by D31; standalone-SDK layering superseded by D38 — the Python engine lives privately inside `retcon-mcp`.)* | Owner | 2026-12-27 |
-| D26 | `make check-integration` tests the Pub/Sub sink against the in-memory `pstest` fake with real Spanner. Real Pub/Sub, Secret Manager, and Workflows are exercised in the deployed smoke test. *(Superseded by D34.)* | Owner | 2026-12-27 |
-| D27 | The Terraform module is the deployment path. The script-created stack is torn down and recreated from it; `infra/deploy.sh` becomes a wrapper around Terraform. | Owner | 2026-12-27 |
-| D28 | Remove the BigQuery audit archive entirely: code, tests, infra, docs, and the deployed dataset. This supersedes the BigQuery part of D12, withdraws M4.2, and drops M4.3, which depended on the archive. | Owner | 2026-12-27 |
-| D29 | Agents reach Spanner only through `retcon-mcp`; agent identities hold `roles/run.invoker` on it and no Spanner IAM. `retcon-sdk` remains the library inside `retcon-mcp` and for trusted in-process use (such as the demo and test harnesses). *(Trusted in-process `retcon-sdk` clause superseded by D38; `retcon-mcp` is the sole tracked-access gateway for all callers, including trusted `IMPORT` and `HUMAN` writers.)* | Owner | 2026-12-28 |
-| D30 | `retcon-mcp` takes the caller identity from the Cloud Run-verified ID token (preferring `X-Serverless-Authorization` over `Authorization` when both are sent) and authorizes agent IDs and step kinds from per-principal bindings set in Terraform. A turn belongs to the principal that began it. | Owner | 2026-12-28 |
-| D31 | In-flight MCP turn state lives in `retcon.PendingTurns` (with a 1-day row deletion policy; state cleared to `'{}'` on commit) and the streamable HTTP transport defaults to stateless. Supersedes the in-process turn state part of D25. | Owner | 2026-12-28 |
-| D32 | Joins and graph queries reach agents only as operator-registered named queries stored in `retcon.NamedQueries` and managed via `retcon.yaml` (`queries:`); `retcon-mcp` still exposes no raw SQL tool. | Owner | 2026-12-28 |
-| D33 | Build the Cloud Support Portal (M10) as an all-Gemini interactive workload with metered attempt ceilings (retaining D3's mixed simulated background load for the M5 benchmark only), isolated in its own Cloud Spanner database and Terraform root (`infra/terraform/live/support-portal`), with Spanner-less workers calling `retcon-mcp` and a separate Google Liquid Glass SPA (`RETCON_APP_MODE=support`) behind Cloud Run IAP. *(Portal sandbox escrow sink superseded by D34; portal detector worker pool and `portal-quarantine-events` topic superseded by D36/D37; path aspects updated by D41 — the portal Terraform root moved to `demo/infra/terraform/live/support-portal`, wrappers to `demo/infra/portal-deploy.sh` and `demo/infra/portal-teardown.sh`, and manifest to `demo/infra/support-portal.example.yaml`, preserving isolation and state prefix.)* | Owner | 2026-12-28 |
-| D34 | Remove external actions, escrow policies, dynamic hold rules, approval gating, compensation delivery, `APPEND_REVERSAL` `mode: "ACTION"`, and the Dispatcher (M11). Retcon recovers agent state in Cloud Spanner only; applications own external business effects, delivery, deduplication, and compensation. Internal handoffs (`retcon.Handoffs`, `retcon_HandoffQueue`), `APPEND_REVERSAL` `mode: "ROW"`, guard triggers, alerts, and drift detection remain. Retire invariant I9 in M11.4 without renumbering I1–I13, and narrow I4 to pending handoffs; I9 stays in force until its feature is removed in M11.4. Supersedes D10, D23, and D26, and the dispatcher/escrow parts of D1, D12, D18, D24, and D33. *(Drift detection part superseded by D36.)* | Owner | 2026-12-29 |
-| D35 | Drop all legacy action schema objects and rows (`retcon.Actions`, `retcon.EscrowPolicies`, `retcon.ActionsByStep`, `retcon.ActionsByStatus`, `retcon_ActionQueue`, the `Action` node / `QueuedAction` edge in `retcon.RetconGraph`, and the `retcon.Actions` change-stream entry) during the explicit `retcon retire-actions --apply` transition after all stop/go checks pass or are explicitly acknowledged. Never drop or cancel records implicitly on startup or during additive `retcon upgrade` (D20). Operators needing audit history must export the two tables before running `--apply`. For the repository's own GCP demo/runtime and support-portal stacks, tear down the existing stacks and application databases and perform a fresh installation from M11 code, discarding prior demo action data. | Owner | 2026-12-29 |
-| D36 | Remove `retcon-detector`, external-write classification, drift reporting, external-mutation alert generation, detector webhooks, quarantine Pub/Sub notifications, and the `RetconChanges` Change Stream requirement (M12). Direct writes outside Retcon are not monitored asynchronously because their read dependencies cannot be reconstructed; direct edits to quarantined rows remain protected during resolution by MVCC diffing (I7). Preserve `retcon.Alerts` (including historical `QUARANTINED_ROW_MUTATED_EXTERNALLY` readability), Guard rules, triggers, and alerts, `<Table>_Clean` views, `retcon.RetconGraph`, and `version_retention_period`. Supersedes the detector and change-stream parts of D1, D7 (keeps `Kind = 'RETCON'` steps for audit attribution only), D12, D18, D24, D33, and D34. | Owner | 2026-12-29 |
-| D37 | Omit `RetconChanges`, `retcon.DriftEvents`, `retcon.DriftRules`, and `retcon.StreamPartitions` from fresh installs (`0001_retcon_core.sql`). Keep `retcon upgrade` strictly additive (D20): existing streams, drift tables, and rows survive normal upgrades untouched with an informational warning. Do not add a `retcon retire-drift` CLI subcommand and do not block `retcon attach` or `retcon apply` on leftover drift tables or streams. `retcon detach --all` refuses and reports every change stream referencing `retcon.*` tables (and `--drop-columns` refuses when a stream blocks dropping tracking columns) rather than silently dropping a stream. Operators explicitly remove legacy drift tables and streams via SQL after verifying subscribers and ownership. For the repository's own GCP project (nothing outside Retcon is deployed), update `infra/terraform/live/support-portal` in place: stop `portal-detector-support-portal` first, verify zero external subscribers, apply with `--allow-deletions` to destroy the detector worker pool, `portal-quarantine-events` topic, and publisher IAM, and explicitly drop `RetconChanges`, `retcon.DriftEvents`, `retcon.DriftRules`, and `retcon.StreamPartitions` from `support-portal`; remove `drift:` from local `retcon.yaml`; run `make check-demo` and a temporary `live/runtime --smoke-fixtures` stack for `make smoke-deployed`, then destroy `live/runtime` and its two temporary DBs. | Owner | 2026-12-29 |
-| D38 | Make `retcon-mcp` the sole tracked Cloud Spanner access gateway for all callers — agents and trusted `IMPORT`/`HUMAN` backends alike (M5 demo, Cloud Support Portal controller/bootstrap, and E2E/deployed smoke suites) — and, after migrating every caller off `retcon-sdk` (M13.2–M13.4), fold the Python engine from `sdk/` into private internals (`mcp/src/retcon_mcp/_internal/`, never re-exported) and delete the standalone `sdk/` distribution, public `retcon` Python import, and external `Turn.commit(in_transaction=...)` callback (M13.5; no compatibility package; D30–D32 and HTTP/stdio transports remain supported). Supersedes the standalone-SDK clauses of D1, D4, D25, and D29; `schema/` remains the sole shared Go/Python storage contract, no Spanner schema change, data migration, Go port, service consolidation, or duplicate committer is performed, and direct untracked Spanner writes remain outside Retcon lineage (no drift monitoring reintroduced; recovery policies unchanged). Approves the four M13 contracts ([contracts.md](contracts.md) §14, §16): **(1) Portal two-phase writes & commit-timestamp marker** — replace `PortalStore`'s nine `self.client.agent(...)` paths (eight `in_transaction` callbacks, six with explicit `step_id`, plus one ordinary catalog commit) with reserve in `portal.Meta` (compact keys `<= 64` chars; `portal.IdempotencyKeys` 7-day TTL for completed HTTP responses only) → stage & mark ready → commit one fully staged `retcon-mcp` turn per batch → conditional finalize → `/internal/reconcile` recovery (brief operational visibility gap accepted; no success response or dispatch before finalization); permit tightly scoped read-only operational projections (clean views plus metadata/projection queries for quarantined placeholders, incident IDs, handoff/replay discovery, and commit/expiry verification excluding `PendingTurns.State`) that never substitute for tracked inputs, while keeping deliberate blind `HUMAN` edits blind (I7) and direct controller mutations confined to untracked `portal.*`; add the write-only `{"$commit_timestamp": true}` marker for catalog-verified, writable, non-key `TIMESTAMP` columns with `allow_commit_timestamp = true`. **(2) Demo named queries** — register bounded `demo_customer_tier` (`cid: STRING`, `max_rows: 1`) and `demo_support_links` (`cid: STRING`, `rel: STRING`, `max_rows: 200`, including the `LinkedTo` edge mapped to `CustomerLinks(SrcCustomerId, DstCustomerId)` with its step alias) in `retcon.NamedQueries` (D32) alongside `customer_links`; no arbitrary client SQL/GQL. **(3) Deployed multi-DB smoke tests** — add a second authenticated Cloud Run `retcon-mcp` service exclusively inside `infra/terraform/live/runtime/smoke_fixtures.tf` (`smoke_fixtures = true`), explicitly pinned to a distinct registered DB B (`RETCON_MCP_URL_B`, same immutable image, separate DB-scoped server SA, `min = 0`, restricted invokers, separate Spanner-less fixture principals; default deployments remain single-endpoint). Live M13 verification uses isolated run-owned stacks only, leaving existing live stacks and shared `retcon/build` infrastructure intact. **(4) Private engine boundary** — remove the generic external `in_transaction` callback in favor of a narrow, typed, server-private D31 pending-turn completion participant executed in the same retried transaction as the commit gate, lineage, handoffs, and writes. Adopts the standing cloud policy: no local Docker (build in Google Cloud Build via `infra/build-images.sh`, verify only against live digest-pinned Cloud Run revisions), and standing owner authorization for billable infrastructure inside the single Retcon GCP project verified from private configuration (other projects remain out of scope; stop on mismatch or ambiguity; preserve safeguards and mandatory non-container checks). *(Path aspects updated by D41: the portal deployment root, wrappers, and two-database demo/brownfield fixture manifest live under `demo/infra/`; the standing cloud policy, shared Cloud Build driver, `retcon-mcp` gateway contract, and isolated runtime smoke fixtures remain unchanged.)* | Owner | 2026-12-29 |
-| D39 | Retcon is a work-in-progress prototype. Support only the current revision. Breaking changes to APIs, configuration, and schemas are allowed without compatibility shims or upgrade paths. Update all affected callers, tests, and documentation together. | Owner | 2026-12-30 |
-| D40 | Keep verification offline for documentation-only changes. Do not run integration tests or provision cloud resources for them. Changes that include implementation work still require the normal verification suite. | Owner | 2026-12-30 |
-| D41 | Separate Retcon platform deployment ownership from demo workload deployments (Option A). Keep reusable Terraform modules (`infra/terraform/modules/`), basic/private examples, shared `infra/terraform/live/build`, standalone `infra/terraform/live/runtime` (with test-only smoke-fixture bindings grouped in `smoke_fixtures.tf` behind `--smoke-fixtures`), shared build and deploy helpers (`infra/build-images.sh`, `infra/deploy-common.sh`, `infra/deploy_inputs.py`, `infra/deploy_plan.py`), and an application-neutral onboarding sample (`infra/retcon.example.yaml`) under `infra/` so standalone Retcon can select/stage its three core images, evaluate deployment inputs, and preview its runtime without `demo/`. Move the Cloud Support Portal Terraform root to `demo/infra/terraform/live/support-portal` (calling `infra/terraform/modules/retcon` directly without deploying `live/runtime` first or consuming its state; retaining backend prefix `retcon/support-portal`, module label `retcon`, provider constraints, and all resource addresses and outputs), wrappers to `demo/infra/portal-deploy.sh` and `demo/infra/portal-teardown.sh` (keeping `make portal-deploy` and `make portal-pause`, with no forwarding scripts or symlinks per D39), portal manifest to `demo/infra/support-portal.example.yaml`, and the two-database demo/brownfield fixture to `demo/infra/support-swarm.example.yaml`. Scope non-image input fingerprinting per stack (shared modules, build root, and shared helpers invalidate both; portal-only edits do not invalidate runtime) and permit `demo/infra/` at the demo package root without walking or staging it into container images. Retains D27 (Terraform module as the deployment path), keeps support web/proxy source in `dashboard/`, and updates the path aspects of D33 and D38 without moving state, renaming modules, or changing schemas. | Owner | 2026-12-30 |
-| D42 | **Make the demo a one-way consumer of Retcon.** [M14](../tasks/m14-decouple-demo.md) extends D41: the demo may consume public MCP tools, schema, images, Terraform modules and generic helpers with explicit inputs. Platform code, fixtures, tests and tooling must not import, discover or special-case the demo. Only repository-wide commands and documentation may span both. **M14.1:** Core tests use an independent test-only MCP HTTP client and neutral integration fixtures, not a new SDK or a second tracked-write path (D38). The demo retains its own client and workload suites. **M14.2:** The demo owns portal image selection, build and rollout rules and their tests. Its five-image command calls generic helpers directly; the platform command builds only the three core images. **M14.3:** The portal owns its Go proxy, frontend and copies of required auth and UI helpers in `demo/portal/`. Maintain security fixes and regression tests in both apps, with no shared packages, symlinks or combined typecheck. **M14.4:** Runtime smoke uses generic A/B fixtures. The demo owns the swarm identity, isolated stack and separate scripted and opt-in Gemini tests. Isolated runtime and portal wrappers require positive ownership evidence and validate saved plans before mutation. **M14.5:** Full gates require both platform and demo sources. Missing required trees fail the gates. The additional repository-only checks and disposable platform checkout introduced here were retired after M14; the one-way dependency rule still applies. **M14.6 complete:** [Live verification](../tasks/m14-decouple-demo.md#verification-evidence) covered the standalone runtime from a clean platform-only checkout and the scripted swarm and support portal from a full checkout. Run-owned stacks were removed after verification. Paid Gemini runs remain opt-in. | Owner | 2026-12-30 |
-| D43 | **Verify once on a persistent dev stack.** [M15](../tasks/m15-faster-verification.md) takes effect before tooling changes. Leave one privately designated portal stack (including Retcon) current with deployable `main` at task completion. Live iteration, destructive resets and full replacement of that owned stack are allowed; preserve shared infrastructure and unrelated resources. A focused live demonstration suffices even for core changes. Use a focused local check or exceptional disposable fixture for gaps. Docs stay offline. Allow a small budgeted Gemini case when needed. No per-commit, automated regression, full-suite or release requirement. Keep only everyday scenarios and focused checks during M15 cleanup, even at the cost of unique coverage. Supersedes earlier verification, cleanup and paid opt-in requirements to that extent, not project verification, ownership checks, cloud-only builds, platform independence or runtime invariants. | Owner | 2026-12-31 |
+### Recover by dependency, not by time range
+
+Retcon undoes the causal cone of a flagged step: the steps that read its output, directly or indirectly, and the rows and handoffs they produced. Restoring a time range would also discard independent work, while restoring only the first bad row would leave derived state in place.
+
+### Repair Spanner state only
+
+Retcon contains, repairs and replays tracked rows and handoffs in Cloud Spanner. Applications own external effects such as payments, emails and webhooks, including their deduplication and compensation, because Retcon cannot observe or reliably reverse other systems.
+
+### Healing replay only
+
+Replay returns legitimate incoming handoffs to the queue so agents redo the work against current data. It does not re-run past turns against their original inputs (forensic replay). Each step still records its snapshot timestamp, so forensic replay can be added later without a schema change.
+
+### People and rules decide what is wrong
+
+An operator or a guardrail trigger flags the bad step. Retcon does not judge model output; it only follows dependencies from the step it is given.
+
+### Direct writes are not monitored
+
+Writes made outside `retcon-mcp` have no recorded read dependencies, so Retcon cannot place them in a cone and does not watch for them. Resolution still compares row versions, so a direct edit to a quarantined row is merged or sent to review rather than overwritten.
+
+## Tracked access
+
+### `retcon-mcp` is the only tracked path
+
+Agents, workers and trusted `HUMAN` or `IMPORT` writers all commit through the `retcon-mcp` server. Deployed callers hold `roles/run.invoker` on it and no Spanner IAM. Its Python engine is private to the server. One committer means one commit gate and one lineage format to keep correct.
+
+### No raw SQL for agents
+
+Agents read through typed table tools, bounded aggregates and operator-registered named queries stored in `retcon.NamedQueries`. Every result must map to declared source rows so its lineage can be recorded, and no tool can run an unbounded global aggregate.
+
+### Identity comes from the verified token
+
+In Cloud Run, `retcon-mcp` takes the caller from the Cloud Run-verified ID token, preferring `X-Serverless-Authorization` over `Authorization`. Per-caller bindings, set in Terraform, list the agent IDs and step kinds each caller may use, and a turn belongs to the caller that began it. This stops one agent from writing or receiving work under another's name.
+
+### Turn state is durable in Spanner
+
+An in-flight turn, with its reads and staged writes, lives in `retcon.PendingTurns`, and the HTTP transport is stateless. Any server instance can resume or commit a turn, and the model runs between tool calls with no transaction open.
+
+### Fail early, decide in the transaction
+
+Reading a quarantined row fails immediately to save wasted work. The authoritative check is the serializable commit gate, which runs inside the commit transaction and repeats on every retry.
+
+## Storage
+
+### Go and Python share only `schema/`
+
+The Go control plane and the Python MCP server never call each other. The DDL and the row-key golden vectors in `schema/` are their only contract, so either side can change internally without coordinating releases.
+
+### One declarative core schema
+
+`schema/migrations/0001_retcon_core.sql` is the complete Retcon schema. New databases get it from `migrate`, and existing databases get it from `retcon attach` or `retcon apply`.
+
+### Core objects live in the `retcon` named schema
+
+Retcon's tables, indexes and property graph sit in the `retcon` named schema, apart from customer tables. The handoff queue, `retcon_HandoffQueue`, is top-level because Spanner does not support queues in named schemas.
+
+### Inline or sidecar tracking
+
+A tracked table either carries two tracking columns (`INLINE`) or keeps the customer table untouched and stores row heads in `retcon.RowHeads` (`SIDECAR`). Inline is cheapest to read; sidecar suits tables the owner cannot alter.
+
+### Lineage stores identifiers, not payloads
+
+Lineage rows hold step IDs, row keys, query scopes and timestamps. Spanner's version history already holds the values, so copying them would only duplicate sensitive data.
+
+### Coordinator writes are `RETCON` steps
+
+Every repair and replay the coordinator makes is recorded as a step of kind `RETCON`. Each row change therefore has an attributable author, and repaired rows read as clean.
+
+## Recovery
+
+### Restore from the version before the earliest bad write
+
+When several contaminated steps wrote a row, the base is its MVCC version one microsecond before the earliest of them. Healthy writes in between are treated as independent edits on top of that base.
+
+### Merge disjoint edits, send overlaps to a person
+
+A healthy edit to columns the bad writes did not touch is kept. An edit to the same columns, an edited poisoned insert, or an unexplained same-value write goes to human review, because Retcon cannot know which value is right.
+
+### Referential conflicts go to review
+
+If undoing a poisoned insert would delete a parent row that still has live children, the row goes to `REFERENTIAL_CONFLICT` review instead of cascading or failing.
+
+### Per-table recovery policies
+
+Tables default to `MVCC_RESTORE` and can choose `APPEND_REVERSAL`, `DELTA_RECONCILE`, `REVIEW_ALWAYS` or `READ_ONLY_TRACKED`. Ledgers must never rewrite history, so `APPEND_REVERSAL` posts a reversal row and leaves the poisoned row's business columns alone. Counters receive independent increments, so `DELTA_RECONCILE` subtracts the poisoned delta even when healthy writes touched the same column.
+
+## Operations
+
+### One coordinator, many databases
+
+A single coordinator serves several registered databases under `/v1/db/{id}/...`, with unprefixed `/v1/...` meaning the default database. Each database gets its own `retcon-mcp` service and guard job, so a fault or credential stays within one database.
+
+### The dashboard has no Spanner access
+
+The dashboard proxy verifies the operator's IAP identity, stamps `flagged_by` and `resolved_by` server-side, and calls the coordinator. It refuses the trigger routes, which are machine-to-machine only.
+
+### Terraform is the deployment path
+
+Reusable modules in `infra/terraform/modules/` define every deployment. The wrapper scripts build images in Cloud Build and deploy them pinned to immutable digests.
+
+### Real Spanner only
+
+There is no Spanner emulator. Queues, property graphs, named schemas and version history behave differently enough that only a real instance gives trustworthy results.
+
+### The demo is a one-way consumer
+
+The demo uses Retcon's public MCP tools, schema, images and Terraform modules. Platform code never imports or special-cases it, and the portal and dashboard keep separate proxies, so Retcon builds, tests and deploys without `demo/`.
+
+### No backward compatibility
+
+Retcon is a prototype that supports only the current revision. There is no upgrade tooling: contract changes update every caller, test and document together, without shims.

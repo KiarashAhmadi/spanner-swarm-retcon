@@ -27,7 +27,7 @@ Specify **exactly one** of the following step locators:
 2. **Agent conversation turn:** `{"agent_id": "refund-agent", "run_id": "run-42", "turn_seq": 3}` (resolved via `retcon.AgentStepsByConversation`)
 3. **Affected business row:** `{"table": "Orders", "row_key": "[\"ord-99\"]"}` (resolved to the latest writer in `retcon.RowWritesByRow`; works for both `INLINE` and `SIDECAR` tables)
 
-Use the [canonical row key](contracts.md#1-row-key-encoding) as a JSON **string**, not a nested array. A row locator selects the latest **tracked** write at lookup time, not necessarily the write that prompted the verdict. Direct Spanner edits have no Retcon lineage and do not generate drift alerts. Prefer a committed `step_id` when known. Invalid requests return `400`; a missing step returns `404`.
+Use the [canonical row key](contracts.md#row-key-encoding) as a JSON **string**, not a nested array. A row locator selects the latest **tracked** write at lookup time, not necessarily the write that prompted the verdict. Direct Spanner edits have no Retcon lineage, so a row locator cannot find them. Prefer a committed `step_id` when known. Invalid requests return `400`; a missing step returns `404`.
 
 ### Modes and Idempotency
 
