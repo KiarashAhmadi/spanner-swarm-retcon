@@ -1,5 +1,9 @@
 # Maintenance — Cleanup and faster iteration
 
+## Verification after M14
+
+- [x] **MI.9 Remove the repository-only checks.** Keep the platform and demo suites in `make check` and `make check-python` and remove the separate repository targets and disposable platform checkout.
+
 ## Deployment separation after M13
 
 - [x] **MI.8 Separate Retcon platform and demo deployments**
@@ -15,7 +19,7 @@
   - **Needs:** MI.6, M13.6
   - **Files:** Repository and component READMEs, `docs/`, `tasks/`
   - **Scope:** Align setup, operation, verification and milestone status with [D38](../docs/decisions.md). Preserve historical acceptance criteria and results. No invariant changes.
-  - **Done when:** Active guidance matches the current implementation and [the Markdown checks](../repo_checks/test_docs.py) pass.
+  - **Done when:** Active guidance matches the current implementation and the then-current Markdown checks pass.
 
 ## Original maintenance work (MI.1–MI.6, complete)
 

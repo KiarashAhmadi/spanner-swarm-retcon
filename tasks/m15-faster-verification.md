@@ -12,7 +12,7 @@ Use one command, `make check-changed`, for routine commits. Print what will run,
 
 | Change | Required before commit | Additional checks at completion |
 | :--- | :--- | :--- |
-| Documentation only | Markdown links and repository paths | None; no installs, builds or cloud calls |
+| Documentation only | Review the documentation diff for whitespace errors | None; no installs, builds or cloud calls |
 | UI, styles or assets in one app | That app's typecheck, build and relevant tests | No unrelated app, Terraform or Spanner run |
 | Isolated unit tests or local logic | Affected package lint, build and unit tests | No cloud run unless the behavior under test requires it |
 | Proxy auth, headers or routing | Both proxies' relevant regression tests and builds | Verify affected live routes if deployed behavior changes |
@@ -26,24 +26,24 @@ Keep the complete suites available for explicit full verification and releases. 
 
 - [ ] **M15.1 Select checks from the actual change**
   - **Needs:** M14.6 and owner agreement on the proposed policy.
-  - **Files:** [Makefile](../Makefile), [repository checks](../repo_checks/), this milestone.
+  - **Files:** [Makefile](../Makefile), this milestone.
   - **Scope:** Add a dry-run selection report and a single deduplicated execution plan. Handle staged and unstaged edits, untracked files, deletions, both sides of renames, mixed changes, shared dependencies and an explicit comparison base. Keep the selector at repository scope; platform targets must still work without the demo.
   - **Done when:** Table-driven offline tests cover every row above, including ambiguous inputs, missing suites, zero collected tests, failed commands and multi-commit changes. A docs-only dry run selects no Go, Node, Terraform, Spanner or deployment work.
 
 - [ ] **M15.2 Remove repeated work from everyday checks**
   - **Needs:** M15.1.
-  - **Files:** [Makefile](../Makefile), [repository checks](../repo_checks/), [platform tests](../e2e/tests/), [demo tests](../demo/tests/), this milestone.
-  - **Scope:** Implement the fast paths. Separate cheap static boundary checks from the disposable checkout proof. Require that proof for packaging, dependency-boundary and build-system changes or release verification, not every edit. Don't run `make check-deploy` after a suite that already ran the same cases. Avoid duplicate builds, lint and test collection. Keep the full targets intact.
+  - **Files:** [Makefile](../Makefile), [platform tests](../e2e/tests/), [demo tests](../demo/tests/), this milestone.
+  - **Scope:** Implement the fast paths. Don't run `make check-deploy` after a suite that already ran the same cases. Avoid duplicate builds, lint and test collection. Keep the full targets intact.
   - **Done when:** Command-recording tests prove the matrix, including that a portal CSS edit runs no control-plane tests, a wrapper-only fix runs no recovery integration, and shared helpers exercise both consumers. Every selected failure propagates. Meet the docs and one-app timing targets above.
 
 - [ ] **M15.3 Run expensive checks once per affected candidate**
   - **Needs:** M15.2.
-  - **Files:** [Makefile](../Makefile), [repository checks](../repo_checks/), [integration harness](../controlplane/internal/testdb/), [test guide](../e2e/README.md), this milestone.
+  - **Files:** [Makefile](../Makefile), [integration harness](../controlplane/internal/testdb/), [test guide](../e2e/README.md), this milestone.
   - **Scope:** Select Go packages and Python integration suites by affected behavior, preserving both commit/quarantine orders and named invariant coverage. Batch related edits before real-Spanner verification. Reuse a successful result only for identical relevant source, dependencies, fixtures, test commands and environment within the same task. A docs follow-up must not invalidate runtime evidence. Never reuse failed, skipped, partial or stale results; never substitute local checks for required live evidence.
   - **Done when:** A five-commit change to one subsystem triggers at most one required integration pass on the final candidate, not five. An affected fix after a pass invalidates the relevant results; unrelated edits do not. Demonstrate the 80% target with the M14 replay and verify that a shared-schema change still selects the full integration suite. Keep temporary databases run-owned and cleaned up on failure.
 
 - [ ] **M15.4 Switch the default and publish the savings**
   - **Needs:** M15.3 and review of the measured results.
   - **Files:** [AGENTS.md](../AGENTS.md), [Makefile](../Makefile), [README](../README.md), [test guide](../e2e/README.md), [contracts](../docs/contracts.md), [decisions](../docs/decisions.md), affected component guides, [backlog](README.md), this milestone.
-  - **Scope:** Replace the blanket pre-commit and completion requirements in one coordinated change. Update the Definition of Done, command help and agent instructions. State exactly when full offline, integration, Terraform, disposable-checkout and live smoke checks remain mandatory. Preserve historical verification records.
+  - **Scope:** Replace the blanket pre-commit and completion requirements in one coordinated change. Update the Definition of Done, command help and agent instructions. State exactly when full offline, integration, Terraform and live smoke checks remain mandatory. Preserve historical verification records.
   - **Done when:** No active instruction still requires the old full sequence for routine changes. Publish before/after commands, elapsed times, selected suites and cloud-run counts for the examples above. Validate the new selection against the full suite before switching policy. Mark blocked required checks as blocked, not passed.

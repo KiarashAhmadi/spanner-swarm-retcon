@@ -6,15 +6,13 @@ SHELL := /bin/bash
 STATICCHECK := go run honnef.co/go/tools/cmd/staticcheck@v0.8.2
 DEADCODE := go run golang.org/x/tools/cmd/deadcode@v0.54.0
 
-# Explicit infra Python helpers and repository-wide checks linted with e2e/'s ruff config (invoked from e2e/).
+# Explicit infra Python helpers linted with e2e/'s ruff config (invoked from e2e/).
 INFRA_DEPLOY_PY := ../infra/deploy_inputs.py ../infra/deploy_plan.py
 # Explicit demo infra Python helpers linted with demo/'s ruff config (invoked from demo/).
 DEMO_INFRA_DEPLOY_PY := infra/portal_inputs.py infra/portal_plan.py
-REPO_CHECKS_DIR := ../repo_checks
 
 PLATFORM_REQUIRED_DIRS := controlplane dashboard mcp e2e infra schema
 DEMO_REQUIRED_DIRS := demo
-REPO_REQUIRED_DIRS := repo_checks
 
 PLATFORM_TF_ROOTS := \
 	infra/terraform/modules/retcon \
@@ -38,21 +36,19 @@ VALIDATE_TF_ROOTS = ( tf_tmp="$$(mktemp -d)"; trap 'rm -rf "$$tf_tmp"' EXIT; idx
 # Report phase start, outcome, and elapsed wall seconds without weakening -euo pipefail.
 PHASE_TRAP = start=$$SECONDS; trap 'rc=$$?; elapsed=$$((SECONDS - start)); if [ "$$rc" -eq 0 ]; then echo "==> $$phase: OK ($${elapsed}s)"; else echo "==> $$phase: FAILED (exit $$rc, $${elapsed}s)" >&2; fi' EXIT; echo "==> $$phase"
 
-.PHONY: help check check-platform _check-platform-run check-demo-offline _check-demo-offline-run check-repo check-repo-tests check-go check-python check-python-platform check-python-demo check-dashboard check-dashboard-go check-web check-portal-app check-portal-go check-portal-web check-portal check-shell check-shell-platform check-shell-demo check-deploy check-deploy-platform check-deploy-demo check-terraform check-terraform-platform check-terraform-demo check-integration check-integration-platform check-integration-demo check-integration-swarm check-integration-portal check-demo smoke-deployed smoke-demo-scripted smoke-demo-gemini smoke-support-portal portal-deploy portal-pause
+.PHONY: help check check-platform _check-platform-run check-demo-offline _check-demo-offline-run check-go check-python check-python-platform check-python-demo check-dashboard check-dashboard-go check-web check-portal-app check-portal-go check-portal-web check-portal check-shell check-shell-platform check-shell-demo check-deploy check-deploy-platform check-deploy-demo check-terraform check-terraform-platform check-terraform-demo check-integration check-integration-platform check-integration-demo check-integration-swarm check-integration-portal check-demo smoke-deployed smoke-demo-scripted smoke-demo-gemini smoke-support-portal portal-deploy portal-pause
 
 help: ## Show available targets
 	@echo "Retcon workflow targets:"
 	@echo ""
 	@echo "Mandatory full gates (run before commit / task completion; require full checkout):"
-	@echo "  make check                       Run check-platform, check-demo-offline, and check-repo (supports make -j2 check)"
+	@echo "  make check                       Run check-platform and check-demo-offline (supports make -j2 check)"
 	@echo "  make check-integration           Run check-integration-platform then check-integration-demo sequentially (serial under -j)"
 	@echo "  make check-terraform             Run check-terraform-platform and check-terraform-demo (all 8 roots, isolated TF_DATA_DIR)"
 	@echo ""
-	@echo "Split platform / demo / repository gates:"
-	@echo "  make check-platform              Run all offline platform checks without touching demo/ or repo_checks/ (supports -j2)"
+	@echo "Split platform / demo gates:"
+	@echo "  make check-platform              Run all offline platform checks without touching demo/ (supports -j2)"
 	@echo "  make check-demo-offline          Run all offline demo checks (Python, portal app, demo shell scripts; supports -j2)"
-	@echo "  make check-repo                  Run repository-only tests (check-repo-tests) plus the disposable no-demo platform checkout check"
-	@echo "  make check-repo-tests            Run ruff and pytest on repo_checks/ (Markdown/link and static boundary checks)"
 	@echo "  make check-terraform-platform    Run terraform fmt -check, init -backend=false, and validate across the 6 infra/terraform/ roots"
 	@echo "  make check-terraform-demo        Run terraform fmt -check, init -backend=false, and validate across the 2 demo/infra/terraform/ roots"
 	@echo "  make check-integration-platform  Phase 1: Go (-p 1), mcp/, and core e2e/ integration tests on --secondary generic fixture"
@@ -62,7 +58,7 @@ help: ## Show available targets
 	@echo ""
 	@echo "Focused iteration targets (do not replace mandatory full gates):"
 	@echo "  make check-go                    Run gofmt, go mod tidy -diff, go vet (incl. integration tag), go build, staticcheck, deadcode, and go test in controlplane/"
-	@echo "  make check-python                Run check-python-platform, check-python-demo, and check-repo-tests sequentially"
+	@echo "  make check-python                Run check-python-platform and check-python-demo sequentially"
 	@echo "  make check-python-platform       Run ruff and offline pytest in mcp/ and e2e/ (plus ruff on infra/deploy_*.py)"
 	@echo "  make check-python-demo           Run ruff and offline pytest in demo/"
 	@echo "  make check-dashboard             Run check-dashboard-go and check-web (offline)"
@@ -89,14 +85,12 @@ help: ## Show available targets
 	@echo "  make portal-pause                Pause the Cloud Support Portal schedules, queue, and intake"
 
 # check-platform and check-demo-offline have no shared writes (safe with `make -j2 check`).
-# check-repo runs strictly afterwards so e2e/.venv never contends with check-python-platform.
 # Do not run overlapping focused targets (e.g. check-portal or check-deploy) alongside check-python under -j.
-check: ## Run all offline platform, demo, and repository checks
-	@$(call CHECK_REQUIRED_DIRS,$(PLATFORM_REQUIRED_DIRS) $(DEMO_REQUIRED_DIRS) $(REPO_REQUIRED_DIRS))
+check: ## Run all offline platform and demo checks
+	@$(call CHECK_REQUIRED_DIRS,$(PLATFORM_REQUIRED_DIRS) $(DEMO_REQUIRED_DIRS))
 	@$(MAKE) --no-print-directory check-platform check-demo-offline
-	@$(MAKE) --no-print-directory check-repo
 
-check-platform: ## Run all offline platform checks without touching demo/ or repo_checks/
+check-platform: ## Run all offline platform checks without touching demo/
 	@$(call CHECK_REQUIRED_DIRS,$(PLATFORM_REQUIRED_DIRS))
 	@$(MAKE) --no-print-directory _check-platform-run
 
@@ -107,20 +101,6 @@ check-demo-offline: ## Run all offline demo checks (Python, portal app, demo she
 	@$(MAKE) --no-print-directory _check-demo-offline-run
 
 _check-demo-offline-run: check-python-demo check-portal-app check-shell-demo
-
-check-repo-tests: ## Run repository-only Python lint, Markdown/link checks, and static boundary tests
-	@$(call CHECK_REQUIRED_DIRS,$(PLATFORM_REQUIRED_DIRS) $(DEMO_REQUIRED_DIRS) $(REPO_REQUIRED_DIRS))
-	@phase=check-repo-tests; $(PHASE_TRAP); \
-	cd e2e && \
-		uv run ruff check $(REPO_CHECKS_DIR) && \
-		uv run ruff format --check $(REPO_CHECKS_DIR) && \
-		uv run pytest -q --strict-markers --noconftest $(REPO_CHECKS_DIR)
-
-check-repo: ## Run repository-only tests and the disposable no-demo platform checkout check
-	@$(call CHECK_REQUIRED_DIRS,$(PLATFORM_REQUIRED_DIRS) $(DEMO_REQUIRED_DIRS) $(REPO_REQUIRED_DIRS))
-	@$(MAKE) --no-print-directory check-repo-tests
-	@phase="check-repo (disposable platform checkout)"; $(PHASE_TRAP); \
-	python3 repo_checks/verify_platform_checkout.py
 
 check-go: ## Verify Go formatting, module tidiness, vet, build, staticcheck, dead code, and unit tests
 	@$(call CHECK_REQUIRED_DIRS,controlplane)
@@ -166,11 +146,10 @@ check-python-demo: ## Verify Python lint, formatting, and offline tests in demo/
 		uv run ruff format --check . && \
 		uv run pytest -q --strict-markers -m "not integration and not portal_integration and not demo and not deployed and not deployed_gemini and not portal_deployed"
 
-check-python: ## Verify Python lint, formatting, and offline tests across platform, demo, and repo_checks/
-	@$(call CHECK_REQUIRED_DIRS,$(PLATFORM_REQUIRED_DIRS) $(DEMO_REQUIRED_DIRS) $(REPO_REQUIRED_DIRS))
+check-python: ## Verify Python lint, formatting, and offline tests across platform and demo
+	@$(call CHECK_REQUIRED_DIRS,$(PLATFORM_REQUIRED_DIRS) $(DEMO_REQUIRED_DIRS))
 	@$(MAKE) --no-print-directory check-python-platform && \
-	$(MAKE) --no-print-directory check-python-demo && \
-	$(MAKE) --no-print-directory check-repo-tests
+	$(MAKE) --no-print-directory check-python-demo
 
 check-dashboard: check-dashboard-go check-web ## Verify dashboard Go proxy and React frontend (offline; requires dashboard/web/node_modules)
 

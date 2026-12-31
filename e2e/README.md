@@ -9,10 +9,9 @@ The integration and deployed suites exercise `retcon-mcp`, the support swarm and
 ### Offline checks (`make check`)
 
 - [Client tests](tests/test_mcp_client_offline.py) cover wire encoding, structured errors, retries, concurrent calls, token audiences, session handling and shutdown (**I1, I2, I11, I13**).
-- [Platform import checks](tests/test_import_boundary.py) enforce the private MCP engine boundary and check package exports (**I1**, D38). [Repository checks](../repo_checks/test_import_boundary.py) extend import coverage to the entire checkout and reject reverse imports of the demo.
+- [Platform import checks](tests/test_import_boundary.py) enforce the private MCP engine boundary and check package exports (**I1**, D38).
 - [Platform manifest checks](tests/test_manifests.py) verify registry JSON and placeholders for `infra/retcon.example.yaml`. [M8.1](tests/test_m8_1_mcp_e2e.py) checks query selection, seeding and tool parity using the [neutral manifest](schemas/named_queries_fixture.yaml). Supply the manifest path, database ID and expected queries explicitly.
 - [Demo manifest checks](../demo/tests/test_manifests.py) verify both workload registries and their named queries, including swarm seeding parity (**I1, I11**). [Metrics tests](../demo/tests/test_metrics_offline.py) cover M5.2 reporting.
-- [Markdown checks](../repo_checks/test_docs.py) validate relative links and heading anchors across the working tree (ignored files excluded). Backticked repository paths must exist except in historical records under `tasks/` and `docs/decisions.md`.
 - [Runtime inputs](tests/test_deploy_inputs.py) and [wrapper tests](tests/test_deploy.py) cover three-image staging, immutable digests, baseline verification, caller bindings, preview and incremental deployment without demo files (**I12**, **I13**).
 - [Portal inputs](../demo/tests/test_deploy_inputs.py) and [wrapper tests](../demo/tests/test_deploy.py) cover five-image staging, invalidation across stacks, controller and worker updates, seed and catalog refresh, queue preservation and read-only preview (**I12**). Both suites use recorded commands, not live cloud resources.
 
@@ -34,7 +33,7 @@ The integration and deployed suites exercise `retcon-mcp`, the support swarm and
 
 ## Running
 
-Run from the repository root with Git, GNU Make, Bash, Go, Python, `uv` and Node.js/npm. **Use the full gates for implementation changes.** Platform targets also work without `demo/` or `repo_checks/`. The demo consumes platform tools, so its checks need the platform source. Each gate fails when required directories are missing rather than skipping a suite.
+Run from the repository root with Git, GNU Make, Bash, Go, Python, `uv` and Node.js/npm. **Use the full gates for implementation changes.** Platform targets also work without `demo/`. The demo consumes platform tools, so its checks need the platform source. Each gate fails when required directories are missing rather than skipping a suite.
 
 | Scope | Offline checks | Terraform validation | Real Spanner integration |
 | :--- | :--- | :--- | :--- |
@@ -52,12 +51,7 @@ Install each frontend from its own lockfile. The platform target only needs the 
 make check
 ```
 
-Run `make check` before every commit. `make -j2 check` can run platform and demo checks in parallel; both must finish before `make check-repo` starts. The latter runs two steps:
-
-1. `make check-repo-tests` runs Ruff and the Markdown, import and [platform boundary tests](../repo_checks/test_platform_boundary.py). The tests reject reverse imports even in disabled branches, workload paths and build rules, and verify that missing required trees stop the gates before tool execution.
-2. [verify_platform_checkout.py](../repo_checks/verify_platform_checkout.py) creates a disposable Git tree from current source, including uncommitted edits and unignored additions. It excludes the demo, repository checks, prior virtual environments and build outputs, and known private files such as `.env` and Terraform variable files. It clears inherited Python paths, Git and Make settings and cloud variables, installs dependencies from caches, verifies `retcon_demo` cannot be imported, collects MCP and end-to-end tests and runs `make check-platform` without recursing into full gates. It stages exactly `controlplane`, `dashboard` and `mcp`, then records a two-database `--plan-only` preview using stand-ins for cloud commands. It makes no real cloud calls and checks that no ownership directory is created. This is not a real Terraform plan or a deployment test.
-
-**Cache prerequisites.** The disposable check uses `uv sync --offline` in `mcp/` and `e2e/`, `npm ci --offline` in `dashboard/web/`, the local Go toolchain and `GOPROXY=file://<GOMODCACHE>/cache/download` when available (otherwise `off`, no network fallback). Have the dependencies and pinned Go tools cached first. If a package is missing, populate the caches during dependency setup: run `uv sync` in each Python project, `npm ci` in the web projects and `make check-platform` with dependency access. Then rerun the full check. An existing virtual environment or installed frontend alone cannot supply a missing cache entry.
+Run `make check` before every commit. `make -j2 check` can run the platform and demo checks in parallel.
 
 ### Focused offline checks
 
@@ -72,13 +66,11 @@ make check-portal-web          # Portal build and Vitest, then disposable TypeSc
 make check-portal              # Ruff in demo/ + demo/tests/test_portal_offline.py
 make check-python              # All offline Python checks, including both sets of deployment helpers and tests
 make check-deploy              # Both shell groups, ruff on helpers/tests, offline deploy suites in e2e/ and demo/ (not test_deployed*.py)
-make check-repo-tests          # Repository tests only, without the disposable checkout
-make check-repo                # Repository tests followed by the disposable platform proof
 ```
 
 `make check-portal-web` requires both sets of `node_modules`. After testing the portal, it introduces a type error in a disposable copy, verifies the portal typecheck fails and confirms the operator still builds. [Deployment tests](../demo/tests/test_deploy_inputs.py) also break portal Go and staging inputs in a disposable fixture and verify the operator still builds and stages independently. Neither app imports the other.
 
-`make check-python` runs `check-python-platform`, `check-python-demo` and `check-repo-tests` in sequence, not the disposable proof. For one side's deployment checks use `make check-deploy-platform` or `make check-deploy-demo`.
+`make check-python` runs `check-python-platform` and `check-python-demo` in sequence. For one side's deployment checks use `make check-deploy-platform` or `make check-deploy-demo`.
 
 ### Terraform validation
 

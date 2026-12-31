@@ -91,7 +91,7 @@ For the standalone platform use `make check-terraform-platform`: two modules, tw
 
 The targets run recursive `terraform fmt -check`, then `terraform init -backend=false` and `terraform validate` using a fresh temporary `TF_DATA_DIR` per root. Each temporary directory is cleaned up without reusing or overwriting existing `.terraform/` backend pointers. Provider downloads may require network access. Validation does not authorize an apply or verify a running deployment.
 
-For offline wrapper checks use `make check-deploy-platform`, or `make check-deploy` for both trees. The [disposable checkout proof](../e2e/README.md#offline-checks) in `make check-repo` stages images and records a simulated preview only. Run `make check-integration-platform` against real temporary Spanner databases after project verification, and follow the isolated deployment procedure for live Cloud Run checks.
+For offline wrapper checks use `make check-deploy-platform`, or `make check-deploy` for both trees. Run `make check-integration-platform` against real temporary Spanner databases after project verification, and follow the isolated deployment procedure for live Cloud Run checks.
 
 ## Step 4: Building Images & Deploying (`deploy.sh` / `teardown.sh`)
 

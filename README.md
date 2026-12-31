@@ -40,7 +40,7 @@ These screenshots use fictional sample data.
 
 For a platform-only checkout, install the operator frontend with `(cd dashboard/web && npm ci)` and run `make check-platform`. Neither the demo package nor its sources are required. `make check-terraform-platform` validates six Terraform configurations. `make check-integration-platform` uses real temporary Spanner databases and requires [cloud preflight](infra/README.md#prerequisites--environment-variables).
 
-In a full checkout, `make check` runs `make check-platform` and `make check-demo-offline`, then `make check-repo` verifies a clean platform-only build from cached dependencies. **`make check-demo` is different:** it runs the paid Gemini acceptance suite. See the [test guide](e2e/README.md#running) for setup, the full Terraform and integration gates, and separate live verification.
+In a full checkout, `make check` runs `make check-platform` and `make check-demo-offline`. **`make check-demo` is different:** it runs the paid Gemini acceptance suite. See the [test guide](e2e/README.md#running) for setup, the full Terraform and integration gates, and separate live verification.
 
 ## Where to go next
 
