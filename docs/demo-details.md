@@ -80,9 +80,11 @@ This is the incident from [What happens](#what-happens), played by Gemini agents
 
 **Start rush** on the **Runs** tab feeds synthetic orders and cases to the same worker pool for one to ten minutes, or until its attempt ceiling is reached. A rush and a VIP incident can run at the same time. Start a rush first to watch unrelated cases keep moving while the incident is contained and resolved.
 
+When a rush ends, the run and its cases are automatically archived to keep the Inbox clear, except any cases taken over by a person. Archived cases remain visible by turning on **Include archived** in the Inbox or by unarchiving the run on the **Runs** tab.
+
 ### Watch agents work a case
 
-This needs intake enabled, the queue running and budget available. In the portal choose **New case**, select a sample order and issue, then choose **Create case** once. A new ticket alone does not show that the agents ran: check that the work completes without failures, then follow **Open in Retcon** on an AI reply to reach its `AGENT` step.
+This needs intake enabled, the queue running and budget available. In the portal choose **New case**, select a sample order and issue, then choose **Create case** once. Triage routes the case to a specialist (`shipping`, `returns`, `refund`, `billing`, or `loyalty`), which inspects the order's payment, packing, fulfillment and loyalty records before acting. Within store policy, specialists can send replacements, issue return labels and exchanges, void duplicate pending card holds, credit missing points or request refunds, and resolve the case; out-of-policy or unverified cases escalate to **Needs human**. A new ticket alone does not show that the agents ran: check that the work completes without failures, inspect any payment, fulfillment or loyalty records in the order panel, then follow **Open in Retcon** on an AI reply to reach its `AGENT` step.
 
 ## Run only the agents
 

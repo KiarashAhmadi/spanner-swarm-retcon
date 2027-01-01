@@ -61,7 +61,7 @@ export function Inbox({
   const tabOptions = useMemo(
     () => [
       { value: 'all' as const, label: 'All', testId: 'queue-tab-all' },
-      { value: 'needs-human' as const, label: 'Needs me', badge: overview?.counts?.needs_human, testId: 'queue-tab-needs-human' },
+      { value: 'needs-human' as const, label: 'Needs human', badge: overview?.counts?.needs_human, testId: 'queue-tab-needs-human' },
       { value: 'mine' as const, label: 'Mine', testId: 'queue-tab-mine' },
       { value: 'vip' as const, label: 'VIP', testId: 'queue-tab-vip' },
       { value: 'resolved' as const, label: 'Resolved', testId: 'queue-tab-resolved' },
@@ -131,7 +131,7 @@ export function Inbox({
               const isAiActive =
                 Boolean(item.active_work_id) &&
                 ['CLAIMED', 'COMMITTING', 'AI_ACTIVE'].includes((item.control_state ?? '').toUpperCase());
-              const needsHuman = item.queue === 'needs-human' || item.queue === 'needs_human';
+              const needsHuman = item.queue === 'needs-human';
               const hasDraft = Boolean(drafts[item.ticket_id]?.body.trim());
 
               return (
@@ -165,7 +165,7 @@ export function Inbox({
                       {item.quarantined && <span className="badge badge--error badge--dot">Quarantined</span>}
                       {isVip && <span className="badge badge--warning">VIP</span>}
                       {!item.quarantined && needsHuman && (
-                        <span className="badge badge--primary">Needs me</span>
+                        <span className="badge badge--primary">Needs human</span>
                       )}
                       {isAiActive && !item.quarantined && (
                         <span className="badge badge--secondary badge--dot">AI working</span>

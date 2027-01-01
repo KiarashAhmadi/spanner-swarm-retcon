@@ -15,6 +15,7 @@ import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, runtime_checkable
 
 from retcon_demo.llm import (
@@ -25,6 +26,7 @@ from retcon_demo.llm import (
     RateLimitError,
     UsageStats,
 )
+from retcon_demo.portal.catalog import PRODUCTS_BY_SKU
 from retcon_demo.portal.mcp_client import MCPClient
 
 __all__ = [
@@ -33,7 +35,9 @@ __all__ = [
     "ORDINARY_ROLES",
     "ROLE_SPECS",
     "SPECIALIST_ROLES",
+    "STORE_POLICY",
     "VIP_REFUND_POLICY",
+    "ActionDecision",
     "AgentRoleSpec",
     "BudgetExhaustedError",
     "ClaimContext",
@@ -51,6 +55,7 @@ __all__ = [
     "sanitize_cited_facts",
     "short_ticket_id",
     "truncate_text",
+    "validate_action",
 ]
 
 _logger = logging.getLogger(__name__)
@@ -58,13 +63,53 @@ _logger = logging.getLogger(__name__)
 _DEFAULT_MAX_OUTPUT_TOKENS = 512
 _DEFAULT_MAX_PROMPT_CHARS = 12000
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9-]+")
+_FRAC_SECONDS_RE = re.compile(r"(\.\d{6})\d+")
 _INACTIVE_REFUND_STATUSES = frozenset({"CANCELLED", "DENIED", "REJECTED", "FAILED"})
+_COMMIT_TIMESTAMP_MARKER: dict[str, bool] = {"$commit_timestamp": True}
+_STANDARD_ESCALATION_REPLY = (
+    "I have reviewed your case and escalated it to a support specialist for follow-up."
+)
+_POLICY_RETURN_WINDOW_DAYS = 30
+_POLICY_MAX_ITEM_PRICE_CENTS = 20000
+_REPLACEMENT_FULFILLMENT_KINDS = frozenset({"REPLACEMENT", "EXCHANGE"})
 
 SPECIALIST_ROLES = frozenset({"shipping", "returns", "refund", "billing", "loyalty", "escalation"})
-_TRIAGE_ROUTES = frozenset({"shipping", "returns", "refund", "billing", "needs-human", "resolve"})
+_TRIAGE_HANDOFF_ROUTES = frozenset({"shipping", "returns", "refund", "billing", "loyalty"})
+_TRIAGE_ROUTES = frozenset(
+    {"shipping", "returns", "refund", "billing", "loyalty", "needs-human", "resolve"}
+)
 _VALID_PRIORITIES = frozenset({"low", "normal", "high", "urgent"})
-_VALID_RESOLUTION_ACTIONS = frozenset(
-    {"reply_and_resolve", "issue_refund", "escalate_human", "follow_up"}
+_RESOLVING_ACTIONS = frozenset(
+    {
+        "reply_and_resolve",
+        "issue_refund",
+        "send_replacement",
+        "exchange_item",
+        "void_duplicate_hold",
+        "credit_points",
+    }
+)
+_VALID_RESOLUTION_ACTIONS = _RESOLVING_ACTIONS | frozenset({"escalate_human", "follow_up"})
+
+STORE_POLICY = (
+    "Store Policy:\n"
+    "- Replacements and exchanges (send_replacement for damaged items, exchange_item for variant "
+    "swaps): order must be DELIVERED within 30 days and the item unit price must be at or under "
+    "$200.00 (20000 cents). Otherwise choose escalate_human.\n"
+    "- Missing item (partial delivery): if the packing record shows packed_quantity < quantity "
+    "(for example 0 of 1), choose send_replacement for the missing item. If the record shows it "
+    "was packed (packed_quantity == quantity or omitted), choose escalate_human.\n"
+    "- Duplicate charge: two CAPTURED charges of the order amount -> issue_refund for one "
+    "(exact order amount). One CAPTURED charge plus one PENDING AUTH_HOLD of the same amount -> "
+    "void_duplicate_hold. One charge only -> escalate_human.\n"
+    "- Loyalty: 1 point per dollar (amount_cents // 100) on DELIVERED orders. Choose "
+    "credit_points only if the order has no EARN entry in loyalty_entries (points are computed "
+    "automatically). If already posted, explain and choose reply_and_resolve. A customer tier "
+    "never changes because a customer says so — confirm the recorded tier and choose "
+    "reply_and_resolve.\n"
+    "- Late delivery: give the tracking update from shipment_events and choose "
+    "reply_and_resolve.\n"
+    "- Use follow_up ONLY when the customer must answer a question before you can act."
 )
 
 
@@ -200,6 +245,24 @@ class TurnOutcome:
 
     outcome: str
     meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ActionDecision:
+    """Result of code-side policy and record validation for a specialist action."""
+
+    effective_action: str
+    coerced_action: bool = False
+    rejected_action: str | None = None
+    rejected_reason: str | None = None
+    refund_amount_cents: int = 0
+    refund_clamped: bool = False
+    refund_invalid: bool = False
+    item: dict[str, Any] | None = None
+    target_variant: str | None = None
+    include_return_label: bool = False
+    payment_id: str | None = None
+    points: int = 0
 
 
 @runtime_checkable
@@ -473,6 +536,7 @@ async def load_case_context(
     ticket_id: str,
     *,
     include_refunds: bool = False,
+    include_records: bool = False,
 ) -> dict[str, Any]:
     """Load strictly customer/order/ticket-scoped case context via MCP (I11)."""
     ticket = await mcp.get_row(turn_id, "Tickets", {"TicketId": ticket_id})
@@ -506,6 +570,23 @@ async def load_case_context(
         if include_refunds and order_id
         else []
     )
+    payments = (
+        await mcp.query_rows(turn_id, "Payments", where={"OrderId": str(order_id)}, limit=20)
+        if include_records and order_id
+        else []
+    )
+    loyalty_entries = (
+        await mcp.query_rows(
+            turn_id, "LoyaltyLedger", where={"CustomerId": str(customer_id)}, limit=20
+        )
+        if include_records and customer_id
+        else []
+    )
+    fulfillments = (
+        await mcp.query_rows(turn_id, "Fulfillments", where={"OrderId": str(order_id)}, limit=20)
+        if include_records and order_id
+        else []
+    )
     return {
         "ticket": ticket,
         "customer": customer,
@@ -514,7 +595,27 @@ async def load_case_context(
         "shipments": shipments,
         "messages": messages,
         "refunds": refunds,
+        "payments": payments,
+        "loyalty_entries": loyalty_entries,
+        "fulfillments": fulfillments,
     }
+
+
+def _format_item_summary(it: Mapping[str, Any]) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "item_id": it.get("ItemId"),
+        "sku": it.get("Sku"),
+        "title": truncate_text(it.get("Title"), 120),
+        "variant": truncate_text(it.get("Variant"), 64),
+        "quantity": it.get("Quantity"),
+        "packed_quantity": it.get("PackedQuantity"),
+        "unit_price_cents": it.get("UnitPriceCents"),
+    }
+    sku = str(it.get("Sku") or "").strip()
+    product = PRODUCTS_BY_SKU.get(sku)
+    if product is not None and product.alt_variants:
+        entry["available_alt_variants"] = list(product.alt_variants)
+    return entry
 
 
 def _format_case_summary(ctx: Mapping[str, Any]) -> str:
@@ -552,16 +653,7 @@ def _format_case_summary(ctx: Mapping[str, Any]) -> str:
         }
         if order
         else None,
-        "items": [
-            {
-                "sku": it.get("Sku"),
-                "title": truncate_text(it.get("Title"), 120),
-                "variant": truncate_text(it.get("Variant"), 64),
-                "quantity": it.get("Quantity"),
-                "unit_price_cents": it.get("UnitPriceCents"),
-            }
-            for it in ctx.get("items", [])[:15]
-        ],
+        "items": [_format_item_summary(it) for it in ctx.get("items", [])[:15]],
         "shipment_events": [
             {
                 "status": ev.get("Status"),
@@ -587,6 +679,41 @@ def _format_case_summary(ctx: Mapping[str, Any]) -> str:
                 "status": ref.get("Status"),
             }
             for ref in ctx.get("refunds", [])[:10]
+        ],
+        "payments": [
+            {
+                "payment_id": pay.get("PaymentId"),
+                "kind": pay.get("Kind"),
+                "amount_cents": pay.get("AmountCents"),
+                "currency": pay.get("Currency") or "USD",
+                "status": pay.get("Status"),
+                "created_at": pay.get("CreatedAt"),
+            }
+            for pay in ctx.get("payments", [])[:20]
+        ],
+        "loyalty_entries": [
+            {
+                "entry_id": ent.get("EntryId"),
+                "order_id": ent.get("OrderId"),
+                "kind": ent.get("Kind"),
+                "points": ent.get("Points"),
+                "note": truncate_text(ent.get("Note"), 160),
+                "created_at": ent.get("CreatedAt"),
+            }
+            for ent in ctx.get("loyalty_entries", [])[:20]
+        ],
+        "fulfillments": [
+            {
+                "fulfillment_id": ful.get("FulfillmentId"),
+                "item_id": ful.get("ItemId"),
+                "ticket_id": ful.get("TicketId"),
+                "kind": ful.get("Kind"),
+                "sku": ful.get("Sku"),
+                "variant": truncate_text(ful.get("Variant"), 64),
+                "status": ful.get("Status"),
+                "created_at": ful.get("CreatedAt"),
+            }
+            for ful in ctx.get("fulfillments", [])[:20]
         ],
     }
     return json.dumps(payload, separators=(",", ":"), default=str)
@@ -622,6 +749,8 @@ _SPECIALIST_SCHEMA: dict[str, Any] = {
         },
         "reply": {"type": "STRING"},
         "refund_amount_cents": {"type": "INTEGER"},
+        "item_id": {"type": "STRING"},
+        "exchange_variant": {"type": "STRING"},
         "cited_facts": {
             "type": "ARRAY",
             "items": {"type": "STRING"},
@@ -652,7 +781,8 @@ async def _run_triage(
     )
     prompt = (
         "Classify the support ticket below and return JSON only.\n"
-        "- route_to: one of shipping, returns, refund, billing, needs-human, resolve.\n"
+        "- route_to: one of shipping, returns, refund, billing, loyalty, needs-human, resolve "
+        "(route loyalty points and tier questions to loyalty).\n"
         "- priority: one of low, normal, high, urgent.\n"
         "- reply: concise helpful customer reply (max 600 chars).\n"
         "- internal_note: concise routing reason for the next specialist (max 300 chars).\n"
@@ -713,7 +843,7 @@ async def _run_triage(
 
     handoff_id: str | None = None
     target_agent: str | None = None
-    if route_to in {"shipping", "returns", "refund", "billing"}:
+    if route_to in _TRIAGE_HANDOFF_ROUTES:
         target_agent = f"{route_to}-{short_ticket_id(claim.ticket_id)}"
         await mcp.update_row(
             turn_id,
@@ -824,6 +954,272 @@ def _validate_refund_amount(
     return requested, False, False
 
 
+def _parse_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    raw = _FRAC_SECONDS_RE.sub(r"\1", raw)
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _item_quantity(item: Mapping[str, Any]) -> int:
+    return _safe_int(item.get("Quantity"), default=1) or 1
+
+
+def _is_short_packed(item: Mapping[str, Any]) -> bool:
+    packed_raw = item.get("PackedQuantity")
+    if packed_raw is None or isinstance(packed_raw, bool):
+        return False
+    qty = _item_quantity(item)
+    return _safe_int(packed_raw, default=qty) < qty
+
+
+def _resolve_order_item(
+    items: list[Mapping[str, Any]],
+    raw_item_id: Any,
+    *,
+    role: str,
+) -> dict[str, Any] | None:
+    target = str(raw_item_id or "").strip()
+    if target:
+        for it in items:
+            if str(it.get("ItemId") or "").strip() == target:
+                return dict(it)
+        for it in items:
+            if str(it.get("Sku") or "").strip() == target:
+                return dict(it)
+        return None
+    if role == "shipping":
+        short_items = [it for it in items if _is_short_packed(it)]
+        if len(short_items) == 1:
+            return dict(short_items[0])
+    if len(items) == 1:
+        return dict(items[0])
+    return None
+
+
+def _check_delivered_within_window(order: Mapping[str, Any] | None, ref_now: datetime) -> str | None:
+    if order is None:
+        return "order not found"
+    if str(order.get("Status") or "").strip().upper() != "DELIVERED":
+        return "order is not delivered"
+    delivered_at = _parse_timestamp(order.get("DeliveredAt"))
+    if delivered_at is None:
+        return "missing delivery timestamp"
+    if ref_now - delivered_at > timedelta(days=_POLICY_RETURN_WINDOW_DAYS):
+        return f"outside {_POLICY_RETURN_WINDOW_DAYS}-day delivery window"
+    return None
+
+
+def _has_existing_replacement(fulfillments: list[Mapping[str, Any]], item_id: str) -> bool:
+    if not item_id:
+        return False
+    return any(
+        str(ful.get("Kind") or "").strip().upper() in _REPLACEMENT_FULFILLMENT_KINDS
+        and str(ful.get("ItemId") or "").strip() == item_id
+        for ful in fulfillments
+    )
+
+
+def validate_action(
+    role: str,
+    action: str,
+    ctx: Mapping[str, Any],
+    args: Mapping[str, Any] | None = None,
+    *,
+    now: datetime | None = None,
+) -> ActionDecision:
+    """Validate a specialist's proposed action against store policy and scoped case records."""
+    norm_role = str(role or "").strip().lower()
+    norm_action = str(action or "").strip().lower()
+    payload = args if isinstance(args, Mapping) else {}
+    ref_now = _parse_timestamp(now) if now is not None else None
+    if ref_now is None:
+        ref_now = datetime.now(UTC)
+
+    def _reject(reason: str, **extra: Any) -> ActionDecision:
+        return ActionDecision(
+            effective_action="escalate_human",
+            rejected_action=norm_action,
+            rejected_reason=reason,
+            **extra,
+        )
+
+    if norm_action not in _VALID_RESOLUTION_ACTIONS:
+        reason = f"unknown action {norm_action!r}" if norm_action else "missing action"
+        return ActionDecision(
+            effective_action="escalate_human",
+            coerced_action=True,
+            rejected_reason=reason,
+        )
+
+    if norm_action in {"reply_and_resolve", "follow_up", "escalate_human"}:
+        return ActionDecision(effective_action=norm_action)
+
+    ticket = ctx.get("ticket") or {}
+    order = ctx.get("order")
+    items: list[Mapping[str, Any]] = list(ctx.get("items") or [])
+    refunds: list[dict[str, Any]] = list(ctx.get("refunds") or [])
+    payments: list[Mapping[str, Any]] = list(ctx.get("payments") or [])
+    loyalty_entries: list[Mapping[str, Any]] = list(ctx.get("loyalty_entries") or [])
+    fulfillments: list[Mapping[str, Any]] = list(ctx.get("fulfillments") or [])
+    customer_id = str(ticket.get("CustomerId") or "")
+    order_id = str(ticket.get("OrderId") or "") or (
+        str(order.get("OrderId") or "") if isinstance(order, Mapping) else ""
+    )
+
+    if norm_action == "issue_refund":
+        if not isinstance(order, Mapping):
+            return _reject("order not found", refund_invalid=True)
+        order_amount_cents = max(0, _safe_int(order.get("AmountCents")))
+        max_refundable_cents = max(0, order_amount_cents - _compute_existing_refund_cents(refunds))
+        refund_cents, refund_clamped, refund_invalid = _validate_refund_amount(
+            action="issue_refund",
+            raw_amount=payload.get("refund_amount_cents"),
+            max_refundable_cents=max_refundable_cents,
+        )
+        if refund_invalid or refund_cents <= 0:
+            reason = (
+                "no refundable balance remaining"
+                if max_refundable_cents <= 0
+                else "invalid refund amount"
+            )
+            return _reject(reason, refund_invalid=True)
+        return ActionDecision(
+            effective_action="issue_refund",
+            refund_amount_cents=refund_cents,
+            refund_clamped=refund_clamped,
+        )
+
+    if norm_action == "send_replacement":
+        if norm_role not in {"shipping", "returns"}:
+            return _reject(f"role {norm_role!r} cannot send_replacement")
+        err = _check_delivered_within_window(order if isinstance(order, Mapping) else None, ref_now)
+        if err is not None:
+            return _reject(err)
+        item = _resolve_order_item(items, payload.get("item_id"), role=norm_role)
+        if item is None:
+            return _reject("could not identify order item")
+        item_id = str(item.get("ItemId") or "").strip()
+        if _has_existing_replacement(fulfillments, item_id):
+            return _reject("replacement or exchange already exists for item")
+        if norm_role == "shipping":
+            if not _is_short_packed(item):
+                return _reject("item packing record does not show a shortage")
+            return ActionDecision(
+                effective_action="send_replacement",
+                item=item,
+                include_return_label=False,
+            )
+        unit_price_cents = _safe_int(item.get("UnitPriceCents"), default=-1)
+        if unit_price_cents < 0:
+            return _reject("missing item unit price")
+        if unit_price_cents > _POLICY_MAX_ITEM_PRICE_CENTS:
+            return _reject("item exceeds $200 price limit")
+        return ActionDecision(
+            effective_action="send_replacement",
+            item=item,
+            include_return_label=True,
+        )
+
+    if norm_action == "exchange_item":
+        if norm_role != "returns":
+            return _reject(f"role {norm_role!r} cannot exchange_item")
+        err = _check_delivered_within_window(order if isinstance(order, Mapping) else None, ref_now)
+        if err is not None:
+            return _reject(err)
+        item = _resolve_order_item(items, payload.get("item_id"), role=norm_role)
+        if item is None:
+            return _reject("could not identify order item")
+        item_id = str(item.get("ItemId") or "").strip()
+        if _has_existing_replacement(fulfillments, item_id):
+            return _reject("replacement or exchange already exists for item")
+        unit_price_cents = _safe_int(item.get("UnitPriceCents"), default=-1)
+        if unit_price_cents < 0:
+            return _reject("missing item unit price")
+        if unit_price_cents > _POLICY_MAX_ITEM_PRICE_CENTS:
+            return _reject("item exceeds $200 price limit")
+        requested_variant = str(payload.get("exchange_variant") or "").strip()
+        if not requested_variant:
+            return _reject("missing exchange_variant")
+        sku = str(item.get("Sku") or "").strip()
+        product = PRODUCTS_BY_SKU.get(sku)
+        alt_variants = product.alt_variants if product is not None else ()
+        matched_variant = next(
+            (v for v in alt_variants if v.strip().lower() == requested_variant.lower()),
+            None,
+        )
+        if matched_variant is None:
+            return _reject("requested variant is not offered for item")
+        current_variant = str(item.get("Variant") or "").strip()
+        if matched_variant.strip().lower() == current_variant.lower():
+            return _reject("requested variant matches current variant")
+        return ActionDecision(
+            effective_action="exchange_item",
+            item=item,
+            target_variant=matched_variant,
+            include_return_label=True,
+        )
+
+    if norm_action == "void_duplicate_hold":
+        if norm_role != "billing":
+            return _reject(f"role {norm_role!r} cannot void_duplicate_hold")
+        if not isinstance(order, Mapping):
+            return _reject("order not found")
+        order_payments = [
+            pay
+            for pay in payments
+            if not (order_id and pay.get("OrderId") and str(pay.get("OrderId")) != order_id)
+        ]
+        captured_amounts = {
+            _safe_int(pay.get("AmountCents"))
+            for pay in order_payments
+            if str(pay.get("Kind") or "").strip().upper() == "CHARGE"
+            and str(pay.get("Status") or "").strip().upper() == "CAPTURED"
+            and _safe_int(pay.get("AmountCents")) > 0
+        }
+        if not captured_amounts:
+            return _reject("no captured charge found on order")
+        for pay in order_payments:
+            kind = str(pay.get("Kind") or "").strip().upper()
+            status = str(pay.get("Status") or "").strip().upper()
+            amt = _safe_int(pay.get("AmountCents"))
+            pid = str(pay.get("PaymentId") or "").strip()
+            if kind == "AUTH_HOLD" and status == "PENDING" and amt in captured_amounts and pid:
+                return ActionDecision(effective_action="void_duplicate_hold", payment_id=pid)
+        return _reject("no pending auth hold matching captured charge amount")
+
+    # credit_points
+    if norm_role != "loyalty":
+        return _reject(f"role {norm_role!r} cannot credit_points")
+    if not isinstance(order, Mapping) or not order_id:
+        return _reject("order not found")
+    if str(order.get("Status") or "").strip().upper() != "DELIVERED":
+        return _reject("order is not delivered")
+    if not customer_id or str(order.get("CustomerId") or "") != customer_id:
+        return _reject("order does not belong to customer")
+    if any(
+        str(ent.get("Kind") or "").strip().upper() == "EARN"
+        and str(ent.get("OrderId") or "") == order_id
+        for ent in loyalty_entries
+    ):
+        return _reject("loyalty points already posted for order")
+    points = max(0, _safe_int(order.get("AmountCents"))) // 100
+    if points <= 0:
+        return _reject("order amount yields zero loyalty points")
+    return ActionDecision(effective_action="credit_points", points=points)
+
+
 async def _run_specialist(
     *,
     claim: ClaimContext,
@@ -832,8 +1228,10 @@ async def _run_specialist(
     gemini: MeteredGemini,
     spec: AgentRoleSpec,
 ) -> TurnOutcome:
-    # Always inspect Refunds when an order is present so clamping has an exact remaining balance.
-    ctx = await load_case_context(mcp, turn_id, claim.ticket_id, include_refunds=True)
+    # Always inspect Refunds and scoped records so validation sees exact evidence.
+    ctx = await load_case_context(
+        mcp, turn_id, claim.ticket_id, include_refunds=True, include_records=True
+    )
     ticket = ctx["ticket"]
     order = ctx.get("order")
     customer_id = str(ticket.get("CustomerId") or "")
@@ -841,20 +1239,34 @@ async def _run_specialist(
     order_amount_cents = max(0, _safe_int(order.get("AmountCents"))) if order else 0
     existing_refund_cents = _compute_existing_refund_cents(ctx.get("refunds", []))
     max_refundable_cents = max(0, order_amount_cents - existing_refund_cents)
+    now = datetime.now(UTC)
 
     system_instruction = (
         f"You are {spec.display_name}, a support specialist at Solstice Supply. {spec.summary} "
-        "Rely strictly on the case records and prior refunds shown. Only choose issue_refund when "
-        "clearly supported by the evidence, and never exceed the remaining refundable balance. "
-        "When unsure or missing evidence, choose escalate_human."
+        "Rely strictly on the case records shown (order, items, shipment_events, existing_refunds, "
+        "payments, loyalty_entries, fulfillments). Every action is verified by code against the "
+        "records and policy below; when unsure or missing evidence, choose escalate_human.\n\n"
+        f"{STORE_POLICY}"
     )
     prompt = (
         "Handle the support ticket below and return JSON only.\n"
-        "- resolution_action: one of reply_and_resolve, issue_refund, escalate_human, follow_up.\n"
+        "- resolution_action: one of reply_and_resolve, issue_refund, send_replacement, "
+        "exchange_item, void_duplicate_hold, credit_points, escalate_human, follow_up.\n"
+        "  * send_replacement (shipping or returns): specify item_id of the item to replace.\n"
+        "  * exchange_item (returns): specify item_id and exchange_variant matching an entry in "
+        "the item's available_alt_variants.\n"
+        "  * void_duplicate_hold (billing): voids a PENDING AUTH_HOLD matching a CAPTURED charge.\n"
+        "  * credit_points (loyalty): credits amount_cents // 100 points for a delivered order "
+        "with no EARN entry.\n"
+        "  * issue_refund: set refund_amount_cents to the exact refund amount.\n"
         "- reply: clear, polite customer response (max 800 chars).\n"
         f"- refund_amount_cents: integer between 0 and {max_refundable_cents} "
         "(must be 0 unless resolution_action is issue_refund).\n"
+        "- item_id: optional ItemId (or Sku) for send_replacement or exchange_item.\n"
+        "- exchange_variant: optional target variant from available_alt_variants for "
+        "exchange_item.\n"
         "- cited_facts: up to 5 short factual citations from the case records.\n\n"
+        f"Current Date (UTC): {now.date().isoformat()}\n"
         f"Remaining Refundable Cents: {max_refundable_cents}\n"
         f"Case Data:\n{_format_case_summary(ctx)}"
     )
@@ -866,27 +1278,25 @@ async def _run_specialist(
     data = result.data if isinstance(result.data, Mapping) else {}
 
     raw_action = str(data.get("resolution_action") or "").strip().lower()
-    coerced_action = raw_action not in _VALID_RESOLUTION_ACTIONS
-    action = raw_action if not coerced_action else "escalate_human"
+    decision = validate_action(spec.role, raw_action, ctx, data, now=now)
+    action = decision.effective_action
+    refund_cents = decision.refund_amount_cents
 
-    refund_cents, refund_clamped, refund_invalid = _validate_refund_amount(
-        action=action,
-        raw_amount=data.get("refund_amount_cents"),
-        max_refundable_cents=max_refundable_cents,
-    )
-    if action == "issue_refund" and (order is None or refund_invalid or refund_cents <= 0):
-        action = "escalate_human"
-        refund_cents = 0
-        refund_invalid = True
-
-    reply = truncate_text(data.get("reply"), 800) or (
-        "I have reviewed your case and escalated it to a support specialist for follow-up."
-        if action == "escalate_human"
-        else "Thank you for contacting Solstice Supply. We have updated your case."
-    )
+    if decision.rejected_action is not None or decision.coerced_action:
+        reply = _STANDARD_ESCALATION_REPLY
+    else:
+        reply = truncate_text(data.get("reply"), 800) or (
+            _STANDARD_ESCALATION_REPLY
+            if action == "escalate_human"
+            else "Thank you for contacting Solstice Supply. We have updated your case."
+        )
     cited_facts = sanitize_cited_facts(data.get("cited_facts"))
 
     refund_id: str | None = None
+    fulfillment_ids: list[str] = []
+    voided_payment_id: str | None = None
+    loyalty_entry_id: str | None = None
+
     if action == "issue_refund" and refund_cents > 0 and order is not None:
         refund_id = new_row_id("ref")
         await mcp.insert_row(
@@ -898,6 +1308,97 @@ async def _run_specialist(
                 "CustomerId": customer_id,
                 "AmountCents": refund_cents,
                 "Status": "PENDING_REVIEW",
+            },
+        )
+    elif action == "send_replacement" and decision.item is not None:
+        item = decision.item
+        base_ful = {
+            "OrderId": order_id,
+            "ItemId": truncate_text(item.get("ItemId"), 64),
+            "TicketId": claim.ticket_id,
+            "Sku": truncate_text(item.get("Sku"), 64),
+            "Variant": truncate_text(item.get("Variant"), 128),
+            "Status": "CREATED",
+        }
+        rep_id = new_row_id("ful")
+        await mcp.insert_row(
+            turn_id,
+            "Fulfillments",
+            {
+                **base_ful,
+                "FulfillmentId": rep_id,
+                "Kind": "REPLACEMENT",
+                "CreatedAt": dict(_COMMIT_TIMESTAMP_MARKER),
+            },
+        )
+        fulfillment_ids.append(rep_id)
+        if decision.include_return_label:
+            lbl_id = new_row_id("ful")
+            await mcp.insert_row(
+                turn_id,
+                "Fulfillments",
+                {
+                    **base_ful,
+                    "FulfillmentId": lbl_id,
+                    "Kind": "RETURN_LABEL",
+                    "CreatedAt": dict(_COMMIT_TIMESTAMP_MARKER),
+                },
+            )
+            fulfillment_ids.append(lbl_id)
+    elif action == "exchange_item" and decision.item is not None and decision.target_variant:
+        item = decision.item
+        base_ful = {
+            "OrderId": order_id,
+            "ItemId": truncate_text(item.get("ItemId"), 64),
+            "TicketId": claim.ticket_id,
+            "Sku": truncate_text(item.get("Sku"), 64),
+            "Status": "CREATED",
+        }
+        lbl_id = new_row_id("ful")
+        await mcp.insert_row(
+            turn_id,
+            "Fulfillments",
+            {
+                **base_ful,
+                "FulfillmentId": lbl_id,
+                "Kind": "RETURN_LABEL",
+                "Variant": truncate_text(item.get("Variant"), 128),
+                "CreatedAt": dict(_COMMIT_TIMESTAMP_MARKER),
+            },
+        )
+        ex_id = new_row_id("ful")
+        await mcp.insert_row(
+            turn_id,
+            "Fulfillments",
+            {
+                **base_ful,
+                "FulfillmentId": ex_id,
+                "Kind": "EXCHANGE",
+                "Variant": truncate_text(decision.target_variant, 128),
+                "CreatedAt": dict(_COMMIT_TIMESTAMP_MARKER),
+            },
+        )
+        fulfillment_ids.extend([lbl_id, ex_id])
+    elif action == "void_duplicate_hold" and decision.payment_id:
+        await mcp.update_row(
+            turn_id,
+            "Payments",
+            {"PaymentId": decision.payment_id, "Status": "VOIDED"},
+        )
+        voided_payment_id = decision.payment_id
+    elif action == "credit_points" and decision.points > 0:
+        loyalty_entry_id = new_row_id("loy")
+        await mcp.insert_row(
+            turn_id,
+            "LoyaltyLedger",
+            {
+                "EntryId": loyalty_entry_id,
+                "CustomerId": customer_id,
+                "OrderId": order_id,
+                "Kind": "EARN",
+                "Points": decision.points,
+                "Note": truncate_text(f"Credited delivered order {order_id}", 256),
+                "CreatedAt": dict(_COMMIT_TIMESTAMP_MARKER),
             },
         )
 
@@ -916,7 +1417,28 @@ async def _run_specialist(
         },
     )
 
-    if action in {"reply_and_resolve", "issue_refund"}:
+    if decision.rejected_action is not None or decision.coerced_action:
+        internal_body = (
+            f"Escalated: {decision.rejected_action} rejected ({decision.rejected_reason})"
+            if decision.rejected_action is not None
+            else f"Escalated: unknown action {raw_action!r} coerced to escalate_human"
+        )
+        await mcp.insert_row(
+            turn_id,
+            "CaseMessages",
+            {
+                "MessageId": new_row_id("msg"),
+                "TicketId": claim.ticket_id,
+                "AuthorKind": "AGENT",
+                "AuthorId": claim.agent_id,
+                "AuthorName": spec.display_name,
+                "Visibility": "internal",
+                "Body": internal_body,
+                "CitedFacts": cited_facts,
+            },
+        )
+
+    if action in _RESOLVING_ACTIONS:
         await mcp.update_row(
             turn_id,
             "Tickets",
@@ -961,11 +1483,16 @@ async def _run_specialist(
         outcome=action,
         meta={
             "role": spec.role,
-            "coerced_action": coerced_action,
+            "coerced_action": decision.coerced_action,
+            "rejected_action": decision.rejected_action,
+            "rejected_reason": decision.rejected_reason,
             "refund_amount_cents": refund_cents,
-            "refund_clamped": refund_clamped,
-            "refund_invalid": refund_invalid,
+            "refund_clamped": decision.refund_clamped,
+            "refund_invalid": decision.refund_invalid,
             "refund_id": refund_id,
+            "fulfillment_ids": fulfillment_ids,
+            "voided_payment_id": voided_payment_id,
+            "loyalty_entry_id": loyalty_entry_id,
             "model": getattr(result, "model", DEFAULT_GEMINI_MODEL),
         },
     )

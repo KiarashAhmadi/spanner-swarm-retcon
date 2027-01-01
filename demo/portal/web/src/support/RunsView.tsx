@@ -232,6 +232,10 @@ export function RunsView({ me, overview, runs, runsBudget, nowMs, onMutated, onE
               </div>
             )}
           </div>
+
+          <p className="sp-micro sp-muted sp-hero-note" data-testid="rush-auto-archive-note">
+            When a rush ends, its cases are archived. Turn on <strong>Include archived</strong> in the Inbox to see them.
+          </p>
         </section>
 
         <div className="sp-two-col">

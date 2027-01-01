@@ -8,7 +8,20 @@ import {
   formatUtc,
 } from './api';
 import { ProductArt } from './ProductArt';
-import type { CaseDetail, RefundRecord } from './types';
+import type {
+  CaseDetail,
+  FulfillmentRecord,
+  LoyaltyEntry,
+  PaymentRecord,
+  RefundRecord,
+} from './types';
+
+type BadgeTone = 'neutral' | 'primary' | 'secondary' | 'success' | 'warning' | 'error';
+
+interface StatusMeta {
+  label: string;
+  tone: BadgeTone;
+}
 
 interface OrderInspectorProps {
   detail: CaseDetail;
@@ -18,10 +31,7 @@ interface OrderInspectorProps {
   onCloseMobile?: () => void;
 }
 
-function refundStatusMeta(r: RefundRecord): {
-  label: string;
-  tone: 'neutral' | 'primary' | 'secondary' | 'success' | 'warning' | 'error';
-} {
+function refundStatusMeta(r: RefundRecord): StatusMeta {
   if (r.quarantined) {
     return { label: 'Under review (quarantined)', tone: 'error' };
   }
@@ -48,7 +58,93 @@ function refundStatusMeta(r: RefundRecord): {
   }
 }
 
-function workTone(status: string): 'neutral' | 'primary' | 'secondary' | 'success' | 'warning' | 'error' {
+function titleizeEnum(raw: string | null | undefined, fallback: string): string {
+  const s = (raw ?? '').trim();
+  if (!s) return fallback;
+  return s.replace(/_/g, ' ').toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
+}
+
+function formatPaymentKind(kind: string | null): string {
+  switch ((kind ?? '').toUpperCase()) {
+    case 'CHARGE':
+      return 'Charge';
+    case 'AUTH_HOLD':
+      return 'Auth hold';
+    default:
+      return titleizeEnum(kind, 'Payment');
+  }
+}
+
+function paymentStatusMeta(p: PaymentRecord): StatusMeta {
+  if (p.quarantined) {
+    return { label: 'Under review (quarantined)', tone: 'error' };
+  }
+  switch ((p.status ?? '').toUpperCase()) {
+    case 'CAPTURED':
+      return { label: 'CAPTURED', tone: 'success' };
+    case 'PENDING':
+      return { label: 'PENDING', tone: 'warning' };
+    case 'VOIDED':
+      return { label: 'VOIDED', tone: 'neutral' };
+    default:
+      return { label: (p.status ?? '').toUpperCase() || 'RECORDED', tone: 'neutral' };
+  }
+}
+
+function formatFulfillmentKind(kind: string | null): string {
+  switch ((kind ?? '').toUpperCase()) {
+    case 'REPLACEMENT':
+      return 'Replacement';
+    case 'RETURN_LABEL':
+      return 'Return label';
+    case 'EXCHANGE':
+      return 'Exchange';
+    default:
+      return titleizeEnum(kind, 'Fulfillment');
+  }
+}
+
+function fulfillmentStatusMeta(f: FulfillmentRecord): StatusMeta {
+  if (f.quarantined) {
+    return { label: 'Under review (quarantined)', tone: 'error' };
+  }
+  switch ((f.status ?? '').toUpperCase()) {
+    case 'CREATED':
+      return { label: 'Created', tone: 'primary' };
+    case 'SHIPPED':
+    case 'DELIVERED':
+    case 'COMPLETED':
+      return { label: titleizeEnum(f.status, 'Completed'), tone: 'success' };
+    case 'CANCELLED':
+    case 'CANCELED':
+      return { label: 'Cancelled', tone: 'neutral' };
+    case 'FAILED':
+      return { label: 'Failed', tone: 'error' };
+    default:
+      return { label: titleizeEnum(f.status, 'Recorded'), tone: 'neutral' };
+  }
+}
+
+function loyaltyKindMeta(entry: LoyaltyEntry): StatusMeta {
+  if (entry.quarantined) {
+    return { label: 'Under review (quarantined)', tone: 'error' };
+  }
+  switch ((entry.kind ?? '').toUpperCase()) {
+    case 'EARN':
+      return { label: 'Earn', tone: 'success' };
+    case 'ADJUST':
+      return { label: 'Adjust', tone: 'secondary' };
+    default:
+      return { label: titleizeEnum(entry.kind, 'Entry'), tone: 'neutral' };
+  }
+}
+
+function formatSignedPoints(points: number): string {
+  const sign = points > 0 ? '+' : '';
+  return `${sign}${points.toLocaleString('en-US')} pts`;
+}
+
+function workTone(status: string): BadgeTone {
   switch (status.toUpperCase()) {
     case 'COMPLETED':
       return 'success';
@@ -77,6 +173,9 @@ export function OrderInspector({
   onCloseMobile,
 }: OrderInspectorProps) {
   const { customer, order, items, shipment_events, refunds, related_cases, work_items } = detail;
+  const payments = detail.payments ?? [];
+  const fulfillments = detail.fulfillments ?? [];
+  const loyaltyEntries = detail.loyalty_entries ?? [];
   const isQuarantined = Boolean(detail.case.quarantined || detail.quarantine?.quarantined || customer?.quarantined);
   const incidentId = detail.case.incident_id ?? detail.quarantine?.incident_id ?? customer?.incident_id;
   const incUrl = dashboardIncidentUrl(dashboardUrl, databaseId, incidentId);
@@ -187,6 +286,18 @@ export function OrderInspector({
                   <div className="sp-micro sp-muted">
                     {[item.variant, item.sku].filter(Boolean).join(' · ')}
                   </div>
+                  {item.packed_quantity != null && item.packed_quantity < item.quantity && (
+                    <div className="sp-item-tags">
+                      <span
+                        className="badge badge--warning"
+                        data-testid={`item-packing-badge-${item.item_id}`}
+                      >
+                        {item.packed_quantity > 0
+                          ? `Packed ${item.packed_quantity}/${item.quantity}`
+                          : 'Not packed'}
+                      </span>
+                    </div>
+                  )}
                 </div>
                 <div className="sp-item-price tabular">
                   <div>{formatCurrency(item.unit_price_cents * item.quantity, item.currency ?? currency)}</div>
@@ -259,6 +370,191 @@ export function OrderInspector({
                   {r.quarantined ? (
                     refundIncUrl && (
                       <a className="sp-inline-link sp-micro" href={refundIncUrl} target="_blank" rel="noreferrer">
+                        Open incident
+                        <Icon name="open_in_new" size="sm" />
+                      </a>
+                    )
+                  ) : (
+                    stepUrl && (
+                      <a className="sp-inline-link sp-micro" href={stepUrl} target="_blank" rel="noreferrer">
+                        Open step in Retcon
+                        <Icon name="open_in_new" size="sm" />
+                      </a>
+                    )
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      {/* Payments */}
+      <section className="sp-insp-card" data-testid="inspector-payments">
+        <h3 className="sp-section-title">Payments</h3>
+        {payments.length === 0 ? (
+          <p className="sp-muted sp-small" style={{ marginBottom: 0 }}>No payment records on this order.</p>
+        ) : (
+          <ul className="sp-refund-list">
+            {payments.map((p) => {
+              const meta = paymentStatusMeta(p);
+              const stepUrl = dashboardStepUrl(dashboardUrl, databaseId, p.step_id);
+              const paymentIncUrl = dashboardIncidentUrl(dashboardUrl, databaseId, p.incident_id);
+              return (
+                <li
+                  key={p.payment_id}
+                  className="sp-refund-row"
+                  data-testid={p.quarantined ? `payment-quarantined-${p.payment_id}` : `payment-row-${p.payment_id}`}
+                >
+                  <div className="sp-refund-top">
+                    {p.quarantined ? (
+                      <span className="sp-small sp-muted">Restricted payment record</span>
+                    ) : (
+                      <span className="sp-record-lead">
+                        <strong className="tabular">{formatCurrency(p.amount_cents, p.currency ?? currency)}</strong>
+                        <span className="sp-micro sp-muted">{formatPaymentKind(p.kind)}</span>
+                      </span>
+                    )}
+                    <span className={`badge badge--${meta.tone} badge--dot`}>{meta.label}</span>
+                  </div>
+                  <div className="sp-refund-sub mono sp-micro sp-muted">
+                    <span>{p.payment_id}</span>
+                    {!p.quarantined && p.created_at && (
+                      <span className="tabular" title={formatUtc(p.created_at)}>
+                        {formatShortTime(p.created_at)}
+                      </span>
+                    )}
+                  </div>
+                  {p.quarantined ? (
+                    paymentIncUrl && (
+                      <a className="sp-inline-link sp-micro" href={paymentIncUrl} target="_blank" rel="noreferrer">
+                        Open incident
+                        <Icon name="open_in_new" size="sm" />
+                      </a>
+                    )
+                  ) : (
+                    stepUrl && (
+                      <a className="sp-inline-link sp-micro" href={stepUrl} target="_blank" rel="noreferrer">
+                        Open step in Retcon
+                        <Icon name="open_in_new" size="sm" />
+                      </a>
+                    )
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      {/* Fulfillments */}
+      <section className="sp-insp-card" data-testid="inspector-fulfillments">
+        <h3 className="sp-section-title">Fulfillments</h3>
+        {fulfillments.length === 0 ? (
+          <p className="sp-muted sp-small" style={{ marginBottom: 0 }}>No fulfillment records on this order.</p>
+        ) : (
+          <ul className="sp-refund-list">
+            {fulfillments.map((f) => {
+              const meta = fulfillmentStatusMeta(f);
+              const stepUrl = dashboardStepUrl(dashboardUrl, databaseId, f.step_id);
+              const fulfillmentIncUrl = dashboardIncidentUrl(dashboardUrl, databaseId, f.incident_id);
+              const detailText = [f.variant, f.sku].filter(Boolean).join(' · ');
+              return (
+                <li
+                  key={f.fulfillment_id}
+                  className="sp-refund-row"
+                  data-testid={
+                    f.quarantined ? `fulfillment-quarantined-${f.fulfillment_id}` : `fulfillment-row-${f.fulfillment_id}`
+                  }
+                >
+                  <div className="sp-refund-top">
+                    {f.quarantined ? (
+                      <span className="sp-small sp-muted">Restricted fulfillment record</span>
+                    ) : (
+                      <strong className="sp-small">{formatFulfillmentKind(f.kind)}</strong>
+                    )}
+                    <span className={`badge badge--${meta.tone} badge--dot`}>{meta.label}</span>
+                  </div>
+                  {!f.quarantined && detailText && (
+                    <div className="sp-micro sp-muted">{detailText}</div>
+                  )}
+                  <div className="sp-refund-sub mono sp-micro sp-muted">
+                    <span>{f.fulfillment_id}</span>
+                    {!f.quarantined && f.created_at && (
+                      <span className="tabular" title={formatUtc(f.created_at)}>
+                        {formatShortTime(f.created_at)}
+                      </span>
+                    )}
+                  </div>
+                  {f.quarantined ? (
+                    fulfillmentIncUrl && (
+                      <a className="sp-inline-link sp-micro" href={fulfillmentIncUrl} target="_blank" rel="noreferrer">
+                        Open incident
+                        <Icon name="open_in_new" size="sm" />
+                      </a>
+                    )
+                  ) : (
+                    stepUrl && (
+                      <a className="sp-inline-link sp-micro" href={stepUrl} target="_blank" rel="noreferrer">
+                        Open step in Retcon
+                        <Icon name="open_in_new" size="sm" />
+                      </a>
+                    )
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      {/* Loyalty ledger */}
+      <section className="sp-insp-card" data-testid="inspector-loyalty">
+        <h3 className="sp-section-title">Loyalty ledger</h3>
+        {loyaltyEntries.length === 0 ? (
+          <p className="sp-muted sp-small" style={{ marginBottom: 0 }}>No loyalty entries for this customer.</p>
+        ) : (
+          <ul className="sp-refund-list">
+            {loyaltyEntries.map((entry) => {
+              const meta = loyaltyKindMeta(entry);
+              const stepUrl = dashboardStepUrl(dashboardUrl, databaseId, entry.step_id);
+              const loyaltyIncUrl = dashboardIncidentUrl(dashboardUrl, databaseId, entry.incident_id);
+              const noteText =
+                entry.note && entry.order_id && entry.note.includes(entry.order_id)
+                  ? entry.note
+                  : [entry.note, entry.order_id].filter(Boolean).join(' · ');
+              return (
+                <li
+                  key={entry.entry_id}
+                  className="sp-refund-row"
+                  data-testid={
+                    entry.quarantined ? `loyalty-quarantined-${entry.entry_id}` : `loyalty-row-${entry.entry_id}`
+                  }
+                >
+                  <div className="sp-refund-top">
+                    {entry.quarantined ? (
+                      <span className="sp-small sp-muted">Restricted loyalty record</span>
+                    ) : (
+                      <strong className="tabular">{formatSignedPoints(entry.points)}</strong>
+                    )}
+                    <span className={`badge badge--${meta.tone}${entry.quarantined ? ' badge--dot' : ''}`}>
+                      {meta.label}
+                    </span>
+                  </div>
+                  {!entry.quarantined && noteText && (
+                    <div className="sp-micro sp-muted">{noteText}</div>
+                  )}
+                  <div className="sp-refund-sub mono sp-micro sp-muted">
+                    <span>{entry.entry_id}</span>
+                    {!entry.quarantined && entry.created_at && (
+                      <span className="tabular" title={formatUtc(entry.created_at)}>
+                        {formatShortTime(entry.created_at)}
+                      </span>
+                    )}
+                  </div>
+                  {entry.quarantined ? (
+                    loyaltyIncUrl && (
+                      <a className="sp-inline-link sp-micro" href={loyaltyIncUrl} target="_blank" rel="noreferrer">
                         Open incident
                         <Icon name="open_in_new" size="sm" />
                       </a>

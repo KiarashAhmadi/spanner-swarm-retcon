@@ -125,6 +125,7 @@ export interface OrderItem {
   title: string;
   variant: string | null;
   quantity: number;
+  packed_quantity?: number | null;
   unit_price_cents: number;
   currency: string | null;
   image_slug: string | null;
@@ -183,6 +184,48 @@ export interface RefundRecord {
   status: string;
   step_id: string | null;
   incident_id?: string | null;
+  quarantined: boolean;
+}
+
+export interface PaymentRecord {
+  payment_id: string;
+  order_id: string;
+  customer_id: string | null;
+  kind: string | null;
+  amount_cents: number;
+  currency: string | null;
+  status: string;
+  created_at: string | null;
+  step_id: string | null;
+  incident_id: string | null;
+  quarantined: boolean;
+}
+
+export interface LoyaltyEntry {
+  entry_id: string;
+  customer_id: string;
+  order_id: string | null;
+  kind: string | null;
+  points: number;
+  note: string | null;
+  created_at: string | null;
+  step_id: string | null;
+  incident_id: string | null;
+  quarantined: boolean;
+}
+
+export interface FulfillmentRecord {
+  fulfillment_id: string;
+  order_id: string;
+  item_id: string | null;
+  ticket_id: string | null;
+  kind: string | null;
+  sku: string | null;
+  variant: string | null;
+  status: string;
+  created_at: string | null;
+  step_id: string | null;
+  incident_id: string | null;
   quarantined: boolean;
 }
 
@@ -255,6 +298,9 @@ export interface CaseDetail {
   shipment_events: ShipmentEvent[];
   messages: CaseMessage[];
   refunds: RefundRecord[];
+  payments: PaymentRecord[];
+  loyalty_entries: LoyaltyEntry[];
+  fulfillments: FulfillmentRecord[];
   related_cases: CaseSummary[];
   work_items: WorkItemRecord[];
   control: CaseControl | null;

@@ -99,6 +99,7 @@ TERMINAL_WORK_STATUSES = frozenset(
     {"COMPLETED", "FAILED", "CANCELLED", "QUARANTINED", "THROTTLED", "STOPPED"}
 )
 IN_FLIGHT_WORK_STATUSES = frozenset({"CLAIMED", "COMMITTING", "PAUSED"})
+_HUMAN_HELD_STATES = frozenset({"TAKING_OVER", "HUMAN_OWNED"})
 ORDINARY_ROLES = frozenset(
     {"triage", "shipping", "returns", "refund", "billing", "loyalty", "escalation"}
 )
@@ -227,6 +228,12 @@ def _build_seed_batches_from_inputs(
     for row in fixtures["shipment_events"]:
         if row["OrderId"] in want_orders:
             catalog_rows.append(("ShipmentEvents", [row["EventId"]], _encode_wire_row(row)))
+    for row in fixtures.get("payments", ()):
+        if row["OrderId"] in want_orders:
+            catalog_rows.append(("Payments", [row["PaymentId"]], _encode_wire_row(row)))
+    for row in fixtures.get("loyalty_entries", ()):
+        if row["OrderId"] in want_orders:
+            catalog_rows.append(("LoyaltyLedger", [row["EntryId"]], _encode_wire_row(row)))
 
     max_bytes = int(inputs.get("max_state_bytes") or DEFAULT_SEED_MAX_STATE_BYTES)
     catalog_batches = _split_catalog_inserts(catalog_rows, max_state_bytes=max_bytes)
@@ -1068,6 +1075,12 @@ class _RushWaveHandler(_BaseOpHandler):
             for ev in b["shipment_events"]:
                 mcp.insert_row(turn_id, "ShipmentEvents", _encode_wire_row(ev))
                 expected.append(("ShipmentEvents", encode_row_key([ev["EventId"]]), "INSERT"))
+            for pay in b.get("payments", []):
+                mcp.insert_row(turn_id, "Payments", _encode_wire_row(pay))
+                expected.append(("Payments", encode_row_key([pay["PaymentId"]]), "INSERT"))
+            for loy in b.get("loyalty_entries", []):
+                mcp.insert_row(turn_id, "LoyaltyLedger", _encode_wire_row(loy))
+                expected.append(("LoyaltyLedger", encode_row_key([loy["EntryId"]]), "INSERT"))
             t_row = _encode_wire_row(b["ticket"], commit_ts_cols=("UpdatedAt",))
             tid = str(b["ticket"]["TicketId"])
             mcp.insert_row(turn_id, "Tickets", t_row)
@@ -2848,6 +2861,8 @@ class PortalStore:
             row = self._get_run_row(txn, run_id)
             if row is None:
                 raise NotFoundError(f"Run {run_id!r} not found")
+            mode = str(row[1])
+            old_status = str(row[2])
             now = _db_now(txn)
             w_rows = list(
                 txn.execute_sql(
@@ -2894,6 +2909,25 @@ class PortalStore:
                 summary=f"Run {run_id} -> {new_status} (cancelled {len(queued_ids)} queued)",
                 meta={"actor": actor, "in_flight": in_flight},
             )
+            auto_archived = (
+                old_status in {"RUNNING", "DRAINING"}
+                and mode == "rush"
+                and new_status == "STOPPED"
+            )
+            if auto_archived:
+                changed, kept = self._set_run_archived_in_txn(
+                    txn, run_id, archived=True, keep_human_held=True
+                )
+                _insert_activity_in_txn(
+                    txn,
+                    kind="RUN_ARCHIVED",
+                    run_id=run_id,
+                    summary=(
+                        f"Rush {run_id} archived automatically "
+                        f"({changed} cases, {kept} kept for their human owners)"
+                    ),
+                    meta={"auto": True, "actor": actor, "changed": changed, "kept": kept},
+                )
             wc = _empty_work_counts()
             for _, st in w_rows:
                 bucket = "cancelled" if str(st) == "QUEUED" else str(st).lower()
@@ -2903,9 +2937,42 @@ class PortalStore:
             run_dict["status"] = new_status
             run_dict["stopped_at"] = _ts_iso(stopped_at)
             run_dict["updated_at"] = _ts_iso(now)
+            if auto_archived:
+                run_dict["archived"] = True
             return {"run": run_dict, "cancelled_count": len(queued_ids)}
 
         return self.db.run_in_transaction(_txn)
+
+    def _set_run_archived_in_txn(
+        self, txn: Any, run_id: str, *, archived: bool, keep_human_held: bool
+    ) -> tuple[int, int]:
+        """Set Archived on the run and its cases. Returns (changed, kept)."""
+        flag = bool(archived)
+        txn.update(
+            "portal.Runs",
+            columns=["RunId", "Archived", "UpdatedAt"],
+            values=[[run_id, flag, spanner.COMMIT_TIMESTAMP]],
+        )
+        cc_rows = list(
+            txn.execute_sql(
+                "SELECT TicketId, ControlState FROM portal.CaseControl WHERE RunId = @rid",
+                params={"rid": run_id},
+                param_types={"rid": param_types.STRING},
+            )
+        )
+        changed = 0
+        kept = 0
+        for tid, state in cc_rows:
+            if keep_human_held and str(state) in _HUMAN_HELD_STATES:
+                kept += 1
+                continue
+            txn.update(
+                "portal.CaseControl",
+                columns=["TicketId", "Archived", "UpdatedAt"],
+                values=[[tid, flag, spanner.COMMIT_TIMESTAMP]],
+            )
+            changed += 1
+        return changed, kept
 
     def archive_run(
         self, run_id: str, *, actor: str = "supervisor", archived: bool = True
@@ -2916,24 +2983,9 @@ class PortalStore:
             row = self._get_run_row(txn, run_id)
             if row is None:
                 raise NotFoundError(f"Run {run_id!r} not found")
-            txn.update(
-                "portal.Runs",
-                columns=["RunId", "Archived", "UpdatedAt"],
-                values=[[run_id, bool(archived), spanner.COMMIT_TIMESTAMP]],
+            self._set_run_archived_in_txn(
+                txn, run_id, archived=bool(archived), keep_human_held=False
             )
-            cc_rows = list(
-                txn.execute_sql(
-                    "SELECT TicketId FROM portal.CaseControl WHERE RunId = @rid",
-                    params={"rid": run_id},
-                    param_types={"rid": param_types.STRING},
-                )
-            )
-            for (tid,) in cc_rows:
-                txn.update(
-                    "portal.CaseControl",
-                    columns=["TicketId", "Archived", "UpdatedAt"],
-                    values=[[tid, bool(archived), spanner.COMMIT_TIMESTAMP]],
-                )
             wc = self._work_counts_by_run(txn, [run_id]).get(run_id, _empty_work_counts())
             run_dict = _row_to_run(row, wc)
             run_dict["archived"] = bool(archived)
@@ -3521,8 +3573,6 @@ class PortalStore:
         clamped_limit = max(1, min(200, int(limit)))
         offset = int(cursor) if cursor and cursor.isdigit() else 0
         norm_queue = (queue or "all").strip().lower().replace("_", "-")
-        if norm_queue == "needs-me":
-            norm_queue = "needs-human"
         norm_search = (search or "").strip().lower()
 
         where_clauses: list[str] = ["TRUE"]
@@ -3704,7 +3754,8 @@ class PortalStore:
                 order_items_rows = list(
                     snap.execute_sql(
                         "SELECT OrderId, ItemId, Sku, Title, Variant, Quantity, UnitPriceCents, "
-                        "Currency, ImageSlug FROM OrderItems WHERE OrderId = @oid ORDER BY ItemId",
+                        "Currency, ImageSlug, PackedQuantity "
+                        "FROM OrderItems WHERE OrderId = @oid ORDER BY ItemId",
                         params={"oid": oid},
                         param_types={"oid": param_types.STRING},
                     )
@@ -3750,6 +3801,43 @@ class PortalStore:
                     )
                 )
 
+            payment_rows: list[Any] = []
+            fulfillment_rows: list[Any] = []
+            if oid:
+                payment_rows = list(
+                    snap.execute_sql(
+                        "SELECT PaymentId, OrderId, CustomerId, Kind, AmountCents, Currency, "
+                        "Status, CreatedAt, RetconStepId "
+                        "FROM Payments@{FORCE_INDEX=PaymentsByOrder} "
+                        "WHERE OrderId = @oid ORDER BY CreatedAt ASC, PaymentId ASC",
+                        params={"oid": oid},
+                        param_types={"oid": param_types.STRING},
+                    )
+                )
+                fulfillment_rows = list(
+                    snap.execute_sql(
+                        "SELECT FulfillmentId, OrderId, ItemId, TicketId, Kind, Sku, Variant, "
+                        "Status, COALESCE(CreatedAt, RetconCommitTs) AS EffTs, RetconStepId "
+                        "FROM Fulfillments@{FORCE_INDEX=FulfillmentsByOrder} "
+                        "WHERE OrderId = @oid ORDER BY EffTs ASC, FulfillmentId ASC",
+                        params={"oid": oid},
+                        param_types={"oid": param_types.STRING},
+                    )
+                )
+
+            loyalty_rows: list[Any] = []
+            if cid:
+                loyalty_rows = list(
+                    snap.execute_sql(
+                        "SELECT EntryId, CustomerId, OrderId, Kind, Points, Note, "
+                        "COALESCE(CreatedAt, RetconCommitTs) AS EffTs, RetconStepId "
+                        "FROM LoyaltyLedger@{FORCE_INDEX=LoyaltyLedgerByCustomer} "
+                        "WHERE CustomerId = @cid ORDER BY EffTs ASC, EntryId ASC",
+                        params={"cid": cid},
+                        param_types={"cid": param_types.STRING},
+                    )
+                )
+
             cc_rows = list(
                 snap.execute_sql(
                     "SELECT TicketId, RunId, Version, ControlState, ActiveWorkId, AssignedHuman, "
@@ -3784,7 +3872,8 @@ class PortalStore:
                     )
                 )
 
-            # Active quarantine lookup for ticket, customer, messages, refunds, related tickets.
+            # Active quarantine lookup for ticket, customer, messages, refunds,
+            # payments, loyalty ledger, fulfillments, and related tickets.
             pairs: list[tuple[str, str]] = [("Tickets", encode_row_key([ticket_id]))]
             if cid:
                 pairs.append(("Customers", encode_row_key([cid])))
@@ -3792,6 +3881,12 @@ class PortalStore:
                 pairs.append(("CaseMessages", encode_row_key([str(mr[0])])))
             for rr in refund_rows:
                 pairs.append(("Refunds", encode_row_key([str(rr[0])])))
+            for pr in payment_rows:
+                pairs.append(("Payments", encode_row_key([str(pr[0])])))
+            for lr in loyalty_rows:
+                pairs.append(("LoyaltyLedger", encode_row_key([str(lr[0])])))
+            for fr in fulfillment_rows:
+                pairs.append(("Fulfillments", encode_row_key([str(fr[0])])))
             for rel in related_rows:
                 pairs.append(("Tickets", encode_row_key([str(rel[0])])))
             quarantines = _load_active_quarantines(snap, pairs)
@@ -3867,6 +3962,7 @@ class PortalStore:
                 "title": ir[3],
                 "variant": ir[4],
                 "quantity": int(ir[5] or 1),
+                "packed_quantity": int(ir[9]) if ir[9] is not None else None,
                 "unit_price_cents": int(ir[6] or 0),
                 "currency": ir[7] or "USD",
                 "image_slug": ir[8],
@@ -3938,6 +4034,69 @@ class PortalStore:
                     "step_id": rr[5],
                     "incident_id": qr["incident_id"] if qr is not None else None,
                     "quarantined": qr is not None,
+                }
+            )
+
+        payments: list[dict[str, Any]] = []
+        for pr in payment_rows:
+            pid = str(pr[0])
+            qp = quarantines.get(("Payments", encode_row_key([pid])))
+            is_qp = qp is not None
+            payments.append(
+                {
+                    "payment_id": pid,
+                    "order_id": str(pr[1]),
+                    "customer_id": pr[2],
+                    "kind": None if is_qp else pr[3],
+                    "amount_cents": 0 if is_qp else int(pr[4] or 0),
+                    "currency": None if is_qp else (pr[5] or "USD"),
+                    "status": QUARANTINED_TIER_PLACEHOLDER if is_qp else str(pr[6] or ""),
+                    "created_at": None if is_qp else _ts_iso(pr[7]),
+                    "step_id": pr[8],
+                    "incident_id": qp["incident_id"] if qp is not None else None,
+                    "quarantined": is_qp,
+                }
+            )
+
+        loyalty_entries: list[dict[str, Any]] = []
+        for lr in loyalty_rows:
+            eid = str(lr[0])
+            ql = quarantines.get(("LoyaltyLedger", encode_row_key([eid])))
+            is_ql = ql is not None
+            loyalty_entries.append(
+                {
+                    "entry_id": eid,
+                    "customer_id": str(lr[1]),
+                    "order_id": lr[2],
+                    "kind": None if is_ql else lr[3],
+                    "points": 0 if is_ql else int(lr[4] or 0),
+                    "note": None if is_ql else lr[5],
+                    "created_at": None if is_ql else _ts_iso(lr[6]),
+                    "step_id": lr[7],
+                    "incident_id": ql["incident_id"] if ql is not None else None,
+                    "quarantined": is_ql,
+                }
+            )
+
+        fulfillments: list[dict[str, Any]] = []
+        for fr in fulfillment_rows:
+            fid = str(fr[0])
+            qf = quarantines.get(("Fulfillments", encode_row_key([fid])))
+            is_qf = qf is not None
+            fulfillments.append(
+                {
+                    "fulfillment_id": fid,
+                    "order_id": str(fr[1]),
+                    "item_id": fr[2],
+                    "ticket_id": fr[3],
+                    "kind": None if is_qf else fr[4],
+                    "sku": None if is_qf else fr[5],
+                    "variant": None if is_qf else fr[6],
+                    "status": QUARANTINED_TIER_PLACEHOLDER if is_qf else str(fr[7] or ""),
+                    "created_at": None if is_qf else _ts_iso(fr[8]),
+                    "step_id": fr[9],
+                    "incident_id": qf["incident_id"] if qf is not None else None,
+                    "quarantined": is_qf,
                 }
             )
 
@@ -4017,6 +4176,9 @@ class PortalStore:
             "shipment_events": shipment_events,
             "messages": messages,
             "refunds": refunds,
+            "payments": payments,
+            "loyalty_entries": loyalty_entries,
+            "fulfillments": fulfillments,
             "related_cases": related_cases,
             "work_items": [_row_to_work_item(wr) for wr in work_rows],
             "control": control,
@@ -4303,7 +4465,7 @@ class PortalStore:
                 i_rows = list(
                     snap.execute_sql(
                         "SELECT OrderId, ItemId, Sku, Title, Variant, Quantity, UnitPriceCents, "
-                        "Currency, ImageSlug FROM OrderItems "
+                        "Currency, ImageSlug, PackedQuantity FROM OrderItems "
                         "WHERE OrderId IN UNNEST(@oids) ORDER BY OrderId, ItemId",
                         params={"oids": oids},
                         param_types={"oids": param_types.Array(param_types.STRING)},
@@ -4318,6 +4480,7 @@ class PortalStore:
                             "title": ir[3],
                             "variant": ir[4],
                             "quantity": int(ir[5] or 1),
+                            "packed_quantity": int(ir[9]) if ir[9] is not None else None,
                             "unit_price_cents": int(ir[6] or 0),
                             "currency": ir[7] or "USD",
                             "image_slug": ir[8],
@@ -5598,6 +5761,25 @@ class PortalStore:
                             ]
                         ],
                     )
+                    if str(mode) == "rush" and new_st == "EXPIRED":
+                        changed, kept = self._set_run_archived_in_txn(
+                            txn, r_id, archived=True, keep_human_held=True
+                        )
+                        _insert_activity_in_txn(
+                            txn,
+                            kind="RUN_ARCHIVED",
+                            run_id=r_id,
+                            summary=(
+                                f"Rush {r_id} archived automatically "
+                                f"({changed} cases, {kept} kept for their human owners)"
+                            ),
+                            meta={
+                                "auto": True,
+                                "reason": "expired",
+                                "changed": changed,
+                                "kept": kept,
+                            },
+                        )
                     expired_runs += 1
                 elif status == "DRAINING" and in_flight == 0 and r_id not in unresolved_runs:
                     final_st = (
@@ -5608,6 +5790,25 @@ class PortalStore:
                         columns=["RunId", "Status", "StoppedAt", "UpdatedAt"],
                         values=[[r_id, final_st, now, spanner.COMMIT_TIMESTAMP]],
                     )
+                    if str(mode) == "rush":
+                        changed, kept = self._set_run_archived_in_txn(
+                            txn, r_id, archived=True, keep_human_held=True
+                        )
+                        _insert_activity_in_txn(
+                            txn,
+                            kind="RUN_ARCHIVED",
+                            run_id=r_id,
+                            summary=(
+                                f"Rush {r_id} archived automatically "
+                                f"({changed} cases, {kept} kept for their human owners)"
+                            ),
+                            meta={
+                                "auto": True,
+                                "reason": final_st.lower(),
+                                "changed": changed,
+                                "kept": kept,
+                            },
+                        )
                     completed_runs += 1
                 elif (
                     status == "RUNNING"

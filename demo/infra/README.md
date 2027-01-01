@@ -19,7 +19,7 @@ demo/infra/
   portal-dev.sh                   Maintainers' helper for a long-lived development stack (docs/maintaining.md)
   portal-deploy.sh                Full, preview, and incremental portal deployment wrapper
   portal-teardown.sh              Pause and destroy wrapper (with optional verified DB drop)
-  support-portal.example.yaml     Declarative manifest for the 10 portal tables + customer_links
+  support-portal.example.yaml     Declarative manifest for the 13 portal tables + customer_links
   support-swarm.example.yaml      Standalone support swarm manifest for the demo CLI
 ```
 
@@ -55,7 +55,7 @@ When pre-building with `--env` before `--skip-build`, export `CONTROLPLANE_IMAGE
 
 ## Declarative Manifests
 
-- **[support-portal.example.yaml](support-portal.example.yaml):** Used directly by `portal-deploy.sh`. Declares all 10 tracked portal tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory`, `OrderItems`, `ShipmentEvents`, `CaseMessages`, `WorkReceipts`) with `tracking: inline`, `policy: MVCC_RESTORE`, and `clean_view: true`; the `refund-velocity` preview guard; and the `customer_links` named query (`run_customer_links`, `max_rows: 200`).
+- **[support-portal.example.yaml](support-portal.example.yaml):** Used directly by `portal-deploy.sh`. Declares all 13 tracked portal tables (`Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory`, `OrderItems`, `ShipmentEvents`, `CaseMessages`, `WorkReceipts`, `Payments`, `LoyaltyLedger`, `Fulfillments`) with `tracking: inline`, `policy: MVCC_RESTORE`, and `clean_view: true`; the `refund-velocity` preview guard; and the `customer_links` named query (`run_customer_links`, `max_rows: 200`).
 - **[support-swarm.example.yaml](support-swarm.example.yaml):** Separate `support-swarm` database for [running just the agents](../../docs/demo-details.md#run-only-the-agents). Includes the `demo_customer_tier` and `demo_support_links` named queries used by the CLI. That workload seeds its own data and leaves it in place, so give it a database of its own, not the portal's.
 
 ## Isolated portal stacks

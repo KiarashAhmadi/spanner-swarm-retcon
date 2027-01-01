@@ -44,6 +44,8 @@ CREATE TABLE OrderItems (
   RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (OrderId, ItemId);
 
+ALTER TABLE OrderItems ADD COLUMN PackedQuantity INT64;  -- NULL means fully packed
+
 CREATE TABLE ShipmentEvents (
   EventId STRING(64) NOT NULL,
   OrderId STRING(64) NOT NULL,
@@ -82,6 +84,51 @@ CREATE TABLE WorkReceipts (
   RetconStepId STRING(36),
   RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
 ) PRIMARY KEY (WorkId);
+
+CREATE TABLE Payments (
+  PaymentId STRING(64) NOT NULL,
+  OrderId STRING(64) NOT NULL,
+  CustomerId STRING(64),
+  Kind STRING(16),  -- CHARGE | AUTH_HOLD
+  AmountCents INT64,
+  Currency STRING(8),
+  Status STRING(16),  -- CAPTURED | PENDING | VOIDED
+  CreatedAt TIMESTAMP,
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (PaymentId);
+
+CREATE INDEX PaymentsByOrder ON Payments(OrderId);
+
+CREATE TABLE LoyaltyLedger (
+  EntryId STRING(64) NOT NULL,
+  CustomerId STRING(64) NOT NULL,
+  OrderId STRING(64),
+  Kind STRING(16),  -- EARN | ADJUST
+  Points INT64,
+  Note STRING(256),
+  CreatedAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (EntryId);
+
+CREATE INDEX LoyaltyLedgerByCustomer ON LoyaltyLedger(CustomerId);
+
+CREATE TABLE Fulfillments (
+  FulfillmentId STRING(64) NOT NULL,
+  OrderId STRING(64) NOT NULL,
+  ItemId STRING(64),
+  TicketId STRING(64),
+  Kind STRING(24),  -- REPLACEMENT | RETURN_LABEL | EXCHANGE
+  Sku STRING(64),
+  Variant STRING(128),
+  Status STRING(24),  -- CREATED
+  CreatedAt TIMESTAMP OPTIONS (allow_commit_timestamp = true),
+  RetconStepId STRING(36),
+  RetconCommitTs TIMESTAMP OPTIONS (allow_commit_timestamp = true)
+) PRIMARY KEY (FulfillmentId);
+
+CREATE INDEX FulfillmentsByOrder ON Fulfillments(OrderId);
 
 -- ---------------------------------------------------------------------------
 -- 3. Additional indexes on Tickets

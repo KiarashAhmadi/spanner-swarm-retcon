@@ -1527,6 +1527,26 @@
   white-space: nowrap;
 }
 
+.sp-item-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.sp-item-tags .badge {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 10.5px;
+}
+
+.sp-record-lead {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .sp-item-price {
   text-align: right;
   font-size: 12.5px;
@@ -1812,7 +1832,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 24px;
+  gap: 16px 24px;
   flex-wrap: wrap;
   border: 1px solid var(--card-border);
   background:
@@ -1845,6 +1865,11 @@
   display: flex;
   align-items: center;
   gap: 12px;
+}
+
+.sp-hero-note {
+  flex: 1 0 100%;
+  margin: 0;
 }
 
 .sp-rush-launch {

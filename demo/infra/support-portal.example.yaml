@@ -56,6 +56,18 @@ databases:
         tracking: inline
         policy: MVCC_RESTORE
         clean_view: true
+      - name: Payments
+        tracking: inline
+        policy: MVCC_RESTORE
+        clean_view: true
+      - name: LoyaltyLedger
+        tracking: inline
+        policy: MVCC_RESTORE
+        clean_view: true
+      - name: Fulfillments
+        tracking: inline
+        policy: MVCC_RESTORE
+        clean_view: true
     guards:
       - name: refund-velocity
         sql: >-

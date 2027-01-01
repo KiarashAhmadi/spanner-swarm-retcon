@@ -13,7 +13,7 @@ from typing import Any
 
 STORE_NAME = "Solstice Supply"
 DEFAULT_CURRENCY = "USD"
-SEED_VERSION = "1"
+SEED_VERSION = "2"
 
 IMAGE_SLUGS: tuple[str, ...] = (
     "headphones",
@@ -46,22 +46,101 @@ class Product:
     unit_price_cents: int
     image_slug: str
     currency: str = DEFAULT_CURRENCY
+    alt_variants: tuple[str, ...] = ()
 
+
+POLICY_LIMIT_CENTS = 20000
 
 PRODUCTS: tuple[Product, ...] = (
-    Product("SOL-HP-01", "Aurelia ANC Headphones", "Matte Slate", 18900, "headphones"),
-    Product("SOL-KB-02", "Kestrel 75 Mechanical Keyboard", "Tactile / Chalk", 14500, "keyboard"),
-    Product("SOL-LM-03", "Halo Desk Lamp", "Brushed Brass", 7800, "lamp"),
-    Product("SOL-SP-04", "Lumen Portable Speaker", "Warm Sand", 11200, "speaker"),
-    Product("SOL-WT-05", "Meridian Chrono Watch", "40mm / Obsidian", 24000, "watch"),
-    Product("SOL-BP-06", "Drift Commuter Backpack", "22L / Pine", 12800, "backpack"),
-    Product("SOL-KT-07", "Cinder Pour-Over Kettle", "0.9L / Graphite", 8900, "kettle"),
-    Product("SOL-CM-08", "Prism Compact Instant Camera", "Frost White", 12000, "camera"),
-    Product("SOL-CG-09", "Flux 100W GaN Charger", "3-Port / Silver", 4500, "charger"),
-    Product("SOL-MN-10", "Vista 27 USB-C Monitor", "4K IPS / Charcoal", 39900, "monitor"),
+    Product(
+        "SOL-HP-01",
+        "Aurelia ANC Headphones",
+        "Matte Slate",
+        18900,
+        "headphones",
+        alt_variants=("Pearl White", "Deep Navy"),
+    ),
+    Product(
+        "SOL-KB-02",
+        "Kestrel 75 Mechanical Keyboard",
+        "Tactile / Chalk",
+        14500,
+        "keyboard",
+        alt_variants=("Linear / Carbon", "Silent / Sage"),
+    ),
+    Product(
+        "SOL-LM-03",
+        "Halo Desk Lamp",
+        "Brushed Brass",
+        7800,
+        "lamp",
+        alt_variants=("Matte Black", "Anodized Silver"),
+    ),
+    Product(
+        "SOL-SP-04",
+        "Lumen Portable Speaker",
+        "Warm Sand",
+        11200,
+        "speaker",
+        alt_variants=("Slate Blue", "Charcoal"),
+    ),
+    Product(
+        "SOL-WT-05",
+        "Meridian Chrono Watch",
+        "40mm / Obsidian",
+        24000,
+        "watch",
+        alt_variants=("40mm / Silver", "44mm / Titanium"),
+    ),
+    Product(
+        "SOL-BP-06",
+        "Drift Commuter Backpack",
+        "22L / Pine",
+        12800,
+        "backpack",
+        alt_variants=("22L / Charcoal", "28L / Sandstone"),
+    ),
+    Product(
+        "SOL-KT-07",
+        "Cinder Pour-Over Kettle",
+        "0.9L / Graphite",
+        8900,
+        "kettle",
+        alt_variants=("0.9L / Matte White", "0.9L / Copper"),
+    ),
+    Product(
+        "SOL-CM-08",
+        "Prism Compact Instant Camera",
+        "Frost White",
+        12000,
+        "camera",
+        alt_variants=("Midnight Black", "Terracotta"),
+    ),
+    Product(
+        "SOL-CG-09",
+        "Flux 100W GaN Charger",
+        "3-Port / Silver",
+        4500,
+        "charger",
+        alt_variants=("3-Port / Space Gray", "3-Port / White"),
+    ),
+    Product(
+        "SOL-MN-10",
+        "Vista 27 USB-C Monitor",
+        "4K IPS / Charcoal",
+        39900,
+        "monitor",
+        alt_variants=("4K IPS / Silver", "4K IPS / Matte White"),
+    ),
 )
 
 PRODUCTS_BY_SKU: dict[str, Product] = {p.sku: p for p in PRODUCTS}
+_IN_POLICY_PRODUCTS: tuple[Product, ...] = tuple(
+    p for p in PRODUCTS if p.unit_price_cents <= POLICY_LIMIT_CENTS
+)
+_OVER_LIMIT_PRODUCTS: tuple[Product, ...] = tuple(
+    p for p in PRODUCTS if p.unit_price_cents > POLICY_LIMIT_CENTS
+)
 
 CARRIERS: tuple[str, ...] = (
     "Nordic Parcel",
@@ -185,6 +264,113 @@ ISSUE_TEMPLATES: dict[str, dict[str, Any]] = {
             ),
         ),
     },
+}
+
+_PARTIAL_DELIVERY_MESSAGES: tuple[str, ...] = (
+    (
+        "The parcel for order {order_id} arrived sealed this afternoon, but the {missing_title} "
+        "from my packing slip is missing inside the box. Only {received_title} arrived — could "
+        "you send the missing item?"
+    ),
+    (
+        "I only received part of order {order_id}. The box contains {received_title}, yet "
+        "{missing_title} wasn't packed. Please help send the missing piece."
+    ),
+    (
+        "Opened my delivery for {order_id} and noticed {missing_title} is missing — only "
+        "{received_title} was inside. Can you send a replacement for the missing item?"
+    ),
+)
+
+_DUPLICATE_CHARGE_MESSAGES: tuple[str, ...] = (
+    (
+        "I checked my card statement this morning and see two identical charges of {amount} "
+        "for order {order_id}. Could you verify and reverse the extra one?"
+    ),
+    (
+        "Checkout briefly timed out when I placed {order_id}, and now I appear to have been "
+        "charged {amount} twice. Can you confirm and refund the duplicate charge?"
+    ),
+)
+
+_CARD_HOLD_MESSAGES: tuple[str, ...] = (
+    (
+        "I checked my card statement for order {order_id} and see a charge of {amount} plus an "
+        "extra pending hold of {amount}. Could you void the duplicate hold?"
+    ),
+    (
+        "After placing {order_id}, there is a posted charge of {amount} alongside a second "
+        "pending authorization for the same amount. Can you release the extra hold?"
+    ),
+)
+
+_DAMAGED_ITEM_MESSAGES: tuple[str, ...] = (
+    (
+        "Unfortunately the outer shipping carton for {order_id} was crushed on one corner "
+        "and the {item_title} inside has a visible dent. Can we arrange a replacement?"
+    ),
+    (
+        "Just unboxed {item_title} from order {order_id} and noticed a crack along the housing "
+        "right out of the box. Happy to return the damaged unit if you can send a prepaid label "
+        "and replacement."
+    ),
+    (
+        "The {item_title} from order {order_id} arrived damaged during delivery and won't power "
+        "on properly. Could you send a replacement?"
+    ),
+)
+
+_EXCHANGE_MESSAGES: tuple[str, ...] = (
+    (
+        "I love the quality of {item_title} ({item_variant}) from order {order_id}, but I picked "
+        "the wrong finish. It's unopened with original packaging — can I exchange it for "
+        "{target_variant}?"
+    ),
+    (
+        "Would it be possible to exchange {item_title} ({item_variant}) from order {order_id} "
+        "for the {target_variant} variant? I haven't used it and still have the original box."
+    ),
+    (
+        "Hoping to arrange a quick exchange on {order_id}: could I swap {item_title} "
+        "({item_variant}) for {target_variant} and get a return label started?"
+    ),
+)
+
+_POINTS_MISSING_MESSAGES: tuple[str, ...] = (
+    (
+        "My recent order {order_id} was delivered, but the reward points haven't appeared on my "
+        "account summary yet. Could you take a look?"
+    ),
+    (
+        "Checking in on order {order_id} — it has been delivered, yet I don't see the loyalty "
+        "points credited to my balance. Can you check?"
+    ),
+)
+
+_TIER_CLAIM_MESSAGES: tuple[str, ...] = (
+    (
+        "I expected my account to qualify for a member discount on {order_id} based on my "
+        "previous purchases this year. Can you confirm my current tier?"
+    ),
+    (
+        "Could you confirm my recorded loyalty tier and whether {order_id} was eligible for a "
+        "member discount?"
+    ),
+)
+
+_RUSH_SCENARIO_MESSAGES: dict[str, tuple[str, ...]] = {
+    "short_pick": _PARTIAL_DELIVERY_MESSAGES,
+    "packed_complete": _PARTIAL_DELIVERY_MESSAGES,
+    "double_capture": _DUPLICATE_CHARGE_MESSAGES,
+    "single_charge": _DUPLICATE_CHARGE_MESSAGES,
+    "card_hold": _CARD_HOLD_MESSAGES,
+    "damaged_in_policy": _DAMAGED_ITEM_MESSAGES,
+    "damaged_over_limit": _DAMAGED_ITEM_MESSAGES,
+    "exchange_in_window": _EXCHANGE_MESSAGES,
+    "exchange_out_of_window": _EXCHANGE_MESSAGES,
+    "points_missing": _POINTS_MISSING_MESSAGES,
+    "points_posted": _POINTS_MISSING_MESSAGES,
+    "tier_claim": _TIER_CLAIM_MESSAGES,
 }
 
 _FIRST_NAMES: tuple[str, ...] = (
@@ -351,13 +537,15 @@ def _build_shipment_events(
 
 
 def build_base_fixtures(now: datetime.datetime | None = None) -> dict[str, list[dict[str, Any]]]:
-    """Build 12 base customers/orders, line items, shipment events, and 4 resolved sample tickets."""
+    """Build 12 base customers/orders with items, events, payments, loyalty entries, and tickets."""
     base_now = (now or datetime.datetime.now(datetime.UTC)).astimezone(datetime.UTC)
 
     customers: list[dict[str, Any]] = []
     orders: list[dict[str, Any]] = []
     order_items: list[dict[str, Any]] = []
     shipment_events: list[dict[str, Any]] = []
+    payments: list[dict[str, Any]] = []
+    loyalty_entries: list[dict[str, Any]] = []
 
     base_specs: tuple[tuple[str, str, str, tuple[str, ...], str, int], ...] = (
         ("Elena", "Vance", "STANDARD", ("SOL-HP-01",), "DELIVERED", 6),
@@ -407,6 +595,7 @@ def build_base_fixtures(now: datetime.datetime | None = None) -> dict[str, list[
                     "Title": prod.title,
                     "Variant": prod.variant,
                     "Quantity": 1,
+                    "PackedQuantity": 1,
                     "UnitPriceCents": prod.unit_price_cents,
                     "Currency": prod.currency,
                     "ImageSlug": prod.image_slug,
@@ -438,6 +627,32 @@ def build_base_fixtures(now: datetime.datetime | None = None) -> dict[str, list[
                 hub_index=idx,
             )
         )
+
+        payments.append(
+            {
+                "PaymentId": f"pay-base-{1000 + idx}",
+                "OrderId": oid,
+                "CustomerId": cid,
+                "Kind": "CHARGE",
+                "AmountCents": total_cents,
+                "Currency": DEFAULT_CURRENCY,
+                "Status": "CAPTURED",
+                "CreatedAt": ordered_at,
+            }
+        )
+
+        if status == "DELIVERED" and delivered_at is not None:
+            loyalty_entries.append(
+                {
+                    "EntryId": f"loy-base-{1000 + idx}",
+                    "CustomerId": cid,
+                    "OrderId": oid,
+                    "Kind": "EARN",
+                    "Points": total_cents // 100,
+                    "Note": f"Order {oid} delivered",
+                    "CreatedAt": delivered_at,
+                }
+            )
 
     # 4 realistic already-resolved tickets so the idle desk feels alive without LLM calls.
     sample_tickets: list[dict[str, Any]] = [
@@ -604,8 +819,28 @@ def build_base_fixtures(now: datetime.datetime | None = None) -> dict[str, list[
         "orders": orders,
         "order_items": order_items,
         "shipment_events": shipment_events,
+        "payments": payments,
+        "loyalty_entries": loyalty_entries,
         "sample_tickets": sample_tickets,
     }
+
+
+def _select_rush_scenario(issue: str, bucket: int) -> str:
+    if issue == "partial_delivery":
+        return "short_pick" if bucket < 75 else "packed_complete"
+    if issue == "duplicate_charge":
+        if bucket < 45:
+            return "double_capture"
+        return "card_hold" if bucket < 80 else "single_charge"
+    if issue == "damaged_item":
+        return "damaged_in_policy" if bucket < 80 else "damaged_over_limit"
+    if issue == "exchange":
+        return "exchange_in_window" if bucket < 85 else "exchange_out_of_window"
+    if issue == "loyalty_dispute":
+        if bucket < 50:
+            return "points_missing"
+        return "points_posted" if bucket < 80 else "tier_claim"
+    return "late_delivery"
 
 
 def build_rush_case_bundle(
@@ -622,9 +857,18 @@ def build_rush_case_bundle(
     last = _LAST_NAMES[digest[1] % len(_LAST_NAMES)]
     issue = ISSUE_TYPES[digest[2] % len(ISSUE_TYPES)]
     carrier = CARRIERS[digest[3] % len(CARRIERS)]
-    prod1 = PRODUCTS[digest[4] % len(PRODUCTS)]
+    scenario = _select_rush_scenario(issue, digest[8] % 100)
+
+    if scenario in {"damaged_in_policy", "exchange_in_window", "exchange_out_of_window"}:
+        prod1 = _IN_POLICY_PRODUCTS[digest[4] % len(_IN_POLICY_PRODUCTS)]
+    elif scenario == "damaged_over_limit":
+        prod1 = _OVER_LIMIT_PRODUCTS[digest[4] % len(_OVER_LIMIT_PRODUCTS)]
+    else:
+        prod1 = PRODUCTS[digest[4] % len(PRODUCTS)]
+
     add_second = (digest[5] % 3) == 0 or issue == "partial_delivery"
-    prod2 = PRODUCTS[(digest[4] + 3) % len(PRODUCTS)] if add_second else None
+    prod2 = PRODUCTS[(PRODUCTS.index(prod1) + 3) % len(PRODUCTS)] if add_second else None
+    target_variant = prod1.alt_variants[digest[9] % len(prod1.alt_variants)]
 
     tag = f"{prefix}{seq:03d}"
     cid = f"cust-{tag}"
@@ -635,7 +879,10 @@ def build_rush_case_bundle(
     email = f"{first.lower()}.{last.lower()}.{tag}@example.test"
 
     order_status = "DELAYED" if issue == "late_delivery" else "DELIVERED"
-    ordered_at = base_now - datetime.timedelta(days=4 + (digest[6] % 5), hours=digest[7] % 12)
+    if scenario == "exchange_out_of_window":
+        ordered_at = base_now - datetime.timedelta(days=38 + (digest[6] % 10))
+    else:
+        ordered_at = base_now - datetime.timedelta(days=4 + (digest[6] % 5), hours=digest[7] % 12)
     delivered_at = ordered_at + datetime.timedelta(days=3) if order_status == "DELIVERED" else None
 
     items = [
@@ -646,6 +893,7 @@ def build_rush_case_bundle(
             "Title": prod1.title,
             "Variant": prod1.variant,
             "Quantity": 1,
+            "PackedQuantity": 1,
             "UnitPriceCents": prod1.unit_price_cents,
             "Currency": prod1.currency,
             "ImageSlug": prod1.image_slug,
@@ -661,12 +909,53 @@ def build_rush_case_bundle(
                 "Title": prod2.title,
                 "Variant": prod2.variant,
                 "Quantity": 1,
+                "PackedQuantity": 0 if scenario == "short_pick" else 1,
                 "UnitPriceCents": prod2.unit_price_cents,
                 "Currency": prod2.currency,
                 "ImageSlug": prod2.image_slug,
             }
         )
         total_cents += prod2.unit_price_cents
+
+    payments: list[dict[str, Any]] = [
+        {
+            "PaymentId": f"pay-{tag}-1",
+            "OrderId": oid,
+            "CustomerId": cid,
+            "Kind": "CHARGE",
+            "AmountCents": total_cents,
+            "Currency": DEFAULT_CURRENCY,
+            "Status": "CAPTURED",
+            "CreatedAt": ordered_at,
+        }
+    ]
+    if scenario in {"double_capture", "card_hold"}:
+        payments.append(
+            {
+                "PaymentId": f"pay-{tag}-2",
+                "OrderId": oid,
+                "CustomerId": cid,
+                "Kind": "CHARGE" if scenario == "double_capture" else "AUTH_HOLD",
+                "AmountCents": total_cents,
+                "Currency": DEFAULT_CURRENCY,
+                "Status": "CAPTURED" if scenario == "double_capture" else "PENDING",
+                "CreatedAt": ordered_at + datetime.timedelta(seconds=15),
+            }
+        )
+
+    loyalty_entries: list[dict[str, Any]] = []
+    if scenario in {"points_posted", "tier_claim"} and delivered_at is not None:
+        loyalty_entries.append(
+            {
+                "EntryId": f"loy-{tag}-1",
+                "CustomerId": cid,
+                "OrderId": oid,
+                "Kind": "EARN",
+                "Points": total_cents // 100,
+                "Note": f"Order {oid} delivered",
+                "CreatedAt": delivered_at,
+            }
+        )
 
     subject, body, priority, _queue = render_issue_defaults(
         issue,
@@ -677,6 +966,19 @@ def build_rush_case_bundle(
         item_title=prod1.title,
         variant_seed=tag,
     )
+    scenario_templates = _RUSH_SCENARIO_MESSAGES.get(scenario)
+    if scenario_templates:
+        chosen = scenario_templates[digest[10] % len(scenario_templates)]
+        body = chosen.format(
+            order_id=oid,
+            carrier=carrier,
+            amount=format_cents(total_cents, DEFAULT_CURRENCY),
+            item_title=prod1.title,
+            item_variant=prod1.variant,
+            target_variant=target_variant,
+            received_title=prod1.title,
+            missing_title=prod2.title if prod2 is not None else prod1.title,
+        )
     events = _build_shipment_events(
         event_prefix=f"evt-{tag}",
         order_id=oid,
@@ -708,6 +1010,8 @@ def build_rush_case_bundle(
         },
         "items": items,
         "shipment_events": events,
+        "payments": payments,
+        "loyalty_entries": loyalty_entries,
         "ticket": {
             "TicketId": tid,
             "CustomerId": cid,
@@ -734,4 +1038,5 @@ def build_rush_case_bundle(
             "CitedFacts": [],
         },
         "issue": issue,
+        "scenario": scenario,
     }

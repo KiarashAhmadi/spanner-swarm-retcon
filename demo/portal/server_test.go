@@ -768,7 +768,7 @@ func TestI13_ServerAllowlistAndHeaderStripping(t *testing.T) {
 		path   string
 	}{
 		{http.MethodGet, "/api/desk/overview"},
-		{http.MethodGet, "/api/desk/cases?queue=needs_me"},
+		{http.MethodGet, "/api/desk/cases?queue=needs-human"},
 		{http.MethodPost, "/api/desk/cases"},
 		{http.MethodGet, "/api/desk/cases/tkt-101"},
 		{http.MethodPost, "/api/desk/cases/tkt-101/take-over"},

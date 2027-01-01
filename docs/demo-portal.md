@@ -8,11 +8,11 @@ The portal database applies three DDL files in one create-database call, in this
 
 1. [0001_retcon_core.sql](../schema/migrations/0001_retcon_core.sql): Retcon core.
 2. [support_swarm.sql](../demo/schema/support_swarm.sql): `Customers`, `CustomerLinks`, `Tickets`, `Orders`, `Refunds`, `AgentMemory` (768-dimension `ARRAY<FLOAT32>` for exact KNN with `COSINE_DISTANCE`) and the `SupportGraph` property graph.
-3. [support_portal.sql](../demo/schema/support_portal.sql): four more tracked tables (`OrderItems`, `ShipmentEvents`, `CaseMessages`, `WorkReceipts`) and the untracked `portal` schema (`Meta`, `Runs`, `CaseControl`, `WorkItems`, `WorkerSlots`, `BudgetCounters`, `TaskOutbox`, `IdempotencyKeys`, `ActivityEvents`).
+3. [support_portal.sql](../demo/schema/support_portal.sql): seven more tracked tables (`OrderItems`, `ShipmentEvents`, `CaseMessages`, `WorkReceipts`, `Payments`, `LoyaltyLedger`, `Fulfillments`) — `OrderItems` includes `PackedQuantity` (`NULL` means fully packed) — and the untracked `portal` schema (`Meta`, `Runs`, `CaseControl`, `WorkItems`, `WorkerSlots`, `BudgetCounters`, `TaskOutbox`, `IdempotencyKeys`, `ActivityEvents`).
 
 `portal.*` tables have no tracking columns and are not in `retcon.TrackedTables`, so Retcon ignores them.
 
-The Retcon manifest [support-portal.example.yaml](../demo/infra/support-portal.example.yaml) tracks all ten business tables `inline` with `MVCC_RESTORE` and a clean view, sets the `refund-velocity` guard to `preview`, and registers the `customer_links` named query (exposed as `run_customer_links`).
+The Retcon manifest [support-portal.example.yaml](../demo/infra/support-portal.example.yaml) tracks all thirteen business tables `inline` with `MVCC_RESTORE` and a clean view, sets the `refund-velocity` guard to `preview`, and registers the `customer_links` named query (exposed as `run_customer_links`).
 
 | Service | Entry point | Role |
 | :--- | :--- | :--- |
@@ -133,8 +133,30 @@ No new DDL is needed.
 - For `start_run(mode="rush")`, the idempotency row records run creation only (`work_ids: []` plus the initial wave's op ID). A retry returns the stored `201`; `/internal/reconcile` finishes an interrupted wave.
 - `stop_run`, expiry and `archive_run` are never blocked by a stuck wave. If a run stops after a wave commits, finalization still writes `CaseControl` (inheriting `Archived`) and advances `next_seq` and `spawned_count`, but queues no work and no outbox rows.
 - `reconcile` does not move a run from `DRAINING` to `STOPPED`/`EXPIRED`, or a VIP run from `RUNNING` to `COMPLETED`, while a wave or VIP reservation is unresolved.
+- When a rush run transitions from `RUNNING` or `DRAINING` to `STOPPED` or `EXPIRED` (in `stop_run` or `reconcile`), the portal automatically archives the run and its cases in the same transaction, leaving cases in `TAKING_OVER` or `HUMAN_OWNED` visible for their human owners, and records a `RUN_ARCHIVED` activity event. Auto-archiving fires only on that transition: unarchiving is manual (from the **Runs** tab), and a later `reconcile` does not archive the run again. Manual archiving still archives every case in the run, and VIP runs are never auto-archived.
 
 Quarantine placeholders, VIP masking, review behavior, per-run budgets and slots, and payload-free lineage (I10) are preserved throughout.
+
+## Ordinary agents
+
+Ordinary case handling lives in [agents.py](../demo/src/retcon_demo/portal/agents.py). Triage routes each ticket to `shipping`, `returns`, `refund`, `billing`, `loyalty`, `needs-human`, or `resolve`.
+
+Each specialist turn runs in a single model call through `retcon-mcp`: it reads the case records (including `Payments`, `Fulfillments`, `LoyaltyLedger`, `Refunds`, and `OrderItems.PackedQuantity`), chooses a `resolution_action`, and passes the decision through code-enforced checks against those records before staging any write.
+
+| Action | Roles | Code-enforced checks | Writes |
+| :--- | :--- | :--- | :--- |
+| `send_replacement` | `shipping`, `returns` | Item is on the order; order is `DELIVERED` within 30 days; no existing `REPLACEMENT` or `EXCHANGE` row for that item. `shipping`: `PackedQuantity` is less than `Quantity`. `returns`: unit price is at or under 200 USD. | `Fulfillments` `REPLACEMENT`, plus `RETURN_LABEL` for `returns`. |
+| `exchange_item` | `returns` | Item is on the order; order is `DELIVERED` within 30 days; unit price is at or under 200 USD; requested variant matches an offered alternate variant for that SKU and differs from the current variant; no existing `REPLACEMENT` or `EXCHANGE` row for that item. | `Fulfillments` `RETURN_LABEL` and `EXCHANGE`. |
+| `void_duplicate_hold` | `billing` | Order has a `CAPTURED` `CHARGE` and a `PENDING` `AUTH_HOLD` of the same positive amount. | Updates the matching `Payments` row to `VOIDED`. |
+| `credit_points` | `loyalty` | Order is `DELIVERED`, belongs to the customer, has a positive whole-dollar total, and has no existing `EARN` entry. Points are computed by code (1 point per dollar, `AmountCents // 100`), not taken from the model. | `LoyaltyLedger` `EARN`. |
+| `issue_refund` | all | Order exists and requested amount is valid and positive; clamped to the remaining refundable balance. | `Refunds` `PENDING_REVIEW`. |
+| `reply_and_resolve` | all | None. | Customer reply; resolves the ticket. |
+| `follow_up` | all | None. Used when the customer must answer a question before acting. | Customer reply; leaves the ticket in progress. |
+| `escalate_human` | all | None. | Escalates the ticket to **Needs human**. |
+
+Accepted `reply_and_resolve`, `issue_refund`, `send_replacement`, `exchange_item`, `void_duplicate_hold`, and `credit_points` turns post the customer reply and resolve the ticket.
+
+When a check fails (or the model returns an unknown or missing action), the turn switches to `escalate_human`, replaces the customer reply with the standard escalation reply so it cannot promise an action that did not happen, writes no fulfillment, payment, loyalty, or refund row, and adds an internal `CaseMessages` note. In the outcome metadata, a failed check sets `rejected_action` and `rejected_reason`; an unknown or missing action instead sets `coerced_action=True`, leaves `rejected_action=None`, and records the reason in `rejected_reason`.
 
 ## Named queries and MCP client
 
