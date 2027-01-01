@@ -1,6 +1,7 @@
 /* Retcon Dashboard — Adaptive Shell, Tonal Workspace & Component Styles */
 
 .app-shell {
+  --header-height: 72px;
   position: relative;
   z-index: 1;
   display: flex;
@@ -16,9 +17,9 @@
   top: 0;
   left: 0;
   right: 0;
-  max-width: 1440px;
+  max-width: 1600px;
   margin: 0 auto;
-  height: 72px;
+  height: var(--header-height);
   padding: 8px 20px;
   display: flex;
   align-items: center;
@@ -32,11 +33,12 @@
   pointer-events: auto;
 }
 
+/* Reserve the tabs' intrinsic width. Only search may shrink when it expands. */
 .top-row-left {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-width: 0;
+  flex-shrink: 0;
 }
 
 /* Database selector pill (Bar glass) */
@@ -114,14 +116,15 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 /* Global search / quick-flag pill (Bar glass) */
 .search-pill-wrap {
   position: relative;
-  width: 190px;
-  max-width: 24vw;
+  width: 220px;
+  min-width: 150px;
+  max-width: 28vw;
   transition: width var(--dur-spatial-default) var(--ease-spatial);
 }
 
@@ -191,6 +194,7 @@
 
 /* Utility pill cluster (single Bar glass wrapping plain/solid controls — no glass inside glass!) */
 .utility-bar {
+  flex-shrink: 0;
   height: 44px;
   padding: 0 6px;
   display: inline-flex;
@@ -229,13 +233,13 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 80px 20px 24px;
+  padding: calc(var(--header-height) + 8px) 20px 24px;
 }
 
 .content-sheet {
   max-width: 1400px;
   margin: 0 auto;
-  min-height: calc(100vh - 104px);
+  min-height: calc(100vh - var(--header-height) - 32px);
   background: var(--sheet-bg);
   border: 1px solid var(--card-border);
   border-radius: var(--radius-sheet);
@@ -248,7 +252,7 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 104px);
+  height: calc(100vh - var(--header-height) - 32px);
 }
 
 /* Mobile floating bottom dock (hidden on wide layouts) */
@@ -260,27 +264,44 @@
   display: none;
 }
 
-@media (max-width: 1220px) {
-  .search-pill-wrap {
-    width: 170px;
-  }
-  .search-pill-wrap.expanded {
-    width: 240px;
-  }
+@media (max-width: 1520px) {
   .operator-email {
     display: none;
   }
 }
 
-@media (max-width: 1020px) {
+@media (1260px < width <= 1400px) {
+  .top-row .lens-tabs .ms-icon {
+    display: none;
+  }
+}
+
+/* Keep the tabs above the controls and out of the search popover's path. */
+@media (768px < width <= 1260px) {
+  .app-shell {
+    --header-height: 108px;
+  }
   .top-row {
+    display: grid;
+    grid-template-columns: auto auto 1fr;
     padding: 8px 12px;
     gap: 8px;
   }
-  .brand-name {
-    display: none;
+  .top-row-left {
+    display: contents;
   }
-  .search-pill-wrap {
+  .top-row-left > .lens-tabs {
+    grid-area: 1 / 1 / 2 / -1;
+    justify-self: center;
+  }
+  .top-row-right {
+    grid-column: -2 / -1;
+    justify-self: end;
+  }
+}
+
+@media (max-width: 900px) {
+  .brand-name {
     display: none;
   }
 }
