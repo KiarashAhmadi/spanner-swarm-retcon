@@ -33,7 +33,8 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   const push = useCallback(
     (msg: Omit<ToastMessage, 'id'>) => {
       const id = seq++;
-      setToasts((prev) => [...prev.slice(-2), { ...msg, id }]);
+      // A newer result makes the last one stale. Errors stay until dismissed.
+      setToasts((prev) => [...prev.filter((t) => t.kind === 'error').slice(-2), { ...msg, id }]);
       if (msg.kind !== 'error') {
         setTimeout(() => dismiss(id), 4500);
       }

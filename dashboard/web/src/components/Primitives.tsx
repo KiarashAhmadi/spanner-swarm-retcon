@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { isVectorSummary, type VectorSummary } from '../api/types';
 import { formatCellText, formatVectorPill, shortId } from '../utils/format';
+import { handoffLabel, kindLabel, opLabel, phaseLabel, statusLabel } from '../utils/labels';
 import { Icon } from './Icon';
 
 export type Tone = 'neutral' | 'primary' | 'secondary' | 'success' | 'warning' | 'error';
@@ -59,22 +60,6 @@ export function planActionTone(action: string): Tone {
   }
 }
 
-export function policyTone(policy: string): Tone {
-  switch (policy) {
-    case 'APPEND_REVERSAL':
-      return 'primary';
-    case 'DELTA_RECONCILE':
-      return 'secondary';
-    case 'REVIEW_ALWAYS':
-      return 'warning';
-    case 'READ_ONLY_TRACKED':
-      return 'error';
-    case 'MVCC_RESTORE':
-    default:
-      return 'neutral';
-  }
-}
-
 export function severityTone(severity: string): Tone {
   switch (severity.toUpperCase()) {
     case 'CRITICAL':
@@ -106,6 +91,90 @@ export function Badge({
     <span className={`badge badge--${tone} ${dot ? 'badge--dot' : ''} ${className}`.trim()} title={title}>
       {children}
     </span>
+  );
+}
+
+/** Enum badges: plain label on screen, raw contract value in the tooltip. */
+export function PhaseBadge({ phase }: { phase: string }) {
+  return <Badge tone={phaseTone(phase)} dot title={phase}>{phaseLabel(phase)}</Badge>;
+}
+
+export function StepStatusBadge({ status }: { status: string }) {
+  return <Badge tone={stepStatusTone(status)} dot title={status}>{statusLabel(status)}</Badge>;
+}
+
+export function KindBadge({ kind }: { kind: string }) {
+  return <Badge tone={kind === 'RETCON' ? 'primary' : 'neutral'} title={kind}>{kindLabel(kind)}</Badge>;
+}
+
+export function OpBadge({ op }: { op: string }) {
+  return (
+    <Badge tone={op === 'DELETE' ? 'error' : op === 'INSERT' ? 'success' : 'primary'} title={op}>
+      {opLabel(op)}
+    </Badge>
+  );
+}
+
+export function HandoffBadge({ status }: { status: string }) {
+  return <Badge tone={handoffStatusTone(status)} title={status}>{handoffLabel(status)}</Badge>;
+}
+
+/**
+ * Filter box that applies on Enter, blur, clear or picking a suggestion. The API matches most
+ * filters exactly, so applying on every keystroke would flash "no results" while typing.
+ */
+export function FilterInput({
+  value,
+  onCommit,
+  label,
+  placeholder,
+  suggestions = [],
+  mono = false,
+  testId,
+}: {
+  value: string;
+  onCommit: (value: string) => void;
+  label: string;
+  placeholder: string;
+  suggestions?: string[];
+  mono?: boolean;
+  testId?: string;
+}) {
+  const [draft, setDraft] = useState(value);
+  const listId = useId();
+  useEffect(() => setDraft(value), [value]);
+  const commit = (next: string) => {
+    if (next.trim() !== value) onCommit(next.trim());
+  };
+  return (
+    <>
+      <input
+        type="search"
+        className={`field-input ${mono ? 'mono' : ''}`}
+        aria-label={label}
+        placeholder={placeholder}
+        title={`${label}. Press Enter to apply.`}
+        list={suggestions.length > 0 ? listId : undefined}
+        value={draft}
+        data-testid={testId}
+        onChange={(e) => {
+          const next = e.target.value;
+          setDraft(next);
+          if (next === '' || suggestions.includes(next)) commit(next);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') commit(draft);
+        }}
+        onBlur={() => commit(draft)}
+      />
+      {suggestions.length > 0 && (
+        <datalist id={listId}>
+          {suggestions.map((s) => (
+            <option key={s} value={s} />
+          ))}
+        </datalist>
+      )}
+    </>
   );
 }
 

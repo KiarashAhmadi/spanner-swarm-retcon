@@ -7,6 +7,7 @@ import {
   Handle,
   MarkerType,
   MiniMap,
+  Panel,
   Position,
   ReactFlow,
   ReactFlowProvider,
@@ -36,14 +37,10 @@ import {
   tableRowUrl,
 } from '../utils/format';
 import { Icon } from '../components/Icon';
-import {
-  Badge,
-  EmptyState,
-  ErrorBanner,
-  handoffStatusTone,
-  IdChip,
-  stepStatusTone,
-} from '../components/Primitives';
+import { edgeLabel, handoffLabel, kindLabel, opLabel, plural, stepName } from '../utils/labels';
+import { Dialog } from '../components/Dialog';
+import { ErrorBanner, HandoffBadge, IdChip, KindBadge, OpBadge, StepStatusBadge } from '../components/Primitives';
+import { StepPicker } from '../components/StepPicker';
 
 type SelectedEntity =
   | { kind: 'step'; data: LineageNode }
@@ -75,20 +72,14 @@ function StepFlowNode({ data, selected }: NodeProps<Node<StepNodeData>>) {
     .filter(Boolean)
     .join(' ');
 
+  const quarantined = step.status === 'QUARANTINED';
   return (
-    <div className={cls} data-testid={`lineage-node-${step.step_id}`}>
+    <div className={cls} data-testid={`lineage-node-${step.step_id}`} title={`${stepName(step)}\n${step.step_id}`}>
       <Handle type="target" position={Position.Left} style={{ background: 'var(--md-outline)' }} />
-      <div className="stack-row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
-        <strong style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {step.agent_id}
-        </strong>
-        <Badge tone={stepStatusTone(step.status)}>{isRoot ? 'ROOT' : step.status}</Badge>
-      </div>
-      <div className="mono muted" style={{ fontSize: 11 }}>
-        {shortId(step.step_id)} · #{step.turn_seq} · {step.kind}
-      </div>
-      <div className="muted" style={{ fontSize: 10.5, marginTop: 3 }}>
-        depth {step.depth > 0 ? `+${step.depth}` : step.depth} · {step.relation}
+      <div className="rf-title">{stepName(step)}</div>
+      <div className="rf-sub">
+        {quarantined && <Icon name="lock" size="sm" />}
+        <span>{[isRoot ? 'Selected step' : kindLabel(step.kind), quarantined && 'quarantined'].filter(Boolean).join(' · ')}</span>
       </div>
       <Handle type="source" position={Position.Right} style={{ background: 'var(--md-outline)' }} />
     </div>
@@ -100,38 +91,34 @@ function AuxFlowNode({ data, selected }: NodeProps<Node<AuxNodeData>>) {
   return (
     <div className={`rf-aux-node ${data.quarantined ? 'quarantined' : ''} ${selected ? 'selected' : ''}`}>
       <Handle type="target" position={Position.Left} style={{ background: 'var(--md-outline)' }} />
-      <div className="stack-row" style={{ justifyContent: 'space-between', gap: 6 }}>
-        <span className="stack-row" style={{ gap: 4, minWidth: 0 }}>
-          <Icon name={icon} size="sm" />
-          <strong className="mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {data.title}
-          </strong>
-        </span>
-        <Badge tone={data.quarantined ? 'error' : 'neutral'}>{data.badge}</Badge>
-      </div>
-      <div className="mono muted" style={{ fontSize: 10.5, marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-        {data.subtitle}
+      <div className="rf-title" style={{ fontSize: 13 }}>{data.title}</div>
+      <div className="rf-sub">
+        <Icon name={icon} size="sm" />
+        <span>{data.badge} · {data.subtitle}</span>
       </div>
       <Handle type="source" position={Position.Right} style={{ background: 'var(--md-outline)' }} />
     </div>
   );
 }
 
+const EDGE_ORDER = ['READ', 'HANDOFF', 'TURN', 'ROW_CARRY'] as const;
+
 const NODE_TYPES = { stepNode: StepFlowNode, auxNode: AuxFlowNode };
 
-function edgeStyleFor(kind: string, theme: 'dark' | 'light'): { stroke: string; strokeDasharray?: string; label: string } {
+const STEP_SIZE = { width: 220, height: 50 };
+const AUX_SIZE = { width: 210, height: 48 };
+
+function edgeStyleFor(kind: string, theme: 'dark' | 'light'): { stroke: string; strokeDasharray?: string } {
   const dark = theme === 'dark';
   switch (kind) {
     case 'READ':
-      return { stroke: dark ? '#7fcfff' : '#00639b', label: 'READ' };
-    case 'TURN':
-      return { stroke: dark ? '#8e918f' : '#5f6368', label: 'TURN' };
+      return { stroke: dark ? '#7fcfff' : '#00639b' };
     case 'HANDOFF':
-      return { stroke: dark ? '#a8c7fa' : '#0b57d0', strokeDasharray: '6 3', label: 'HANDOFF' };
+      return { stroke: dark ? '#c9b8ff' : '#6555eb', strokeDasharray: '7 4' };
     case 'ROW_CARRY':
-      return { stroke: dark ? '#fdd663' : '#9c5d00', strokeDasharray: '3 3', label: 'ROW_CARRY' };
+      return { stroke: dark ? '#fdd663' : '#9c5d00', strokeDasharray: '2 4' };
     default:
-      return { stroke: dark ? '#8e918f' : '#5f6368', label: kind };
+      return { stroke: dark ? '#8e918f' : '#5f6368' };
   }
 }
 
@@ -143,18 +130,19 @@ function buildLayout(
 ): { nodes: Node[]; edges: Edge[] } {
   const g = new dagre.graphlib.Graph();
   g.setDefaultEdgeLabel(() => ({}));
-  g.setGraph({ rankdir: 'LR', nodesep: 38, ranksep: 92, marginx: 24, marginy: 24 });
+  g.setGraph({ rankdir: 'LR', nodesep: 12, ranksep: 96, marginx: 24, marginy: 24 });
 
   const nodes: Node[] = [];
   const edges: Edge[] = [];
 
   for (const s of graph.nodes) {
     const id = `step:${s.step_id}`;
-    g.setNode(id, { width: 230, height: 82 });
+    g.setNode(id, { ...STEP_SIZE });
     nodes.push({
       id,
       type: 'stepNode',
       position: { x: 0, y: 0 },
+      ...STEP_SIZE,
       data: { step: s, isRoot: s.step_id === graph.root_step_id },
     });
   }
@@ -169,12 +157,8 @@ function buildLayout(
       id: `edge:${e.id}`,
       source: src,
       target: dst,
-      label: st.label,
-      style: { stroke: st.stroke, strokeWidth: e.kind === 'ROW_CARRY' ? 2 : 1.6, strokeDasharray: st.strokeDasharray },
-      labelStyle: { fill: st.stroke, fontSize: 10, fontFamily: 'var(--font-mono)', fontWeight: 500 },
-      labelBgStyle: { fill: 'var(--md-surface-container-lowest)', fillOpacity: 0.85 },
+      style: { stroke: st.stroke, strokeWidth: 1.8, strokeDasharray: st.strokeDasharray },
       markerEnd: { type: MarkerType.ArrowClosed, color: st.stroke, width: 16, height: 16 },
-      animated: e.kind === 'ROW_CARRY',
     });
   }
 
@@ -183,17 +167,18 @@ function buildLayout(
       const id = `row:${idx}:${tableNameOf(r)}:${r.row_key}`;
       const src = `step:${r.writer_step_id}`;
       if (!g.hasNode(src)) return;
-      g.setNode(id, { width: 200, height: 58 });
+      g.setNode(id, { ...AUX_SIZE });
       g.setEdge(src, id);
       nodes.push({
         id,
         type: 'auxNode',
         position: { x: 0, y: 0 },
+        ...AUX_SIZE,
         data: {
           entityKind: 'row',
           title: tableNameOf(r),
           subtitle: formatRowKey(r.row_key),
-          badge: r.op,
+          badge: opLabel(r.op),
           quarantined: r.quarantined,
           entity: { kind: 'row', data: r },
         },
@@ -212,17 +197,18 @@ function buildLayout(
       const id = `handoff:${h.handoff_id}`;
       const src = `step:${h.step_id}`;
       if (!g.hasNode(src)) return;
-      g.setNode(id, { width: 200, height: 58 });
+      g.setNode(id, { ...AUX_SIZE });
       g.setEdge(src, id);
       nodes.push({
         id,
         type: 'auxNode',
         position: { x: 0, y: 0 },
+        ...AUX_SIZE,
         data: {
           entityKind: 'handoff',
-          title: `→ ${h.to_agent}`,
-          subtitle: shortId(h.handoff_id),
-          badge: h.status,
+          title: `To ${h.to_agent}`,
+          subtitle: 'handoff',
+          badge: handoffLabel(h.status),
           quarantined: h.status === 'CANCELLED',
           entity: { kind: 'handoff', data: h },
         },
@@ -261,18 +247,14 @@ function LineageInner() {
   const parsedDepth = rawDepth === null || rawDepth === '' ? 10 : Number(rawDepth);
   const maxDepth = Math.min(25, Math.max(0, Number.isFinite(parsedDepth) ? parsedDepth : 10));
 
-  const [inputStep, setInputStep] = useState(stepParam);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [showRows, setShowRows] = useState(false);
   const [showHandoffs, setShowHandoffs] = useState(false);
   const [selected, setSelected] = useState<SelectedEntity | null>(null);
 
   useEffect(() => {
-    setInputStep(stepParam);
-  }, [stepParam]);
-
-  useEffect(() => {
     setSelected(null);
-  }, [activeDb]);
+  }, [activeDb, stepParam]);
 
   const { data, loading, error, reload } = useAsync(
     (sig) => api.getLineage(stepParam, { direction, max_depth: maxDepth, max_nodes: 200 }, sig),
@@ -280,12 +262,10 @@ function LineageInner() {
     { enabled: Boolean(stepParam.trim()), refreshKey: refreshSeq },
   );
 
-  // Recent steps quick picker when no step is entered yet
-  const recentSteps = useAsync(
-    (sig) => api.listSteps({ limit: 8 }, sig),
-    [activeDb],
-    { enabled: !stepParam.trim(), refreshKey: refreshSeq },
-  );
+  const root = data?.nodes.find((n) => n.step_id === data.root_step_id);
+  const affected = data?.nodes.filter((n) => n.relation === 'downstream').length ?? 0;
+  const ledTo = data?.nodes.filter((n) => n.relation === 'upstream').length ?? 0;
+  const edgeKinds = EDGE_ORDER.filter((k) => data?.edges.some((e) => e.kind === k));
 
   const layout = useMemo(() => {
     if (!data) return { nodes: [], edges: [] };
@@ -299,7 +279,7 @@ function LineageInner() {
       let inner: number | undefined;
       const outer = window.setTimeout(() => {
         inner = window.requestAnimationFrame(() => {
-          void rf.fitView({ padding: 0.16, duration: 220 });
+          void rf.fitView({ padding: 0.06, maxZoom: 1.15, duration: 220 });
         });
       }, 60);
       return () => {
@@ -328,28 +308,18 @@ function LineageInner() {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }} data-testid="lineage-view">
+      {stepParam.trim() && (
       <div className="lineage-toolbar">
-        <form
-          className="stack-row"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (inputStep.trim()) updateParams({ step: inputStep.trim() });
-          }}
+        <button
+          type="button"
+          className="btn btn--sm btn--tonal lineage-root-btn"
+          onClick={() => setPickerOpen(true)}
+          title="Choose another step"
+          data-testid="lineage-change-step"
         >
-          <input
-            className="field-input mono"
-            style={{ width: 240 }}
-            placeholder="Enter step ID…"
-            aria-label="Root step ID"
-            data-testid="lineage-step-input"
-            value={inputStep}
-            onChange={(e) => setInputStep(e.target.value)}
-          />
-          <button type="submit" className="btn btn--sm btn--filled" data-testid="lineage-load-btn">
-            <Icon name="search" size="sm" />
-            Trace
-          </button>
-        </form>
+          <span className="lineage-root-name">{root ? stepName(root) : shortId(stepParam)}</span>
+          <Icon name="expand_more" size="sm" />
+        </button>
 
         <TravellingLensTabs
           ariaLabel="Lineage direction"
@@ -358,20 +328,20 @@ function LineageInner() {
           value={direction}
           onChange={(d) => updateParams({ direction: d })}
           options={[
-            { value: 'both', label: 'Both' },
-            { value: 'forward', label: 'Forward' },
-            { value: 'upstream', label: 'Upstream' },
+            { value: 'both', label: 'Everything' },
+            { value: 'forward', label: 'What it affected' },
+            { value: 'upstream', label: 'What led to it' },
           ]}
         />
 
         <label className="stack-row" style={{ gap: 6, fontSize: 13 }}>
-          <span className="muted">Depth</span>
+          <span className="muted">Steps away</span>
           <select
             className="field-select"
             style={{ height: 32, minWidth: 68, padding: '0 8px' }}
             value={maxDepth}
             onChange={(e) => updateParams({ max_depth: Number(e.target.value) })}
-            aria-label="Maximum traversal depth"
+            aria-label="How many steps away to show"
           >
             {[0, 2, 5, 10, 15, 25].map((d) => (
               <option key={d} value={d}>{d}</option>
@@ -379,14 +349,14 @@ function LineageInner() {
           </select>
         </label>
 
-        <div className="stack-row" style={{ gap: 6 }} role="group" aria-label="Expand entities onto graph">
+        <div className="stack-row" style={{ gap: 6 }} role="group" aria-label="Also show">
           <button
             type="button"
             className={`chip ${showRows ? 'selected' : ''}`}
             aria-pressed={showRows}
             onClick={() => setShowRows((v) => !v)}
           >
-            Rows ({data?.rows.length ?? 0})
+            Show rows ({data?.rows.length ?? 0})
           </button>
           <button
             type="button"
@@ -394,21 +364,22 @@ function LineageInner() {
             aria-pressed={showHandoffs}
             onClick={() => setShowHandoffs((v) => !v)}
           >
-            Handoffs ({data?.handoffs.length ?? 0})
+            Show handoffs ({data?.handoffs.length ?? 0})
           </button>
         </div>
 
-        {stepParam && (
+        {root && root.kind !== 'RETCON' && (
           <button
             type="button"
             className="btn btn--sm btn--danger-tonal"
             onClick={() => openFlagModal(stepParam)}
           >
-            <Icon name="shield" size="sm" />
-            Preview / flag root
+            <Icon name="flag" size="sm" />
+            Flag this step
           </button>
         )}
       </div>
+      )}
 
       {data?.truncated && (
         <div
@@ -417,8 +388,8 @@ function LineageInner() {
           role="status"
           data-testid="lineage-truncated-banner"
         >
-          <Icon name="warning" size="sm" /> Graph truncated at {data.nodes.length} nodes (depth cap {maxDepth}).
-          Narrow direction or inspect a downstream step to continue tracing.
+          <Icon name="warning" size="sm" /> Showing the first {data.nodes.length} steps. Choose one direction, or
+          select a step and center on it to see more.
         </div>
       )}
 
@@ -431,35 +402,16 @@ function LineageInner() {
       <div className="lineage-layout">
         <div className="lineage-canvas">
           {!stepParam.trim() ? (
-            <div style={{ padding: 32, maxWidth: 680, margin: '40px auto' }}>
-              <EmptyState
-                icon="account_tree"
-                title="Explore causal lineage"
-                description="Enter any step ID above, or pick a recent step below to render its upstream and downstream causal cone."
-              />
-              {recentSteps.data && recentSteps.data.steps.length > 0 && (
-                <div className="tonal-card" style={{ marginTop: 12 }}>
-                  <div className="section-title" style={{ fontSize: 14 }}>Recent steps</div>
-                  <div className="stack-row" style={{ flexWrap: 'wrap', gap: 8 }}>
-                    {recentSteps.data.steps.map((s) => (
-                      <button
-                        key={s.step_id}
-                        type="button"
-                        className="chip"
-                        onClick={() => updateParams({ step: s.step_id })}
-                      >
-                        <span style={{ fontWeight: 500 }}>{s.agent_id}</span>
-                        <span className="mono muted">{shortId(s.step_id)}</span>
-                        {s.status === 'QUARANTINED' && <Badge tone="error">Q</Badge>}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
+            <div className="lineage-start">
+              <h1 className="page-title">Follow a step’s connections</h1>
+              <p className="page-subtitle" style={{ marginBottom: 20 }}>
+                Pick a step to see what led to it and everything that built on it.
+              </p>
+              <StepPicker onPick={(step) => updateParams({ step })} />
             </div>
           ) : loading && !data ? (
             <div className="empty-state" style={{ height: '100%', justifyContent: 'center' }}>
-              <div className="muted">Traversing causal graph…</div>
+              <div className="muted">Following connections…</div>
             </div>
           ) : (
             <ReactFlow
@@ -475,7 +427,7 @@ function LineageInner() {
             >
               <Background gap={24} size={1} color="rgba(168, 199, 250, 0.14)" />
               <Controls showInteractive={false} />
-              <MiniMap
+              {layout.nodes.length > 30 && <MiniMap
                 bgColor={theme === 'dark' ? '#131820' : '#f3f6fc'}
                 maskColor={theme === 'dark' ? 'rgba(8, 11, 16, 0.72)' : 'rgba(220, 230, 245, 0.65)'}
                 nodeColor={(n) => {
@@ -486,7 +438,26 @@ function LineageInner() {
                   }
                   return '#8e918f';
                 }}
-              />
+              />}
+              <Panel position="top-left" className="lineage-legend">
+                <div data-testid="lineage-summary">
+                  {[
+                    direction !== 'upstream' && `${plural(affected, 'step')} affected`,
+                    direction !== 'forward' && `${plural(ledTo, 'step')} led to it`,
+                  ].filter(Boolean).join(' · ')}
+                </div>
+                {edgeKinds.map((k) => {
+                  const st = edgeStyleFor(k, theme);
+                  return (
+                    <div key={k} className="legend-item" title={k}>
+                      <svg width="26" height="8" aria-hidden="true">
+                        <line x1="0" y1="4" x2="26" y2="4" stroke={st.stroke} strokeWidth="2" strokeDasharray={st.strokeDasharray} />
+                      </svg>
+                      {edgeLabel(k)}
+                    </div>
+                  );
+                })}
+              </Panel>
             </ReactFlow>
           )}
         </div>
@@ -495,7 +466,7 @@ function LineageInner() {
           <aside className="lineage-inspector" data-testid="lineage-inspector">
             <div className="stack-row" style={{ justifyContent: 'space-between', marginBottom: 14 }}>
               <strong style={{ fontSize: 15 }}>
-                {selected.kind.charAt(0).toUpperCase() + selected.kind.slice(1)} details
+                {selected.kind === 'step' ? stepName(selected.data) : selected.kind === 'row' ? 'Row' : 'Handoff'}
               </strong>
               <button
                 type="button"
@@ -510,36 +481,28 @@ function LineageInner() {
             {selected.kind === 'step' && (
               <div className="stack-col">
                 <div className="stack-row">
-                  <Badge tone={stepStatusTone(selected.data.status)} dot>{selected.data.status}</Badge>
-                  <Badge>{selected.data.kind}</Badge>
-                  <Badge tone="secondary">{selected.data.relation}</Badge>
+                  <StepStatusBadge status={selected.data.status} />
+                  <KindBadge kind={selected.data.kind} />
+                </div>
+                <div>
+                  <div className="meta-item-label">Saved</div>
+                  <div>{formatTimestamp(selected.data.commit_ts)}</div>
+                </div>
+                <div>
+                  <div className="meta-item-label">Run</div>
+                  <div className="mono" style={{ fontSize: 12.5, wordBreak: 'break-all' }}>{selected.data.run_id}</div>
                 </div>
                 <div>
                   <div className="meta-item-label">Step ID</div>
-                  <IdChip id={selected.data.step_id} full />
-                </div>
-                <div>
-                  <div className="meta-item-label">Agent / run</div>
-                  <div>{selected.data.agent_id} · turn #{selected.data.turn_seq}</div>
-                  <div className="mono muted" style={{ fontSize: 12 }}>{selected.data.run_id}</div>
-                </div>
-                <div>
-                  <div className="meta-item-label">Committed</div>
-                  <div className="mono">{formatTimestamp(selected.data.commit_ts)}</div>
+                  <IdChip id={selected.data.step_id} />
                 </div>
                 {selected.data.incident_id && (
-                  <div>
-                    <div className="meta-item-label">Incident</div>
-                    <IdChip
-                      id={selected.data.incident_id}
-                      to={`/incidents/${encodeURIComponent(selected.data.incident_id)}`}
-                    />
-                  </div>
+                  <Link to={`/incidents/${encodeURIComponent(selected.data.incident_id)}`}>Open its incident</Link>
                 )}
                 <div className="stack-col" style={{ gap: 8, marginTop: 8 }}>
                   <Link to={`/steps/${encodeURIComponent(selected.data.step_id)}`} className="btn btn--sm btn--tonal">
                     <Icon name="history" size="sm" />
-                    Inspect step
+                    See what it did
                   </Link>
                   <button
                     type="button"
@@ -547,15 +510,15 @@ function LineageInner() {
                     onClick={() => updateParams({ step: selected.data.step_id })}
                   >
                     <Icon name="center_focus_strong" size="sm" />
-                    Re-root graph here
+                    Center on this step
                   </button>
                   <button
                     type="button"
                     className="btn btn--sm btn--danger-tonal"
                     onClick={() => openFlagModal(selected.data.step_id)}
                   >
-                    <Icon name="shield" size="sm" />
-                    Preview / flag step
+                    <Icon name="flag" size="sm" />
+                    Flag this step
                   </button>
                 </div>
               </div>
@@ -564,10 +527,8 @@ function LineageInner() {
             {selected.kind === 'row' && (
               <div className="stack-col">
                 <div className="stack-row">
-                  <Badge tone={selected.data.quarantined ? 'error' : 'success'}>
-                    {selected.data.quarantined ? 'QUARANTINED' : 'CLEAN'}
-                  </Badge>
-                  <Badge>{selected.data.op}</Badge>
+                  <OpBadge op={selected.data.op} />
+                  {selected.data.quarantined && <StepStatusBadge status="QUARANTINED" />}
                 </div>
                 <div>
                   <div className="meta-item-label">Table</div>
@@ -578,11 +539,11 @@ function LineageInner() {
                   <div className="mono">{formatRowKey(selected.data.row_key)}</div>
                 </div>
                 <div>
-                  <div className="meta-item-label">Writer step</div>
+                  <div className="meta-item-label">Changed by</div>
                   <IdChip id={selected.data.writer_step_id} to={`/steps/${encodeURIComponent(selected.data.writer_step_id)}`} />
                 </div>
                 <div>
-                  <div className="meta-item-label">Commit timestamp</div>
+                  <div className="meta-item-label">Changed at</div>
                   <div className="mono">{formatTimestamp(selected.data.commit_ts)}</div>
                 </div>
                 <Link
@@ -590,29 +551,29 @@ function LineageInner() {
                   className="btn btn--sm btn--tonal"
                 >
                   <Icon name="table_chart" size="sm" />
-                  Open row history
+                  Open row
                 </Link>
               </div>
             )}
 
             {selected.kind === 'handoff' && (
               <div className="stack-col">
-                <Badge tone={handoffStatusTone(selected.data.status)}>{selected.data.status}</Badge>
+                <div><HandoffBadge status={selected.data.status} /></div>
                 <div>
                   <div className="meta-item-label">Handoff ID</div>
-                  <IdChip id={selected.data.handoff_id} full />
+                  <IdChip id={selected.data.handoff_id} />
                 </div>
                 <div>
-                  <div className="meta-item-label">To agent</div>
+                  <div className="meta-item-label">To</div>
                   <div className="mono">{selected.data.to_agent}</div>
                 </div>
                 <div>
-                  <div className="meta-item-label">Sender step</div>
+                  <div className="meta-item-label">Sent by</div>
                   <IdChip id={selected.data.step_id} to={`/steps/${encodeURIComponent(selected.data.step_id)}`} />
                 </div>
                 {selected.data.consumed_by_step_id && (
                   <div>
-                    <div className="meta-item-label">Consumed by</div>
+                    <div className="meta-item-label">Picked up by</div>
                     <IdChip id={selected.data.consumed_by_step_id} to={`/steps/${encodeURIComponent(selected.data.consumed_by_step_id)}`} />
                   </div>
                 )}
@@ -624,6 +585,15 @@ function LineageInner() {
           </aside>
         )}
       </div>
+
+      <Dialog open={pickerOpen} onClose={() => setPickerOpen(false)} title="Choose a step" wide testId="lineage-picker">
+        <StepPicker
+          onPick={(step) => {
+            setPickerOpen(false);
+            updateParams({ step });
+          }}
+        />
+      </Dialog>
     </div>
   );
 }

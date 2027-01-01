@@ -9,6 +9,7 @@ import {
   formatTimestamp,
   lineageUrl,
 } from '../utils/format';
+import { policyInfo, stepName } from '../utils/labels';
 import { Drawer } from '../components/Drawer';
 import { Icon } from '../components/Icon';
 import {
@@ -17,10 +18,11 @@ import {
   EmptyState,
   ErrorBanner,
   IdChip,
+  FilterInput,
+  OpBadge,
   PaginationBar,
-  policyTone,
   SkeletonRows,
-  stepStatusTone,
+  StepStatusBadge,
 } from '../components/Primitives';
 
 const LIMIT = 50;
@@ -106,9 +108,9 @@ export function TablesView() {
     <div data-testid="tables-view">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Business tables</h1>
+          <h1 className="page-title">Tables</h1>
           <p className="page-subtitle">
-            Read-only dynamic table browser with quarantine intervals, write history, and on-demand MVCC before/after diffs.
+            The data your agents work on. Open a row to see who changed it and what changed.
           </p>
         </div>
       </div>
@@ -131,37 +133,31 @@ export function TablesView() {
           </button>
         ))}
         {tables.length === 0 && !tablesState.loading && (
-          <span className="muted">No business tables discovered in Spanner catalog.</span>
+          <span className="muted">No tables are connected to Retcon in this database.</span>
         )}
       </div>
 
-      {selectedTableObj && (selectedTableObj.policy || selectedTableObj.tracking_mode) && (
-        <div className="stack-row" style={{ marginBottom: 12 }}>
-          {selectedTableObj.tracking_mode && (
-            <Badge tone="neutral">tracking: {selectedTableObj.tracking_mode}</Badge>
-          )}
-          {selectedTableObj.policy && (
-            <Badge tone={policyTone(selectedTableObj.policy)}>policy: {selectedTableObj.policy}</Badge>
-          )}
-        </div>
+      {selectedTableObj?.policy && (
+        <p className="muted" style={{ margin: '0 0 14px', fontSize: 13.5 }} title={selectedTableObj.policy}>
+          Repair policy: {policyInfo(selectedTableObj.policy).label} · <Link to="/policies">See policies</Link>
+        </p>
       )}
 
       {selectedTable && (
         <>
           <div className="filter-bar">
-            <input
-              className="field-input mono"
-              placeholder="Primary key / RowKey"
-              aria-label="Filter by primary key"
+            <FilterInput
+              label={`Search ${selectedTableObj?.primary_keys[0] ?? 'key'}`}
+              placeholder={`Search ${selectedTableObj?.primary_keys[0] ?? 'key'}`}
               value={pk}
-              onChange={(e) => updateParam('pk', e.target.value)}
+              onCommit={(v) => updateParam('pk', v)}
+              testId="tables-key-filter"
             />
-            <input
-              className="field-input mono"
-              placeholder="RetconStepId"
-              aria-label="Filter by step ID"
+            <FilterInput
+              label="Last changed by step ID (exact)"
+              placeholder="Step ID"
               value={stepId}
-              onChange={(e) => updateParam('step_id', e.target.value)}
+              onCommit={(v) => updateParam('step_id', v)}
             />
             <button
               type="button"
@@ -196,8 +192,8 @@ export function TablesView() {
           ) : !rowsState.data || rowsState.data.rows.length === 0 ? (
             <EmptyState
               icon="table_chart"
-              title={`No matching rows in ${selectedTable}`}
-              description="Try clearing filters or selecting another table."
+              title={hasFilters ? `No rows in ${selectedTable} match` : `${selectedTable} is empty`}
+              description={hasFilters ? 'Clear the filters or pick another table.' : undefined}
             />
           ) : (
             <>
@@ -205,13 +201,13 @@ export function TablesView() {
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>State</th>
+                      <th>Status</th>
                       {columns.map((c) => (
                         <th key={c.name} className="mono" title={`${c.type}${c.nullable ? ' (nullable)' : ''}`}>
                           {c.name}
                         </th>
                       ))}
-                      <th>Last step</th>
+                      <th>Last changed by</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -223,11 +219,7 @@ export function TablesView() {
                         data-testid={`table-row-${row.row_key}`}
                       >
                         <td>
-                          {row.quarantined ? (
-                            <Badge tone="error" dot>Quarantined</Badge>
-                          ) : (
-                            <Badge tone="success" dot>Clean</Badge>
-                          )}
+                          <StepStatusBadge status={row.quarantined ? 'QUARANTINED' : 'CLEAN'} />
                         </td>
                         {columns.map((c) => (
                           <td key={c.name} className="cell-truncate">
@@ -278,19 +270,19 @@ export function TablesView() {
                   <>
                     <Link to={lineageUrl(latestStepId, 'upstream')} className="btn btn--sm btn--tonal">
                       <Icon name="account_tree" size="sm" />
-                      Trace upstream
+                      See what led to it
                     </Link>
                     <Link to={`/steps/${encodeURIComponent(latestStepId)}`} className="btn btn--sm btn--outlined">
                       <Icon name="history" size="sm" />
-                      Inspect step
+                      Open last step
                     </Link>
                     <button
                       type="button"
                       className="btn btn--sm btn--danger-tonal"
                       onClick={() => openFlagModal(latestStepId)}
                     >
-                      <Icon name="shield" size="sm" />
-                      Preview / flag
+                      <Icon name="flag" size="sm" />
+                      Flag last step
                     </button>
                   </>
                 )}
@@ -303,7 +295,7 @@ export function TablesView() {
             <div>
               <div className="section-title" style={{ fontSize: 14 }}>
                 Current values
-                {inspectedRow.quarantined && <Badge tone="error">QUARANTINED</Badge>}
+                {inspectedRow.quarantined && <StepStatusBadge status="QUARANTINED" />}
               </div>
               <div className="table-wrap">
                 <table className="data-table">
@@ -324,43 +316,15 @@ export function TablesView() {
 
           {historyState.error && <ErrorBanner message={historyState.error} onRetry={historyState.reload} />}
 
-          {/* Quarantine intervals */}
-          <div>
-            <div className="section-title" style={{ fontSize: 14 }}>
-              Quarantine intervals ({historyState.data?.quarantine_intervals.length ?? 0})
-            </div>
-            {historyState.loading && !historyState.data ? (
-              <div className="skeleton" style={{ height: 48 }} />
-            ) : !historyState.data || historyState.data.quarantine_intervals.length === 0 ? (
-              <p className="muted" style={{ margin: 0, fontSize: 13 }}>Never quarantined.</p>
-            ) : (
-              <div className="stack-col" style={{ gap: 8 }}>
-                {historyState.data.quarantine_intervals.map((qi) => (
-                  <div key={`${qi.incident_id}:${qi.poison_ts}`} className="tonal-card" style={{ padding: 12 }}>
-                    <div className="stack-row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
-                      <IdChip id={qi.incident_id} to={`/incidents/${encodeURIComponent(qi.incident_id)}`} />
-                      <Badge tone={qi.restored_ts ? 'success' : 'error'}>
-                        {qi.restored_ts ? 'Restored' : 'Active'}
-                      </Badge>
-                    </div>
-                    <div className="mono muted" style={{ fontSize: 11.5 }}>
-                      [{formatTimestamp(qi.poison_ts)}, {qi.restored_ts ? formatTimestamp(qi.restored_ts) : '∞'})
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
           {/* RowWrites history + on-demand MVCC diff */}
           <div>
             <div className="section-title" style={{ fontSize: 14 }}>
-              Write history ({historyState.data?.writes.length ?? 0})
+              Change history
             </div>
             {historyState.loading && !historyState.data ? (
               <div className="skeleton" style={{ height: 64 }} />
             ) : !historyState.data || historyState.data.writes.length === 0 ? (
-              <p className="muted" style={{ margin: 0, fontSize: 13 }}>No write history recorded.</p>
+              <p className="muted" style={{ margin: 0, fontSize: 13 }}>No tracked changes yet.</p>
             ) : (
               <div className="stack-col" style={{ gap: 10 }}>
                 {historyState.data.writes.map((w) => {
@@ -369,12 +333,13 @@ export function TablesView() {
                     <div key={`${w.step_id}:${w.commit_ts}`} className="tonal-card" style={{ padding: 14 }}>
                       <div className="stack-row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
                         <div className="stack-row">
-                          <Badge tone={w.op === 'DELETE' ? 'error' : w.op === 'INSERT' ? 'success' : 'primary'}>
-                            {w.op}
-                          </Badge>
-                          <Badge tone={stepStatusTone(w.status)}>{w.status}</Badge>
-                          <span style={{ fontWeight: 500, fontSize: 13 }}>{w.agent_id}</span>
+                          <OpBadge op={w.op} />
+                          <Link to={`/steps/${encodeURIComponent(w.step_id)}`} className="row-title" title={w.step_id}>
+                            {stepName(w)}
+                          </Link>
+                          {w.status === 'QUARANTINED' && <StepStatusBadge status={w.status} />}
                         </div>
+                        {!diffState?.data && (
                         <button
                           type="button"
                           className="btn btn--sm btn--outlined"
@@ -383,12 +348,12 @@ export function TablesView() {
                           data-testid={`load-diff-${w.commit_ts}`}
                         >
                           <Icon name="difference" size="sm" />
-                          {diffState?.loading ? 'Loading…' : diffState?.data ? 'Reload diff' : 'Load MVCC diff'}
+                          {diffState?.loading ? 'Loading…' : 'Show changes'}
                         </button>
+                        )}
                       </div>
                       <div className="stack-row" style={{ fontSize: 12, justifyContent: 'space-between' }}>
-                        <IdChip id={w.step_id} to={`/steps/${encodeURIComponent(w.step_id)}`} />
-                        <span className="mono muted">{formatTimestamp(w.commit_ts)}</span>
+                        <span className="muted">{formatTimestamp(w.commit_ts)}</span>
                       </div>
 
                       {diffState?.error && (
@@ -401,7 +366,7 @@ export function TablesView() {
                         <div style={{ marginTop: 10 }}>
                           {diffState.data.retention_expired ? (
                             <div className="alert-panel alert-panel--warning" style={{ padding: '8px 12px', margin: 0, fontSize: 12.5 }}>
-                              <Icon name="schedule" size="sm" /> MVCC version retention expired for this timestamp.
+                              <Icon name="schedule" size="sm" /> Too old to compare. Spanner no longer keeps these versions.
                             </div>
                           ) : (
                             <div className="table-wrap">
@@ -409,40 +374,33 @@ export function TablesView() {
                                 <thead>
                                   <tr>
                                     <th>Column</th>
-                                    <th>Before (−1µs)</th>
+                                    <th>Before</th>
                                     <th>After</th>
                                   </tr>
                                 </thead>
                                 <tbody>
                                   {(() => {
-                                    const keys = Array.from(
-                                      new Set([
-                                        ...Object.keys(diffState.data.before ?? {}),
-                                        ...Object.keys(diffState.data.after ?? {}),
-                                        ...(diffState.data.changed_columns ?? []),
-                                      ]),
-                                    ).sort();
-                                    const changed = new Set(diffState.data.changed_columns ?? []);
+                                    const keys = [...(diffState.data.changed_columns ?? [])].sort();
                                     if (keys.length === 0) {
                                       return (
                                         <tr>
-                                          <td colSpan={3} className="muted">No columns returned.</td>
+                                          <td colSpan={3} className="muted">No column values changed.</td>
                                         </tr>
                                       );
                                     }
                                     return keys.map((k) => (
-                                      <tr key={k} className={changed.has(k) ? 'diff-changed' : ''}>
+                                      <tr key={k}>
                                         <td className="mono">{k}</td>
                                         <td className="mono">
                                           {diffState.data!.before == null ? (
-                                            <span className="muted">(absent)</span>
+                                            <span className="muted">Row didn’t exist</span>
                                           ) : (
                                             <CellValue value={diffState.data!.before[k]} maxLen={120} />
                                           )}
                                         </td>
                                         <td className="mono">
                                           {diffState.data!.after == null ? (
-                                            <span className="muted">(absent)</span>
+                                            <span className="muted">Row didn’t exist</span>
                                           ) : (
                                             <CellValue value={diffState.data!.after[k]} maxLen={120} />
                                           )}
@@ -459,6 +417,33 @@ export function TablesView() {
                     </div>
                   );
                 })}
+              </div>
+            )}
+          </div>
+          {/* Quarantine intervals */}
+          <div>
+            <div className="section-title" style={{ fontSize: 14 }}>
+              Incidents that affected this row
+            </div>
+            {historyState.loading && !historyState.data ? (
+              <div className="skeleton" style={{ height: 48 }} />
+            ) : !historyState.data || historyState.data.quarantine_intervals.length === 0 ? (
+              <p className="muted" style={{ margin: 0, fontSize: 13 }}>None.</p>
+            ) : (
+              <div className="stack-col" style={{ gap: 8 }}>
+                {historyState.data.quarantine_intervals.map((qi) => (
+                  <div key={`${qi.incident_id}:${qi.poison_ts}`} className="tonal-card" style={{ padding: 12 }}>
+                    <div className="stack-row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                      <Link to={`/incidents/${encodeURIComponent(qi.incident_id)}`}>View incident</Link>
+                      <Badge tone={qi.restored_ts ? 'success' : 'error'}>
+                        {qi.restored_ts ? 'Repaired' : 'Quarantined'}
+                      </Badge>
+                    </div>
+                    <div className="mono muted" style={{ fontSize: 11.5 }}>
+                      From {formatTimestamp(qi.poison_ts)} {qi.restored_ts ? `to ${formatTimestamp(qi.restored_ts)}` : 'until repaired'}
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
           </div>

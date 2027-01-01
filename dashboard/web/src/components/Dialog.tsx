@@ -41,9 +41,11 @@ export function Dialog({
     };
     window.addEventListener('keydown', onKey);
     const t = setTimeout(() => {
-      const focusable = surfaceRef.current?.querySelector<HTMLElement>(
-        'input:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
-      );
+      // Prefer the first field, so people can type right away; otherwise the first control.
+      const focusable =
+        surfaceRef.current?.querySelector<HTMLElement>(
+          '.dialog-body input:not([disabled]), .dialog-body textarea:not([disabled])',
+        ) ?? surfaceRef.current?.querySelector<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])');
       focusable?.focus();
     }, 30);
     return () => {

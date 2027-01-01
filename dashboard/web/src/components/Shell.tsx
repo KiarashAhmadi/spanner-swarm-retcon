@@ -5,8 +5,10 @@ import { useApp, type PollIntervalMs } from '../context/AppContext';
 import { BackdropArtwork } from '../glass/BackdropArtwork';
 import { GlassSurface } from '../glass/GlassSurface';
 import { TravellingLensTabs } from '../glass/TravellingLensTabs';
-import { lineageUrl } from '../utils/format';
+import { api } from '../api/client';
+import { useAsync } from '../hooks/useAsync';
 import { FlagModal } from './FlagModal';
+import { GlobalSearch } from './GlobalSearch';
 import { Icon } from './Icon';
 import { Badge } from './Primitives';
 
@@ -15,10 +17,10 @@ type NavKey = 'overview' | 'incidents' | 'lineage' | 'steps' | 'tables' | 'gover
 const NAV_ITEMS: Array<{ key: NavKey; label: string; icon: string; path: string }> = [
   { key: 'overview', label: 'Overview', icon: 'dashboard', path: '/' },
   { key: 'incidents', label: 'Incidents', icon: 'shield', path: '/incidents' },
-  { key: 'lineage', label: 'Lineage', icon: 'account_tree', path: '/lineage' },
   { key: 'steps', label: 'Steps', icon: 'history', path: '/steps' },
+  { key: 'lineage', label: 'Lineage', icon: 'account_tree', path: '/lineage' },
   { key: 'tables', label: 'Tables', icon: 'table_chart', path: '/tables' },
-  { key: 'governance', label: 'Policies', icon: 'policy', path: '/governance' },
+  { key: 'governance', label: 'Alerts', icon: 'notifications_active', path: '/alerts' },
 ];
 
 const POLL_OPTIONS: Array<{ value: PollIntervalMs; label: string }> = [
@@ -57,54 +59,38 @@ export function Shell({ children }: { children: React.ReactNode }) {
     selectDatabase,
     pollMs,
     setPollMs,
+    refreshSeq,
     triggerRefresh,
     openFlagModal,
   } = useApp();
 
   const currentNav = activeNavKey(pathname);
-  const [query, setQuery] = useState('');
-  const [searchOpen, setSearchOpen] = useState(false);
   const [pollOpen, setPollOpen] = useState(false);
   const [dbOpen, setDbOpen] = useState(false);
-  const searchWrapRef = useRef<HTMLDivElement | null>(null);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const pollBtnRef = useRef<HTMLButtonElement | null>(null);
   const dbBtnRef = useRef<HTMLButtonElement | null>(null);
   const mobileDbBtnRef = useRef<HTMLButtonElement | null>(null);
-  const [searchRect, setSearchRect] = useState<DOMRect | null>(null);
   const [pollRect, setPollRect] = useState<DOMRect | null>(null);
   const [dbRect, setDbRect] = useState<DOMRect | null>(null);
 
-  // Global / and Cmd+K shortcut for quick-flag / search pill
+  // Incidents waiting on a person, shown on the Incidents tab from every page.
+  const overview = useAsync((sig) => api.getOverview(sig), [activeDb], {
+    enabled: databases.length === 0 || Boolean(activeDb),
+    pollMs,
+    refreshKey: refreshSeq,
+  });
+  const phases = overview.data?.incidents_by_phase;
+  const waiting = (phases?.REVIEW ?? 0) + (phases?.CONTAINED ?? 0);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        setSearchOpen(true);
-      } else if (
-        e.key === '/' &&
-        document.activeElement &&
-        !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
-      ) {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        setSearchOpen(true);
-      } else if (e.key === 'Escape') {
-        setSearchOpen(false);
-        setPollOpen(false);
-        setDbOpen(false);
-      }
+      if (e.key !== 'Escape') return;
+      setPollOpen(false);
+      setDbOpen(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
-
-  useEffect(() => {
-    if (searchOpen && searchWrapRef.current) {
-      setSearchRect(searchWrapRef.current.getBoundingClientRect());
-    }
-  }, [searchOpen, query]);
 
   useEffect(() => {
     if (pollOpen && pollBtnRef.current) {
@@ -114,13 +100,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
   // Close popovers on outside click
   useEffect(() => {
-    if (!searchOpen && !pollOpen && !dbOpen) return;
+    if (!pollOpen && !dbOpen) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (searchOpen && searchWrapRef.current && !searchWrapRef.current.contains(target)) {
-        const pop = document.getElementById('global-search-popover');
-        if (!pop || !pop.contains(target)) setSearchOpen(false);
-      }
       if (pollOpen && pollBtnRef.current && !pollBtnRef.current.contains(target)) {
         const pop = document.getElementById('poll-menu-popover');
         if (!pop || !pop.contains(target)) setPollOpen(false);
@@ -136,7 +118,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     };
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
-  }, [searchOpen, pollOpen, dbOpen]);
+  }, [pollOpen, dbOpen]);
 
   const toggleDbMenu = (btn: HTMLButtonElement | null) => {
     if (dbOpen) {
@@ -147,19 +129,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     setDbOpen(true);
   };
 
-  const trimmed = query.trim();
   const isFlush = pathname === '/lineage' || pathname.startsWith('/lens-check');
-
-  const runQuickAction = (action: 'flag' | 'lineage' | 'step' | 'incident' | 'table' | 'alerts') => {
-    setSearchOpen(false);
-    setQuery('');
-    if (action === 'flag') openFlagModal(trimmed);
-    else if (action === 'lineage') navigate(trimmed ? lineageUrl(trimmed) : '/lineage');
-    else if (action === 'step') navigate(trimmed ? `/steps/${encodeURIComponent(trimmed)}` : '/steps');
-    else if (action === 'incident') navigate(trimmed ? `/incidents/${encodeURIComponent(trimmed)}` : '/incidents');
-    else if (action === 'table') navigate(trimmed ? `/tables?table=${encodeURIComponent(trimmed)}` : '/tables');
-    else if (action === 'alerts') navigate('/alerts');
-  };
 
   return (
     <>
@@ -210,40 +180,14 @@ export function Shell({ children }: { children: React.ReactNode }) {
                 value: i.key,
                 label: i.label,
                 icon: i.icon,
+                badge: i.key === 'incidents' ? waiting : undefined,
                 testId: `nav-${i.key}`,
               }))}
             />
           </div>
 
           <div className="top-row-right">
-            {/* Global quick-flag / search pill (Bar glass) */}
-            <div ref={searchWrapRef} className={`search-pill-wrap ${searchOpen ? 'expanded' : ''}`}>
-              <GlassSurface material="bar" radius="pill" data-testid="global-search-pill" className="search-pill">
-                <Icon name="search" size="sm" />
-                <input
-                  ref={searchInputRef}
-                  type="search"
-                  role="combobox"
-                  aria-label="Jump to step, incident, or flag"
-                  aria-expanded={searchOpen}
-                  aria-controls="global-search-popover"
-                  data-testid="global-search-input"
-                  placeholder="Jump to ID or flag…"
-                  value={query}
-                  onFocus={() => setSearchOpen(true)}
-                  onChange={(e) => {
-                    setQuery(e.target.value);
-                    setSearchOpen(true);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && trimmed) {
-                      runQuickAction('step');
-                    }
-                  }}
-                />
-                {!searchOpen && !query && <span className="search-kbd">/</span>}
-              </GlassSurface>
-            </div>
+            <GlobalSearch />
 
             {/* Utility pill cluster (single Bar glass wrapping plain/solid controls — no glass inside glass) */}
             <GlassSurface material="bar" radius="pill" data-testid="utility-bar" className="utility-bar">
@@ -265,7 +209,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
                 onClick={() => setPollOpen((o) => !o)}
                 aria-haspopup="menu"
                 aria-expanded={pollOpen}
-                title="Auto-refresh interval"
+                aria-label={pollMs === 0 ? 'Auto-refresh is off' : `Auto-refresh every ${pollMs / 1000} seconds`}
+                title={pollMs === 0 ? 'Auto-refresh is off' : `Auto-refresh every ${pollMs / 1000} seconds`}
                 data-testid="poll-selector-btn"
               >
                 <Icon name="schedule" size="sm" />
@@ -343,7 +288,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
                 type="button"
                 className="btn btn--icon btn--sm btn--subtle"
                 onClick={() => openFlagModal()}
-                aria-label="Flag and contain step"
+                aria-label="Flag a bad step"
               >
                 <Icon name="flag" size="sm" />
               </button>
@@ -444,82 +389,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
                 </button>
               );
             })}
-          </GlassSurface>,
-          document.body,
-        )}
-
-      {/* Search popover portal (Overlay glass floats above header) */}
-      {searchOpen &&
-        searchRect &&
-        createPortal(
-          <GlassSurface
-            id="global-search-popover"
-            material="overlay"
-            radius={20}
-            isOverlayPortal
-            role="listbox"
-            className="search-popover"
-            style={{
-              top: searchRect.bottom + 8,
-              right: Math.max(16, window.innerWidth - searchRect.right),
-            }}
-          >
-            <button
-              type="button"
-              className="search-popover-item"
-              onClick={() => runQuickAction('flag')}
-              data-testid="quick-action-flag"
-            >
-              <Icon name="shield" size="sm" />
-              <div style={{ flex: 1 }}>
-                <div style={{ fontWeight: 500 }}>
-                  {trimmed ? `Preview & flag step ${trimmed}` : 'Preview & flag a step…'}
-                </div>
-                <div className="muted" style={{ fontSize: 12 }}>
-                  Opens dry-run blast-radius preview first
-                </div>
-              </div>
-            </button>
-            <button
-              type="button"
-              className="search-popover-item"
-              onClick={() => runQuickAction('lineage')}
-            >
-              <Icon name="account_tree" size="sm" />
-              <span>{trimmed ? `Trace lineage for ${trimmed}` : 'Open lineage explorer'}</span>
-            </button>
-            <button
-              type="button"
-              className="search-popover-item"
-              onClick={() => runQuickAction('step')}
-            >
-              <Icon name="history" size="sm" />
-              <span>{trimmed ? `Inspect step ${trimmed}` : 'Browse steps & runs'}</span>
-            </button>
-            <button
-              type="button"
-              className="search-popover-item"
-              onClick={() => runQuickAction('incident')}
-            >
-              <Icon name="warning" size="sm" />
-              <span>{trimmed ? `Open incident ${trimmed}` : 'Browse incidents'}</span>
-            </button>
-            <button
-              type="button"
-              className="search-popover-item"
-              onClick={() => runQuickAction('table')}
-            >
-              <Icon name="table_chart" size="sm" />
-              <span>{trimmed ? `Open table ${trimmed}` : 'Browse business tables'}</span>
-            </button>
-            <button
-              type="button"
-              className="search-popover-item"
-              onClick={() => runQuickAction('alerts')}
-            >
-              <Icon name="notifications_active" size="sm" />
-              <span>Inspect policies & alerts</span>
-            </button>
           </GlassSurface>,
           document.body,
         )}

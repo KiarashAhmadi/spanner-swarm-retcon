@@ -3,15 +3,17 @@ import { api } from '../api/client';
 import { useApp } from '../context/AppContext';
 import { useAsync } from '../hooks/useAsync';
 import { formatRelative, formatTimestamp, lineageUrl, shortId } from '../utils/format';
+import { stepName, turnLabel } from '../utils/labels';
 import { Icon } from '../components/Icon';
 import {
-  Badge,
   EmptyState,
   ErrorBanner,
+  FilterInput,
   IdChip,
+  KindBadge,
   PaginationBar,
   SkeletonRows,
-  stepStatusTone,
+  StepStatusBadge,
 } from '../components/Primitives';
 
 const LIMIT = 50;
@@ -54,33 +56,37 @@ export function StepsView() {
     setParams(sp);
   };
 
+  const suggest = (key: 'agent_id' | 'run_id') =>
+    Array.from(new Set((data?.steps ?? []).filter((s) => s.kind !== 'RETCON').map((s) => s[key]))).sort();
+
   const hasFilters = Boolean(agentId || runId || kind || status || incidentId);
 
   return (
     <div data-testid="steps-view">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Steps & runs explorer</h1>
+          <h1 className="page-title">Steps</h1>
           <p className="page-subtitle">
-            Browse committed agent, human, import, and RETCON turns with snapshot and commit lineage.
+            Every saved turn by an agent or a person, newest first. Open one to see what it read, changed and passed on.
           </p>
         </div>
       </div>
 
       <div className="filter-bar">
-        <input
-          className="field-input"
-          placeholder="Agent ID"
-          aria-label="Filter by agent ID"
+        <FilterInput
+          label="Agent ID (exact)"
+          placeholder="Agent"
           value={agentId}
-          onChange={(e) => updateParam('agent_id', e.target.value)}
+          suggestions={suggest('agent_id')}
+          onCommit={(v) => updateParam('agent_id', v)}
+          testId="steps-agent-filter"
         />
-        <input
-          className="field-input"
-          placeholder="Run ID"
-          aria-label="Filter by run ID"
+        <FilterInput
+          label="Run ID (exact)"
+          placeholder="Run"
           value={runId}
-          onChange={(e) => updateParam('run_id', e.target.value)}
+          suggestions={suggest('run_id')}
+          onCommit={(v) => updateParam('run_id', v)}
         />
         <select
           className="field-select"
@@ -88,11 +94,11 @@ export function StepsView() {
           value={kind}
           onChange={(e) => updateParam('kind', e.target.value)}
         >
-          <option value="">All kinds</option>
-          <option value="AGENT">AGENT</option>
-          <option value="HUMAN">HUMAN</option>
-          <option value="RETCON">RETCON</option>
-          <option value="IMPORT">IMPORT</option>
+          <option value="">Done by anyone</option>
+          <option value="AGENT">Agents</option>
+          <option value="HUMAN">People</option>
+          <option value="RETCON">Retcon</option>
+          <option value="IMPORT">Imports</option>
         </select>
         <select
           className="field-select"
@@ -100,17 +106,21 @@ export function StepsView() {
           value={status}
           onChange={(e) => updateParam('status', e.target.value)}
         >
-          <option value="">All statuses</option>
-          <option value="CLEAN">CLEAN</option>
-          <option value="QUARANTINED">QUARANTINED</option>
+          <option value="">Any status</option>
+          <option value="CLEAN">Clean</option>
+          <option value="QUARANTINED">Quarantined</option>
         </select>
-        <input
-          className="field-input mono"
-          placeholder="Incident ID"
-          aria-label="Filter by incident ID"
-          value={incidentId}
-          onChange={(e) => updateParam('incident_id', e.target.value)}
-        />
+        {incidentId && (
+          <button
+            type="button"
+            className="chip selected"
+            onClick={() => updateParam('incident_id', '')}
+            aria-label="Remove incident filter"
+          >
+            Incident {shortId(incidentId)}
+            <Icon name="close" size="sm" />
+          </button>
+        )}
         {hasFilters && (
           <button
             type="button"
@@ -133,8 +143,12 @@ export function StepsView() {
       ) : !data || data.steps.length === 0 ? (
         <EmptyState
           icon="history"
-          title="No matching steps"
-          description="Try broadening your filters or check that agent turns have committed to Spanner."
+          title={hasFilters ? 'No steps match these filters' : 'No steps yet'}
+          description={
+            hasFilters
+              ? 'Agent and run filters need the full ID.'
+              : 'Steps appear here as agents save work through Retcon.'
+          }
         />
       ) : (
         <>
@@ -142,66 +156,66 @@ export function StepsView() {
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Step</th>
-                  <th>Agent / run</th>
-                  <th>Turn</th>
-                  <th>Kind</th>
+                  <th>Who</th>
+                  <th>Type</th>
                   <th>Status</th>
-                  <th>Incident</th>
-                  <th>Committed</th>
-                  <th />
+                  <th>Run</th>
+                  <th>When</th>
+                  <th>Step ID</th>
+                  <th aria-label="Actions" />
                 </tr>
               </thead>
               <tbody>
-                {data.steps.map((s) => (
-                  <tr
-                    key={s.step_id}
-                    className="clickable"
-                    onClick={() => navigate(`/steps/${encodeURIComponent(s.step_id)}`)}
-                  >
-                    <td onClick={(e) => e.stopPropagation()}>
-                      <IdChip id={s.step_id} to={`/steps/${encodeURIComponent(s.step_id)}`} />
-                    </td>
-                    <td>
-                      <div style={{ fontWeight: 500 }}>{s.agent_id}</div>
-                      <div className="mono muted" style={{ fontSize: 11.5 }}>{shortId(s.run_id, 12, 4)}</div>
-                    </td>
-                    <td className="mono tabular">#{s.turn_seq}</td>
-                    <td><Badge tone={s.kind === 'RETCON' ? 'primary' : 'neutral'}>{s.kind}</Badge></td>
-                    <td><Badge tone={stepStatusTone(s.status)} dot>{s.status}</Badge></td>
-                    <td onClick={(e) => e.stopPropagation()}>
-                      {s.incident_id ? (
-                        <IdChip id={s.incident_id} to={`/incidents/${encodeURIComponent(s.incident_id)}`} />
-                      ) : (
-                        <span className="muted">—</span>
-                      )}
-                    </td>
-                    <td className="mono muted" title={formatTimestamp(s.commit_ts)}>
-                      {formatRelative(s.commit_ts)}
-                    </td>
-                    <td onClick={(e) => e.stopPropagation()}>
-                      <div className="stack-row" style={{ justifyContent: 'flex-end', gap: 2 }}>
-                        <Link
-                          to={lineageUrl(s.step_id)}
-                          className="btn btn--icon btn--sm btn--subtle"
-                          title="Open in lineage"
-                          aria-label="Open in lineage"
-                        >
-                          <Icon name="account_tree" size="sm" />
+                {data.steps.map((s) => {
+                  const to = `/steps/${encodeURIComponent(s.step_id)}`;
+                  return (
+                    <tr key={s.step_id} className="clickable" onClick={() => navigate(to)}>
+                      <td>
+                        <Link to={to} className="row-title" onClick={(e) => e.stopPropagation()}>
+                          {stepName(s)}
                         </Link>
-                        <button
-                          type="button"
-                          className="btn btn--icon btn--sm btn--subtle"
-                          title="Preview / flag step"
-                          aria-label="Preview or flag step"
-                          onClick={() => openFlagModal(s.step_id)}
-                        >
-                          <Icon name="shield" size="sm" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                        {turnLabel(s) && <div className="muted" style={{ fontSize: 12 }}>{turnLabel(s)}</div>}
+                      </td>
+                      <td><KindBadge kind={s.kind} /></td>
+                      <td><StepStatusBadge status={s.status} /></td>
+                      <td className="cell-truncate" style={{ maxWidth: 220 }} onClick={(e) => e.stopPropagation()}>
+                        {/* A recovery step’s run ID is its incident ID. */}
+                        {s.kind === 'RETCON' ? (
+                          <Link to={`/incidents/${encodeURIComponent(s.run_id)}`}>View incident</Link>
+                        ) : (
+                          <Link to={`/steps?run_id=${encodeURIComponent(s.run_id)}`} title={`Show all steps in ${s.run_id}`}>
+                            {s.run_id}
+                          </Link>
+                        )}
+                      </td>
+                      <td className="muted tabular" title={formatTimestamp(s.commit_ts)}>{formatRelative(s.commit_ts)}</td>
+                      <td onClick={(e) => e.stopPropagation()}><IdChip id={s.step_id} /></td>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <div className="stack-row" style={{ justifyContent: 'flex-end', gap: 2, flexWrap: 'nowrap' }}>
+                          <Link
+                            to={lineageUrl(s.step_id)}
+                            className="btn btn--icon btn--sm btn--subtle"
+                            title="See what it's connected to"
+                            aria-label="Open in lineage"
+                          >
+                            <Icon name="account_tree" size="sm" />
+                          </Link>
+                          {s.kind !== 'RETCON' && (
+                            <button
+                              type="button"
+                              className="btn btn--icon btn--sm btn--subtle"
+                              title="Flag this step (previews the impact first)"
+                              aria-label="Flag this step"
+                              onClick={() => openFlagModal(s.step_id)}
+                            >
+                              <Icon name="flag" size="sm" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

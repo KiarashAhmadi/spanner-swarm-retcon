@@ -19,22 +19,16 @@ export function formatRelative(ts: string | null | undefined): string {
   if (Number.isNaN(d.getTime())) return ts;
   const diffSec = Math.round((Date.now() - d.getTime()) / 1000);
   if (Math.abs(diffSec) < 5) return 'just now';
-  if (diffSec < 0) return `in ${formatDuration(-diffSec)}`;
-  return `${formatDuration(diffSec)} ago`;
+  if (diffSec < 0) return `in ${coarseDuration(-diffSec)}`;
+  return `${coarseDuration(diffSec)} ago`;
 }
 
-export function formatDuration(seconds: number): string {
-  if (!Number.isFinite(seconds)) return '—';
-  if (seconds < 1) return `${Math.round(seconds * 1000)}ms`;
-  if (seconds < 60) return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s`;
-  const mins = Math.floor(seconds / 60);
-  const remSec = Math.round(seconds % 60);
-  if (mins < 60) return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  const remMin = mins % 60;
-  if (hrs < 24) return remMin > 0 ? `${hrs}h ${remMin}m` : `${hrs}h`;
-  const days = Math.floor(hrs / 24);
-  return `${days}d ${hrs % 24}h`;
+/** Largest unit only: "30m ago" reads faster than "30m 38s ago". Exact times are in tooltips. */
+function coarseDuration(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h`;
+  return `${Math.floor(seconds / 86400)}d`;
 }
 
 export function formatNumber(n: number | null | undefined): string {

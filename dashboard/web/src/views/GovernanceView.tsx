@@ -11,14 +11,13 @@ import {
   formatTimestamp,
   tableRowUrl,
 } from '../utils/format';
+import { policyInfo } from '../utils/labels';
 import { Icon } from '../components/Icon';
 import {
   Badge,
   EmptyState,
   ErrorBanner,
-  IdChip,
   PaginationBar,
-  policyTone,
   severityTone,
   SkeletonRows,
 } from '../components/Primitives';
@@ -26,7 +25,6 @@ import {
 type GovernanceTab = 'alerts' | 'policies';
 
 const LIMIT = 50;
-const ALERT_KINDS = ['', 'GUARD_BREACH'] as const;
 
 function defaultTabForPath(pathname: string): GovernanceTab {
   if (pathname.startsWith('/policies')) return 'policies';
@@ -44,7 +42,6 @@ export function GovernanceView() {
       ? tabParam
       : defaultTabForPath(pathname);
 
-  const alertKind = params.get('kind') ?? '';
   const offset = Math.max(0, Number(params.get('offset') ?? '0') || 0);
 
   const [expandedAlertIds, setExpandedAlertIds] = useState<Record<string, boolean>>({});
@@ -53,13 +50,12 @@ export function GovernanceView() {
     (sig) =>
       api.listAlerts(
         {
-          kind: alertKind || undefined,
           limit: LIMIT,
           offset,
         },
         sig,
       ),
-    [activeDb, alertKind, offset],
+    [activeDb, offset],
     { enabled: activeTab === 'alerts', pollMs, refreshKey: refreshSeq },
   );
 
@@ -88,17 +84,11 @@ export function GovernanceView() {
     <div data-testid="governance-view">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Policies &amp; alerts</h1>
+          <h1 className="page-title">Alerts &amp; policies</h1>
           <p className="page-subtitle">
-            Inspect guard alerts and review per-table recovery policies
-            {activeDb ? (
-              <>
-                {' '}
-                for <span className="mono">{activeDb}</span>.
-              </>
-            ) : (
-              '.'
-            )}
+            {activeTab === 'alerts'
+              ? 'Guard rules watch your data and raise an alert when something looks wrong.'
+              : 'How Retcon undoes a mistake in each table. Change these in retcon.yaml and run retcon apply.'}
           </p>
         </div>
         <TravellingLensTabs<GovernanceTab>
@@ -127,32 +117,16 @@ export function GovernanceView() {
       {/* Read-only Alerts tab */}
       {activeTab === 'alerts' && (
         <section data-testid="governance-alerts-section">
-          <div className="filter-bar" role="group" aria-label="Filter alerts by kind">
-            {ALERT_KINDS.map((k) => (
-              <button
-                key={k || 'ALL'}
-                type="button"
-                className={`chip ${alertKind === k ? 'selected' : ''}`}
-                aria-pressed={alertKind === k}
-                onClick={() => updateParam('kind', k || null)}
-                data-testid={`alert-kind-chip-${k || 'ALL'}`}
-              >
-                {alertKind === k && <Icon name="check" size="sm" />}
-                <span>{k || 'All alert kinds'}</span>
-              </button>
-            ))}
-          </div>
-
           {alertsState.error && <ErrorBanner message={alertsState.error} onRetry={alertsState.reload} />}
 
           {alertsState.loading && !alertsState.data ? (
-            <SkeletonRows rows={5} cols={7} />
+            <SkeletonRows rows={5} cols={6} />
           ) : !alertsState.data || alertsState.data.alerts.length === 0 ? (
             <div className="tonal-card">
               <EmptyState
                 icon="notifications_off"
-                title="No alerts recorded"
-                description="Guard-rule breaches appear here."
+                title="No alerts"
+                description="Alerts appear here when a guard rule finds a problem in your data."
               />
             </div>
           ) : (
@@ -162,12 +136,11 @@ export function GovernanceView() {
                   <thead>
                     <tr>
                       <th>Severity</th>
-                      <th>Kind</th>
-                      <th>Target</th>
-                      <th>Source / tag</th>
-                      <th>Step / incident</th>
-                      <th>Created</th>
-                      <th>Detail</th>
+                      <th>Row</th>
+                      <th>Raised by</th>
+                      <th>Related</th>
+                      <th>When</th>
+                      <th>Details</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -176,9 +149,10 @@ export function GovernanceView() {
                       return (
                         <tr key={al.alert_id} data-testid={`alert-row-${al.alert_id}`}>
                           <td>
-                            <Badge tone={severityTone(al.severity)} dot>{al.severity}</Badge>
+                            <Badge tone={severityTone(al.severity)} dot title={al.kind}>
+                              {al.severity.charAt(0) + al.severity.slice(1).toLowerCase()}
+                            </Badge>
                           </td>
-                          <td className="mono" style={{ fontSize: 12.5 }}>{al.kind}</td>
                           <td className="mono" style={{ fontSize: 12.5 }}>
                             {al.table ? (
                               al.row_key ? (
@@ -203,15 +177,10 @@ export function GovernanceView() {
                           </td>
                           <td>
                             <div className="stack-col" style={{ gap: 4 }}>
-                              {al.step_id && (
-                                <IdChip id={al.step_id} to={`/steps/${encodeURIComponent(al.step_id)}`} />
-                              )}
                               {al.incident_id && (
-                                <IdChip
-                                  id={al.incident_id}
-                                  to={`/incidents/${encodeURIComponent(al.incident_id)}`}
-                                />
+                                <Link to={`/incidents/${encodeURIComponent(al.incident_id)}`}>View incident</Link>
                               )}
+                              {al.step_id && <Link to={`/steps/${encodeURIComponent(al.step_id)}`}>View step</Link>}
                               {!al.step_id && !al.incident_id && <span className="muted">—</span>}
                             </div>
                           </td>
@@ -235,7 +204,7 @@ export function GovernanceView() {
                                   }
                                 >
                                   <Icon name={expanded ? 'expand_less' : 'info'} size="sm" />
-                                  {expanded ? 'Hide' : 'Inspect'}
+                                  {expanded ? 'Hide' : 'Show'}
                                 </button>
                                 {expanded && (
                                   <pre className="code-block" style={{ maxHeight: 150, maxWidth: 320 }}>
@@ -273,13 +242,13 @@ export function GovernanceView() {
           {policiesState.error && <ErrorBanner message={policiesState.error} onRetry={policiesState.reload} />}
 
           {policiesState.loading && !policiesState.data ? (
-            <SkeletonRows rows={4} cols={4} />
+            <SkeletonRows rows={4} cols={3} />
           ) : !policiesState.data || policiesState.data.policies.length === 0 ? (
             <div className="tonal-card">
               <EmptyState
                 icon="policy"
-                title="No custom table policies configured"
-                description="Tables without an explicit row in retcon.TablePolicies default to MVCC_RESTORE. Configure domain policies via retcon.yaml and retcon apply."
+                title="No table policies set"
+                description="Every table uses the default: restore the values from before the mistake."
               />
             </div>
           ) : (
@@ -288,9 +257,8 @@ export function GovernanceView() {
                 <thead>
                   <tr>
                     <th>Table</th>
-                    <th>Recovery policy</th>
-                    <th>Delta columns</th>
-                    <th>Reversal config</th>
+                    <th>When an incident is repaired</th>
+                    <th>Settings</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -300,28 +268,24 @@ export function GovernanceView() {
                         <Link to={tableRowUrl(p.table)}>{p.table}</Link>
                       </td>
                       <td>
-                        <Badge tone={policyTone(p.policy)}>{p.policy}</Badge>
+                        <div style={{ fontWeight: 500 }} title={p.policy}>{policyInfo(p.policy).label}</div>
+                        <div className="muted" style={{ fontSize: 13 }}>{policyInfo(p.policy).description}</div>
                       </td>
                       <td>
-                        {p.delta_columns && p.delta_columns.length > 0 ? (
+                        {(p.delta_columns?.length ?? 0) > 0 && (
                           <div className="stack-row" style={{ gap: 6 }}>
-                            {p.delta_columns.map((col) => (
-                              <Badge key={col} tone="secondary" className="mono">
-                                {col}
-                              </Badge>
+                            {p.delta_columns!.map((col) => (
+                              <Badge key={col} tone="secondary" className="mono">{col}</Badge>
                             ))}
                           </div>
-                        ) : (
-                          <span className="muted">—</span>
                         )}
-                      </td>
-                      <td>
-                        {p.reversal_config && Object.keys(p.reversal_config).length > 0 ? (
+                        {p.reversal_config && Object.keys(p.reversal_config).length > 0 && (
                           <pre className="code-block" style={{ maxHeight: 140, maxWidth: 420 }}>
                             {formatPrettyJson(p.reversal_config)}
                           </pre>
-                        ) : (
-                          <span className="muted">—</span>
+                        )}
+                        {!p.delta_columns?.length && !Object.keys(p.reversal_config ?? {}).length && (
+                          <span className="muted">Default</span>
                         )}
                       </td>
                     </tr>

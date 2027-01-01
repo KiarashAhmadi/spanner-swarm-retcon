@@ -54,10 +54,10 @@ Three of the walkthroughs below call Gemini and incur Vertex AI charges. The por
 This walkthrough adds a note to a seeded case and then uses Retcon to undo it. It makes no Gemini calls, but it changes real data in your portal database. Use a case nobody else is editing.
 
 1. **Add a note.** In the portal, open **Inbox → Resolved**. Look at the existing messages on the seeded ear-cushion case (`tkt-base-01`) and on the invoice case (`tkt-base-02`), which serves as a control. On the ear-cushion case choose **Internal note**, enter text you will recognize and choose **Add note**. After a refresh the note appears once.
-2. **Find its step.** Follow the case-level **Open in Retcon** link to the dashboard and check that the database selector shows the portal database. The new step is `CLEAN` with kind `HUMAN`. **Row writes** lists a `CaseMessages` insert and a `Tickets` update for this case: the lineage was committed together with the data.
-3. **Preview.** Choose **Preview / flag**. The preview lists this step and its two rows and nothing else. It changes nothing: the note is still visible and no incident has opened.
-4. **Contain.** Enter a reason and confirm **Contain incident**. When the incident reaches `CONTAINED`, refresh the portal. The note is masked and the invoice case is unchanged.
-5. **Resolve.** In the dashboard, choose **Resolve incident**. At `RESOLVED` the note is gone, the earlier thread is visible again and the invoice case is still unchanged.
+2. **Find its step.** Follow the case-level **Open in Retcon** link to the dashboard and check that the database selector shows the portal database. The new step is marked **Clean** and **Person** (`CLEAN`, `HUMAN`). **Rows it changed** lists a `CaseMessages` row that was added and a `Tickets` row that was changed for this case: the lineage was committed together with the data.
+3. **Preview.** Choose **Flag this step**. The preview covers 1 step and 2 rows and nothing else. It changes nothing: the note is still visible and no incident has opened.
+4. **Contain.** Say what went wrong, choose **Contain** and confirm. When the incident shows **Contained**, refresh the portal. The note is masked and the invoice case is unchanged.
+5. **Repair.** On the incident page, choose **Repair affected rows**. When the incident shows **Resolved**, the note is gone, the earlier thread is visible again and the invoice case is still unchanged.
 
 Retcon repairs tracked data only. The portal's own untracked state, such as its activity feed and `portal.CaseControl`, can still reflect that the note was added.
 
@@ -70,11 +70,11 @@ This is the incident from [What happens](#what-happens), played by Gemini agents
 1. **Start it.** On the **Runs** tab choose **Start VIP incident**. The portal seeds the customer and the misleading email, then queues `agent-07`. The **VIP incident** card counts work items as the agents run.
 2. **Check the model's answer.** The agents act on what Gemini says. If it does not report the claimed tier as VIP, the card shows **Claim rejected — no incident** and there is nothing to recover. Start another run. A refund agent that is declined records the refusal and writes no refund.
 3. **Add a human edit (optional).** **Trigger independent human correction** records a support rep's edit to the customer's `Notes`, made without reading the record first. `agent-07` changed the same column.
-4. **Look before you act.** **Open root step in Retcon** opens `agent-07`'s step in the dashboard. **Preview / flag** shows every step, row and handoff that recovery would touch, and changes nothing.
-5. **Contain.** Enter a reason and confirm **Contain incident**. The dashboard's **Lineage** view shows the quarantined steps, and the portal masks the affected records.
+4. **Look before you act.** **Open root step in Retcon** opens `agent-07`'s step in the dashboard. **Flag this step** first previews every step, row and handoff that recovery would touch, and changes nothing.
+5. **Contain.** Say what went wrong, choose **Contain** and confirm. **See how it spread** on the incident page shows the quarantined steps in **Lineage**, and the portal masks the affected records.
 6. **Release the waiting agent.** One extra agent, `agent-23-paused`, read the customer's tier, staged a note and then stopped before committing. It shows under **Paused** on the card. Choose **Release paused agent**. Its commit is rejected because it read a quarantined row, and the card's **Quarantined** count goes up. If you release it before containing instead, it commits and containment quarantines its step with the others.
-7. **Resolve.** Choose **Resolve incident**. If you added the human edit, the incident stops at `REVIEW` with the customer row in the **Human review queue**. Choose **Keep current** or **Restore base** to close it.
-8. **Replay (optional).** The run also seeds an ordinary request from the same customer, asking to confirm a delivery address. It arrives from outside the incident, and `agent-19` handles it after its contaminated turn, so that work is undone too. **Healing replay** puts the request back in the queue. The portal picks it up and an agent handles it again against the repaired data. The misleading email is not replayed.
+7. **Repair.** Choose **Repair affected rows**. If you added the human edit, the incident stops at **Needs review** with the customer row under **Rows to review**. Choose **Keep current values** or **Restore original values** to close it.
+8. **Replay (optional).** The run also seeds an ordinary request from the same customer, asking to confirm a delivery address. It arrives from outside the incident, and `agent-19` handles it after its contaminated turn, so that work is undone too. **Replay valid requests** puts the request back in the queue. The portal picks it up and an agent handles it again against the repaired data. The misleading email is not replayed.
 
 ### Add unrelated traffic
 
